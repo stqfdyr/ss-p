@@ -227,6 +227,13 @@ mod tests {
     }
 
     #[test]
+    fn stream_cipher_debug_shows_only_the_counter() {
+        let mut cipher = StreamCipher::new(&psk(Method::Aes128Gcm), &[3u8; 16]);
+        cipher.seal(&mut [0u8; TAG_LEN]).unwrap();
+        assert_eq!(format!("{cipher:?}"), "StreamCipher { counter: 1, .. }");
+    }
+
+    #[test]
     fn header_cipher_round_trips() {
         for method in [Method::Aes128Gcm, Method::Aes256Gcm] {
             let cipher = HeaderCipher::new(&psk(method));
