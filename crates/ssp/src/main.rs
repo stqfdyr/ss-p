@@ -13,16 +13,11 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ss2022::Method;
 use ssp::{
     Listeners, Reloader,
-    config::{Config, LogLevel},
-    notify,
+    config::{Config, ConfigError},
+    control, logging,
 };
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tracing::{error, info, level_filters::LevelFilter, warn};
-use tracing_subscriber::{
-    Registry, layer::SubscriberExt as _, reload, util::SubscriberInitExt as _,
-};
-
-type LogHandle = reload::Handle<LevelFilter, Registry>;
+use tracing::{error, info, warn};
 
 const HELP: &str = "\
 ssp: Shadowsocks 2022 server
@@ -30,6 +25,8 @@ ssp: Shadowsocks 2022 server
 Usage:
   ssp run -c <config.toml>      serve; SIGHUP reloads the configuration
   ssp check -c <config.toml>    validate a configuration
+  ssp reload -c <config.toml>   reload a running server (or -s <socket>)
+  ssp status -c <config.toml>   counters of a running server (or -s <socket>)
   ssp generate psk [METHOD]     print a random PSK (default 2022-blake3-aes-128-gcm)
   ssp version
 ";
@@ -64,6 +61,18 @@ fn dispatch() -> Result<(), String> {
             println!("ok");
             Ok(())
         }
+        "reload" => {
+            control::request(&socket_path(&mut parser)?, "reload")?;
+            println!("reloaded");
+            Ok(())
+        }
+        "status" => {
+            print!(
+                "{}",
+                control::request(&socket_path(&mut parser)?, "status")?
+            );
+            Ok(())
+        }
         "generate" => generate(&mut parser),
         "version" => {
             println!("ssp {}", env!("CARGO_PKG_VERSION"));
@@ -88,6 +97,30 @@ fn config_path(parser: &mut lexopt::Parser) -> Result<PathBuf, String> {
         }
     }
     path.ok_or_else(|| "missing -c <config.toml>".to_owned())
+}
+
+/// The control socket, given with -s or named by the config given with -c.
+fn socket_path(parser: &mut lexopt::Parser) -> Result<PathBuf, String> {
+    let mut socket = None;
+    let mut config = None;
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            lexopt::Arg::Short('s') | lexopt::Arg::Long("socket") => {
+                socket = Some(PathBuf::from(parser.value().map_err(|e| e.to_string())?));
+            }
+            lexopt::Arg::Short('c') | lexopt::Arg::Long("config") => {
+                config = Some(PathBuf::from(parser.value().map_err(|e| e.to_string())?));
+            }
+            other => return Err(other.unexpected().to_string()),
+        }
+    }
+    match (socket, config) {
+        (Some(socket), None) => Ok(socket),
+        (None, Some(config)) => {
+            Config::control_socket(&config).map_err(|e: ConfigError| e.to_string())
+        }
+        _ => Err("give one of -c <config.toml> and -s <socket>".to_owned()),
+    }
 }
 
 fn generate(parser: &mut lexopt::Parser) -> Result<(), String> {
@@ -120,8 +153,7 @@ fn generate(parser: &mut lexopt::Parser) -> Result<(), String> {
 
 fn run(path: &Path) -> Result<(), String> {
     let config = Config::load(path).map_err(|e| e.to_string())?;
-    let log = init_logging(config.log.level);
-    let level = config.log.level;
+    logging::init(config.log.level);
     for warning in &config.route.warnings {
         warn!("{warning}");
     }
@@ -138,7 +170,7 @@ fn run(path: &Path) -> Result<(), String> {
             let mut int = signal(SignalKind::interrupt())?;
             // Installed before serving starts: SIGHUP would otherwise kill.
             let hup = signal(SignalKind::hangup())?;
-            tokio::task::spawn_local(on_hangup(hup, path.to_owned(), reloader, log, level));
+            tokio::task::spawn_local(on_hangup(hup, reloader));
             let shutdown = async {
                 tokio::select! {
                     _ = term.recv() => info!("SIGTERM"),
@@ -153,66 +185,10 @@ fn run(path: &Path) -> Result<(), String> {
         })
 }
 
-/// Reloads the configuration on each SIGHUP. A configuration that fails to
-/// load or apply leaves the running one in place.
-async fn on_hangup(
-    mut hup: Signal,
-    path: PathBuf,
-    reloader: Reloader,
-    log: LogHandle,
-    mut level: LogLevel,
-) {
+/// Reloads the configuration file on each SIGHUP; the server logs the outcome.
+async fn on_hangup(mut hup: Signal, reloader: Reloader) {
     while hup.recv().await.is_some() {
-        info!("SIGHUP: reloading {}", path.display());
-        notify::reloading();
-        match reload(&path, &reloader).await {
-            Ok(new) if new != level => match log.reload(level_filter(new)) {
-                Ok(()) => level = new,
-                Err(e) => warn!(error = %e, "log level unchanged"),
-            },
-            Ok(_) => {}
-            Err(e) => error!("reload failed, keeping the running configuration: {e}"),
-        }
-        notify::ready();
+        info!("SIGHUP: reloading");
+        let _ = reloader.reload_from_disk().await;
     }
-}
-
-/// Loads `path` off the runtime thread and applies it; returns its log level.
-async fn reload(path: &Path, reloader: &Reloader) -> Result<LogLevel, String> {
-    let owned = path.to_owned();
-    let config = tokio::task::spawn_blocking(move || Config::load(&owned))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    for warning in &config.route.warnings {
-        warn!("{warning}");
-    }
-    let level = config.log.level;
-    reloader.reload(config).await?;
-    Ok(level)
-}
-
-fn level_filter(level: LogLevel) -> LevelFilter {
-    match level {
-        LogLevel::Error => LevelFilter::ERROR,
-        LogLevel::Warn => LevelFilter::WARN,
-        LogLevel::Info => LevelFilter::INFO,
-        LogLevel::Debug => LevelFilter::DEBUG,
-        LogLevel::Trace => LevelFilter::TRACE,
-    }
-}
-
-fn init_logging(level: LogLevel) -> LogHandle {
-    let (filter, handle) = reload::Layer::new(level_filter(level));
-    let format = tracing_subscriber::fmt::layer()
-        .with_target(false)
-        .with_writer(std::io::stderr);
-    let registry = tracing_subscriber::registry().with(filter);
-    // journald stamps each line itself.
-    if std::env::var_os("JOURNAL_STREAM").is_some() {
-        registry.with(format.without_time().with_ansi(false)).init();
-    } else {
-        registry.with(format).init();
-    }
-    handle
 }

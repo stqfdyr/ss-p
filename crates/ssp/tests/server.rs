@@ -828,3 +828,71 @@ fn local_rule_set_files_reload_when_changed() {
         std::fs::remove_dir_all(&dir).unwrap();
     });
 }
+
+#[test]
+fn control_socket_reports_status_and_reloads_from_disk() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let dir = std::env::temp_dir().join(format!("ssp-test-control-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("control.sock");
+        let file = dir.join("config.toml");
+        let text = |route: &str| {
+            format!(
+                "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
+                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"control.sock\"\n{route}",
+                METHOD.name()
+            )
+        };
+        std::fs::write(&file, text(OPEN_ROUTE)).unwrap();
+        let config = Config::load(&file).unwrap();
+        let listeners = Listeners::bind(&config).unwrap();
+        let tcp = listeners.tcp_addrs().unwrap()[0];
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (_reloader, reloads) = ssp::reloader();
+        let served = tokio::task::spawn_local(async move {
+            listeners
+                .serve(config, reloads, async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        let ask = |command: &'static str| {
+            let socket = socket.clone();
+            tokio::task::spawn_blocking(move || ssp::control::request(&socket, command))
+        };
+        assert_eq!(
+            tcp_outcome(tcp, &Address::Ip(echo), 71, b"x")
+                .await
+                .unwrap(),
+            b"x"
+        );
+        let status = ask("status").await.unwrap().unwrap();
+        assert!(status.contains("tcp open=0 accepted=1"), "{status}");
+
+        std::fs::write(
+            &file,
+            text(&format!(
+                "{OPEN_ROUTE}[[route.rules]]\nport = {}\naction = \"reject\"\n",
+                echo.port()
+            )),
+        )
+        .unwrap();
+        ask("reload").await.unwrap().unwrap();
+        assert_eq!(
+            tcp_outcome(tcp, &Address::Ip(echo), 72, b"y").await,
+            Err(std::io::ErrorKind::ConnectionReset)
+        );
+        std::fs::write(&file, "listen = [").unwrap();
+        let err = ask("reload").await.unwrap().unwrap_err();
+        assert!(err.contains("parse"), "{err}");
+        let err = ask("restart").await.unwrap().unwrap_err();
+        assert!(err.contains("unknown command"), "{err}");
+
+        drop(stop);
+        served.await.unwrap();
+        assert!(!socket.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}

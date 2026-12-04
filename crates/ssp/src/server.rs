@@ -5,6 +5,7 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
+    path::PathBuf,
     pin::pin,
     rc::Rc,
     sync::Arc,
@@ -16,15 +17,22 @@ use ss2022::{Method, Salt, replay::SaltPool, udp::HeaderKey};
 use ssp_net::TcpOptions;
 use ssp_route::{Router, RuleSet};
 use tokio::{
-    net::{TcpListener, UdpSocket},
+    net::{TcpListener, UdpSocket, UnixListener},
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, sleep},
 };
-use tracing::{info, warn};
+use tokio_rustls::TlsConnector;
+use tracing::{error, info, warn};
 
 use crate::{
-    config::Config, dns::Resolver, notify, route::FloodGuard, stats::Stats, tcp, udp, upkeep,
+    config::Config,
+    control::{self, Control},
+    dns::Resolver,
+    logging, notify,
+    route::FloodGuard,
+    stats::Stats,
+    tcp, udp, upkeep,
 };
 
 /// How long shutdown waits for open TCP connections to finish.
@@ -42,6 +50,7 @@ pub(crate) struct Server {
     /// all sessions; see `udp::MAX_QUEUED_TOTAL`.
     pub(crate) udp_queued: Rc<Cell<usize>>,
     live: RefCell<Rc<Live>>,
+    pub(crate) started: Instant,
     rng: SystemRandom,
     next_id: Cell<u64>,
 }
@@ -99,6 +108,7 @@ impl Server {
             stats: Stats::default(),
             udp_queued: Rc::default(),
             live: RefCell::new(live),
+            started: Instant::now(),
             rng: SystemRandom::new(),
             next_id: Cell::new(1),
         }
@@ -158,7 +168,15 @@ impl Drop for AbortOnDrop {
     }
 }
 
-type Request = (Config, oneshot::Sender<Result<(), String>>);
+type Reply = oneshot::Sender<Result<(), String>>;
+
+#[derive(Debug)]
+enum Request {
+    /// Apply this configuration.
+    Apply(Box<Config>, Reply),
+    /// Load the file the running configuration came from, and apply it.
+    Load(Reply),
+}
 
 /// Hands new configurations to a running server.
 #[derive(Debug, Clone)]
@@ -166,13 +184,17 @@ pub struct Reloader(mpsc::UnboundedSender<Request>);
 
 /// The serving end of a [`Reloader`].
 #[derive(Debug)]
-pub struct Reloads(mpsc::UnboundedReceiver<Request>);
+pub struct Reloads {
+    rx: mpsc::UnboundedReceiver<Request>,
+    /// For the control socket's own [`Reloader`].
+    tx: mpsc::UnboundedSender<Request>,
+}
 
 /// A connected [`Reloader`] and [`Reloads`].
 #[must_use]
 pub fn reloader() -> (Reloader, Reloads) {
     let (tx, rx) = mpsc::unbounded_channel();
-    (Reloader(tx), Reloads(rx))
+    (Reloader(tx.clone()), Reloads { rx, tx })
 }
 
 impl Reloader {
@@ -183,9 +205,22 @@ impl Reloader {
     /// A new listen address could not be bound, no DNS server is known, or
     /// the server is not running.
     pub async fn reload(&self, config: Config) -> Result<(), String> {
+        self.send(|reply| Request::Apply(Box::new(config), reply))
+            .await
+    }
+
+    /// Reads the configuration file again and applies it, as SIGHUP does.
+    ///
+    /// # Errors
+    /// The file is invalid, or as for [`Reloader::reload`].
+    pub async fn reload_from_disk(&self) -> Result<(), String> {
+        self.send(Request::Load).await
+    }
+
+    async fn send(&self, request: impl FnOnce(Reply) -> Request) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         let stopped = || "server is not running".to_owned();
-        self.0.send((config, tx)).map_err(|_| stopped())?;
+        self.0.send(request(tx)).map_err(|_| stopped())?;
         rx.await.map_err(|_| stopped())?
     }
 }
@@ -194,6 +229,7 @@ impl Reloader {
 #[derive(Debug)]
 pub struct Listeners {
     bound: Vec<Bound>,
+    control: Option<(PathBuf, std::os::unix::net::UnixListener)>,
 }
 
 #[derive(Debug)]
@@ -230,7 +266,12 @@ impl Listeners {
                 })
             })
             .collect::<io::Result<_>>()?;
-        Ok(Self { bound })
+        let control = config
+            .control
+            .as_ref()
+            .map(|path| control::bind(path).map(|l| (path.clone(), l)))
+            .transpose()?;
+        Ok(Self { bound, control })
     }
 
     /// Bound TCP addresses, with ports resolved.
@@ -273,6 +314,8 @@ impl Listeners {
             server: Rc::clone(&server),
             slots: Vec::new(),
             upkeep: upkeep::start(&live, tls.as_ref()),
+            control: None,
+            reloader: Reloader(reloads.tx.clone()),
         };
         for bound in self.bound {
             let tcp = Rc::new(TcpListener::from_std(bound.tcp)?);
@@ -281,6 +324,9 @@ impl Listeners {
             if let Some(udp) = udp {
                 running.open_udp(bound.addr, Rc::new(udp));
             }
+        }
+        if let Some((path, listener)) = self.control {
+            running.open_control(path, UnixListener::from_std(listener)?);
         }
         let _summaries = AbortOnDrop(tokio::task::spawn_local(summaries(Rc::clone(&server))));
         info!(
@@ -297,8 +343,16 @@ impl Listeners {
         loop {
             tokio::select! {
                 () = &mut shutdown => break,
-                Some((config, reply)) = reloads.0.recv() => {
-                    let result = running.reload(config).map_err(|e| e.to_string());
+                Some(request) = reloads.rx.recv() => {
+                    notify::reloading();
+                    let (result, reply) = match request {
+                        Request::Apply(config, reply) => (running.reload(*config), reply),
+                        Request::Load(reply) => (running.load().await, reply),
+                    };
+                    if let Err(e) = &result {
+                        error!("reload failed, keeping the running configuration: {e}");
+                    }
+                    notify::ready();
                     let _ = reply.send(result);
                 }
             }
@@ -332,6 +386,9 @@ struct Running {
     slots: Vec<Slot>,
     /// Rule-set downloads and file watches for the generation in force.
     upkeep: Vec<AbortOnDrop>,
+    control: Option<Control>,
+    /// Handed to the control socket.
+    reloader: Reloader,
 }
 
 impl Running {
@@ -353,26 +410,92 @@ impl Running {
         }
     }
 
+    fn open_control(&mut self, path: PathBuf, listener: UnixListener) {
+        // The old socket's file goes first: the new one may have the same path.
+        self.control = None;
+        self.control = Some(Control::start(
+            &self.server,
+            path,
+            listener,
+            self.reloader.clone(),
+        ));
+    }
+
+    /// Loads the file the running configuration came from, off the runtime
+    /// thread, and applies it.
+    async fn load(&mut self) -> Result<(), String> {
+        let path = self
+            .server
+            .live()
+            .config
+            .source
+            .clone()
+            .ok_or("the running configuration was not loaded from a file")?;
+        let config = tokio::task::spawn_blocking(move || Config::load(&path))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        for warning in &config.route.warnings {
+            warn!("{warning}");
+        }
+        self.reload(config)
+    }
+
     /// Everything that can fail (DNS servers, TLS roots, binding new
-    /// addresses) happens before anything changes. Closing a listen address
-    /// leaves its accepted TCP connections open; its UDP sessions end.
-    fn reload(&mut self, config: Config) -> io::Result<()> {
-        let old = self.server.live();
+    /// addresses and the control socket) happens before anything changes.
+    /// Closing a listen address leaves its accepted TCP connections open;
+    /// its UDP sessions end.
+    fn reload(&mut self, config: Config) -> Result<(), String> {
+        self.prepare(config)
+            .map_err(|e| e.to_string())
+            .map(|ready| self.commit(ready))
+    }
+
+    fn prepare(&self, config: Config) -> io::Result<Prepared> {
         let servers = dns_servers(&config)?;
         let tls = upkeep::tls_for(&config)?;
-        let mut new_tcp = Vec::new();
-        let mut new_udp = Vec::new();
+        let mut tcp = Vec::new();
+        let mut udp = Vec::new();
         for &addr in &config.listen {
             let slot = self.slots.iter().find(|s| s.addr == addr);
             if slot.is_none() {
-                let tcp = bind_tcp(addr, config.tcp.fast_open)?;
-                new_tcp.push((addr, Rc::new(TcpListener::from_std(tcp)?)));
+                let listener = bind_tcp(addr, config.tcp.fast_open)?;
+                tcp.push((addr, Rc::new(TcpListener::from_std(listener)?)));
             }
             if config.udp.enabled && slot.is_none_or(|s| s.udp.is_none()) {
-                new_udp.push((addr, Rc::new(UdpSocket::from_std(bind_udp(addr)?)?)));
+                udp.push((addr, Rc::new(UdpSocket::from_std(bind_udp(addr)?)?)));
             }
         }
+        let current = self.control.as_ref().map(|c| &c.path);
+        let control = match &config.control {
+            Some(path) if Some(path) != current => {
+                // Same path as before is kept as is; a new one must bind now.
+                let listener = control::bind(path)?;
+                ControlChange::Open(path.clone(), UnixListener::from_std(listener)?)
+            }
+            None if current.is_some() => ControlChange::Close,
+            _ => ControlChange::Keep,
+        };
+        Ok(Prepared {
+            config,
+            servers,
+            tls,
+            tcp,
+            udp,
+            control,
+        })
+    }
 
+    fn commit(&mut self, ready: Prepared) {
+        let Prepared {
+            config,
+            servers,
+            tls,
+            tcp,
+            udp,
+            control,
+        } = ready;
+        let old = self.server.live();
         let resolver = if old.config.dns == config.dns && *old.resolver.servers() == *servers {
             Rc::clone(&old.resolver)
         } else {
@@ -385,13 +508,16 @@ impl Running {
                 }
             }
         }
+        if old.config.log.level != config.log.level {
+            logging::set_level(config.log.level);
+        }
+        drop(old);
         self.server
             .salts
             .borrow_mut()
             .set_capacity(config.limits.salt_pool);
         let live = Rc::new(Live::new(config, resolver));
         *self.server.live.borrow_mut() = Rc::clone(&live);
-        drop(old);
 
         let listen = &live.config.listen;
         self.slots.retain(|s| listen.contains(&s.addr));
@@ -400,11 +526,16 @@ impl Running {
                 slot.udp = None;
             }
         }
-        for (addr, tcp) in new_tcp {
-            self.open(addr, tcp);
+        for (addr, listener) in tcp {
+            self.open(addr, listener);
         }
-        for (addr, socket) in new_udp {
+        for (addr, socket) in udp {
             self.open_udp(addr, socket);
+        }
+        match control {
+            ControlChange::Open(path, listener) => self.open_control(path, listener),
+            ControlChange::Close => self.control = None,
+            ControlChange::Keep => {}
         }
         self.upkeep = upkeep::start(&live, tls.as_ref());
         info!(
@@ -413,8 +544,24 @@ impl Running {
             dns = ?live.resolver.servers(),
             "configuration reloaded"
         );
-        Ok(())
     }
+}
+
+/// What a reload needs, gathered before anything changes.
+struct Prepared {
+    config: Config,
+    servers: Vec<SocketAddr>,
+    tls: Option<TlsConnector>,
+    /// Listeners for new addresses.
+    tcp: Vec<(SocketAddr, Rc<TcpListener>)>,
+    udp: Vec<(SocketAddr, Rc<UdpSocket>)>,
+    control: ControlChange,
+}
+
+enum ControlChange {
+    Keep,
+    Close,
+    Open(PathBuf, UnixListener),
 }
 
 /// The configured DNS servers, or those of /etc/resolv.conf.

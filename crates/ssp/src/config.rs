@@ -40,6 +40,10 @@ pub struct Config {
     pub log: LogConfig,
     pub dns: DnsConfig,
     pub route: Route,
+    /// Unix socket for `ssp status` and `ssp reload`; none when unset.
+    pub control: Option<PathBuf>,
+    /// The file this was loaded from; reloads read it again.
+    pub source: Option<PathBuf>,
 }
 
 /// Outbound tags rules may name, by index.
@@ -50,6 +54,8 @@ pub const OUTBOUND_BLOCK: usize = 1;
 #[derive(Debug)]
 pub struct Route {
     pub router: Router,
+    /// Rule-set tags, by index in the router.
+    pub tags: Vec<String>,
     /// Outbound used when no rule decides.
     pub final_outbound: usize,
     /// Refuse to connect to loopback, private, link-local and similar
@@ -229,6 +235,7 @@ impl RawRoute {
             })?;
         Ok(Route {
             router,
+            tags: self.rule_set.into_iter().map(|s| s.tag).collect(),
             final_outbound,
             block_private: self.block_private,
             remotes,
@@ -607,6 +614,21 @@ struct RawConfig {
     dns: DnsConfig,
     #[serde(default)]
     route: RawRoute,
+    #[serde(default)]
+    control: RawControl,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawControl {
+    socket: Option<String>,
+}
+
+/// Only the control section, for clients: they need not read the PSK or rule-sets.
+#[derive(Deserialize)]
+struct ControlOnly {
+    #[serde(default)]
+    control: RawControl,
 }
 
 impl Config {
@@ -616,7 +638,21 @@ impl Config {
     /// The file or the PSK file cannot be read, or the content is invalid.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = read(path)?;
-        Self::parse(&text, path.parent().unwrap_or_else(|| Path::new(".")))
+        let mut config = Self::parse(&text, base_of(path))?;
+        config.source = Some(path.to_owned());
+        Ok(config)
+    }
+
+    /// The control socket named by a configuration file, read without the rest.
+    ///
+    /// # Errors
+    /// The file cannot be read or parsed, or names no control socket.
+    pub fn control_socket(path: &Path) -> Result<PathBuf, ConfigError> {
+        let raw: ControlOnly = toml::from_str(&read(path)?)?;
+        raw.control
+            .socket
+            .map(|s| base_of(path).join(s))
+            .ok_or_else(|| ConfigError::Invalid("control.socket is not set".into()))
     }
 
     /// Parses configuration text; a relative `psk_file` is resolved against `base`.
@@ -675,8 +711,14 @@ impl Config {
             log: raw.log,
             dns: raw.dns,
             route: raw.route.compile(base)?,
+            control: raw.control.socket.map(|s| base.join(s)),
+            source: None,
         })
     }
+}
+
+fn base_of(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new("."))
 }
 
 fn read(path: &Path) -> Result<String, ConfigError> {

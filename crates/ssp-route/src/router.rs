@@ -70,6 +70,12 @@ impl Router {
         self.sets[index] = set;
     }
 
+    /// The rule-sets, by index; empty sets for those not loaded.
+    #[must_use]
+    pub fn rule_sets(&self) -> &[Arc<RuleSet>] {
+        &self.sets
+    }
+
     /// The first rule at or after `from` that matches, with its index. After
     /// a non-final action the caller updates `md` (resolved addresses,
     /// sniffed domain and protocol) and continues from `index + 1`; `None`

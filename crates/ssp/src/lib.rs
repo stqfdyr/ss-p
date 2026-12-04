@@ -2,9 +2,11 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod control;
 mod dial;
 mod dns;
 pub mod fetch;
+pub mod logging;
 pub mod notify;
 mod route;
 mod server;

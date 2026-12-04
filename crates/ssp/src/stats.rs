@@ -3,7 +3,7 @@
 //! Probes and replays are routine on the open internet, so each one is only
 //! logged at debug level; operators see one summary line per interval.
 
-use std::cell::Cell;
+use std::{cell::Cell, rc::Rc};
 
 use ss2022::ProtocolError;
 
@@ -59,30 +59,68 @@ impl From<ProtocolError> for Reject {
     }
 }
 
+/// Rejections by reason: since the last summary, and since start.
 #[derive(Debug, Default)]
-pub(crate) struct Counter([Cell<u64>; Reject::ALL.len()]);
+pub(crate) struct Counter {
+    window: [Cell<u64>; Reject::ALL.len()],
+    total: [Cell<u64>; Reject::ALL.len()],
+}
 
 impl Counter {
     pub(crate) fn add(&self, reason: Reject) {
-        let cell = &self.0[reason as usize];
-        cell.set(cell.get() + 1);
+        for cells in [&self.window, &self.total] {
+            let cell = &cells[reason as usize];
+            cell.set(cell.get().wrapping_add(1));
+        }
     }
 
-    /// `name=count` for each non-zero reason, and resets; `None` when all are zero.
+    /// `name=count` for each non-zero reason since the last call, and
+    /// resets; `None` when all are zero.
     pub(crate) fn take_summary(&self) -> Option<String> {
-        let mut out = String::new();
-        for reason in Reject::ALL {
-            let n = self.0[reason as usize].replace(0);
-            if n > 0 {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(reason.name());
-                out.push('=');
-                out.push_str(&n.to_string());
-            }
+        let out = format_counts(&self.window);
+        for cell in &self.window {
+            cell.set(0);
         }
         (!out.is_empty()).then_some(out)
+    }
+
+    /// `name=count` for each non-zero reason since start, or `none`.
+    pub(crate) fn totals(&self) -> String {
+        let out = format_counts(&self.total);
+        if out.is_empty() { "none".into() } else { out }
+    }
+}
+
+fn format_counts(cells: &[Cell<u64>; Reject::ALL.len()]) -> String {
+    let mut out = String::new();
+    for reason in Reject::ALL {
+        let n = cells[reason as usize].get();
+        if n > 0 {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(reason.name());
+            out.push('=');
+            out.push_str(&n.to_string());
+        }
+    }
+    out
+}
+
+/// Counts one live UDP session until dropped.
+#[derive(Debug)]
+pub(crate) struct Counted(Rc<Cell<usize>>);
+
+impl Counted {
+    pub(crate) fn new(count: &Rc<Cell<usize>>) -> Self {
+        count.set(count.get() + 1);
+        Self(Rc::clone(count))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
     }
 }
 
@@ -91,7 +129,8 @@ pub(crate) struct Stats {
     pub(crate) tcp_open: Cell<usize>,
     pub(crate) tcp_accepted: Cell<u64>,
     pub(crate) tcp_rejected: Counter,
-    pub(crate) udp_sessions: Cell<usize>,
+    /// Across all listeners; each session holds a [`Counted`].
+    pub(crate) udp_sessions: Rc<Cell<usize>>,
     pub(crate) udp_rejected: Counter,
     pub(crate) bytes_up: Cell<u64>,
     pub(crate) bytes_down: Cell<u64>,

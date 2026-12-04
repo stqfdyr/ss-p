@@ -40,7 +40,7 @@ use tracing::debug;
 use crate::{
     route::{self, Sniffed, Verdict},
     server::{AbortOnDrop, Live, Server, now},
-    stats::{Reject, add},
+    stats::{Counted, Reject, add},
     target::{Target, for_socket, unmap},
 };
 
@@ -94,6 +94,7 @@ struct Session {
     /// Destinations being routed, at most `MAX_PENDING_ROUTES`.
     pending: RefCell<Vec<Rc<Pending>>>,
     memo: RefCell<Option<Memo>>,
+    _counted: Counted,
 }
 
 struct Outbound {
@@ -117,10 +118,7 @@ fn protocol_timeout(port: u16, default: Duration) -> Duration {
 
 pub(crate) async fn serve(server: Rc<Server>, listener: Rc<UdpSocket>) {
     let sessions: Rc<Sessions> = Rc::default();
-    let _sweeper = AbortOnDrop(tokio::task::spawn_local(sweep(
-        Rc::clone(&server),
-        Rc::clone(&sessions),
-    )));
+    let _sweeper = AbortOnDrop(tokio::task::spawn_local(sweep(Rc::clone(&sessions))));
     let scratch: Scratch = Rc::new(RefCell::new(
         vec![0u8; REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD + TAG_LEN].into_boxed_slice(),
     ));
@@ -159,7 +157,7 @@ fn handle(
         session.window.borrow_mut().commit(header.packet_id);
         (session, request)
     } else {
-        if sessions.borrow().len() >= live.config.limits.max_udp_sessions {
+        if server.stats.udp_sessions.get() >= live.config.limits.max_udp_sessions {
             return Err(Reject::Limit);
         }
         let key = SessionKey::new(&live.config.psk, header.session_id);
@@ -179,11 +177,11 @@ fn handle(
             outbound: RefCell::new(None),
             pending: RefCell::default(),
             memo: RefCell::new(None),
+            _counted: Counted::new(&server.stats.udp_sessions),
         });
         sessions
             .borrow_mut()
             .insert(header.session_id, Rc::clone(&session));
-        server.stats.udp_sessions.set(sessions.borrow().len());
         debug!("udp session {:016x} from {from}", header.session_id);
         (session, request)
     };
@@ -578,7 +576,7 @@ async fn replies(
     }
 }
 
-async fn sweep(server: Rc<Server>, sessions: Rc<Sessions>) {
+async fn sweep(sessions: Rc<Sessions>) {
     loop {
         sleep(SWEEP_INTERVAL).await;
         let now = Instant::now();
@@ -593,7 +591,6 @@ async fn sweep(server: Rc<Server>, sessions: Rc<Sessions>) {
             }
             outbound.is_some() || now.duration_since(session.last_seen.get()) < SESSION_KEEP
         });
-        server.stats.udp_sessions.set(sessions.len());
     }
 }
 
