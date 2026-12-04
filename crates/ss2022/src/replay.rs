@@ -13,6 +13,16 @@ const GENERATION_SECS: u64 = 60;
 /// seconds. Lookups are exact: no false positives, unlike a Bloom filter.
 /// Only salts whose fixed header authenticated may be inserted, so the pool
 /// cannot be filled without the PSK.
+///
+/// `now` is the wall clock the timestamp check reads. A salt is dropped only
+/// once that clock has read more than 60 seconds past the salt's arrival, and a
+/// replay passes the timestamp check only within 60 seconds of the original's
+/// arrival, so a clock that never steps back lets no replay through. A
+/// backward step only delays rotation. A forward jump followed by a step back
+/// can make a dropped salt's request acceptable again; no bounded pool avoids
+/// that without refusing service after the step. A monotonic clock would be
+/// worse: any backward step would release salts whose requests are still
+/// acceptable.
 #[derive(Debug)]
 pub struct SaltPool {
     current: HashSet<Salt>,
@@ -95,8 +105,9 @@ pub const WINDOW_SIZE: u64 = (RING_BLOCKS as u64 - 1) * BLOCK_BITS;
 
 /// Sliding window over packet IDs, as in `WireGuard` (SIP022 3.2.4).
 ///
-/// [`Self::check`] and [`Self::commit`] are separate because the spec only
-/// lets the state change after the whole packet validated.
+/// The spec lets the state change only after the whole packet validated, so
+/// recording ([`Self::commit`]) is separate from the cheap pre-check
+/// ([`Self::check`]) that spares decrypting obvious replays.
 #[derive(Clone)]
 pub struct PacketWindow {
     last: u64,
@@ -126,6 +137,16 @@ impl PacketWindow {
         }
     }
 
+    /// A window that has seen exactly `id`: the first packet of a new session.
+    #[must_use]
+    pub fn starting_at(id: u64) -> Self {
+        let mut window = Self::new();
+        window.last = id;
+        let (block, bit) = Self::position(id);
+        window.ring[block] = 1 << bit;
+        window
+    }
+
     /// Whether `id` is new and not too far behind.
     #[must_use]
     pub fn check(&self, id: u64) -> bool {
@@ -139,8 +160,15 @@ impl PacketWindow {
         self.ring[block] >> bit & 1 == 0
     }
 
-    /// Records `id`; call only after [`Self::check`] accepted it and the packet validated.
-    pub fn commit(&mut self, id: u64) {
+    /// Records `id` once its packet validated; returns whether it was new.
+    ///
+    /// Checks again, as wireguard-go's `ValidateCounter` does, so a duplicate
+    /// is refused even when the caller's earlier [`Self::check`] is stale.
+    #[must_use]
+    pub fn commit(&mut self, id: u64) -> bool {
+        if !self.check(id) {
+            return false;
+        }
         if id > self.last {
             let current = self.last >> BLOCK_BITS_LOG;
             let target = id >> BLOCK_BITS_LOG;
@@ -152,6 +180,7 @@ impl PacketWindow {
         }
         let (block, bit) = Self::position(id);
         self.ring[block] |= 1 << bit;
+        true
     }
 
     const fn position(id: u64) -> (usize, u64) {
@@ -230,18 +259,45 @@ mod tests {
         );
     }
 
-    fn accept(window: &mut PacketWindow, id: u64) -> bool {
-        let ok = window.check(id);
-        if ok {
-            window.commit(id);
-        }
-        ok
+    /// The server's sequence: pre-check, then record; both must agree.
+    #[test]
+    fn capacity_changes_take_effect_without_forgetting() {
+        let mut pool = SaltPool::new(1, 0);
+        assert!(pool.is_empty());
+        pool.check_and_insert(&salt(1), 0).unwrap();
+        assert!(!pool.is_empty());
+        assert_eq!(
+            pool.check_and_insert(&salt(2), 0),
+            Err(ProtocolError::ReplayPoolFull)
+        );
+        pool.set_capacity(2);
+        pool.check_and_insert(&salt(2), 0).unwrap();
+        pool.set_capacity(1);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(
+            pool.check_and_insert(&salt(1), 0),
+            Err(ProtocolError::Replay)
+        );
+        assert_eq!(
+            pool.check_and_insert(&salt(3), 0),
+            Err(ProtocolError::ReplayPoolFull)
+        );
     }
 
-    /// The sequence from wireguard-go's `replay_test.go`.
+    fn accept(window: &mut PacketWindow, id: u64) -> bool {
+        let fresh = window.check(id);
+        assert_eq!(
+            window.clone().commit(id),
+            fresh,
+            "check and commit disagree on {id}"
+        );
+        fresh && window.commit(id)
+    }
+
+    /// The sequence from wireguard-go's `replay_test.go`, whose window is 8128.
     #[test]
     fn wireguard_vectors() {
-        const LIMIT: u64 = WINDOW_SIZE + 1;
+        const LIMIT: u64 = 8128 + 1;
         let mut w = PacketWindow::new();
         let cases: &[(u64, bool)] = &[
             (0, true),
@@ -293,13 +349,53 @@ mod tests {
         assert!(!accept(&mut w, 0));
     }
 
+    /// Moving forward clears only the blocks it skips: IDs already seen inside
+    /// the window stay rejected.
+    #[test]
+    fn moving_forward_keeps_seen_ids() {
+        let mut w = PacketWindow::new();
+        for id in (0..300).step_by(2) {
+            assert!(accept(&mut w, id));
+        }
+        for last in [301, 1000, 5000, WINDOW_SIZE] {
+            assert!(accept(&mut w, last));
+            for id in (0..300).step_by(2) {
+                assert!(!accept(&mut w, id), "{id} accepted again after {last}");
+            }
+            for id in (1..300).step_by(2) {
+                assert!(w.check(id), "{id} never seen, refused after {last}");
+            }
+        }
+    }
+
+    #[test]
+    fn starting_at_has_seen_exactly_one_id() {
+        for id in [0, 7, 64, 9000, u64::MAX] {
+            let mut w = PacketWindow::starting_at(id);
+            assert!(!accept(&mut w, id));
+            if id > 0 {
+                assert!(accept(&mut w, id - 1));
+            }
+            if id < u64::MAX {
+                assert!(accept(&mut w, id + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn debug_shows_only_the_highest_id() {
+        let w = PacketWindow::starting_at(42);
+        assert_eq!(format!("{w:?}"), "PacketWindow { last: 42, .. }");
+    }
+
     #[test]
     fn check_does_not_change_state() {
         let mut w = PacketWindow::new();
         assert!(w.check(5));
         assert!(w.check(5));
-        w.commit(5);
+        assert!(w.commit(5));
         assert!(!w.check(5));
+        assert!(!w.commit(5));
     }
 
     #[test]

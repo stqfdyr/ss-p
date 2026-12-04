@@ -4,8 +4,9 @@
 
 use proptest::prelude::*;
 use ss2022::{
-    Address, Method, Psk, Salt, TAG_LEN,
+    Address, MAX_TIME_DIFF, Method, ProtocolError, Psk, Salt, TAG_LEN,
     client::RequestSealer,
+    replay::SaltPool,
     tcp::{Chunk, ChunkSealer, RequestHead, request_fixed_len},
     udp::{HeaderKey, SessionKey, open_client_packet, open_separate_header},
 };
@@ -88,6 +89,72 @@ proptest! {
             prop_assert!(open_client_packet(&session, &mut bytes, NOW).is_err());
         } else {
             prop_assert!(bytes.len() < 16 + TAG_LEN);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// SIP022 3.1.5: a salt stays until the wall clock has read more than 60
+    /// seconds past its arrival, however the clock steps in between. With a
+    /// clock that never steps back this holds every replay that could still
+    /// pass the timestamp check.
+    #[test]
+    fn salt_pool_holds_salts_for_sixty_seconds_of_wall_clock(
+        steps in prop::collection::vec(-150i64..=150, 1..120),
+    ) {
+        let mut now: i64 = 1_000_000;
+        let mut pool = SaltPool::new(usize::MAX, now.unsigned_abs());
+        // Salt, arrival, highest reading since.
+        let mut held: Vec<(Salt, i64, i64)> = Vec::new();
+        for (n, step) in steps.into_iter().enumerate() {
+            now += step;
+            let clock = now.unsigned_abs();
+            for (salt, arrival, highest) in &mut held {
+                *highest = (*highest).max(now);
+                if *highest <= *arrival + 60 {
+                    prop_assert_eq!(
+                        pool.check_and_insert(salt, clock),
+                        Err(ProtocolError::Replay),
+                        "salt from {} dropped at {}", arrival, now
+                    );
+                }
+            }
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            let salt = Salt::new(&bytes);
+            prop_assert_eq!(pool.check_and_insert(&salt, clock), Ok(()));
+            held.push((salt, now, now));
+        }
+    }
+
+    /// The consequence for replays, with a clock that only moves forward.
+    #[test]
+    fn salt_pool_refuses_every_acceptable_replay_on_a_forward_clock(
+        steps in prop::collection::vec((0i64..=150, -30i64..=30), 1..120),
+    ) {
+        let max_diff = i64::try_from(MAX_TIME_DIFF).unwrap();
+        let mut now: i64 = 1_000_000;
+        let mut pool = SaltPool::new(usize::MAX, now.unsigned_abs());
+        let mut accepted: Vec<(Salt, i64)> = Vec::new();
+        for (n, (step, skew)) in steps.into_iter().enumerate() {
+            now += step;
+            let clock = now.unsigned_abs();
+            for (salt, timestamp) in &accepted {
+                if (timestamp - now).abs() <= max_diff {
+                    prop_assert_eq!(
+                        pool.check_and_insert(salt, clock),
+                        Err(ProtocolError::Replay),
+                        "replay of a request stamped {} accepted at {}", timestamp, now
+                    );
+                }
+            }
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            let salt = Salt::new(&bytes);
+            prop_assert_eq!(pool.check_and_insert(&salt, clock), Ok(()));
+            accepted.push((salt, now + skew));
         }
     }
 }

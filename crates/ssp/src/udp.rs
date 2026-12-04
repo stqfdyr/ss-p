@@ -65,12 +65,7 @@ pub(crate) const MAX_QUEUED_TOTAL: usize = 8 * 1024 * 1024;
 const MAX_DATAGRAM: usize = 65_507;
 /// Prefix of a reply from an IPv6 source, the longest.
 const REPLY_PREFIX_MAX: usize = server_prefix_len(
-    &Address::Ip(SocketAddr::V6(SocketAddrV6::new(
-        Ipv6Addr::UNSPECIFIED,
-        0,
-        0,
-        0,
-    ))),
+    SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
     0,
 );
 const MAX_REPLY_PAYLOAD: usize = MAX_DATAGRAM - REPLY_PREFIX_MAX - TAG_LEN;
@@ -186,7 +181,9 @@ fn handle(
             return Err(Reject::Replay);
         }
         let request = open_client_packet(&session.key, packet, now())?;
-        session.window.borrow_mut().commit(header.packet_id);
+        if !session.window.borrow_mut().commit(header.packet_id) {
+            return Err(Reject::Replay);
+        }
         (session, request)
     } else {
         if server.stats.udp_sessions.get() >= live.config.limits.max_udp_sessions {
@@ -195,8 +192,7 @@ fn handle(
         let key = SessionKey::new(&live.config.psk, header.session_id);
         let request = open_client_packet(&key, packet, now())?;
         let server_id = server.random_u64().map_err(|_| Reject::Limit)?;
-        let mut window = PacketWindow::new();
-        window.commit(header.packet_id);
+        let window = PacketWindow::starting_at(header.packet_id);
         let id = server.next_id();
         let session = Rc::new_cyclic(|me: &Weak<Session>| Session {
             client_id: header.session_id,
@@ -591,8 +587,8 @@ async fn replies(
                 }
             };
             last_active.set(Instant::now());
-            let source = Address::Ip(unmap(from));
-            let start = REPLY_PREFIX_MAX - server_prefix_len(&source, 0);
+            let source = unmap(from);
+            let start = REPLY_PREFIX_MAX - server_prefix_len(source, 0);
             let packet_id = session.next_packet_id.get();
             session.next_packet_id.set(packet_id.wrapping_add(1));
             let header = ServerPacketHeader {

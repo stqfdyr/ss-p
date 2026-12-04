@@ -109,7 +109,8 @@ fn main() -> Result<()> {
             std::fs::write(
                 &config,
                 format!(
-                    "listen = [\"127.0.0.1:{port}\"]\nmethod = \"{method}\"\npsk = \"{encoded}\"\n"
+                    "listen = [\"127.0.0.1:{port}\"]\nmethod = \"{method}\"\npsk = \"{encoded}\"\n\n\
+                     # The echo servers are on loopback.\n[route]\nblock_private = false\n"
                 ),
             )?;
             let _ssp = Guard(
@@ -516,13 +517,14 @@ fn serve_udp(psk: &Psk, socket: &UdpSocket) -> Result<()> {
         let Ok(request) = open_client_packet(&session.key, packet, now()) else {
             continue;
         };
-        session.window.commit(separate.packet_id);
+        if !session.window.commit(separate.packet_id) {
+            continue;
+        }
         let target = resolve(&request.target)?;
         outbound.send_to(request.payload, target)?;
 
         let mut reply = vec![0u8; 65536];
-        let source = Address::Ip(target);
-        let prefix = server_prefix_len(&source, 0);
+        let prefix = server_prefix_len(target, 0);
         let (m, from) = outbound.recv_from(&mut reply[prefix..65536 - TAG_LEN])?;
         let header = ServerPacketHeader {
             separate: SeparateHeader {
@@ -530,7 +532,7 @@ fn serve_udp(psk: &Psk, socket: &UdpSocket) -> Result<()> {
                 packet_id: session.next_packet_id,
             },
             client_session_id: separate.session_id,
-            source: Address::Ip(from),
+            source: from,
             padding_len: 0,
         };
         session.next_packet_id += 1;
