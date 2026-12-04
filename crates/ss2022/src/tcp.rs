@@ -172,6 +172,12 @@ impl ChunkReader {
         }
     }
 
+    /// Whether the next chunk is a length chunk, the only place a stream may end.
+    #[must_use]
+    pub const fn at_boundary(&self) -> bool {
+        self.payload_len.is_none()
+    }
+
     /// Encrypted bytes the next call to [`Self::open`] must receive.
     #[must_use]
     pub const fn needed(&self) -> usize {

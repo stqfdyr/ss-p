@@ -6,11 +6,34 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "ssp"
 path = "src/main.rs"
 
 [dependencies]
+ss2022.workspace = true
+ssp-net.workspace = true
+# Single-threaded runtime: both hosts have one vCPU.
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "signal", "macros"] }
+# Configuration file.
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+# Command line; a few subcommands do not justify clap.
+lexopt = "0.3"
+# Logging.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
+# Random salts and session IDs; already in the tree through ss2022.
+ring = { version = "0.17", default-features = false }
+# `ssp generate psk` prints base64.
+base64 = { version = "0.22", default-features = false, features = ["std"] }
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "macros", "sync"] }
 
 [lints]
 workspace = true

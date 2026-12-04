@@ -4,7 +4,9 @@
 //! server built on this crate against `sslocal` (tunnel mode), over TCP and
 //! UDP, for both methods. Exits non-zero on the first mismatch.
 //!
-//! Usage: `cargo run --release --example interop -- <dir holding ssserver and sslocal>`
+//! With `--ssp <binary>` it also runs `sslocal` against that server binary.
+//!
+//! Usage: `cargo run --release --example interop -- <dir holding ssserver and sslocal> [--ssp <binary>]`
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -43,10 +45,16 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BULK_LEN: usize = 300_000;
 
 fn main() -> Result<()> {
-    let dir = std::env::args()
-        .nth(1)
+    let mut args = std::env::args().skip(1);
+    let dir = args
+        .next()
         .map(PathBuf::from)
-        .ok_or("usage: interop <ss-rust dir>")?;
+        .ok_or("usage: interop <ss-rust dir> [--ssp <binary>]")?;
+    let ssp = match (args.next().as_deref(), args.next()) {
+        (Some("--ssp"), Some(path)) => Some(PathBuf::from(path)),
+        (None, None) => None,
+        _ => return Err("usage: interop <ss-rust dir> [--ssp <binary>]".into()),
+    };
     let rng = SystemRandom::new();
     let tcp_echo = spawn_tcp_echo()?;
     let udp_echo = spawn_udp_echo()?;
@@ -93,6 +101,40 @@ fn main() -> Result<()> {
         wait_listening(udp_local)?;
         via_sslocal_udp(udp_local)?;
         println!("ok  {method}  sslocal udp -> server");
+
+        if let Some(ssp) = &ssp {
+            let port = free_port()?;
+            let config =
+                std::env::temp_dir().join(format!("ssp-interop-{}.toml", std::process::id()));
+            std::fs::write(
+                &config,
+                format!(
+                    "listen = [\"127.0.0.1:{port}\"]\nmethod = \"{method}\"\npsk = \"{encoded}\"\n"
+                ),
+            )?;
+            let _ssp = Guard(
+                Command::new(ssp)
+                    .args(["run", "-c"])
+                    .arg(&config)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?,
+            );
+            let ssp_addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
+            wait_listening(ssp_addr)?;
+            std::fs::remove_file(&config)?;
+            let local: SocketAddr = format!("127.0.0.1:{}", free_port()?).parse()?;
+            let tcp_local = spawn_sslocal(&dir, local, tcp_echo, ssp_addr, method, &encoded)?;
+            wait_listening(local)?;
+            via_sslocal_tcp(local)?;
+            println!("ok  {method}  sslocal tcp -> ssp binary");
+            drop(tcp_local);
+            let udp_local: SocketAddr = format!("127.0.0.1:{}", free_port()?).parse()?;
+            let _udp_local = spawn_sslocal(&dir, udp_local, udp_echo, ssp_addr, method, &encoded)?;
+            wait_listening(udp_local)?;
+            via_sslocal_udp(udp_local)?;
+            println!("ok  {method}  sslocal udp -> ssp binary");
+        }
     }
     Ok(())
 }

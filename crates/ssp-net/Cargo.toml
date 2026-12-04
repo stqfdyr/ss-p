@@ -7,6 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Socket creation and the options socket2 covers safely.
+socket2 = { version = "0.6", features = ["all"] }
+# setsockopt for options socket2 lacks (TCP_FASTOPEN).
+libc = "0.2"
 
 [lints]
 workspace = true

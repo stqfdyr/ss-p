@@ -12,7 +12,8 @@ cargo xtask <command>
 
   ci                 fmt check, clippy (warnings are errors), tests, cargo deny, cargo machete
   fuzz [SECONDS]     run every fuzz target for SECONDS each (default 60; needs nightly and cargo-fuzz)
-  interop DIR        run the ss2022 interop example against ssserver and sslocal in DIR
+  interop DIR        run the interop example against ssserver and sslocal in DIR,
+                     including sslocal against the release ssp binary
   help               this text
 ";
 
@@ -103,6 +104,7 @@ fn fuzz(seconds: Option<&str>) -> Result<(), String> {
 
 fn interop(dir: Option<&str>) -> Result<(), String> {
     let dir = dir.ok_or("interop: DIR holding ssserver and sslocal is required")?;
+    run("cargo", &["build", "--release", "--locked", "-p", "ssp"])?;
     run(
         "cargo",
         &[
@@ -115,6 +117,8 @@ fn interop(dir: Option<&str>) -> Result<(), String> {
             "interop",
             "--",
             dir,
+            "--ssp",
+            "target/release/ssp",
         ],
     )
 }
