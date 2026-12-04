@@ -55,6 +55,11 @@ const MAX_PENDING_ROUTES: usize = 4;
 /// the first. Real QUIC `ClientHello`s span at most three.
 const MAX_QUEUED_PACKETS: usize = 8;
 const MAX_QUEUED_BYTES: usize = 16 * 1024;
+/// Datagram bytes held across all sessions, first packets included. Beyond
+/// it new destinations and later datagrams are dropped, so a client cycling
+/// destinations while DNS stalls cannot grow memory past this (plus sniffer
+/// buffers, which only hold CRYPTO data taken from these datagrams).
+pub(crate) const MAX_QUEUED_TOTAL: usize = 8 * 1024 * 1024;
 /// Largest UDP payload over IPv4.
 const MAX_DATAGRAM: usize = 65_507;
 /// Prefix of a reply from an IPv6 source, the longest.
@@ -226,7 +231,14 @@ fn forward(
     if session.pending.borrow().len() >= MAX_PENDING_ROUTES {
         return;
     }
-    let pending = Rc::new(Pending::new(Target::from(&target), payload));
+    let Some(pending) = Pending::new(
+        Target::from(&target),
+        payload,
+        Rc::clone(&server.udp_queued),
+    ) else {
+        return;
+    };
+    let pending = Rc::new(pending);
     session.pending.borrow_mut().push(Rc::clone(&pending));
     let server = Rc::clone(server);
     let session = Rc::clone(session);
@@ -275,11 +287,14 @@ struct Pending {
     /// Signalled when a datagram is queued, for a sniff waiting on more.
     arrived: Notify,
     quic: RefCell<QuicState>,
+    /// The server-wide count of queued bytes, charged for this queue.
+    budget: Rc<Cell<usize>>,
 }
 
 struct Queue {
     /// In arrival order; never empty.
     packets: Vec<Box<[u8]>>,
+    /// All of `packets`, the first included.
     bytes: usize,
 }
 
@@ -293,8 +308,14 @@ struct QuicState {
 }
 
 impl Pending {
-    fn new(target: Target, first: &[u8]) -> Self {
-        Self {
+    /// `None` when the server-wide budget has no room for `first`.
+    fn new(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Option<Self> {
+        let used = budget.get();
+        if used + first.len() > MAX_QUEUED_TOTAL {
+            return None;
+        }
+        budget.set(used + first.len());
+        Some(Self {
             target,
             queue: RefCell::new(Queue {
                 packets: vec![first.into()],
@@ -307,17 +328,22 @@ impl Pending {
                 progress: QuicProgress::NeedMore,
                 timed_out: false,
             }),
-        }
+            budget,
+        })
     }
 
     /// Holds a later datagram; beyond the limits it is dropped.
     fn enqueue(&self, payload: &[u8]) {
         let mut queue = self.queue.borrow_mut();
+        let later = queue.bytes - queue.packets[0].len();
+        let used = self.budget.get();
         if queue.packets.len() > MAX_QUEUED_PACKETS
-            || queue.bytes + payload.len() > MAX_QUEUED_BYTES
+            || later + payload.len() > MAX_QUEUED_BYTES
+            || used + payload.len() > MAX_QUEUED_TOTAL
         {
             return;
         }
+        self.budget.set(used + payload.len());
         queue.bytes += payload.len();
         queue.packets.push(payload.into());
         self.arrived.notify_one();
@@ -356,6 +382,13 @@ impl Pending {
                 return Some((Protocol::Quic, None));
             }
         }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let bytes = self.queue.get_mut().bytes;
+        self.budget.set(self.budget.get() - bytes);
     }
 }
 
@@ -568,6 +601,35 @@ async fn sweep(server: Rc<Server>, sessions: Rc<Sessions>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_bytes_stay_within_the_budget() {
+        let budget = Rc::new(Cell::new(MAX_QUEUED_TOTAL - 3000));
+        let target = || Target::Ip("192.0.2.1:443".parse().unwrap());
+        let a = Pending::new(target(), &[0; 1200], Rc::clone(&budget)).unwrap();
+        assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 1800);
+        a.enqueue(&[0; 1200]);
+        assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 600);
+        // No room: neither a later datagram nor a new destination is held.
+        a.enqueue(&[0; 1200]);
+        assert!(Pending::new(target(), &[0; 1200], Rc::clone(&budget)).is_none());
+        assert_eq!(a.queue.borrow().packets.len(), 2);
+        drop(a);
+        assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 3000);
+    }
+
+    #[test]
+    fn per_destination_limits_exclude_the_first_packet() {
+        let budget = Rc::new(Cell::new(0));
+        let target = Target::Ip("192.0.2.1:443".parse().unwrap());
+        let p = Pending::new(target, &vec![0; 60_000], Rc::clone(&budget)).unwrap();
+        for _ in 0..20 {
+            p.enqueue(&[0; 1000]);
+        }
+        assert_eq!(p.queue.borrow().packets.len(), 1 + MAX_QUEUED_PACKETS);
+        p.enqueue(&[0; 1]);
+        assert_eq!(budget.get(), 60_000 + 1000 * MAX_QUEUED_PACKETS);
+    }
 
     #[test]
     fn short_protocols_close_early() {

@@ -46,6 +46,9 @@ pub(crate) struct Server {
     pub(crate) tcp_options: TcpOptions,
     pub(crate) resolver: Rc<Resolver>,
     pub(crate) flood: FloodGuard,
+    /// Bytes of UDP datagrams held while their routes are decided, across
+    /// all sessions; see `udp::MAX_QUEUED_TOTAL`.
+    pub(crate) udp_queued: Rc<Cell<usize>>,
     /// Current rules; replaced whole when a remote rule-set updates.
     router: RefCell<Rc<Router>>,
     rng: SystemRandom,
@@ -67,6 +70,7 @@ impl Server {
             tcp_options,
             resolver: Rc::new(Resolver::new(&config.dns, dns_servers)),
             flood: FloodGuard::default(),
+            udp_queued: Rc::default(),
             router: RefCell::new(Rc::new(config.route.router.clone())),
             rng: SystemRandom::new(),
             next_id: Cell::new(1),
