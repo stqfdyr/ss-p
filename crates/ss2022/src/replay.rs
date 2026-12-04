@@ -51,6 +51,12 @@ impl SaltPool {
         Ok(())
     }
 
+    /// Changes the bound. Below the current size, new salts are refused until
+    /// rotation frees room; nothing already held is forgotten early.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
+    }
+
     /// Entries currently held.
     #[must_use]
     pub fn len(&self) -> usize {

@@ -22,10 +22,11 @@ use tracing::{debug, warn};
 use ssp_route::{Network, RejectMethod, Sniff};
 
 use crate::{
+    config::TcpConfig,
     dial,
     dns::LookupError,
     route::{self, Plan, Verdict},
-    server::{Server, now},
+    server::{Live, Server, now},
     stats::{Reject, add},
     target::Target,
 };
@@ -36,7 +37,7 @@ const READ_AHEAD: usize = MAX_CHUNK_PAYLOAD + TAG_LEN + LENGTH_CHUNK_LEN + 16 * 
 /// Without an idle timeout the watchdog still wakes this often to notice a half-close.
 const WATCHDOG_TICK: Duration = Duration::from_secs(30);
 
-pub(crate) async fn accept_loop(server: Rc<Server>, listener: TcpListener) {
+pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -47,20 +48,21 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: TcpListener) {
                 continue;
             }
         };
+        let live = server.live();
         let stats = &server.stats;
         stats.tcp_accepted.set(stats.tcp_accepted.get() + 1);
-        if stats.tcp_open.get() >= server.config.limits.max_connections {
+        if stats.tcp_open.get() >= live.config.limits.max_connections {
             stats.tcp_rejected.add(Reject::Limit);
             let _ = ssp_net::set_linger_zero(&stream);
             continue;
         }
-        if let Err(e) = ssp_net::configure_tcp(&stream, &server.tcp_options) {
+        if let Err(e) = ssp_net::configure_tcp(&stream, &live.tcp_options) {
             debug!(error = %e, "socket options on accepted connection");
         }
         let server = Rc::clone(&server);
         tokio::task::spawn_local(async move {
             let _open = OpenGuard::new(&server);
-            serve(&server, stream, peer).await;
+            serve(&server, live, stream, peer).await;
         });
     }
 }
@@ -103,13 +105,14 @@ struct Accepted {
     request_salt: Salt,
 }
 
-async fn serve(server: &Server, mut stream: TcpStream, peer: SocketAddr) {
+async fn serve(server: &Server, live: Rc<Live>, mut stream: TcpStream, peer: SocketAddr) {
     let accepted_at = Instant::now();
     let id = server.next_id();
-    match handshake(server, &mut stream).await {
+    let reject_hold = live.config.tcp.reject_hold.get();
+    match handshake(server, &live, &mut stream).await {
         Ok(accepted) => {
             debug!("[{id}] {peer} -> {}", accepted.target);
-            match relay(server, stream, peer, accepted).await {
+            match relay(server, live, stream, peer, accepted).await {
                 Ok(()) => debug!("[{id}] closed after {:?}", accepted_at.elapsed()),
                 Err(e) => debug!("[{id}] closed after {:?}: {e}", accepted_at.elapsed()),
             }
@@ -118,7 +121,8 @@ async fn serve(server: &Server, mut stream: TcpStream, peer: SocketAddr) {
         Err(Failure::Reject(reason)) => {
             server.stats.tcp_rejected.add(reason);
             debug!("[{id}] {peer} rejected: {}", reason.name());
-            hold(stream, accepted_at + server.config.tcp.reject_hold.get()).await;
+            drop(live);
+            hold(stream, accepted_at + reject_hold).await;
         }
     }
 }
@@ -139,9 +143,13 @@ async fn hold(mut stream: TcpStream, until: Instant) {
     .await;
 }
 
-async fn handshake(server: &Server, stream: &mut TcpStream) -> Result<Accepted, Failure> {
-    let deadline = Instant::now() + server.config.tcp.handshake_timeout.get();
-    let psk = &server.config.psk;
+async fn handshake(
+    server: &Server,
+    live: &Live,
+    stream: &mut TcpStream,
+) -> Result<Accepted, Failure> {
+    let deadline = Instant::now() + live.config.tcp.handshake_timeout.get();
+    let psk = &live.config.psk;
     let mut fixed = [0u8; 64];
     let fixed = &mut fixed[..request_fixed_len(psk.method())];
     // SIP022 3.1.4: exactly one read for the salt and fixed header.
@@ -178,9 +186,9 @@ async fn handshake(server: &Server, stream: &mut TcpStream) -> Result<Accepted, 
     })
 }
 
-async fn connect(server: &Server, plan: &Plan) -> io::Result<TcpStream> {
-    let tcp = &server.config.tcp;
-    let block_private = server.config.route.block_private;
+async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
+    let tcp = &live.config.tcp;
+    let block_private = live.config.route.block_private;
     let fallback_delay = plan.fallback_delay.unwrap_or(tcp.fallback_delay.get());
     let stream = match (&plan.target, &plan.resolved) {
         (Target::Ip(addr), _) => {
@@ -202,7 +210,7 @@ async fn connect(server: &Server, plan: &Plan) -> io::Result<TcpStream> {
         }
         (Target::Domain(host, port), None) => {
             dial::dial_name(
-                &server.resolver,
+                &live.resolver,
                 host,
                 *port,
                 plan.strategy,
@@ -213,12 +221,15 @@ async fn connect(server: &Server, plan: &Plan) -> io::Result<TcpStream> {
             .await?
         }
     };
-    ssp_net::configure_tcp(&stream, &server.tcp_options)?;
+    ssp_net::configure_tcp(&stream, &live.tcp_options)?;
     Ok(stream)
 }
 
+/// Holds the configuration generation only until the relay starts, so a
+/// long connection does not keep replaced rules in memory.
 async fn relay(
     server: &Server,
+    live: Rc<Live>,
     mut client: TcpStream,
     peer: SocketAddr,
     accepted: Accepted,
@@ -233,7 +244,7 @@ async fn relay(
     // Sniff rules need data; most clients send it with the request header.
     let mut early = None;
     if initial_payload.is_empty()
-        && let Some(limit) = server.router().sniff_timeout(route::SNIFF_TIMEOUT)
+        && let Some(limit) = live.router().sniff_timeout(route::SNIFF_TIMEOUT)
     {
         early = first_payload(
             &mut upstream,
@@ -250,7 +261,7 @@ async fn relay(
     };
     let sniff =
         async |s: &Sniff| payload.and_then(|b| ssp_route::sniff(Network::Tcp, b, &s.sniffers));
-    let plan = match route::decide(server, Network::Tcp, peer, &target, sniff).await {
+    let plan = match route::decide(&live, Network::Tcp, peer, &target, sniff).await {
         Verdict::Direct(plan) => plan,
         Verdict::Block => return Ok(()),
         Verdict::Reject(RejectMethod::Default) => {
@@ -258,20 +269,24 @@ async fn relay(
             return Ok(());
         }
         Verdict::Reject(RejectMethod::Drop) => {
-            hold(client, Instant::now() + server.config.tcp.reject_hold.get()).await;
+            let until = Instant::now() + live.config.tcp.reject_hold.get();
+            drop(live);
+            hold(client, until).await;
             return Ok(());
         }
         Verdict::Unresolved(e) => return Err(e.into()),
     };
-    let mut remote = connect(server, &plan).await?;
+    let mut remote = connect(&live, &plan).await?;
     let first = early.as_deref().unwrap_or(&upstream.buf[initial_payload]);
     if !first.is_empty() {
         remote.write_all(first).await?;
         add(&server.stats.bytes_up, first.len());
     }
-    let mut sealer = ResponseSealer::new(&server.config.psk, server.random_salt()?, request_salt);
-    let mut down_buf =
-        vec![0u8; response_fixed_len(server.config.psk.method()) + MAX_CHUNK_PAYLOAD + TAG_LEN];
+    let psk = &live.config.psk;
+    let mut sealer = ResponseSealer::new(psk, server.random_salt(psk.method())?, request_salt);
+    let mut down_buf = vec![0u8; response_fixed_len(psk.method()) + MAX_CHUNK_PAYLOAD + TAG_LEN];
+    let tcp = live.config.tcp.clone();
+    drop(live);
 
     let (mut client_read, mut client_write) = client.split();
     let (mut remote_read, mut remote_write) = remote.split();
@@ -305,15 +320,14 @@ async fn relay(
     };
     tokio::select! {
         result = async { tokio::try_join!(up, down) } => result.map(|_| ()),
-        () = watchdog(server, &activity, &half_closed) => {
+        () = watchdog(&tcp, &activity, &half_closed) => {
             Err(io::Error::new(io::ErrorKind::TimedOut, "idle"))
         }
     }
 }
 
 /// Resolves when the connection has been idle too long.
-async fn watchdog(server: &Server, activity: &Cell<Instant>, half_closed: &Cell<bool>) {
-    let tcp = &server.config.tcp;
+async fn watchdog(tcp: &TcpConfig, activity: &Cell<Instant>, half_closed: &Cell<bool>) {
     loop {
         let limit = if half_closed.get() {
             tcp.half_close_timeout.nonzero()

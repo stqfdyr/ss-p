@@ -14,7 +14,7 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 
-use crate::{dial, server::Server};
+use crate::{dial, server::Live};
 
 /// The system CA bundle on Debian and Alpine; kept current by the distribution.
 pub const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
@@ -257,25 +257,25 @@ pub(crate) enum Fetched {
 
 /// GETs `url`, revalidating against `etag`.
 pub(crate) async fn fetch(
-    server: &Server,
+    live: &Live,
     tls: Option<&TlsConnector>,
     url: &Url,
     etag: Option<&str>,
 ) -> io::Result<Fetched> {
-    timeout(FETCH_TIMEOUT, fetch_following(server, tls, url, etag))
+    timeout(FETCH_TIMEOUT, fetch_following(live, tls, url, etag))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "download timed out"))?
 }
 
 async fn fetch_following(
-    server: &Server,
+    live: &Live,
     tls: Option<&TlsConnector>,
     url: &Url,
     etag: Option<&str>,
 ) -> io::Result<Fetched> {
     let mut url = url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let raw = get(server, tls, &url, etag).await?;
+        let raw = get(live, tls, &url, etag).await?;
         let response = parse_response(&raw, MAX_BODY).map_err(io::Error::other)?;
         match response.status {
             200 => {
@@ -303,18 +303,18 @@ async fn fetch_following(
 
 /// One request; returns the raw response read to the end.
 async fn get(
-    server: &Server,
+    live: &Live,
     tls: Option<&TlsConnector>,
     url: &Url,
     etag: Option<&str>,
 ) -> io::Result<Vec<u8>> {
-    let tcp = &server.config.tcp;
+    let tcp = &live.config.tcp;
     // The URL comes from the operator's config: private addresses are fine.
     let stream = dial::dial_name(
-        &server.resolver,
+        &live.resolver,
         &url.host,
         url.port,
-        server.config.dns.strategy.0,
+        live.config.dns.strategy.0,
         tcp.fallback_delay.get(),
         tcp.connect_timeout.get(),
         false,

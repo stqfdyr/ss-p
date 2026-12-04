@@ -10,7 +10,7 @@ use ss2022::{
     tcp::{Chunk, ChunkReader, ChunkSealer, request_fixed_len, response_fixed_len},
     udp::{HeaderKey, SeparateHeader, SessionKey},
 };
-use ssp::{Listeners, config::Config};
+use ssp::{Listeners, Reloader, config::Config};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -36,6 +36,7 @@ fn now() -> u64 {
 struct Running {
     tcp: SocketAddr,
     udp: SocketAddr,
+    reloader: Reloader,
     _stop: oneshot::Sender<()>,
 }
 
@@ -54,23 +55,15 @@ fn start_with_dns(dns: SocketAddr) -> Running {
 /// Port 9 (discard) as the DNS server: nothing answers, so a test that
 /// needs DNS must bring its own.
 fn start_with(dns: SocketAddr, route: &str) -> Running {
-    let config = Config::parse(
-        &format!(
-            "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-             [tcp]\nhandshake_timeout = \"1s\"\nreject_hold = \"2s\"\n\
-             [dns]\nservers = [\"{dns}\"]\ntimeout = \"1s\"\n{route}",
-            METHOD.name()
-        ),
-        Path::new("."),
-    )
-    .unwrap();
+    let config = config_with(&["127.0.0.1:0"], dns, route);
     let listeners = Listeners::bind(&config).unwrap();
     let tcp = listeners.tcp_addrs().unwrap()[0];
     let udp = listeners.udp_addrs().unwrap()[0];
     let (stop, stopped) = oneshot::channel();
+    let (reloader, reloads) = ssp::reloader();
     tokio::task::spawn_local(async move {
         listeners
-            .serve(config, async {
+            .serve(config, reloads, async {
                 let _ = stopped.await;
             })
             .await
@@ -79,8 +72,24 @@ fn start_with(dns: SocketAddr, route: &str) -> Running {
     Running {
         tcp,
         udp,
+        reloader,
         _stop: stop,
     }
+}
+
+fn config_with(listen: &[&str], dns: SocketAddr, route: &str) -> Config {
+    let listen: Vec<String> = listen.iter().map(|a| format!("\"{a}\"")).collect();
+    Config::parse(
+        &format!(
+            "listen = [{}]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
+             [tcp]\nhandshake_timeout = \"1s\"\nreject_hold = \"2s\"\n\
+             [dns]\nservers = [\"{dns}\"]\ntimeout = \"1s\"\n{route}",
+            listen.join(", "),
+            METHOD.name()
+        ),
+        Path::new("."),
+    )
+    .unwrap()
 }
 
 async fn tcp_echo() -> SocketAddr {
@@ -630,5 +639,192 @@ fn remote_rule_sets_download_revalidate_and_apply() {
             "\"v1\""
         );
         let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A port nothing listens on right now.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+const NO_DNS: &str = "127.0.0.1:9";
+
+#[test]
+fn reload_swaps_rules_and_listeners_without_dropping_connections() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let server = start_with(NO_DNS.parse().unwrap(), OPEN_ROUTE);
+        let dns = NO_DNS.parse().unwrap();
+
+        // A connection opened before the reload, mid-stream across it.
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        let mut wire = Vec::new();
+        let mut sealer = RequestSealer::new(&psk(), Salt::new(&[41; 16]))
+            .seal_head(&Address::Ip(echo), 0, b"before", now(), &mut wire)
+            .unwrap();
+        stream.write_all(&wire).await.unwrap();
+        let mut head = vec![0u8; response_fixed_len(METHOD)];
+        stream.read_exact(&mut head).await.unwrap();
+        let mut reader: ChunkReader =
+            open_response_head(&psk(), &mut head, &Salt::new(&[41; 16]), now()).unwrap();
+        let mut read_payload = async |stream: &mut TcpStream, want: usize| {
+            let mut received = Vec::new();
+            let mut buf = vec![0u8; 0x1_0000 + TAG_LEN];
+            while received.len() < want {
+                let chunk = &mut buf[..reader.needed()];
+                stream.read_exact(chunk).await.unwrap();
+                if let Chunk::Payload(plain) = reader.open(chunk).unwrap() {
+                    received.extend_from_slice(plain);
+                }
+            }
+            received
+        };
+        assert_eq!(read_payload(&mut stream, 6).await, b"before");
+
+        // New rules reject the echo port; a second address opens.
+        let port = free_port();
+        let reject = format!(
+            "{OPEN_ROUTE}[[route.rules]]\nport = {}\naction = \"reject\"\n",
+            echo.port()
+        );
+        let second = format!("127.0.0.1:{port}");
+        server
+            .reloader
+            .reload(config_with(&["127.0.0.1:0", &second], dns, &reject))
+            .await
+            .unwrap();
+        assert_eq!(
+            tcp_outcome(server.tcp, &Address::Ip(echo), 42, b"x").await,
+            Err(std::io::ErrorKind::ConnectionReset)
+        );
+        let other = tcp_echo().await;
+        let second: SocketAddr = second.parse().unwrap();
+        assert_eq!(
+            tcp_outcome(second, &Address::Ip(other), 43, b"new")
+                .await
+                .unwrap(),
+            b"new"
+        );
+        // The old connection keeps relaying under the rules it started with.
+        let chunk = b"after";
+        let mut more = vec![0u8; ChunkSealer::PREFIX_LEN + chunk.len() + TAG_LEN];
+        more[ChunkSealer::PREFIX_LEN..ChunkSealer::PREFIX_LEN + chunk.len()].copy_from_slice(chunk);
+        sealer.seal(&mut more).unwrap();
+        stream.write_all(&more).await.unwrap();
+        assert_eq!(read_payload(&mut stream, 5).await, b"after");
+
+        // Dropping the first address closes its listener, not its connections.
+        server
+            .reloader
+            .reload(config_with(&[&second.to_string()], dns, OPEN_ROUTE))
+            .await
+            .unwrap();
+        assert!(TcpStream::connect(server.tcp).await.is_err());
+        assert_eq!(
+            tcp_outcome(second, &Address::Ip(echo), 44, b"open")
+                .await
+                .unwrap(),
+            b"open"
+        );
+        let udp_echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket
+            .send_to(&client_packet(21, 0, udp_echo, b"u"), second)
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 2048];
+        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let key = HeaderKey::new(&psk());
+        let reply = open_server_packet(&key, &psk(), &mut buf[..n], now()).unwrap();
+        assert_eq!(reply.payload, b"u");
+        drop(stream);
+    });
+}
+
+#[test]
+fn failed_reload_changes_nothing() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let server = start_with(NO_DNS.parse().unwrap(), OPEN_ROUTE);
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = taken.local_addr().map(|a| (taken, a)).unwrap();
+        let reject = format!(
+            "{OPEN_ROUTE}[[route.rules]]\nport = {}\naction = \"reject\"\n",
+            echo.port()
+        );
+        let busy = taken.1.to_string();
+        let err = server
+            .reloader
+            .reload(config_with(
+                &["127.0.0.1:0", &busy],
+                NO_DNS.parse().unwrap(),
+                &reject,
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.contains(&busy), "{err}");
+        assert_eq!(
+            tcp_outcome(server.tcp, &Address::Ip(echo), 51, b"still")
+                .await
+                .unwrap(),
+            b"still"
+        );
+    });
+}
+
+#[test]
+fn local_rule_set_files_reload_when_changed() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let dir = std::env::temp_dir().join(format!("ssp-test-local-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ports.json");
+        let set = |port: u16| format!("{{\"version\": 3, \"rules\": [{{\"port\": [{port}]}}]}}");
+        std::fs::write(&file, set(1)).unwrap();
+        let route = format!(
+            "{OPEN_ROUTE}[[route.rules]]\nrule_set = \"ports\"\naction = \"reject\"\n\
+             [[route.rule_set]]\ntag = \"ports\"\ntype = \"local\"\npath = \"{}\"\n",
+            file.display()
+        );
+        let server = start_with(NO_DNS.parse().unwrap(), &route);
+        assert!(
+            tcp_outcome(server.tcp, &Address::Ip(echo), 61, b"a")
+                .await
+                .is_ok()
+        );
+
+        // Replaced by rename, as editors and deploy tools do.
+        let tmp = dir.join("ports.json.tmp");
+        std::fs::write(&tmp, set(echo.port())).unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        let mut salt = 62;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let outcome = tcp_outcome(server.tcp, &Address::Ip(echo), salt, b"b").await;
+            salt += 1;
+            if outcome == Err(std::io::ErrorKind::ConnectionReset) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "file change not picked up"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // A broken file keeps the rules in force.
+        std::fs::write(&file, "{ not json").unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            tcp_outcome(server.tcp, &Address::Ip(echo), salt, b"c").await,
+            Err(std::io::ErrorKind::ConnectionReset)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     });
 }

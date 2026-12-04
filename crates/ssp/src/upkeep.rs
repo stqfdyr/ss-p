@@ -1,0 +1,179 @@
+//! Keeping rule-sets current: remote ones downloaded on their interval,
+//! local ones read again when their file changes. A set that fails to load
+//! leaves the one in force untouched.
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
+
+use tokio::time::sleep;
+use tokio_rustls::TlsConnector;
+use tracing::{debug, info, warn};
+
+use crate::{
+    config::{Config, Local, Remote, Stamp, client_only_warning, parse_set},
+    fetch::{self, Fetched},
+    server::{AbortOnDrop, Live},
+};
+
+/// Retry delay after a failed download, capped by the update interval.
+const RETRY_AFTER: Duration = Duration::from_mins(5);
+/// How often local rule-set files are checked for changes.
+pub(crate) const LOCAL_POLL: Duration = Duration::from_secs(2);
+
+/// The TLS client for remote rule-sets, when any is fetched over HTTPS.
+///
+/// # Errors
+/// The system CA bundle is unusable.
+pub(crate) fn tls_for(config: &Config) -> io::Result<Option<TlsConnector>> {
+    if config.route.remotes.iter().any(|r| r.url.https) {
+        fetch::tls_connector(fetch::CA_BUNDLE)
+            .map(Some)
+            .map_err(io::Error::other)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Starts the upkeep tasks of one configuration generation.
+pub(crate) fn start(live: &Rc<Live>, tls: Option<&TlsConnector>) -> Vec<AbortOnDrop> {
+    let route = &live.config.route;
+    let remotes = route.remotes.iter().map(|remote| {
+        tokio::task::spawn_local(keep_updated(Rc::clone(live), remote.clone(), tls.cloned()))
+    });
+    let locals = route
+        .locals
+        .iter()
+        .map(|local| tokio::task::spawn_local(watch_local(Rc::clone(live), local.clone())));
+    remotes.chain(locals).map(AbortOnDrop).collect()
+}
+
+/// Reads a rule-set file off the runtime thread and installs it.
+async fn load_file(live: &Live, index: usize, tag: &str, path: &Path, binary: bool) {
+    let owned: PathBuf = path.to_owned();
+    let parsed = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&owned).map_err(|e| e.to_string())?;
+        parse_set(&bytes, binary)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match parsed {
+        Ok(set) => {
+            if let Some(warning) = client_only_warning(tag, &set) {
+                warn!("{warning}");
+            }
+            let rules = set.len();
+            live.set_rule_set(index, set);
+            info!(tag, rules, "rule-set reloaded from {}", path.display());
+        }
+        Err(e) => {
+            warn!(tag, error = %e, "rule-set file unusable; keeping the rules in force");
+        }
+    }
+}
+
+/// Polls a local rule-set file and installs each new version of it.
+async fn watch_local(live: Rc<Live>, local: Local) {
+    let mut seen = local.loaded;
+    loop {
+        sleep(LOCAL_POLL).await;
+        let current = Stamp::of(&local.path);
+        if current == seen {
+            continue;
+        }
+        seen = current;
+        if current.is_none() {
+            warn!(tag = %local.tag, "rule-set file {} is gone; keeping the rules in force", local.path.display());
+            continue;
+        }
+        load_file(&live, local.index, &local.tag, &local.path, local.binary).await;
+    }
+}
+
+/// Downloads a remote rule-set when its copy is missing or older than the
+/// update interval, then on every interval; a valid download replaces the
+/// set in the router and the copy on disk. Failures keep what was there.
+async fn keep_updated(live: Rc<Live>, remote: Remote, tls: Option<TlsConnector>) {
+    // A download that finished while this configuration loaded is on disk
+    // but not in the router.
+    if Stamp::of(&remote.cache).is_some_and(|s| Some(s) != remote.loaded) {
+        load_file(
+            &live,
+            remote.index,
+            &remote.tag,
+            &remote.cache,
+            remote.binary,
+        )
+        .await;
+    }
+    let age = std::fs::metadata(&remote.cache)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok());
+    let mut wait = age.map_or(Duration::ZERO, |age| {
+        remote.update_interval.saturating_sub(age)
+    });
+    let mut etag = age
+        .and_then(|_| std::fs::read_to_string(&remote.etag).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    loop {
+        sleep(wait).await;
+        wait = remote.update_interval;
+        match fetch::fetch(&live, tls.as_ref(), &remote.url, etag.as_deref()).await {
+            Ok(Fetched::NotModified) => {
+                debug!(tag = %remote.tag, "rule-set unchanged");
+                // Mark the copy fresh so a restart does not download again.
+                let _ = std::fs::File::options()
+                    .append(true)
+                    .open(&remote.cache)
+                    .and_then(|f| f.set_modified(SystemTime::now()));
+            }
+            Ok(Fetched::Body {
+                body,
+                etag: new_etag,
+            }) => match parse_set(&body, remote.binary) {
+                Ok(set) => {
+                    let rules = set.len();
+                    live.set_rule_set(remote.index, set);
+                    if let Err(e) = store(&remote, &body, new_etag.as_deref()) {
+                        warn!(tag = %remote.tag, error = %e, "rule-set updated but not saved");
+                    }
+                    etag = new_etag;
+                    info!(tag = %remote.tag, rules, bytes = body.len(), "rule-set updated");
+                }
+                Err(e) => {
+                    warn!(tag = %remote.tag, error = %e, "downloaded rule-set is invalid; keeping the old one");
+                    wait = RETRY_AFTER.min(remote.update_interval);
+                }
+            },
+            Err(e) => {
+                warn!(tag = %remote.tag, url = %remote.url, error = %e, "rule-set download failed");
+                wait = RETRY_AFTER.min(remote.update_interval);
+            }
+        }
+    }
+}
+
+/// Writes the copy and its `ETag`, each through a temporary file and a rename.
+fn store(remote: &Remote, body: &[u8], etag: Option<&str>) -> io::Result<()> {
+    if let Some(dir) = remote.cache.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let replace = |path: &Path, bytes: &[u8]| {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, path)
+    };
+    replace(&remote.cache, body)?;
+    match etag {
+        Some(etag) => replace(&remote.etag, etag.as_bytes()),
+        None => match std::fs::remove_file(&remote.etag) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}

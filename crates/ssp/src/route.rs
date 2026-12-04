@@ -18,7 +18,7 @@ use crate::{
     config::OUTBOUND_BLOCK,
     dial::families,
     dns::{Addrs, LookupError},
-    server::Server,
+    server::Live,
     target::{Target, unmap},
 };
 
@@ -86,14 +86,14 @@ pub(crate) type Sniffed = (Protocol, Option<Box<str>>);
 /// the client's first data; it runs only when such a rule is reached, and
 /// only until it finds something.
 pub(crate) async fn decide(
-    server: &Server,
+    live: &Live,
     network: Network,
     source: SocketAddr,
     target: &Target,
     mut sniff: impl AsyncFnMut(&Sniff) -> Option<Sniffed>,
 ) -> Verdict {
-    let route = &server.config.route;
-    let router = server.router();
+    let route = &live.config.route;
+    let router = live.router();
     let mut buf = [0u8; MAX_DOMAIN_LEN];
     let destination = match target {
         Target::Ip(addr) => Destination::Ip(*addr),
@@ -103,7 +103,7 @@ pub(crate) async fn decide(
     };
     let mut options = RouteOptions::default();
     let mut resolved: Option<Addrs> = None;
-    let mut strategy = server.config.dns.strategy.0;
+    let mut strategy = live.config.dns.strategy.0;
     let mut sniffed: Option<Sniffed> = None;
     let mut from = 0;
     let outbound = loop {
@@ -131,7 +131,7 @@ pub(crate) async fn decide(
             Action::Reject(r) => {
                 let method = if r.method == RejectMethod::Default
                     && !r.no_drop
-                    && server.flood.flooded(index, Instant::now())
+                    && live.flood.flooded(index, Instant::now())
                 {
                     RejectMethod::Drop
                 } else {
@@ -142,7 +142,7 @@ pub(crate) async fn decide(
             Action::Resolve(r) => {
                 if let Destination::Domain(name, _) = destination {
                     strategy = r.strategy;
-                    match resolve(server, name, r).await {
+                    match resolve(live, name, r).await {
                         Ok(addrs) => resolved = Some(addrs),
                         Err(e) => return Verdict::Unresolved(e),
                     }
@@ -180,10 +180,10 @@ pub(crate) async fn decide(
 }
 
 /// Both families the strategy allows, preferred first, as one list.
-async fn resolve(server: &Server, name: &str, r: &Resolve) -> Result<Addrs, LookupError> {
+async fn resolve(live: &Live, name: &str, r: &Resolve) -> Result<Addrs, LookupError> {
     let (first, second) = families(r.strategy);
-    let resolver = &server.resolver;
-    let limit = r.timeout.unwrap_or(server.config.dns.timeout.get());
+    let resolver = &live.resolver;
+    let limit = r.timeout.unwrap_or(live.config.dns.timeout.get());
     let lookups = async {
         match second {
             None => resolver.lookup(name, first).await,

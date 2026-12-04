@@ -39,7 +39,7 @@ use tracing::debug;
 
 use crate::{
     route::{self, Sniffed, Verdict},
-    server::{AbortOnDrop, Server, now},
+    server::{AbortOnDrop, Live, Server, now},
     stats::{Reject, add},
     target::{Target, for_socket, unmap},
 };
@@ -148,7 +148,8 @@ fn handle(
     packet: &mut [u8],
     from: SocketAddr,
 ) -> Result<(), Reject> {
-    let header = open_separate_header(&server.header_key, packet)?;
+    let live = server.live();
+    let header = open_separate_header(&live.header_key, packet)?;
     let existing = sessions.borrow().get(&header.session_id).cloned();
     let (session, request) = if let Some(session) = existing {
         if !session.window.borrow().check(header.packet_id) {
@@ -158,10 +159,10 @@ fn handle(
         session.window.borrow_mut().commit(header.packet_id);
         (session, request)
     } else {
-        if sessions.borrow().len() >= server.config.limits.max_udp_sessions {
+        if sessions.borrow().len() >= live.config.limits.max_udp_sessions {
             return Err(Reject::Limit);
         }
-        let key = SessionKey::new(&server.config.psk, header.session_id);
+        let key = SessionKey::new(&live.config.psk, header.session_id);
         let request = open_client_packet(&key, packet, now())?;
         let server_id = server.random_u64().map_err(|_| Reject::Limit)?;
         let mut window = PacketWindow::new();
@@ -171,7 +172,7 @@ fn handle(
             key,
             window: RefCell::new(window),
             server_id,
-            server_key: SessionKey::new(&server.config.psk, server_id),
+            server_key: SessionKey::new(&live.config.psk, server_id),
             next_packet_id: Cell::new(0),
             client: Cell::new(from),
             last_seen: Cell::new(Instant::now()),
@@ -190,6 +191,7 @@ fn handle(
     session.last_seen.set(Instant::now());
     forward(
         server,
+        &live,
         listener,
         scratch,
         &session,
@@ -201,13 +203,15 @@ fn handle(
 
 fn forward(
     server: &Rc<Server>,
+    live: &Live,
     listener: &Rc<UdpSocket>,
     scratch: &Scratch,
     session: &Rc<Session>,
     target: Address<'_>,
     payload: &[u8],
 ) {
-    if let Err(e) = ensure_outbound(server, listener, scratch, session, target.port()) {
+    let timeout = protocol_timeout(target.port(), live.config.udp.timeout.get());
+    if let Err(e) = ensure_outbound(server, listener, scratch, session, timeout) {
         debug!(error = %e, "udp outbound socket");
         return;
     }
@@ -243,7 +247,7 @@ fn forward(
     let server = Rc::clone(server);
     let session = Rc::clone(session);
     tokio::task::spawn_local(async move {
-        let addr = route_destination(&server, &session, &pending).await;
+        let addr = route_destination(&server.live(), &session, &pending).await;
         session
             .pending
             .borrow_mut()
@@ -394,13 +398,13 @@ impl Drop for Pending {
 
 /// Runs the rules and picks the address to send to.
 async fn route_destination(
-    server: &Server,
+    live: &Live,
     session: &Session,
     pending: &Pending,
 ) -> Option<SocketAddr> {
     let sniff = async |rule: &Sniff| pending.sniff(rule).await;
     let Verdict::Direct(plan) = route::decide(
-        server,
+        live,
         Network::Udp,
         session.client.get(),
         &pending.target,
@@ -418,7 +422,7 @@ async fn route_destination(
         }
         outbound.dual_stack
     };
-    let block_private = server.config.route.block_private;
+    let block_private = live.config.route.block_private;
     let usable =
         |ip: &IpAddr| (dual_stack || ip.is_ipv4()) && !(block_private && route::is_forbidden(*ip));
     let port = plan.target.port();
@@ -427,7 +431,7 @@ async fn route_destination(
         (Target::Domain(..), Some(addrs)) => addrs.iter().copied().find(usable),
         (Target::Domain(host, _), None) => {
             let (first, second) = udp_families(plan.strategy, dual_stack)?;
-            let resolver = &server.resolver;
+            let resolver = &live.resolver;
             let mut found = resolver
                 .lookup(host, first)
                 .await
@@ -485,7 +489,7 @@ fn ensure_outbound(
     listener: &Rc<UdpSocket>,
     scratch: &Scratch,
     session: &Rc<Session>,
-    port: u16,
+    timeout: Duration,
 ) -> io::Result<()> {
     if session.outbound.borrow().is_some() {
         return Ok(());
@@ -512,7 +516,7 @@ fn ensure_outbound(
         socket,
         dual_stack,
         last_active,
-        timeout: protocol_timeout(port, server.config.udp.timeout.get()),
+        timeout,
         _replies: AbortOnDrop(replies),
     });
     Ok(())
@@ -534,6 +538,7 @@ async fn replies(
         let Some(session) = session.upgrade() else {
             return;
         };
+        let live = server.live();
         let mut buf = scratch.borrow_mut();
         // Drain everything queued; try_recv_from clears readiness on WouldBlock.
         loop {
@@ -562,13 +567,7 @@ async fn replies(
                 padding_len: 0,
             };
             let frame = &mut buf[start..REPLY_PREFIX_MAX + n + TAG_LEN];
-            seal_server_packet(
-                &server.header_key,
-                &session.server_key,
-                &header,
-                now(),
-                frame,
-            );
+            seal_server_packet(&live.header_key, &session.server_key, &header, now(), frame);
             let client = session.client.get();
             // A full send buffer drops the datagram, as the network would.
             match ssp_net::send_to_now(&*listener, frame, client) {

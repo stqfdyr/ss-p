@@ -23,6 +23,16 @@ pub struct Router {
     sets: Vec<Arc<RuleSet>>,
 }
 
+impl Default for Router {
+    /// No rules and no rule-sets: everything goes to the final outbound.
+    fn default() -> Self {
+        Self {
+            rules: Arc::new([]),
+            sets: Vec::new(),
+        }
+    }
+}
+
 impl Router {
     /// Compiles `rules`. Rule-set references resolve against `rule_sets`
     /// (tags; every set starts empty until loaded) and route actions against

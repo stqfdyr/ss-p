@@ -47,13 +47,18 @@ pub fn tcp_listener(addr: SocketAddr, fast_open: u32) -> io::Result<TcpListener>
     Ok(socket.into())
 }
 
-fn set_fast_open(socket: &Socket, queue: u32) -> io::Result<()> {
+/// Sets the TCP Fast Open queue of a listener; Linux accepts this before
+/// `listen` and on a listening socket alike. 0 turns TFO off for new SYNs.
+///
+/// # Errors
+/// The setsockopt call failed.
+pub fn set_fast_open(socket: &impl AsFd, queue: u32) -> io::Result<()> {
     let value = libc::c_int::try_from(queue).unwrap_or(libc::c_int::MAX);
-    // SAFETY: the fd is open for the lifetime of `socket`; the option value is a
-    // c_int on the stack and the length passed matches its size.
+    // SAFETY: the fd is borrowed open for the duration of the call; the option
+    // value is a c_int on the stack and the length passed matches its size.
     let rc = unsafe {
         libc::setsockopt(
-            socket.as_raw_fd(),
+            socket.as_fd().as_raw_fd(),
             libc::IPPROTO_TCP,
             libc::TCP_FASTOPEN,
             (&raw const value).cast(),
@@ -106,6 +111,23 @@ pub fn configure_tcp(stream: &impl AsFd, options: &TcpOptions) -> io::Result<()>
 /// The send failed, including `WouldBlock` when the send buffer is full.
 pub fn send_to_now(socket: &impl AsFd, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
     SockRef::from(socket).send_to(buf, &addr.into())
+}
+
+/// `CLOCK_MONOTONIC` in microseconds, the clock of systemd's `MONOTONIC_USEC=`.
+#[must_use]
+pub fn monotonic_usec() -> u64 {
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `ts` points to writable memory for one timespec, which
+    // clock_gettime fills completely on success; it is read only then.
+    let ts = unsafe {
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) != 0 {
+            return 0;
+        }
+        ts.assume_init()
+    };
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    secs * 1_000_000 + nanos / 1000
 }
 
 /// Makes the next close send RST instead of FIN, whatever is left unread

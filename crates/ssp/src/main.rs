@@ -2,24 +2,33 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use base64::Engine as _;
 use lexopt::ValueExt as _;
 use ring::rand::{SecureRandom, SystemRandom};
 use ss2022::Method;
 use ssp::{
-    Listeners,
+    Listeners, Reloader,
     config::{Config, LogLevel},
+    notify,
 };
-use tokio::signal::unix::{SignalKind, signal};
-use tracing::{error, info, warn};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tracing::{error, info, level_filters::LevelFilter, warn};
+use tracing_subscriber::{
+    Registry, layer::SubscriberExt as _, reload, util::SubscriberInitExt as _,
+};
+
+type LogHandle = reload::Handle<LevelFilter, Registry>;
 
 const HELP: &str = "\
 ssp: Shadowsocks 2022 server
 
 Usage:
-  ssp run -c <config.toml>      serve
+  ssp run -c <config.toml>      serve; SIGHUP reloads the configuration
   ssp check -c <config.toml>    validate a configuration
   ssp generate psk [METHOD]     print a random PSK (default 2022-blake3-aes-128-gcm)
   ssp version
@@ -109,9 +118,10 @@ fn generate(parser: &mut lexopt::Parser) -> Result<(), String> {
     Ok(())
 }
 
-fn run(path: &std::path::Path) -> Result<(), String> {
+fn run(path: &Path) -> Result<(), String> {
     let config = Config::load(path).map_err(|e| e.to_string())?;
-    init_logging(config.log.level);
+    let log = init_logging(config.log.level);
+    let level = config.log.level;
     for warning in &config.route.warnings {
         warn!("{warning}");
     }
@@ -121,17 +131,21 @@ fn run(path: &std::path::Path) -> Result<(), String> {
         .build()
         .map_err(|e| format!("runtime: {e}"))?;
     let local = tokio::task::LocalSet::new();
+    let (reloader, reloads) = ssp::reloader();
     local
         .block_on(&runtime, async {
             let mut term = signal(SignalKind::terminate())?;
             let mut int = signal(SignalKind::interrupt())?;
+            // Installed before serving starts: SIGHUP would otherwise kill.
+            let hup = signal(SignalKind::hangup())?;
+            tokio::task::spawn_local(on_hangup(hup, path.to_owned(), reloader, log, level));
             let shutdown = async {
                 tokio::select! {
                     _ = term.recv() => info!("SIGTERM"),
                     _ = int.recv() => info!("SIGINT"),
                 }
             };
-            listeners.serve(config, shutdown).await
+            listeners.serve(config, reloads, shutdown).await
         })
         .map_err(|e| {
             error!(error = %e, "server failed");
@@ -139,22 +153,66 @@ fn run(path: &std::path::Path) -> Result<(), String> {
         })
 }
 
-fn init_logging(level: LogLevel) {
-    let level = match level {
-        LogLevel::Error => tracing::Level::ERROR,
-        LogLevel::Warn => tracing::Level::WARN,
-        LogLevel::Info => tracing::Level::INFO,
-        LogLevel::Debug => tracing::Level::DEBUG,
-        LogLevel::Trace => tracing::Level::TRACE,
-    };
-    let builder = tracing_subscriber::fmt()
-        .with_max_level(level)
+/// Reloads the configuration on each SIGHUP. A configuration that fails to
+/// load or apply leaves the running one in place.
+async fn on_hangup(
+    mut hup: Signal,
+    path: PathBuf,
+    reloader: Reloader,
+    log: LogHandle,
+    mut level: LogLevel,
+) {
+    while hup.recv().await.is_some() {
+        info!("SIGHUP: reloading {}", path.display());
+        notify::reloading();
+        match reload(&path, &reloader).await {
+            Ok(new) if new != level => match log.reload(level_filter(new)) {
+                Ok(()) => level = new,
+                Err(e) => warn!(error = %e, "log level unchanged"),
+            },
+            Ok(_) => {}
+            Err(e) => error!("reload failed, keeping the running configuration: {e}"),
+        }
+        notify::ready();
+    }
+}
+
+/// Loads `path` off the runtime thread and applies it; returns its log level.
+async fn reload(path: &Path, reloader: &Reloader) -> Result<LogLevel, String> {
+    let owned = path.to_owned();
+    let config = tokio::task::spawn_blocking(move || Config::load(&owned))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    for warning in &config.route.warnings {
+        warn!("{warning}");
+    }
+    let level = config.log.level;
+    reloader.reload(config).await?;
+    Ok(level)
+}
+
+fn level_filter(level: LogLevel) -> LevelFilter {
+    match level {
+        LogLevel::Error => LevelFilter::ERROR,
+        LogLevel::Warn => LevelFilter::WARN,
+        LogLevel::Info => LevelFilter::INFO,
+        LogLevel::Debug => LevelFilter::DEBUG,
+        LogLevel::Trace => LevelFilter::TRACE,
+    }
+}
+
+fn init_logging(level: LogLevel) -> LogHandle {
+    let (filter, handle) = reload::Layer::new(level_filter(level));
+    let format = tracing_subscriber::fmt::layer()
         .with_target(false)
         .with_writer(std::io::stderr);
+    let registry = tracing_subscriber::registry().with(filter);
     // journald stamps each line itself.
     if std::env::var_os("JOURNAL_STREAM").is_some() {
-        builder.without_time().with_ansi(false).init();
+        registry.with(format.without_time().with_ansi(false)).init();
     } else {
-        builder.init();
+        registry.with(format).init();
     }
+    handle
 }

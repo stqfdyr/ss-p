@@ -57,6 +57,8 @@ pub struct Route {
     pub block_private: bool,
     /// Rule-sets downloaded and kept up to date at run time.
     pub remotes: Vec<Remote>,
+    /// Rule-sets read from files, reloaded when the file changes.
+    pub locals: Vec<Local>,
     /// Problems worth a warning that do not stop the server.
     pub warnings: Vec<String>,
 }
@@ -75,6 +77,43 @@ pub struct Remote {
     pub cache: PathBuf,
     /// The `ETag` of `cache`, for revalidation.
     pub etag: PathBuf,
+    /// `cache` as it was when loaded; a later copy is read again.
+    pub loaded: Option<Stamp>,
+}
+
+/// A rule-set file and the version of it that was loaded.
+#[derive(Debug, Clone)]
+pub struct Local {
+    /// Index of the set in the router.
+    pub index: usize,
+    pub tag: String,
+    pub path: PathBuf,
+    pub binary: bool,
+    /// Taken before reading, so a change during the read is seen later.
+    pub loaded: Option<Stamp>,
+}
+
+/// What identifies a version of a file without reading it: editors either
+/// rewrite in place (size, mtime) or rename a new file over it (inode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    inode: u64,
+}
+
+impl Stamp {
+    /// `None` when the file cannot be read.
+    #[must_use]
+    pub fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            inode: meta.ino(),
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -136,10 +175,12 @@ impl RawRoute {
         let cache_dir = self.cache_dir.as_deref().map(|d| base.join(d));
         let mut warnings = Vec::new();
         let mut remotes = Vec::new();
+        let mut locals = Vec::new();
         for (index, raw) in self.rule_set.iter().enumerate() {
             let context = |e: String| invalid(format!("route.rule_set {:?}: {e}", raw.tag));
             let set = if raw.kind == "remote" {
-                let remote = raw.remote(index, cache_dir.as_deref()).map_err(context)?;
+                let mut remote = raw.remote(index, cache_dir.as_deref()).map_err(context)?;
+                remote.loaded = Stamp::of(&remote.cache);
                 let cached = std::fs::read(&remote.cache)
                     .map_err(|_| "not downloaded yet".to_owned())
                     .and_then(|bytes| {
@@ -162,17 +203,19 @@ impl RawRoute {
                 }
                 remotes.push(remote);
                 set
+            } else if raw.kind == "local" {
+                let local = raw.local(index, base).map_err(context)?;
+                let bytes = std::fs::read(&local.path)
+                    .map_err(|e| context(format!("read {}: {e}", local.path.display())))?;
+                let set = parse_set(&bytes, local.binary)
+                    .map_err(|e| context(format!("{}: {e}", local.path.display())))?;
+                locals.push(local);
+                Some(set)
             } else {
-                Some(raw.load(base).map_err(context)?)
+                Some(raw.inline().map_err(context)?)
             };
             let Some(set) = set else { continue };
-            if !set.client_only_fields().is_empty() {
-                warnings.push(format!(
-                    "rule-set {:?}: conditions on {} never match on a server",
-                    raw.tag,
-                    set.client_only_fields().join(", ")
-                ));
-            }
+            warnings.extend(client_only_warning(&raw.tag, &set));
             router.set_rule_set(index, std::sync::Arc::new(set));
         }
         let final_outbound = OUTBOUNDS
@@ -189,9 +232,22 @@ impl RawRoute {
             final_outbound,
             block_private: self.block_private,
             remotes,
+            locals,
             warnings,
         })
     }
+}
+
+/// A warning for a rule-set with conditions that only a client can evaluate.
+#[must_use]
+pub fn client_only_warning(tag: &str, set: &RuleSet) -> Option<String> {
+    let fields = set.client_only_fields();
+    (!fields.is_empty()).then(|| {
+        format!(
+            "rule-set {tag:?}: conditions on {} never match on a server",
+            fields.join(", ")
+        )
+    })
 }
 
 /// Parses rule-set bytes in either format.
@@ -236,22 +292,25 @@ impl RawRuleSet {
         }
     }
 
-    fn load(&self, base: &Path) -> Result<RuleSet, String> {
-        match self.kind.as_str() {
-            "inline" => {
-                self.check_fields(&["rules"])?;
-                RuleSet::from_rules(&self.rules).map_err(|e| e.to_string())
-            }
-            "local" => {
-                self.check_fields(&["path", "format"])?;
-                let path = base.join(self.path.as_deref().ok_or("type \"local\" needs a path")?);
-                let binary = self.binary(&path.to_string_lossy())?;
-                let bytes =
-                    std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-                parse_set(&bytes, binary).map_err(|e| format!("{}: {e}", path.display()))
-            }
-            other => Err(format!("type {other:?}: use inline, local or remote")),
+    fn inline(&self) -> Result<RuleSet, String> {
+        if self.kind != "inline" {
+            return Err(format!("type {:?}: use inline, local or remote", self.kind));
         }
+        self.check_fields(&["rules"])?;
+        RuleSet::from_rules(&self.rules).map_err(|e| e.to_string())
+    }
+
+    fn local(&self, index: usize, base: &Path) -> Result<Local, String> {
+        self.check_fields(&["path", "format"])?;
+        let path = base.join(self.path.as_deref().ok_or("type \"local\" needs a path")?);
+        let binary = self.binary(&path.to_string_lossy())?;
+        Ok(Local {
+            index,
+            tag: self.tag.clone(),
+            loaded: Stamp::of(&path),
+            path,
+            binary,
+        })
     }
 
     fn remote(&self, index: usize, cache_dir: Option<&Path>) -> Result<Remote, String> {
@@ -285,12 +344,13 @@ impl RawRuleSet {
                 if binary { "srs" } else { "json" }
             )),
             etag: dir.join(format!("{}.etag", self.tag)),
+            loaded: None,
             url,
         })
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DnsConfig {
     /// `ip` or `ip:port`; empty means the nameservers in /etc/resolv.conf.
@@ -569,6 +629,14 @@ impl Config {
         if raw.listen.is_empty() {
             return invalid("listen: at least one address".into());
         }
+        if let Some(dup) = raw
+            .listen
+            .iter()
+            .enumerate()
+            .find_map(|(i, a)| raw.listen[..i].contains(a).then_some(a))
+        {
+            return invalid(format!("listen: {dup} appears twice"));
+        }
         let Some(method) = Method::from_name(&raw.method) else {
             return invalid(format!(
                 "method {:?}: use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm",
@@ -646,6 +714,15 @@ mod tests {
         ))
         .unwrap_err();
         assert!(err.to_string().contains("conect_timeout"), "{err}");
+    }
+
+    #[test]
+    fn listen_addresses_are_distinct() {
+        let err = parse(&format!(
+            "listen = [\"[::]:8388\", \"[::]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk = \"{PSK16}\"\n"
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("twice"), "{err}");
     }
 
     #[test]

@@ -1,35 +1,30 @@
-//! Shared server state, listener setup and the top-level task.
+//! Shared server state, listeners, reloading and the top-level task.
 
 use std::{
     cell::{Cell, RefCell},
     future::Future,
     io,
     net::SocketAddr,
+    pin::pin,
     rc::Rc,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ring::rand::{SecureRandom, SystemRandom};
-use ss2022::{Salt, replay::SaltPool, udp::HeaderKey};
+use ss2022::{Method, Salt, replay::SaltPool, udp::HeaderKey};
 use ssp_net::TcpOptions;
+use ssp_route::{Router, RuleSet};
 use tokio::{
     net::{TcpListener, UdpSocket},
+    sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, sleep},
 };
-use tracing::{debug, info, warn};
-
-use ssp_route::{Router, RuleSet};
-use tokio_rustls::TlsConnector;
+use tracing::{info, warn};
 
 use crate::{
-    config::{Config, Remote, parse_set},
-    dns::Resolver,
-    fetch::{self, Fetched},
-    route::FloodGuard,
-    stats::Stats,
-    tcp, udp,
+    config::Config, dns::Resolver, notify, route::FloodGuard, stats::Stats, tcp, udp, upkeep,
 };
 
 /// How long shutdown waits for open TCP connections to finish.
@@ -38,55 +33,80 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// Interval of the rejected-traffic summary.
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(600);
 
+/// State kept for the life of the process: counters, replay protection and
+/// connection IDs survive reloads.
 pub(crate) struct Server {
-    pub(crate) config: Config,
-    pub(crate) header_key: HeaderKey,
     pub(crate) salts: RefCell<SaltPool>,
     pub(crate) stats: Stats,
-    pub(crate) tcp_options: TcpOptions,
-    pub(crate) resolver: Rc<Resolver>,
-    pub(crate) flood: FloodGuard,
     /// Bytes of UDP datagrams held while their routes are decided, across
     /// all sessions; see `udp::MAX_QUEUED_TOTAL`.
     pub(crate) udp_queued: Rc<Cell<usize>>,
-    /// Current rules; replaced whole when a remote rule-set updates.
-    router: RefCell<Rc<Router>>,
+    live: RefCell<Rc<Live>>,
     rng: SystemRandom,
     next_id: Cell<u64>,
 }
 
-impl Server {
-    fn new(config: Config, dns_servers: Vec<SocketAddr>) -> Self {
+/// Everything a reload replaces at once. Work that starts takes the
+/// generation in force and keeps it until it no longer needs it.
+pub(crate) struct Live {
+    pub(crate) config: Config,
+    pub(crate) header_key: HeaderKey,
+    pub(crate) tcp_options: TcpOptions,
+    /// Kept across reloads that leave the DNS settings alone, cache included.
+    pub(crate) resolver: Rc<Resolver>,
+    /// Counts by rule index, so it belongs to one rule list.
+    pub(crate) flood: FloodGuard,
+    /// Rules with their rule-sets; replaced whole when a set updates.
+    router: RefCell<Rc<Router>>,
+}
+
+impl Live {
+    fn new(mut config: Config, resolver: Rc<Resolver>) -> Self {
         let tcp = &config.tcp;
         let tcp_options = TcpOptions {
             keepalive: tcp.keepalive.nonzero(),
             keepalive_interval: tcp.keepalive_interval.get(),
             keepalive_retries: tcp.keepalive_retries,
         };
+        // Taken out so the config does not keep replaced rule-sets alive.
+        let router = std::mem::take(&mut config.route.router);
         Self {
             header_key: HeaderKey::new(&config.psk),
-            salts: RefCell::new(SaltPool::new(config.limits.salt_pool, now())),
-            stats: Stats::default(),
             tcp_options,
-            resolver: Rc::new(Resolver::new(&config.dns, dns_servers)),
+            resolver,
             flood: FloodGuard::default(),
-            udp_queued: Rc::default(),
-            router: RefCell::new(Rc::new(config.route.router.clone())),
-            rng: SystemRandom::new(),
-            next_id: Cell::new(1),
+            router: RefCell::new(Rc::new(router)),
             config,
         }
     }
 
-    /// The rules in force; a connection keeps the snapshot it started with.
+    /// The rules in force; a decision keeps the snapshot it started with.
     pub(crate) fn router(&self) -> Rc<Router> {
         Rc::clone(&self.router.borrow())
     }
 
-    fn set_rule_set(&self, index: usize, set: RuleSet) {
+    pub(crate) fn set_rule_set(&self, index: usize, set: RuleSet) {
         let mut router = (**self.router.borrow()).clone();
         router.set_rule_set(index, Arc::new(set));
         *self.router.borrow_mut() = Rc::new(router);
+    }
+}
+
+impl Server {
+    fn new(live: Rc<Live>) -> Self {
+        Self {
+            salts: RefCell::new(SaltPool::new(live.config.limits.salt_pool, now())),
+            stats: Stats::default(),
+            udp_queued: Rc::default(),
+            live: RefCell::new(live),
+            rng: SystemRandom::new(),
+            next_id: Cell::new(1),
+        }
+    }
+
+    /// The configuration generation in force.
+    pub(crate) fn live(&self) -> Rc<Live> {
+        Rc::clone(&self.live.borrow())
     }
 
     /// Short per-connection ID for log lines.
@@ -96,9 +116,9 @@ impl Server {
         id
     }
 
-    pub(crate) fn random_salt(&self) -> io::Result<Salt> {
+    pub(crate) fn random_salt(&self, method: Method) -> io::Result<Salt> {
         let mut bytes = [0u8; 32];
-        let len = self.config.psk.method().salt_len();
+        let len = method.salt_len();
         self.fill(&mut bytes[..len])?;
         Ok(Salt::new(&bytes[..len]))
     }
@@ -138,11 +158,59 @@ impl Drop for AbortOnDrop {
     }
 }
 
+type Request = (Config, oneshot::Sender<Result<(), String>>);
+
+/// Hands new configurations to a running server.
+#[derive(Debug, Clone)]
+pub struct Reloader(mpsc::UnboundedSender<Request>);
+
+/// The serving end of a [`Reloader`].
+#[derive(Debug)]
+pub struct Reloads(mpsc::UnboundedReceiver<Request>);
+
+/// A connected [`Reloader`] and [`Reloads`].
+#[must_use]
+pub fn reloader() -> (Reloader, Reloads) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (Reloader(tx), Reloads(rx))
+}
+
+impl Reloader {
+    /// Switches the running server to `config`: all of it, or on error none
+    /// of it. Open connections and UDP sessions carry on.
+    ///
+    /// # Errors
+    /// A new listen address could not be bound, no DNS server is known, or
+    /// the server is not running.
+    pub async fn reload(&self, config: Config) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        let stopped = || "server is not running".to_owned();
+        self.0.send((config, tx)).map_err(|_| stopped())?;
+        rx.await.map_err(|_| stopped())?
+    }
+}
+
 /// Sockets bound for every configured address, before serving starts.
 #[derive(Debug)]
 pub struct Listeners {
-    tcp: Vec<std::net::TcpListener>,
-    udp: Vec<std::net::UdpSocket>,
+    bound: Vec<Bound>,
+}
+
+#[derive(Debug)]
+struct Bound {
+    /// As configured, which reloads compare against.
+    addr: SocketAddr,
+    tcp: std::net::TcpListener,
+    udp: Option<std::net::UdpSocket>,
+}
+
+fn bind_tcp(addr: SocketAddr, fast_open: u32) -> io::Result<std::net::TcpListener> {
+    ssp_net::tcp_listener(addr, fast_open)
+        .map_err(|e| io::Error::new(e.kind(), format!("tcp {addr}: {e}")))
+}
+
+fn bind_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    ssp_net::udp_socket(addr).map_err(|e| io::Error::new(e.kind(), format!("udp {addr}: {e}")))
 }
 
 impl Listeners {
@@ -151,21 +219,18 @@ impl Listeners {
     /// # Errors
     /// Any bind failed.
     pub fn bind(config: &Config) -> io::Result<Self> {
-        let mut tcp = Vec::new();
-        let mut udp = Vec::new();
-        for &addr in &config.listen {
-            tcp.push(
-                ssp_net::tcp_listener(addr, config.tcp.fast_open)
-                    .map_err(|e| io::Error::new(e.kind(), format!("tcp {addr}: {e}")))?,
-            );
-            if config.udp.enabled {
-                udp.push(
-                    ssp_net::udp_socket(addr)
-                        .map_err(|e| io::Error::new(e.kind(), format!("udp {addr}: {e}")))?,
-                );
-            }
-        }
-        Ok(Self { tcp, udp })
+        let bound = config
+            .listen
+            .iter()
+            .map(|&addr| {
+                Ok(Bound {
+                    addr,
+                    tcp: bind_tcp(addr, config.tcp.fast_open)?,
+                    udp: config.udp.enabled.then(|| bind_udp(addr)).transpose()?,
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self { bound })
     }
 
     /// Bound TCP addresses, with ports resolved.
@@ -173,10 +238,7 @@ impl Listeners {
     /// # Errors
     /// getsockname failed.
     pub fn tcp_addrs(&self) -> io::Result<Vec<SocketAddr>> {
-        self.tcp
-            .iter()
-            .map(std::net::TcpListener::local_addr)
-            .collect()
+        self.bound.iter().map(|b| b.tcp.local_addr()).collect()
     }
 
     /// Bound UDP addresses, with ports resolved.
@@ -184,63 +246,65 @@ impl Listeners {
     /// # Errors
     /// getsockname failed.
     pub fn udp_addrs(&self) -> io::Result<Vec<SocketAddr>> {
-        self.udp
+        self.bound
             .iter()
-            .map(std::net::UdpSocket::local_addr)
+            .filter_map(|b| b.udp.as_ref().map(std::net::UdpSocket::local_addr))
             .collect()
     }
 
-    /// Serves until `shutdown` resolves, then waits briefly for open connections.
-    /// Must run inside a `tokio::task::LocalSet`.
+    /// Serves until `shutdown` resolves, applying configurations that arrive
+    /// on `reloads`, then waits briefly for open connections. `config` must
+    /// be the one these listeners were bound for. Must run inside a
+    /// `tokio::task::LocalSet`.
     ///
     /// # Errors
-    /// Registering a socket with the runtime failed.
-    pub async fn serve(self, config: Config, shutdown: impl Future<Output = ()>) -> io::Result<()> {
-        let dns_servers = dns_servers(&config)?;
-        let server = Rc::new(Server::new(config, dns_servers));
-        let mut tasks = Vec::new();
-        for listener in self.tcp {
-            let listener = TcpListener::from_std(listener)?;
-            tasks.push(AbortOnDrop(tokio::task::spawn_local(tcp::accept_loop(
-                Rc::clone(&server),
-                listener,
-            ))));
-        }
-        for socket in self.udp {
-            let socket = Rc::new(UdpSocket::from_std(socket)?);
-            tasks.push(AbortOnDrop(tokio::task::spawn_local(udp::serve(
-                Rc::clone(&server),
-                socket,
-            ))));
-        }
-        tasks.push(AbortOnDrop(tokio::task::spawn_local(summaries(Rc::clone(
-            &server,
-        )))));
-        let remotes = server.config.route.remotes.clone();
-        if !remotes.is_empty() {
-            let tls = if remotes.iter().any(|r| r.url.https) {
-                Some(fetch::tls_connector(fetch::CA_BUNDLE).map_err(io::Error::other)?)
-            } else {
-                None
-            };
-            for remote in remotes {
-                tasks.push(AbortOnDrop(tokio::task::spawn_local(keep_updated(
-                    Rc::clone(&server),
-                    remote,
-                    tls.clone(),
-                ))));
+    /// No DNS server is known, or registering a socket with the runtime failed.
+    pub async fn serve(
+        self,
+        config: Config,
+        mut reloads: Reloads,
+        shutdown: impl Future<Output = ()>,
+    ) -> io::Result<()> {
+        let resolver = Rc::new(Resolver::new(&config.dns, dns_servers(&config)?));
+        let tls = upkeep::tls_for(&config)?;
+        let live = Rc::new(Live::new(config, resolver));
+        let server = Rc::new(Server::new(Rc::clone(&live)));
+        let mut running = Running {
+            server: Rc::clone(&server),
+            slots: Vec::new(),
+            upkeep: upkeep::start(&live, tls.as_ref()),
+        };
+        for bound in self.bound {
+            let tcp = Rc::new(TcpListener::from_std(bound.tcp)?);
+            let udp = bound.udp.map(UdpSocket::from_std).transpose()?;
+            running.open(bound.addr, tcp);
+            if let Some(udp) = udp {
+                running.open_udp(bound.addr, Rc::new(udp));
             }
         }
+        let _summaries = AbortOnDrop(tokio::task::spawn_local(summaries(Rc::clone(&server))));
         info!(
-            listen = ?server.config.listen,
-            method = %server.config.psk.method(),
-            udp = server.config.udp.enabled,
-            dns = ?server.resolver.servers(),
+            listen = ?live.config.listen,
+            method = %live.config.psk.method(),
+            udp = live.config.udp.enabled,
+            dns = ?live.resolver.servers(),
             "serving"
         );
+        drop(live);
+        notify::ready();
 
-        shutdown.await;
-        drop(tasks);
+        let mut shutdown = pin!(shutdown);
+        loop {
+            tokio::select! {
+                () = &mut shutdown => break,
+                Some((config, reply)) = reloads.0.recv() => {
+                    let result = running.reload(config).map_err(|e| e.to_string());
+                    let _ = reply.send(result);
+                }
+            }
+        }
+        notify::stopping();
+        drop(running);
         let deadline = Instant::now() + SHUTDOWN_GRACE;
         while server.stats.tcp_open.get() > 0 && Instant::now() < deadline {
             sleep(Duration::from_millis(50)).await;
@@ -250,6 +314,105 @@ impl Listeners {
             warn!(connections = left, "stopping with connections still open");
         }
         info!("stopped");
+        Ok(())
+    }
+}
+
+/// One listen address with its serving tasks.
+struct Slot {
+    addr: SocketAddr,
+    tcp: Rc<TcpListener>,
+    _accept: AbortOnDrop,
+    udp: Option<AbortOnDrop>,
+}
+
+/// The listeners and per-generation tasks of a serving server.
+struct Running {
+    server: Rc<Server>,
+    slots: Vec<Slot>,
+    /// Rule-set downloads and file watches for the generation in force.
+    upkeep: Vec<AbortOnDrop>,
+}
+
+impl Running {
+    fn open(&mut self, addr: SocketAddr, tcp: Rc<TcpListener>) {
+        let accept =
+            tokio::task::spawn_local(tcp::accept_loop(Rc::clone(&self.server), Rc::clone(&tcp)));
+        self.slots.push(Slot {
+            addr,
+            tcp,
+            _accept: AbortOnDrop(accept),
+            udp: None,
+        });
+    }
+
+    fn open_udp(&mut self, addr: SocketAddr, socket: Rc<UdpSocket>) {
+        let task = tokio::task::spawn_local(udp::serve(Rc::clone(&self.server), socket));
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.addr == addr) {
+            slot.udp = Some(AbortOnDrop(task));
+        }
+    }
+
+    /// Everything that can fail (DNS servers, TLS roots, binding new
+    /// addresses) happens before anything changes. Closing a listen address
+    /// leaves its accepted TCP connections open; its UDP sessions end.
+    fn reload(&mut self, config: Config) -> io::Result<()> {
+        let old = self.server.live();
+        let servers = dns_servers(&config)?;
+        let tls = upkeep::tls_for(&config)?;
+        let mut new_tcp = Vec::new();
+        let mut new_udp = Vec::new();
+        for &addr in &config.listen {
+            let slot = self.slots.iter().find(|s| s.addr == addr);
+            if slot.is_none() {
+                let tcp = bind_tcp(addr, config.tcp.fast_open)?;
+                new_tcp.push((addr, Rc::new(TcpListener::from_std(tcp)?)));
+            }
+            if config.udp.enabled && slot.is_none_or(|s| s.udp.is_none()) {
+                new_udp.push((addr, Rc::new(UdpSocket::from_std(bind_udp(addr)?)?)));
+            }
+        }
+
+        let resolver = if old.config.dns == config.dns && *old.resolver.servers() == *servers {
+            Rc::clone(&old.resolver)
+        } else {
+            Rc::new(Resolver::new(&config.dns, servers))
+        };
+        if old.config.tcp.fast_open != config.tcp.fast_open {
+            for slot in &self.slots {
+                if let Err(e) = ssp_net::set_fast_open(&*slot.tcp, config.tcp.fast_open) {
+                    warn!(listen = %slot.addr, error = %e, "fast_open unchanged on this listener");
+                }
+            }
+        }
+        self.server
+            .salts
+            .borrow_mut()
+            .set_capacity(config.limits.salt_pool);
+        let live = Rc::new(Live::new(config, resolver));
+        *self.server.live.borrow_mut() = Rc::clone(&live);
+        drop(old);
+
+        let listen = &live.config.listen;
+        self.slots.retain(|s| listen.contains(&s.addr));
+        if !live.config.udp.enabled {
+            for slot in &mut self.slots {
+                slot.udp = None;
+            }
+        }
+        for (addr, tcp) in new_tcp {
+            self.open(addr, tcp);
+        }
+        for (addr, socket) in new_udp {
+            self.open_udp(addr, socket);
+        }
+        self.upkeep = upkeep::start(&live, tls.as_ref());
+        info!(
+            listen = ?live.config.listen,
+            udp = live.config.udp.enabled,
+            dns = ?live.resolver.servers(),
+            "configuration reloaded"
+        );
         Ok(())
     }
 }
@@ -272,82 +435,6 @@ fn dns_servers(config: &Config) -> io::Result<Vec<SocketAddr>> {
         ));
     }
     Ok(servers)
-}
-
-/// Retry delay after a failed download, capped by the update interval.
-const RETRY_AFTER: Duration = Duration::from_mins(5);
-
-/// Downloads a remote rule-set when its copy is missing or older than the
-/// update interval, then on every interval; a valid download replaces the
-/// set in the router and the copy on disk. Failures keep what was there.
-async fn keep_updated(server: Rc<Server>, remote: Remote, tls: Option<TlsConnector>) {
-    let age = std::fs::metadata(&remote.cache)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok());
-    let mut wait = age.map_or(Duration::ZERO, |age| {
-        remote.update_interval.saturating_sub(age)
-    });
-    let mut etag = age
-        .and_then(|_| std::fs::read_to_string(&remote.etag).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    loop {
-        sleep(wait).await;
-        wait = remote.update_interval;
-        match fetch::fetch(&server, tls.as_ref(), &remote.url, etag.as_deref()).await {
-            Ok(Fetched::NotModified) => {
-                debug!(tag = %remote.tag, "rule-set unchanged");
-                // Mark the copy fresh so a restart does not download again.
-                let _ = std::fs::File::options()
-                    .append(true)
-                    .open(&remote.cache)
-                    .and_then(|f| f.set_modified(SystemTime::now()));
-            }
-            Ok(Fetched::Body {
-                body,
-                etag: new_etag,
-            }) => match parse_set(&body, remote.binary) {
-                Ok(set) => {
-                    let rules = set.len();
-                    server.set_rule_set(remote.index, set);
-                    if let Err(e) = store(&remote, &body, new_etag.as_deref()) {
-                        warn!(tag = %remote.tag, error = %e, "rule-set updated but not saved");
-                    }
-                    etag = new_etag;
-                    info!(tag = %remote.tag, rules, bytes = body.len(), "rule-set updated");
-                }
-                Err(e) => {
-                    warn!(tag = %remote.tag, error = %e, "downloaded rule-set is invalid; keeping the old one");
-                    wait = RETRY_AFTER.min(remote.update_interval);
-                }
-            },
-            Err(e) => {
-                warn!(tag = %remote.tag, url = %remote.url, error = %e, "rule-set download failed");
-                wait = RETRY_AFTER.min(remote.update_interval);
-            }
-        }
-    }
-}
-
-/// Writes the copy and its `ETag`, each through a temporary file and a rename.
-fn store(remote: &Remote, body: &[u8], etag: Option<&str>) -> io::Result<()> {
-    if let Some(dir) = remote.cache.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let replace = |path: &std::path::Path, bytes: &[u8]| {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, path)
-    };
-    replace(&remote.cache, body)?;
-    match etag {
-        Some(etag) => replace(&remote.etag, etag.as_bytes()),
-        None => match std::fs::remove_file(&remote.etag) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        },
-    }
 }
 
 async fn summaries(server: Rc<Server>) {
