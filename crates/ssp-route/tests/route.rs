@@ -8,7 +8,9 @@ use std::{
 };
 
 use serde::Deserialize;
-use ssp_route::{Action, Destination, Metadata, Network, Router, RuleOptions, RuleSet};
+use ssp_route::{
+    Action, Destination, Metadata, Network, PlainRuleSet, Router, RuleOptions, RuleSet,
+};
 
 #[derive(Deserialize)]
 struct Config {
@@ -493,4 +495,85 @@ fn binary_rule_sets_match_their_sources() {
             );
         }
     }
+}
+
+/// The inflated body of a binary rule-set, with its version byte.
+fn srs_body(bytes: &[u8]) -> (u8, Vec<u8>) {
+    assert_eq!(&bytes[..3], b"SRS");
+    let body = miniz_oxide::inflate::decompress_to_vec_zlib(&bytes[4..]).expect("zlib");
+    (bytes[3], body)
+}
+
+/// The fixtures' `.srs` and `.decompiled.json` files are sing-box 1.14.7
+/// `rule-set compile` and `decompile` output.
+#[test]
+fn compile_and_decompile_match_sing_box() {
+    for name in ["v1", "v2", "v3", "v4", "v5", "items"] {
+        let data = |ext: &str| {
+            std::fs::read(format!(
+                "{}/tests/data/{name}.{ext}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .expect("fixture")
+        };
+        let source = PlainRuleSet::from_json(&data("json")).expect(name);
+        let sing_box = data("srs");
+        let compiled = source.to_binary().expect(name);
+        assert_eq!(srs_body(&compiled), srs_body(&sing_box), "{name}: compile");
+        let decompiled = PlainRuleSet::from_binary(&sing_box).expect(name);
+        assert_eq!(
+            decompiled.to_json(),
+            String::from_utf8(data("decompiled.json")).expect("utf-8"),
+            "{name}: decompile"
+        );
+        let again = decompiled.to_binary().expect(name);
+        assert_eq!(srs_body(&again), srs_body(&sing_box), "{name}: round trip");
+    }
+}
+
+#[test]
+fn compile_refuses_what_would_not_load() {
+    let compile = |json: &str| {
+        PlainRuleSet::from_json(json.as_bytes())
+            .and_then(|set| set.to_binary())
+            .map_err(|e| e.to_string())
+    };
+    assert!(compile(r#"{"version":3,"rules":[{"domain_regex":"("}]}"#).is_err());
+    assert!(
+        compile(r#"{"version":3,"rules":[{"domain":[""]}]}"#)
+            .unwrap_err()
+            .contains("empty")
+    );
+    assert!(compile(r#"{"version":6,"rules":[]}"#).is_err());
+    let err = compile(r#"{"version":3,"rules":[{"default_interface_address":"10.0.0.0/8"}]}"#);
+    assert!(err.unwrap_err().contains("version 4"));
+    let err = compile(r#"{"version":3,"rules":[{"query_type":"NOPE"}]}"#);
+    assert!(err.unwrap_err().contains("query type"));
+    // Version 5 without package_name_regex is written as version 2.
+    let set = compile(r#"{"version":5,"rules":[{"domain":"a.com"}]}"#).expect("compiles");
+    assert_eq!(set[3], 2);
+}
+
+#[test]
+fn matching_rules_lists_every_match() {
+    let set = RuleSet::from_json(
+        br#"{"version":3,"rules":[{"domain_suffix":"example.com"},{"ip_cidr":"10.0.0.0/8"},{"domain_keyword":"exam"}]}"#,
+    )
+    .expect("set");
+    let md = |destination| Metadata {
+        network: Network::Tcp,
+        source: "0.0.0.0:0".parse().expect("address"),
+        destination,
+        sniffed_domain: None,
+        protocol: None,
+        resolved: &[],
+    };
+    assert_eq!(
+        set.matching_rules(&md(Destination::Domain("www.example.com", 0))),
+        [0, 2]
+    );
+    assert_eq!(
+        set.matching_rules(&md(Destination::Ip("10.1.2.3:0".parse().expect("address")))),
+        [1]
+    );
 }

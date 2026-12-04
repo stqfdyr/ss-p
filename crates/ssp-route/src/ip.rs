@@ -4,6 +4,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::{Error, Result};
 
+/// Inclusive address ranges.
+pub(crate) type Range4 = (u32, u32);
+pub(crate) type Range6 = (u128, u128);
+
 /// A set of IPv4 and IPv6 addresses. IPv4-mapped IPv6 addresses are IPv6
 /// here: callers unmap before asking.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -18,6 +22,11 @@ impl IpSet {
             IpAddr::V4(ip) => in_ranges(&self.v4, u32::from(ip)),
             IpAddr::V6(ip) => in_ranges(&self.v6, u128::from(ip)),
         }
+    }
+
+    /// The merged ranges, IPv4 then IPv6, each sorted.
+    pub(crate) fn ranges(&self) -> (&[Range4], &[Range6]) {
+        (&self.v4, &self.v6)
     }
 
     #[cfg(test)]
@@ -112,6 +121,47 @@ fn merge<T: Successor>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
     }
     out.shrink_to_fit();
     out
+}
+
+/// The fewest CIDR prefixes covering the set, IPv4 first, in address order
+/// (go4.org/netipx `IPRange.Prefixes`).
+pub(crate) fn prefixes(set: &IpSet) -> Vec<String> {
+    let mut out = Vec::new();
+    for &(from, to) in &*set.v4 {
+        split(u128::from(from), u128::from(to), 32, &mut |start, bits| {
+            out.push(format!("{}/{bits}", Ipv4Addr::from(start as u32)));
+        });
+    }
+    for &(from, to) in &*set.v6 {
+        split(from, to, 128, &mut |start, bits| {
+            out.push(format!("{}/{bits}", Ipv6Addr::from(start)));
+        });
+    }
+    out
+}
+
+/// Cuts `from..=to` (in a `width`-bit space) into aligned blocks, largest first.
+fn split(mut from: u128, to: u128, width: u32, emit: &mut dyn FnMut(u128, u32)) {
+    loop {
+        // Host bits: bounded by the alignment of `from` and by what is left.
+        let align = from.trailing_zeros().min(width);
+        let span = to - from;
+        let fit = if span == u128::MAX {
+            128
+        } else {
+            (span + 1).ilog2()
+        };
+        let host = align.min(fit);
+        emit(from, width - host);
+        if host == 128 {
+            return;
+        }
+        let last = from + ((1u128 << host) - 1);
+        if last >= to {
+            return;
+        }
+        from = last + 1;
+    }
 }
 
 /// Parses `192.0.2.0/24`, `2001:db8::/32`, or a bare address (a full-length prefix).
@@ -219,6 +269,29 @@ mod tests {
         assert_eq!(s.range_count(), 2);
         assert!(s.contains(ip("255.255.255.255")));
         assert!(s.contains(ip("ffff::")));
+    }
+
+    #[test]
+    fn ranges_split_into_the_fewest_prefixes() {
+        let mut builder = IpSetBuilder::default();
+        builder.add_range4(
+            u32::from(Ipv4Addr::new(10, 0, 0, 1)),
+            u32::from(Ipv4Addr::new(10, 0, 0, 6)),
+        );
+        builder.add_range4(0xffff_ff00, u32::MAX);
+        builder.add_range6(0, u128::MAX);
+        assert_eq!(
+            prefixes(&builder.build()),
+            [
+                "10.0.0.1/32",
+                "10.0.0.2/31",
+                "10.0.0.4/31",
+                "10.0.0.6/32",
+                "255.255.255.0/24",
+                "::/0"
+            ]
+        );
+        assert_eq!(prefixes(&set(&["0.0.0.0/0"])), ["0.0.0.0/0"]);
     }
 
     #[test]

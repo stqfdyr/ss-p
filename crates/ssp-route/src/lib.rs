@@ -19,6 +19,7 @@ mod rule;
 mod ruleset;
 mod sniff;
 mod srs;
+mod srs_write;
 
 pub use action::{
     Action, Host, Reject, RejectMethod, Resolve, RouteOptions, Sniff, Sniffer, Strategy,
@@ -27,7 +28,7 @@ pub use domain::{MAX_DOMAIN_LEN, lowercase};
 pub use duration::parse_duration;
 pub use error::{Error, Result};
 pub use ip::is_public;
-pub use options::{HeadlessRuleOptions, PlainRuleSet, RuleOptions};
+pub use options::{HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, RuleOptions};
 pub use quic::{MAX_HELLO, QuicProgress, QuicSniffer};
 pub use router::Router;
 pub use ruleset::RuleSet;

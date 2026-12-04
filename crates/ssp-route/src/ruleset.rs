@@ -1,10 +1,53 @@
 //! Rule-sets: inline rules, JSON source files and `.srs` binaries.
 
 use crate::{
-    Error, HeadlessRuleOptions, PlainRuleSet, Result,
+    Error, HeadlessRuleOptions, Metadata, PlainRuleSet, Result,
     rule::{Common, Cx, DefaultRule, LogicalRule, MAX_DEPTH, Matcher, logical_mode},
-    srs,
+    srs, srs_write,
 };
+
+impl PlainRuleSet {
+    /// Parses a source-format (JSON) rule-set and checks its version.
+    ///
+    /// # Errors
+    /// Not valid JSON, or an unsupported version.
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        let plain: Self =
+            serde_json::from_slice(bytes).map_err(|e| Error::new(format!("rule-set JSON: {e}")))?;
+        if plain.version == 0 || plain.version > MAX_VERSION {
+            return Err(Error::new(format!(
+                "unsupported rule-set version {}",
+                plain.version
+            )));
+        }
+        Ok(plain)
+    }
+
+    /// Recovers the source of a binary (`.srs`) rule-set (sing-box
+    /// `rule-set decompile`).
+    ///
+    /// # Errors
+    /// Malformed data, or `AdGuard` rules, which have no source form.
+    pub fn from_binary(bytes: &[u8]) -> Result<Self> {
+        srs::decompile(bytes).map_err(|e| e.at("rule-set binary"))
+    }
+
+    /// Encodes as a binary rule-set (sing-box `rule-set compile`).
+    ///
+    /// # Errors
+    /// A rule that does not compile, or an item newer than the version.
+    pub fn to_binary(&self) -> Result<Vec<u8>> {
+        srs_write::write(self)
+    }
+
+    /// Pretty JSON, two-space indented like sing-box, with a final newline.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut text = serde_json::to_string_pretty(self).unwrap_or_default();
+        text.push('\n');
+        text
+    }
+}
 
 /// Highest rule-set version read, as in sing-box 1.14.
 pub(crate) const MAX_VERSION: u8 = 5;
@@ -44,15 +87,7 @@ impl RuleSet {
     /// # Errors
     /// Not valid JSON, an unsupported version, or an invalid rule.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        let plain: PlainRuleSet =
-            serde_json::from_slice(bytes).map_err(|e| Error::new(format!("rule-set JSON: {e}")))?;
-        if plain.version == 0 || plain.version > MAX_VERSION {
-            return Err(Error::new(format!(
-                "unsupported rule-set version {}",
-                plain.version
-            )));
-        }
-        Self::from_rules(&plain.rules)
+        Self::from_rules(&PlainRuleSet::from_json(bytes)?.rules)
     }
 
     /// Parses a binary (`.srs`) rule-set, versions 1 to 5.
@@ -89,6 +124,19 @@ impl RuleSet {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// Indexes of the top-level rules `md` matches, for `rule-set match`.
+    #[must_use]
+    pub fn matching_rules(&self, md: &Metadata<'_>) -> Vec<usize> {
+        let cx = Cx {
+            md,
+            sets: &[],
+            match_source: false,
+        };
+        (0..self.rules.len())
+            .filter(|&i| self.rules[i].matches(&cx))
+            .collect()
     }
 
     pub(crate) fn mergeable(&self) -> Option<&DefaultRule> {

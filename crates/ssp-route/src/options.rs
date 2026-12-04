@@ -2,23 +2,46 @@
 //! rule-set sources. Unknown fields are errors; every list field also accepts
 //! a single value.
 
-use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{MapAccess, Visitor},
+    ser::SerializeMap,
+};
+use serde_json::Value;
 
 fn listable<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
+    // A list first: a JSON value item would otherwise take the whole array.
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum OneOrMany<T> {
-        One(T),
         Many(Vec<T>),
+        One(T),
     }
     Ok(match OneOrMany::deserialize(deserializer)? {
-        OneOrMany::One(value) => vec![value],
         OneOrMany::Many(values) => values,
+        OneOrMany::One(value) => vec![value],
     })
+}
+
+/// sing-box's `Listable`: one item is written without the list.
+fn unlist<S, T>(items: &[T], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+    T: Serialize,
+{
+    match items {
+        [one] => one.serialize(serializer),
+        many => many.serialize(serializer),
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// A route rule: conditions plus the action taken when they match.
@@ -84,63 +107,155 @@ pub struct RuleOptions {
 
 /// A rule inside a rule-set: conditions only. Fields that describe the client
 /// device (process, Wi-Fi, network type, DNS query type) are accepted so that
-/// published rule-sets load, but those conditions never match on a server.
+/// published rule-sets load, but those conditions never match on a server;
+/// they are kept as JSON values for `rule-set compile` and `decompile`.
+/// Fields serialize in sing-box's order, one-item lists as a single value.
 #[allow(clippy::struct_excessive_bools)] // sing-box's field set
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HeadlessRuleOptions {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<HeadlessRuleOptions>,
-    pub invert: bool,
 
-    #[serde(deserialize_with = "listable")]
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub query_type: Vec<Value>,
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub network: Vec<String>,
-    #[serde(deserialize_with = "listable")]
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub domain: Vec<String>,
-    #[serde(deserialize_with = "listable")]
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub domain_suffix: Vec<String>,
-    #[serde(deserialize_with = "listable")]
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub domain_keyword: Vec<String>,
-    #[serde(deserialize_with = "listable")]
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub domain_regex: Vec<String>,
-    #[serde(deserialize_with = "listable")]
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub source_ip_cidr: Vec<String>,
-    #[serde(deserialize_with = "listable")]
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub ip_cidr: Vec<String>,
-    #[serde(deserialize_with = "listable")]
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub source_port: Vec<u16>,
-    #[serde(deserialize_with = "listable")]
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub source_port_range: Vec<String>,
-    #[serde(deserialize_with = "listable")]
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub port: Vec<u16>,
-    #[serde(deserialize_with = "listable")]
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub port_range: Vec<String>,
 
-    #[serde(deserialize_with = "listable")]
-    pub query_type: Vec<IgnoredAny>,
-    #[serde(deserialize_with = "listable")]
-    pub process_name: Vec<IgnoredAny>,
-    #[serde(deserialize_with = "listable")]
-    pub process_path: Vec<IgnoredAny>,
-    #[serde(deserialize_with = "listable")]
-    pub process_path_regex: Vec<IgnoredAny>,
-    #[serde(deserialize_with = "listable")]
-    pub package_name: Vec<IgnoredAny>,
-    #[serde(deserialize_with = "listable")]
-    pub package_name_regex: Vec<IgnoredAny>,
-    #[serde(deserialize_with = "listable")]
-    pub network_type: Vec<IgnoredAny>,
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub process_name: Vec<Value>,
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub process_path: Vec<Value>,
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub process_path_regex: Vec<Value>,
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub package_name: Vec<Value>,
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub package_name_regex: Vec<Value>,
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub network_type: Vec<Value>,
+    #[serde(skip_serializing_if = "is_false")]
     pub network_is_expensive: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub network_is_constrained: bool,
-    #[serde(deserialize_with = "listable")]
-    pub wifi_ssid: Vec<IgnoredAny>,
-    #[serde(deserialize_with = "listable")]
-    pub wifi_bssid: Vec<IgnoredAny>,
-    pub network_interface_address: Option<IgnoredAny>,
-    #[serde(deserialize_with = "listable")]
-    pub default_interface_address: Vec<IgnoredAny>,
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub wifi_ssid: Vec<Value>,
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub wifi_bssid: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_interface_address: Option<InterfaceAddresses>,
+    #[serde(
+        deserialize_with = "listable",
+        serialize_with = "unlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub default_interface_address: Vec<Value>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub invert: bool,
 }
 
 impl HeadlessRuleOptions {
@@ -162,7 +277,9 @@ impl HeadlessRuleOptions {
             ),
             (
                 "network_interface_address",
-                usize::from(self.network_interface_address.is_some()),
+                self.network_interface_address
+                    .as_ref()
+                    .map_or(0, |m| m.0.len()),
             ),
         ];
         let mut found: Vec<&'static str> = lists
@@ -180,8 +297,51 @@ impl HeadlessRuleOptions {
     }
 }
 
+/// `network_interface_address`: interface type to prefixes, in file order
+/// (the order sing-box writes them in).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InterfaceAddresses(pub Vec<(String, Vec<Value>)>);
+
+impl<'de> Deserialize<'de> for InterfaceAddresses {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries;
+        #[derive(Deserialize)]
+        struct Listed(#[serde(deserialize_with = "listable")] Vec<Value>);
+        impl<'de> Visitor<'de> for Entries {
+            type Value = InterfaceAddresses;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of interface types to prefixes")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some((name, Listed(prefixes))) = map.next_entry::<String, Listed>()? {
+                    entries.push((name, prefixes));
+                }
+                Ok(InterfaceAddresses(entries))
+            }
+        }
+        deserializer.deserialize_map(Entries)
+    }
+}
+
+impl Serialize for InterfaceAddresses {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Unlisted<'a>(&'a [Value]);
+        impl Serialize for Unlisted<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                unlist(self.0, serializer)
+            }
+        }
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, prefixes) in &self.0 {
+            map.serialize_entry(name, &Unlisted(prefixes))?;
+        }
+        map.end()
+    }
+}
+
 /// A source-format (JSON) rule-set file.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlainRuleSet {
     pub version: u8,

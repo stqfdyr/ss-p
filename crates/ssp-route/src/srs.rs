@@ -5,52 +5,90 @@
 //! against the bytes left before anything is allocated, the inflated size is
 //! capped, and nesting and key length are bounded.
 
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+
 use crate::{
-    Error, Result,
+    Error, HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, Result,
     domain::{DomainItems, DomainSet, compile_regex},
-    ip::{IpSet, IpSetBuilder},
+    ip::{IpSet, IpSetBuilder, prefixes},
     port::PortSetBuilder,
     rule::{DefaultRule, IpItems, LogicalRule, MAX_DEPTH, Matcher, network_bit},
     ruleset::MAX_VERSION,
+    srs_write::{INTERFACE_TYPES, QUERY_TYPES},
 };
 
-const MAGIC: &[u8; 3] = b"SRS";
+pub(crate) const MAGIC: &[u8; 3] = b"SRS";
 /// Inflated size limit; the largest published sets are a few MiB.
 const MAX_INFLATED: usize = 64 << 20;
 /// Longest key in a domain trie: a 253-byte name plus a marker byte, with room.
 const MAX_KEY_LEN: usize = 300;
 
-const ITEM_QUERY_TYPE: u8 = 0;
-const ITEM_NETWORK: u8 = 1;
-const ITEM_DOMAIN: u8 = 2;
-const ITEM_DOMAIN_KEYWORD: u8 = 3;
-const ITEM_DOMAIN_REGEX: u8 = 4;
-const ITEM_SOURCE_IP_CIDR: u8 = 5;
-const ITEM_IP_CIDR: u8 = 6;
-const ITEM_SOURCE_PORT: u8 = 7;
-const ITEM_SOURCE_PORT_RANGE: u8 = 8;
-const ITEM_PORT: u8 = 9;
-const ITEM_PORT_RANGE: u8 = 10;
-const ITEM_PROCESS_NAME: u8 = 11;
-const ITEM_PROCESS_PATH: u8 = 12;
-const ITEM_PACKAGE_NAME: u8 = 13;
-const ITEM_WIFI_SSID: u8 = 14;
-const ITEM_WIFI_BSSID: u8 = 15;
-const ITEM_ADGUARD_DOMAIN: u8 = 16;
-const ITEM_PROCESS_PATH_REGEX: u8 = 17;
-const ITEM_NETWORK_TYPE: u8 = 18;
-const ITEM_NETWORK_IS_EXPENSIVE: u8 = 19;
-const ITEM_NETWORK_IS_CONSTRAINED: u8 = 20;
-const ITEM_NETWORK_INTERFACE_ADDRESS: u8 = 21;
-const ITEM_DEFAULT_INTERFACE_ADDRESS: u8 = 22;
-const ITEM_PACKAGE_NAME_REGEX: u8 = 23;
-const ITEM_FINAL: u8 = 0xFF;
+pub(crate) const ITEM_QUERY_TYPE: u8 = 0;
+pub(crate) const ITEM_NETWORK: u8 = 1;
+pub(crate) const ITEM_DOMAIN: u8 = 2;
+pub(crate) const ITEM_DOMAIN_KEYWORD: u8 = 3;
+pub(crate) const ITEM_DOMAIN_REGEX: u8 = 4;
+pub(crate) const ITEM_SOURCE_IP_CIDR: u8 = 5;
+pub(crate) const ITEM_IP_CIDR: u8 = 6;
+pub(crate) const ITEM_SOURCE_PORT: u8 = 7;
+pub(crate) const ITEM_SOURCE_PORT_RANGE: u8 = 8;
+pub(crate) const ITEM_PORT: u8 = 9;
+pub(crate) const ITEM_PORT_RANGE: u8 = 10;
+pub(crate) const ITEM_PROCESS_NAME: u8 = 11;
+pub(crate) const ITEM_PROCESS_PATH: u8 = 12;
+pub(crate) const ITEM_PACKAGE_NAME: u8 = 13;
+pub(crate) const ITEM_WIFI_SSID: u8 = 14;
+pub(crate) const ITEM_WIFI_BSSID: u8 = 15;
+pub(crate) const ITEM_ADGUARD_DOMAIN: u8 = 16;
+pub(crate) const ITEM_PROCESS_PATH_REGEX: u8 = 17;
+pub(crate) const ITEM_NETWORK_TYPE: u8 = 18;
+pub(crate) const ITEM_NETWORK_IS_EXPENSIVE: u8 = 19;
+pub(crate) const ITEM_NETWORK_IS_CONSTRAINED: u8 = 20;
+pub(crate) const ITEM_NETWORK_INTERFACE_ADDRESS: u8 = 21;
+pub(crate) const ITEM_DEFAULT_INTERFACE_ADDRESS: u8 = 22;
+pub(crate) const ITEM_PACKAGE_NAME_REGEX: u8 = 23;
+pub(crate) const ITEM_FINAL: u8 = 0xFF;
 
 /// Trie markers: a key starting with `\r` is a string suffix, `\n` a root suffix.
-const PREFIX_LABEL: u8 = b'\r';
-const ROOT_LABEL: u8 = b'\n';
+pub(crate) const PREFIX_LABEL: u8 = b'\r';
+pub(crate) const ROOT_LABEL: u8 = b'\n';
 
 pub(crate) fn read(bytes: &[u8], client_only: &mut Vec<&'static str>) -> Result<Vec<Matcher>> {
+    let (_, body) = inflate(bytes)?;
+    let mut r = Reader {
+        buf: &body,
+        client_only,
+    };
+    let count = r.count(2)?;
+    (0..count)
+        .map(|i| r.rule(0).map_err(|e| e.at(format_args!("rules[{i}]"))))
+        .collect()
+}
+
+/// Recovers source-format rules, as sing-box `rule-set decompile` does:
+/// domain tries become `domain` and `domain_suffix` lists, IP sets the
+/// fewest CIDR prefixes. `AdGuard` rules cannot be recovered.
+pub(crate) fn decompile(bytes: &[u8]) -> Result<PlainRuleSet> {
+    let (version, body) = inflate(bytes)?;
+    let mut client_only = Vec::new();
+    let mut r = Reader {
+        buf: &body,
+        client_only: &mut client_only,
+    };
+    let count = r.count(2)?;
+    let rules = (0..count)
+        .map(|i| {
+            r.rule_options(0)
+                .map_err(|e| e.at(format_args!("rules[{i}]")))
+        })
+        .collect::<Result<_>>()?;
+    Ok(PlainRuleSet { version, rules })
+}
+
+/// The version byte and the inflated body.
+fn inflate(bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
     let rest = bytes
         .strip_prefix(MAGIC)
         .ok_or_else(|| Error::new("not a sing-box rule-set"))?;
@@ -62,14 +100,7 @@ pub(crate) fn read(bytes: &[u8], client_only: &mut Vec<&'static str>) -> Result<
     }
     let body = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, MAX_INFLATED)
         .map_err(|e| Error::new(format!("zlib: {:?}", e.status)))?;
-    let mut r = Reader {
-        buf: &body,
-        client_only,
-    };
-    let count = r.count(2)?;
-    (0..count)
-        .map(|i| r.rule(0).map_err(|e| e.at(format_args!("rules[{i}]"))))
-        .collect()
+    Ok((version, body))
 }
 
 struct Reader<'a, 'c> {
@@ -329,6 +360,7 @@ impl<'a> Reader<'a, '_> {
         let raw = u64::from_be_bytes(self.bytes(8)?.try_into().map_err(|_| truncated())?);
         let count = Self::check_count(raw, 10, self.buf.len())?;
         let mut builder = IpSetBuilder::default();
+        // Overlaps and adjacent ranges merge, as sing-box's ipset does.
         for _ in 0..count {
             let from = self.ip_bytes()?;
             let to = self.ip_bytes()?;
@@ -386,6 +418,194 @@ impl<'a> Reader<'a, '_> {
         set.shrink();
         Ok(set)
     }
+}
+
+/// Decompiling: the same items read into source-format options.
+impl Reader<'_, '_> {
+    fn rule_options(&mut self, depth: usize) -> Result<HeadlessRuleOptions> {
+        if depth > MAX_DEPTH {
+            return Err(Error::new("logical rules nested too deep"));
+        }
+        match self.byte()? {
+            0 => self.default_options(),
+            1 => {
+                let mode = match self.byte()? {
+                    0 => "and",
+                    1 => "or",
+                    mode => return Err(Error::new(format!("unknown logical mode {mode}"))),
+                };
+                let count = self.count(2)?;
+                let rules = (0..count)
+                    .map(|i| {
+                        self.rule_options(depth + 1)
+                            .map_err(|e| e.at(format_args!("rules[{i}]")))
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(HeadlessRuleOptions {
+                    kind: Some("logical".to_owned()),
+                    mode: Some(mode.to_owned()),
+                    rules,
+                    invert: self.byte()? != 0,
+                    ..HeadlessRuleOptions::default()
+                })
+            }
+            other => Err(Error::new(format!("unknown rule type {other}"))),
+        }
+    }
+
+    fn default_options(&mut self) -> Result<HeadlessRuleOptions> {
+        let mut o = HeadlessRuleOptions::default();
+        loop {
+            let item = self.byte()?;
+            match item {
+                ITEM_QUERY_TYPE => {
+                    let count = self.count(2)?;
+                    o.query_type = (0..count)
+                        .map(|_| {
+                            let b = self.bytes(2)?;
+                            let t = u16::from_be_bytes([b[0], b[1]]);
+                            Ok(QUERY_TYPES
+                                .iter()
+                                .find(|(_, v)| *v == t)
+                                .map_or_else(|| Value::from(t), |(name, _)| Value::from(*name)))
+                        })
+                        .collect::<Result<_>>()?;
+                }
+                ITEM_NETWORK => o.network = self.owned_strings()?,
+                ITEM_DOMAIN => {
+                    let (domains, suffixes) = self.dump_domains()?;
+                    o.domain = domains;
+                    o.domain_suffix = suffixes;
+                }
+                ITEM_DOMAIN_KEYWORD => o.domain_keyword = self.owned_strings()?,
+                ITEM_DOMAIN_REGEX => o.domain_regex = self.owned_strings()?,
+                ITEM_SOURCE_IP_CIDR => o.source_ip_cidr = prefixes(&self.ip_set()?),
+                ITEM_IP_CIDR => o.ip_cidr = prefixes(&self.ip_set()?),
+                ITEM_SOURCE_PORT | ITEM_PORT => {
+                    let count = self.count(2)?;
+                    let ports = (0..count)
+                        .map(|_| self.bytes(2).map(|b| u16::from_be_bytes([b[0], b[1]])))
+                        .collect::<Result<_>>()?;
+                    if item == ITEM_PORT {
+                        o.port = ports;
+                    } else {
+                        o.source_port = ports;
+                    }
+                }
+                ITEM_SOURCE_PORT_RANGE => o.source_port_range = self.owned_strings()?,
+                ITEM_PORT_RANGE => o.port_range = self.owned_strings()?,
+                ITEM_PROCESS_NAME => o.process_name = self.values()?,
+                ITEM_PROCESS_PATH => o.process_path = self.values()?,
+                ITEM_PROCESS_PATH_REGEX => o.process_path_regex = self.values()?,
+                ITEM_PACKAGE_NAME => o.package_name = self.values()?,
+                ITEM_PACKAGE_NAME_REGEX => o.package_name_regex = self.values()?,
+                ITEM_WIFI_SSID => o.wifi_ssid = self.values()?,
+                ITEM_WIFI_BSSID => o.wifi_bssid = self.values()?,
+                ITEM_NETWORK_TYPE => {
+                    let count = self.count(1)?;
+                    o.network_type = self
+                        .bytes(count)?
+                        .iter()
+                        .map(|&t| interface_name(t))
+                        .collect();
+                }
+                ITEM_NETWORK_IS_EXPENSIVE => o.network_is_expensive = true,
+                ITEM_NETWORK_IS_CONSTRAINED => o.network_is_constrained = true,
+                ITEM_NETWORK_INTERFACE_ADDRESS => {
+                    let entries = self.count(2)?;
+                    let mut map = Vec::with_capacity(entries);
+                    for _ in 0..entries {
+                        let name = interface_name(self.byte()?);
+                        let name = name
+                            .as_str()
+                            .map_or_else(|| name.to_string(), str::to_owned);
+                        map.push((name, self.prefix_list()?));
+                    }
+                    o.network_interface_address = Some(InterfaceAddresses(map));
+                }
+                ITEM_DEFAULT_INTERFACE_ADDRESS => {
+                    o.default_interface_address = self.prefix_list()?;
+                }
+                ITEM_ADGUARD_DOMAIN => {
+                    return Err(Error::new("AdGuard rules cannot be decompiled"));
+                }
+                ITEM_FINAL => {
+                    o.invert = self.byte()? != 0;
+                    return Ok(o);
+                }
+                other => return Err(Error::new(format!("unknown rule item {other}"))),
+            }
+        }
+    }
+
+    fn owned_strings(&mut self) -> Result<Vec<String>> {
+        Ok(self.strings()?.into_iter().map(str::to_owned).collect())
+    }
+
+    fn values(&mut self) -> Result<Vec<Value>> {
+        Ok(self.strings()?.into_iter().map(Value::from).collect())
+    }
+
+    /// sing-box `ReadPrefix` list, as `addr/bits` strings.
+    fn prefix_list(&mut self) -> Result<Vec<Value>> {
+        let count = self.count(6)?;
+        let mut list = Vec::with_capacity(count);
+        for _ in 0..count {
+            let addr = self.ip_bytes()?;
+            let bits = self.byte()?;
+            let ip: std::net::IpAddr = match addr.len() {
+                4 => std::net::Ipv4Addr::from(be_u32(addr)).into(),
+                _ => std::net::Ipv6Addr::from(be_u128(addr)).into(),
+            };
+            // sing-box `Prefixable`: a full-length prefix is written as the address.
+            let full = if ip.is_ipv4() { 32 } else { 128 };
+            list.push(Value::from(if bits == full {
+                ip.to_string()
+            } else {
+                format!("{ip}/{bits}")
+            }));
+        }
+        Ok(list)
+    }
+
+    /// sing `Matcher.Dump`: domains, and suffixes (a domain whose
+    /// `.`-prefixed string suffix is also present becomes one suffix).
+    fn dump_domains(&mut self) -> Result<(Vec<String>, Vec<String>)> {
+        let trie = self.succinct()?;
+        let mut domains: BTreeSet<String> = BTreeSet::new();
+        let mut prefixed: BTreeSet<String> = BTreeSet::new();
+        let mut suffixes: Vec<String> = Vec::new();
+        trie.for_each_key(|key| {
+            match key.first() {
+                Some(&PREFIX_LABEL) => {
+                    prefixed.insert(utf8(&key[1..])?.to_owned());
+                }
+                Some(&ROOT_LABEL) => suffixes.push(utf8(&key[1..])?.to_owned()),
+                Some(_) => {
+                    domains.insert(utf8(key)?.to_owned());
+                }
+                None => {}
+            }
+            Ok(())
+        })?;
+        for raw in prefixed {
+            if let Some(root) = raw.strip_prefix('.')
+                && domains.remove(root)
+            {
+                suffixes.push(root.to_owned());
+                continue;
+            }
+            suffixes.push(raw);
+        }
+        suffixes.sort_unstable();
+        Ok((domains.into_iter().collect(), suffixes))
+    }
+}
+
+fn interface_name(t: u8) -> Value {
+    INTERFACE_TYPES
+        .get(usize::from(t))
+        .map_or_else(|| Value::from(t), |name| Value::from(*name))
 }
 
 fn utf8(bytes: &[u8]) -> Result<&str> {

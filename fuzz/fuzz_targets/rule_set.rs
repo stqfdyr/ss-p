@@ -1,13 +1,28 @@
 //! Rule-set files may come from a remote URL: both formats must reject
 //! anything malformed without panicking, and whatever loads must be matchable.
+//! Decompiling and compiling must round-trip.
 #![no_main]
 
 use std::{net::SocketAddr, sync::Arc};
 
 use libfuzzer_sys::fuzz_target;
-use ssp_route::{Destination, Metadata, Network, Router, RuleOptions, RuleSet};
+use ssp_route::{Destination, Metadata, Network, PlainRuleSet, Router, RuleOptions, RuleSet};
+
+/// Decompiling then compiling normalizes once; a second pass changes nothing.
+fn round_trip(data: &[u8]) {
+    let Ok(plain) = PlainRuleSet::from_binary(data) else {
+        return;
+    };
+    let Ok(bytes) = plain.to_binary() else { return };
+    let once = PlainRuleSet::from_binary(&bytes).expect("own output decompiles");
+    let again = once.to_binary().expect("decompiled output compiles");
+    let mut twice = PlainRuleSet::from_binary(&again).expect("own output decompiles");
+    twice.version = once.version;
+    assert_eq!(once.to_json(), twice.to_json());
+}
 
 fuzz_target!(|data: &[u8]| {
+    round_trip(data);
     for set in [RuleSet::from_binary(data), RuleSet::from_json(data)] {
         let Ok(set) = set else { continue };
         let rules = [RuleOptions {

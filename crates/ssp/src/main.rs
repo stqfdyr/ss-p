@@ -17,7 +17,7 @@ use ssp::{
     control, logging,
     trace::{self, TraceArgs},
 };
-use ssp_route::Network;
+use ssp_route::{Destination, Metadata, Network, PlainRuleSet, RuleSet};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::{error, info, warn};
 
@@ -31,6 +31,10 @@ Usage:
   ssp status -c <config.toml>   counters of a running server (or -s <socket>)
   ssp conns -c <config.toml>    open connections and UDP sessions (or -s <socket>)
   ssp conns close <id> -c <config.toml>
+  ssp rule-set compile [-o out.srs] <source.json>
+  ssp rule-set decompile [-o out.json] <binary.srs>
+  ssp rule-set match [-f source|binary] <rule-set> <domain|ip>
+                                sing-box rule-set tools
   ssp route trace -c <config.toml> [--udp] [--source ip:port]
         [--sniff tls|http|quic[:domain]] <ip:port|domain:port>
                                 the rules a destination goes through
@@ -84,6 +88,7 @@ fn dispatch() -> Result<(), String> {
             Ok(())
         }
         "route" => route(&mut parser),
+        "rule-set" => rule_set(&mut parser),
         "generate" => generate(&mut parser),
         "version" => {
             println!("ssp {}", env!("CARGO_PKG_VERSION"));
@@ -108,6 +113,122 @@ fn config_path(parser: &mut lexopt::Parser) -> Result<PathBuf, String> {
         }
     }
     path.ok_or_else(|| "missing -c <config.toml>".to_owned())
+}
+
+/// `ssp rule-set compile|decompile|match`, as in sing-box.
+fn rule_set(parser: &mut lexopt::Parser) -> Result<(), String> {
+    let usage = || {
+        "usage: ssp rule-set compile [-o out.srs] <source.json>\n       \
+         ssp rule-set decompile [-o out.json] <binary.srs>\n       \
+         ssp rule-set match [-f source|binary] <rule-set> <domain|ip>"
+            .to_owned()
+    };
+    let verb = match parser.next().map_err(|e| e.to_string())? {
+        Some(lexopt::Arg::Value(v)) => v.string().map_err(|e| e.to_string())?,
+        _ => return Err(usage()),
+    };
+    let mut output: Option<PathBuf> = None;
+    let mut format: Option<String> = None;
+    let mut args: Vec<String> = Vec::new();
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            lexopt::Arg::Short('o') | lexopt::Arg::Long("output") => {
+                output = Some(parser.value().map_err(|e| e.to_string())?.into());
+            }
+            lexopt::Arg::Short('f') | lexopt::Arg::Long("format") => {
+                format = Some(
+                    parser
+                        .value()
+                        .map_err(|e| e.to_string())?
+                        .string()
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            lexopt::Arg::Value(v) => args.push(v.string().map_err(|e| e.to_string())?),
+            other => return Err(other.unexpected().to_string()),
+        }
+    }
+    let read = |path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"));
+    let save = |path: PathBuf, bytes: &[u8]| {
+        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let other_extension = |path: &str, from: &str, to: &str| {
+        PathBuf::from(
+            path.strip_suffix(from)
+                .map_or_else(|| format!("{path}{to}"), |stem| format!("{stem}{to}")),
+        )
+    };
+    match (verb.as_str(), args.as_slice()) {
+        ("compile", [source]) if format.is_none() => {
+            let plain =
+                PlainRuleSet::from_json(&read(source)?).map_err(|e| format!("{source}: {e}"))?;
+            let binary = plain.to_binary().map_err(|e| format!("{source}: {e}"))?;
+            save(
+                output.unwrap_or_else(|| other_extension(source, ".json", ".srs")),
+                &binary,
+            )
+        }
+        ("decompile", [binary]) if format.is_none() => {
+            let plain =
+                PlainRuleSet::from_binary(&read(binary)?).map_err(|e| format!("{binary}: {e}"))?;
+            save(
+                output.unwrap_or_else(|| other_extension(binary, ".srs", ".json")),
+                plain.to_json().as_bytes(),
+            )
+        }
+        ("match", [path, target]) if output.is_none() => {
+            rule_set_match(path, target, format.as_deref())
+        }
+        _ => Err(usage()),
+    }
+}
+
+/// Which top-level rules of a rule-set a domain or an address matches.
+fn rule_set_match(path: &str, target: &str, format: Option<&str>) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let binary = match format {
+        Some("binary") => true,
+        Some("source") => false,
+        None => std::path::Path::new(path)
+            .extension()
+            .is_some_and(|e| e == "srs"),
+        Some(other) => {
+            return Err(format!(
+                "unknown rule-set format {other:?}; use source or binary"
+            ));
+        }
+    };
+    let set = if binary {
+        RuleSet::from_binary(&bytes)
+    } else {
+        RuleSet::from_json(&bytes)
+    }
+    .map_err(|e| format!("{path}: {e}"))?;
+    let mut buf = [0u8; ssp_route::MAX_DOMAIN_LEN];
+    let destination = match target.parse::<std::net::IpAddr>() {
+        Ok(ip) => Destination::Ip(std::net::SocketAddr::new(ip.to_canonical(), 0)),
+        Err(_) => Destination::Domain(
+            ssp_route::lowercase(target, &mut buf)
+                .ok_or_else(|| format!("{target:?} is too long for a domain"))?,
+            0,
+        ),
+    };
+    let md = Metadata {
+        network: Network::Tcp,
+        source: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+        destination,
+        sniffed_domain: None,
+        protocol: None,
+        resolved: &[],
+    };
+    let matched = set.matching_rules(&md);
+    for i in &matched {
+        println!("match rules[{i}]");
+    }
+    if matched.is_empty() {
+        println!("no match");
+    }
+    Ok(())
 }
 
 /// `ssp route trace`: offline, with the rule-sets on disk.
