@@ -27,6 +27,8 @@ Usage:
   ssp check -c <config.toml>    validate a configuration
   ssp reload -c <config.toml>   reload a running server (or -s <socket>)
   ssp status -c <config.toml>   counters of a running server (or -s <socket>)
+  ssp conns -c <config.toml>    open connections and UDP sessions (or -s <socket>)
+  ssp conns close <id> -c <config.toml>
   ssp generate psk [METHOD]     print a random PSK (default 2022-blake3-aes-128-gcm)
   ssp version
 ";
@@ -61,16 +63,19 @@ fn dispatch() -> Result<(), String> {
             println!("ok");
             Ok(())
         }
-        "reload" => {
-            control::request(&socket_path(&mut parser)?, "reload")?;
-            println!("reloaded");
-            Ok(())
-        }
-        "status" => {
-            print!(
-                "{}",
-                control::request(&socket_path(&mut parser)?, "status")?
-            );
+        "reload" | "status" | "conns" => {
+            let (socket, args) = control_args(&mut parser)?;
+            let request = match (command.as_str(), args.as_slice()) {
+                ("conns", [close, id]) if close == "close" => format!("close {id}"),
+                (command, []) => command.to_owned(),
+                _ => return Err(format!("unexpected arguments\n\n{HELP}")),
+            };
+            let reply = control::request(&socket, &request)?;
+            match command.as_str() {
+                "reload" => println!("reloaded"),
+                _ if request.starts_with("close") => println!("closed"),
+                _ => print!("{reply}"),
+            }
             Ok(())
         }
         "generate" => generate(&mut parser),
@@ -99,12 +104,15 @@ fn config_path(parser: &mut lexopt::Parser) -> Result<PathBuf, String> {
     path.ok_or_else(|| "missing -c <config.toml>".to_owned())
 }
 
-/// The control socket, given with -s or named by the config given with -c.
-fn socket_path(parser: &mut lexopt::Parser) -> Result<PathBuf, String> {
+/// The control socket, given with -s or named by the config given with -c,
+/// and the positional arguments.
+fn control_args(parser: &mut lexopt::Parser) -> Result<(PathBuf, Vec<String>), String> {
     let mut socket = None;
     let mut config = None;
+    let mut args = Vec::new();
     while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
         match arg {
+            lexopt::Arg::Value(v) => args.push(v.string().map_err(|e| e.to_string())?),
             lexopt::Arg::Short('s') | lexopt::Arg::Long("socket") => {
                 socket = Some(PathBuf::from(parser.value().map_err(|e| e.to_string())?));
             }
@@ -114,13 +122,14 @@ fn socket_path(parser: &mut lexopt::Parser) -> Result<PathBuf, String> {
             other => return Err(other.unexpected().to_string()),
         }
     }
-    match (socket, config) {
-        (Some(socket), None) => Ok(socket),
+    let socket = match (socket, config) {
+        (Some(socket), None) => socket,
         (None, Some(config)) => {
-            Config::control_socket(&config).map_err(|e: ConfigError| e.to_string())
+            Config::control_socket(&config).map_err(|e: ConfigError| e.to_string())?
         }
-        _ => Err("give one of -c <config.toml> and -s <socket>".to_owned()),
-    }
+        _ => return Err("give one of -c <config.toml> and -s <socket>".to_owned()),
+    };
+    Ok((socket, args))
 }
 
 fn generate(parser: &mut lexopt::Parser) -> Result<(), String> {

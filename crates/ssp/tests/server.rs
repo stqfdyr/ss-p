@@ -896,3 +896,85 @@ fn control_socket_reports_status_and_reloads_from_disk() {
         std::fs::remove_dir_all(&dir).unwrap();
     });
 }
+
+#[test]
+fn conns_lists_and_closes_connections_and_sessions() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let udp_target = udp_echo().await;
+        let dir = std::env::temp_dir().join(format!("ssp-test-conns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("control.sock");
+        let config = Config::parse(
+            &format!(
+                "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
+                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n{OPEN_ROUTE}",
+                METHOD.name(),
+                socket.display()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let listeners = Listeners::bind(&config).unwrap();
+        let tcp = listeners.tcp_addrs().unwrap()[0];
+        let udp = listeners.udp_addrs().unwrap()[0];
+        let (_stop, stopped) = oneshot::channel::<()>();
+        let (_reloader, reloads) = ssp::reloader();
+        tokio::task::spawn_local(async move {
+            let _ = listeners
+                .serve(config, reloads, async {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        let ask = |command: String| {
+            let socket = socket.clone();
+            tokio::task::spawn_blocking(move || ssp::control::request(&socket, &command))
+        };
+
+        let mut stream = TcpStream::connect(tcp).await.unwrap();
+        stream
+            .write_all(&request(echo, 81, b"hold", &[]))
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut stream, 81, 4).await, b"hold");
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .send_to(&client_packet(31, 0, udp_target, b"u"), udp)
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 2048];
+        timeout(Duration::from_secs(2), client.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let list = ask("conns".into()).await.unwrap().unwrap();
+        let tcp_line = list.lines().find(|l| l.contains(" tcp ")).unwrap();
+        assert!(tcp_line.contains(&format!("-> {echo}")), "{list}");
+        assert!(tcp_line.contains("up=4 down=4"), "{list}");
+        let udp_line = list.lines().find(|l| l.contains(" udp ")).unwrap();
+        assert!(udp_line.contains(&format!("-> {udp_target}")), "{list}");
+        assert!(udp_line.contains("session=000000000000001f"), "{list}");
+
+        let id = |line: &str| line.split(' ').next().unwrap().to_owned();
+        ask(format!("close {}", id(tcp_line)))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rest = Vec::new();
+        timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
+            .await
+            .expect("closed connection still open")
+            .unwrap();
+        ask(format!("close {}", id(udp_line)))
+            .await
+            .unwrap()
+            .unwrap();
+        let list = ask("conns".into()).await.unwrap().unwrap();
+        assert_eq!(list, "", "{list}");
+        let err = ask("close 999999".into()).await.unwrap().unwrap_err();
+        assert!(err.contains("no connection"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}

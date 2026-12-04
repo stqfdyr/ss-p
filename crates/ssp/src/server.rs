@@ -27,6 +27,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     config::Config,
+    conns::Registry,
     control::{self, Control},
     dns::Resolver,
     logging, notify,
@@ -49,6 +50,8 @@ pub(crate) struct Server {
     /// Bytes of UDP datagrams held while their routes are decided, across
     /// all sessions; see `udp::MAX_QUEUED_TOTAL`.
     pub(crate) udp_queued: Rc<Cell<usize>>,
+    /// Relayed TCP connections and UDP sessions, for `ssp conns`.
+    pub(crate) conns: Rc<Registry>,
     live: RefCell<Rc<Live>>,
     pub(crate) started: Instant,
     rng: SystemRandom,
@@ -107,6 +110,7 @@ impl Server {
             salts: RefCell::new(SaltPool::new(live.config.limits.salt_pool, now())),
             stats: Stats::default(),
             udp_queued: Rc::default(),
+            conns: Rc::default(),
             live: RefCell::new(live),
             started: Instant::now(),
             rng: SystemRandom::new(),

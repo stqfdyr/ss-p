@@ -38,6 +38,7 @@ use tokio::{
 use tracing::debug;
 
 use crate::{
+    conns::{Conn, Registration},
     route::{self, Sniffed, Verdict},
     server::{AbortOnDrop, Live, Server, now},
     stats::{Counted, Reject, add},
@@ -95,6 +96,37 @@ struct Session {
     pending: RefCell<Vec<Rc<Pending>>>,
     memo: RefCell<Option<Memo>>,
     _counted: Counted,
+    created: Instant,
+    up: Cell<u64>,
+    down: Cell<u64>,
+    /// The table holding this session, for `ssp conns close`.
+    table: Weak<Sessions>,
+    _listed: Registration,
+}
+
+impl Conn for Session {
+    fn describe(&self, now: Instant) -> String {
+        let target = self
+            .memo
+            .borrow()
+            .as_ref()
+            .map_or_else(|| "-".to_owned(), |m| m.target.to_string());
+        format!(
+            "udp {} -> {target} age={}s idle={}s up={} down={} session={:016x}",
+            self.client.get(),
+            now.duration_since(self.created).as_secs(),
+            now.duration_since(self.last_seen.get()).as_secs(),
+            self.up.get(),
+            self.down.get(),
+            self.client_id
+        )
+    }
+
+    fn close(&self) {
+        if let Some(table) = self.table.upgrade() {
+            table.borrow_mut().remove(&self.client_id);
+        }
+    }
 }
 
 struct Outbound {
@@ -165,7 +197,8 @@ fn handle(
         let server_id = server.random_u64().map_err(|_| Reject::Limit)?;
         let mut window = PacketWindow::new();
         window.commit(header.packet_id);
-        let session = Rc::new(Session {
+        let id = server.next_id();
+        let session = Rc::new_cyclic(|me: &Weak<Session>| Session {
             client_id: header.session_id,
             key,
             window: RefCell::new(window),
@@ -178,6 +211,11 @@ fn handle(
             pending: RefCell::default(),
             memo: RefCell::new(None),
             _counted: Counted::new(&server.stats.udp_sessions),
+            created: Instant::now(),
+            up: Cell::new(0),
+            down: Cell::new(0),
+            table: Rc::downgrade(sessions),
+            _listed: server.conns.add(id, me.clone()),
         });
         sessions
             .borrow_mut()
@@ -476,6 +514,7 @@ fn send(server: &Server, session: &Session, addr: SocketAddr, payload: &[u8]) {
     ) {
         Ok(_) => {
             add(&server.stats.bytes_up, payload.len());
+            add(&session.up, payload.len());
             outbound.last_active.set(Instant::now());
         }
         Err(e) => debug!(error = %e, "udp send to {addr}"),
@@ -569,7 +608,10 @@ async fn replies(
             let client = session.client.get();
             // A full send buffer drops the datagram, as the network would.
             match ssp_net::send_to_now(&*listener, frame, client) {
-                Ok(_) => add(&server.stats.bytes_down, n),
+                Ok(_) => {
+                    add(&server.stats.bytes_down, n);
+                    add(&session.down, n);
+                }
                 Err(e) => debug!(error = %e, "udp reply to {client}"),
             }
         }

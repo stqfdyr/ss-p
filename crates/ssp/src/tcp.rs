@@ -1,6 +1,13 @@
 //! TCP: handshake, rejection, and the relay.
 
-use std::{cell::Cell, io, net::SocketAddr, ops::Range, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    io,
+    net::SocketAddr,
+    ops::Range,
+    rc::{Rc, Weak},
+    time::Duration,
+};
 
 use ss2022::{
     Salt, TAG_LEN,
@@ -23,6 +30,7 @@ use ssp_route::{Network, RejectMethod, Sniff};
 
 use crate::{
     config::TcpConfig,
+    conns::TcpConn,
     dial,
     dns::LookupError,
     route::{self, Plan, Verdict},
@@ -59,11 +67,16 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
         if let Err(e) = ssp_net::configure_tcp(&stream, &live.tcp_options) {
             debug!(error = %e, "socket options on accepted connection");
         }
-        let server = Rc::clone(&server);
-        tokio::task::spawn_local(async move {
-            let _open = OpenGuard::new(&server);
-            serve(&server, live, stream, peer).await;
+        let conn = Rc::new(TcpConn::new(peer));
+        let task = tokio::task::spawn_local({
+            let server = Rc::clone(&server);
+            let conn = Rc::clone(&conn);
+            async move {
+                let _open = OpenGuard::new(&server);
+                serve(&server, live, &conn, stream, peer).await;
+            }
         });
+        let _ = conn.task.set(task.abort_handle());
     }
 }
 
@@ -105,14 +118,23 @@ struct Accepted {
     request_salt: Salt,
 }
 
-async fn serve(server: &Server, live: Rc<Live>, mut stream: TcpStream, peer: SocketAddr) {
+async fn serve(
+    server: &Server,
+    live: Rc<Live>,
+    conn: &Rc<TcpConn>,
+    mut stream: TcpStream,
+    peer: SocketAddr,
+) {
     let accepted_at = Instant::now();
     let id = server.next_id();
     let reject_hold = live.config.tcp.reject_hold.get();
     match handshake(server, &live, &mut stream).await {
         Ok(accepted) => {
             debug!("[{id}] {peer} -> {}", accepted.target);
-            match relay(server, live, stream, peer, accepted).await {
+            conn.set_target(accepted.target.clone());
+            let weak: Weak<TcpConn> = Rc::downgrade(conn);
+            let _listed = server.conns.add(id, weak);
+            match relay(server, live, conn, stream, peer, accepted).await {
                 Ok(()) => debug!("[{id}] closed after {:?}", accepted_at.elapsed()),
                 Err(e) => debug!("[{id}] closed after {:?}: {e}", accepted_at.elapsed()),
             }
@@ -230,6 +252,7 @@ async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
 async fn relay(
     server: &Server,
     live: Rc<Live>,
+    conn: &TcpConn,
     mut client: TcpStream,
     peer: SocketAddr,
     accepted: Accepted,
@@ -281,6 +304,7 @@ async fn relay(
     if !first.is_empty() {
         remote.write_all(first).await?;
         add(&server.stats.bytes_up, first.len());
+        add(&conn.up, first.len());
     }
     let psk = &live.config.psk;
     let mut sealer = ResponseSealer::new(psk, server.random_salt(psk.method())?, request_salt);
@@ -295,6 +319,7 @@ async fn relay(
     let up = async {
         pump_up(
             server,
+            conn,
             &mut upstream,
             &mut reader,
             &mut client_read,
@@ -308,6 +333,7 @@ async fn relay(
     let down = async {
         pump_down(
             server,
+            conn,
             &mut sealer,
             &mut down_buf,
             &mut remote_read,
@@ -349,6 +375,7 @@ async fn watchdog(tcp: &TcpConfig, activity: &Cell<Instant>, half_closed: &Cell<
 
 async fn pump_up(
     server: &Server,
+    conn: &TcpConn,
     upstream: &mut ReadAhead,
     reader: &mut ChunkReader,
     from: &mut ReadHalf<'_>,
@@ -369,6 +396,7 @@ async fn pump_up(
             Chunk::Payload(payload) => {
                 to.write_all(payload).await?;
                 add(&server.stats.bytes_up, payload.len());
+                add(&conn.up, payload.len());
                 activity.set(Instant::now());
             }
         }
@@ -377,6 +405,7 @@ async fn pump_up(
 
 async fn pump_down(
     server: &Server,
+    conn: &TcpConn,
     sealer: &mut ResponseSealer,
     buf: &mut [u8],
     from: &mut ReadHalf<'_>,
@@ -395,6 +424,7 @@ async fn pump_down(
         sealer.seal(frame, now()).map_err(invalid)?;
         to.write_all(frame).await?;
         add(&server.stats.bytes_down, n);
+        add(&conn.down, n);
         activity.set(Instant::now());
     }
 }

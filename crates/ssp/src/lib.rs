@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+mod conns;
 pub mod control;
 mod dial;
 mod dns;

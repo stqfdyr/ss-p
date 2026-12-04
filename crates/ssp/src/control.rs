@@ -1,5 +1,5 @@
-//! Local control socket: one text command per connection, `status` or
-//! `reload`; the reply starts with `ok` or `error: `. Access is limited
+//! Local control socket: one text command per connection (`status`,
+//! `reload`, `conns`, `close <id>`); the reply starts with `ok` or `error: `. Access is limited
 //! by the socket's mode (0600) and its directory.
 
 use std::{
@@ -113,13 +113,21 @@ async fn handle(server: Rc<Server>, mut stream: UnixStream, reloader: Reloader) 
         return;
     }
     let command = std::str::from_utf8(&buf[..len]).unwrap_or_default().trim();
-    let reply = match command {
-        "status" => format!("ok\n{}", status(&server)),
-        "reload" => match reloader.reload_from_disk().await {
+    let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
+    let reply = match (verb, arg.trim()) {
+        ("status", "") => format!("ok\n{}", status(&server)),
+        ("conns", "") => format!("ok\n{}", server.conns.list()),
+        ("close", id) => match id.parse() {
+            Ok(id) if server.conns.close(id) => "ok\n".to_owned(),
+            _ => format!("error: no connection {id:?}\n"),
+        },
+        ("reload", "") => match reloader.reload_from_disk().await {
             Ok(()) => "ok\n".to_owned(),
             Err(e) => format!("error: {e}\n"),
         },
-        other => format!("error: unknown command {other:?}; use status or reload\n"),
+        _ => {
+            format!("error: unknown command {command:?}; use status, reload, conns or close <id>\n")
+        }
     };
     let _ = stream.write_all(reply.as_bytes()).await;
     let _ = stream.shutdown().await;
