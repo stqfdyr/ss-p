@@ -1,0 +1,58 @@
+[package]
+name = "ss2022-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: cargo-fuzz builds with nightly and sanitizer flags.
+[workspace]
+
+[dependencies]
+ss2022 = { path = "../crates/ss2022" }
+libfuzzer-sys = "0.4"
+# An encoder independent of ss2022's own, so the fuzzer reaches the parsers
+# behind authentication.
+ring = { version = "0.17", default-features = false }
+aes = "0.8"
+blake3 = "1"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tcp_request"
+path = "fuzz_targets/tcp_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tcp_chunks"
+path = "fuzz_targets/tcp_chunks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp_packet"
+path = "fuzz_targets/udp_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "address"
+path = "fuzz_targets/address.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unauthenticated"
+path = "fuzz_targets/unauthenticated.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,203 @@
+use std::fmt;
+
+use base64::Engine as _;
+use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// A SIP022 method. Key length equals salt length for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Method {
+    Aes128Gcm,
+    Aes256Gcm,
+}
+
+impl Method {
+    /// Name as used in configuration and by clients.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Aes128Gcm => "2022-blake3-aes-128-gcm",
+            Self::Aes256Gcm => "2022-blake3-aes-256-gcm",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "2022-blake3-aes-128-gcm" => Some(Self::Aes128Gcm),
+            "2022-blake3-aes-256-gcm" => Some(Self::Aes256Gcm),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn key_len(self) -> usize {
+        match self {
+            Self::Aes128Gcm => 16,
+            Self::Aes256Gcm => 32,
+        }
+    }
+
+    #[must_use]
+    pub const fn salt_len(self) -> usize {
+        self.key_len()
+    }
+}
+
+impl fmt::Display for Method {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PskError {
+    #[error("PSK is not valid base64")]
+    Base64,
+    #[error("{method} needs a {expected}-byte PSK, got {actual} bytes")]
+    Length {
+        method: Method,
+        expected: usize,
+        actual: usize,
+    },
+}
+
+/// Pre-shared key (SIP022 2.1). Wiped on drop; `Debug` never shows it.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct Psk {
+    #[zeroize(skip)]
+    method: Method,
+    bytes: [u8; 32],
+}
+
+impl Psk {
+    /// # Errors
+    /// The key length does not match the method.
+    pub fn new(method: Method, key: &[u8]) -> Result<Self, PskError> {
+        if key.len() != method.key_len() {
+            return Err(PskError::Length {
+                method,
+                expected: method.key_len(),
+                actual: key.len(),
+            });
+        }
+        let mut bytes = [0u8; 32];
+        bytes[..key.len()].copy_from_slice(key);
+        Ok(Self { method, bytes })
+    }
+
+    /// # Errors
+    /// Not standard base64 with padding, or the wrong length for the method.
+    pub fn from_base64(method: Method, encoded: &str) -> Result<Self, PskError> {
+        let mut decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .map_err(|_| PskError::Base64)?;
+        let psk = Self::new(method, &decoded);
+        decoded.zeroize();
+        psk
+    }
+
+    #[must_use]
+    pub const fn method(&self) -> Method {
+        self.method
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.method.key_len()]
+    }
+}
+
+impl fmt::Debug for Psk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Psk")
+            .field("method", &self.method)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A stream salt: 16 or 32 random bytes, matching the method's key length.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Salt {
+    bytes: [u8; 32],
+    len: u8,
+}
+
+impl Salt {
+    /// # Panics
+    /// `bytes` is not 16 or 32 bytes long; callers size it from [`Method::salt_len`].
+    #[must_use]
+    pub fn new(bytes: &[u8]) -> Self {
+        assert!(
+            bytes.len() == 16 || bytes.len() == 32,
+            "salt must be 16 or 32 bytes"
+        );
+        let mut salt = Self {
+            bytes: [0u8; 32],
+            len: bytes.len() as u8,
+        };
+        salt.bytes[..bytes.len()].copy_from_slice(bytes);
+        salt
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+impl fmt::Debug for Salt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Salt(")?;
+        for byte in self.as_bytes() {
+            write!(f, "{byte:02x}")?;
+        }
+        write!(f, ")")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_names_round_trip() {
+        for method in [Method::Aes128Gcm, Method::Aes256Gcm] {
+            assert_eq!(Method::from_name(method.name()), Some(method));
+        }
+        assert_eq!(Method::from_name("2022-blake3-chacha20-poly1305"), None);
+        assert_eq!(Method::from_name("aes-128-gcm"), None);
+    }
+
+    #[test]
+    fn psk_length_is_enforced() {
+        assert!(Psk::new(Method::Aes128Gcm, &[0; 16]).is_ok());
+        assert!(Psk::new(Method::Aes256Gcm, &[0; 32]).is_ok());
+        assert_eq!(
+            Psk::new(Method::Aes128Gcm, &[0; 32]).unwrap_err(),
+            PskError::Length {
+                method: Method::Aes128Gcm,
+                expected: 16,
+                actual: 32
+            }
+        );
+        assert!(Psk::new(Method::Aes256Gcm, &[0; 16]).is_err());
+    }
+
+    #[test]
+    fn psk_from_base64() {
+        let psk = Psk::from_base64(Method::Aes128Gcm, "AAECAwQFBgcICQoLDA0ODw==").unwrap();
+        assert_eq!(psk.as_bytes(), (0u8..16).collect::<Vec<_>>());
+        assert_eq!(
+            Psk::from_base64(Method::Aes128Gcm, "not base64!").unwrap_err(),
+            PskError::Base64
+        );
+    }
+
+    #[test]
+    fn psk_debug_hides_key() {
+        let psk = Psk::new(Method::Aes128Gcm, &[0xab; 16]).unwrap();
+        let shown = format!("{psk:?}");
+        assert!(!shown.contains("ab"), "{shown}");
+    }
+}

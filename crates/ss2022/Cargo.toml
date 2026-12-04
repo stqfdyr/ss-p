@@ -7,6 +7,21 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# AES-GCM for stream chunks and UDP bodies; measured faster than aws-lc-rs and
+# RustCrypto at the chunk sizes this server sees.
+ring = { version = "0.17", default-features = false }
+# Single-block AES for the UDP separate header; ring does not expose raw AES.
+aes = "0.8"
+# Subkey derivation (SIP022 2.2).
+blake3 = { version = "1", default-features = false, features = ["std"] }
+# PSKs are configured as base64.
+base64 = { version = "0.22", default-features = false, features = ["std"] }
+# Key material is wiped on drop.
+zeroize = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

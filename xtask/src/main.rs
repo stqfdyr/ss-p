@@ -10,14 +10,18 @@ use std::{
 const HELP: &str = "\
 cargo xtask <command>
 
-  ci     fmt check, clippy (warnings are errors), tests, cargo deny, cargo machete
-  help   this text
+  ci                 fmt check, clippy (warnings are errors), tests, cargo deny, cargo machete
+  fuzz [SECONDS]     run every fuzz target for SECONDS each (default 60; needs nightly and cargo-fuzz)
+  interop DIR        run the ss2022 interop example against ssserver and sslocal in DIR
+  help               this text
 ";
 
 fn main() -> ExitCode {
     let cmd = env::args().nth(1).unwrap_or_default();
     let result = match cmd.as_str() {
         "ci" => ci(),
+        "fuzz" => fuzz(env::args().nth(2).as_deref()),
+        "interop" => interop(env::args().nth(2).as_deref()),
         "" | "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())
@@ -36,6 +40,16 @@ fn main() -> ExitCode {
 fn ci() -> Result<(), String> {
     let steps: &[(&str, &[&str])] = &[
         ("fmt", &["fmt", "--all", "--check"]),
+        (
+            "fmt fuzz",
+            &[
+                "fmt",
+                "--manifest-path",
+                "fuzz/Cargo.toml",
+                "--all",
+                "--check",
+            ],
+        ),
         (
             "clippy",
             &[
@@ -60,6 +74,49 @@ fn ci() -> Result<(), String> {
     run("cargo-machete", &[])?;
     println!("ci: all steps passed");
     Ok(())
+}
+
+fn fuzz(seconds: Option<&str>) -> Result<(), String> {
+    let seconds: u32 = seconds
+        .unwrap_or("60")
+        .parse()
+        .map_err(|_| "fuzz: SECONDS must be a whole number".to_owned())?;
+    let listed = Command::new("cargo")
+        .args(["+nightly", "fuzz", "list"])
+        .output()
+        .map_err(|err| format!("cargo fuzz list: {err}"))?;
+    if !listed.status.success() {
+        return Err("cargo fuzz list failed: install nightly and cargo-fuzz".to_owned());
+    }
+    let targets = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let max_time = format!("-max_total_time={seconds}");
+    for target in targets.lines().filter(|line| !line.is_empty()) {
+        println!("==> fuzz {target} ({seconds}s)");
+        run(
+            "cargo",
+            &["+nightly", "fuzz", "run", "-O", target, "--", &max_time],
+        )?;
+    }
+    println!("fuzz: no crashes");
+    Ok(())
+}
+
+fn interop(dir: Option<&str>) -> Result<(), String> {
+    let dir = dir.ok_or("interop: DIR holding ssserver and sslocal is required")?;
+    run(
+        "cargo",
+        &[
+            "run",
+            "--release",
+            "--locked",
+            "-p",
+            "ss2022",
+            "--example",
+            "interop",
+            "--",
+            dir,
+        ],
+    )
 }
 
 fn run(program: &str, args: &[&str]) -> Result<(), String> {

@@ -20,6 +20,7 @@ flamegraph*.svg
 /fuzz/corpus/
 /fuzz/artifacts/
 /fuzz/target/
+/fuzz/coverage/
 
 # Runtime state, secrets and deployment-specific config
 /run/

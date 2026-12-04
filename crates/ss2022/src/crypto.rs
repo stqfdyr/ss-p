@@ -1,0 +1,241 @@
+//! Thin wrappers over ring's AES-GCM and the `aes` block cipher.
+
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use zeroize::Zeroizing;
+
+use crate::{Method, ProtocolError, Psk, TAG_LEN};
+
+const SESSION_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
+
+/// `blake3::derive_key(context, psk || salt)`, truncated to the key length
+/// (SIP022 2.2). For UDP the salt is the 8-byte session ID.
+fn derive_subkey(psk: &Psk, salt: &[u8]) -> Zeroizing<[u8; 32]> {
+    let key = psk.as_bytes();
+    let mut material = Zeroizing::new([0u8; 64]);
+    material[..key.len()].copy_from_slice(key);
+    material[key.len()..key.len() + salt.len()].copy_from_slice(salt);
+    Zeroizing::new(blake3::derive_key(
+        SESSION_SUBKEY_CONTEXT,
+        &material[..key.len() + salt.len()],
+    ))
+}
+
+fn aead_key(method: Method, key: &[u8]) -> LessSafeKey {
+    let algorithm = match method {
+        Method::Aes128Gcm => &AES_128_GCM,
+        Method::Aes256Gcm => &AES_256_GCM,
+    };
+    // The key length always matches the algorithm: both come from `method`.
+    #[allow(clippy::expect_used)]
+    LessSafeKey::new(UnboundKey::new(algorithm, key).expect("key length matches the method"))
+}
+
+fn subkey(psk: &Psk, salt: &[u8]) -> LessSafeKey {
+    let method = psk.method();
+    let derived = derive_subkey(psk, salt);
+    aead_key(method, &derived[..method.key_len()])
+}
+
+/// Splits `buf` into body and tag space and seals the body in place.
+fn seal_with(key: &LessSafeKey, nonce: [u8; 12], buf: &mut [u8]) {
+    let (body, tag_space) = buf.split_at_mut(buf.len() - TAG_LEN);
+    // Sealing only fails for inputs longer than 2^36 bytes; chunks are at most 64 KiB.
+    #[allow(clippy::expect_used)]
+    let tag = key
+        .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), body)
+        .expect("AES-GCM input within limits");
+    tag_space.copy_from_slice(tag.as_ref());
+}
+
+fn open_with(key: &LessSafeKey, nonce: [u8; 12], buf: &mut [u8]) -> Result<usize, ProtocolError> {
+    key.open_in_place(Nonce::assume_unique_for_key(nonce), Aad::empty(), buf)
+        .map(|plain| plain.len())
+        .map_err(|_| ProtocolError::Auth)
+}
+
+/// One direction of a TCP stream: session subkey plus the u96 little-endian
+/// nonce counter, incremented after every chunk (SIP022 3.1.1).
+pub(crate) struct StreamCipher {
+    key: LessSafeKey,
+    counter: u64,
+}
+
+impl StreamCipher {
+    pub(crate) fn new(psk: &Psk, salt: &[u8]) -> Self {
+        Self {
+            key: subkey(psk, salt),
+            counter: 0,
+        }
+    }
+
+    fn next_nonce(&mut self) -> Result<[u8; 12], ProtocolError> {
+        // A u64 counter covers any real stream; the top 32 bits of the u96 stay zero.
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&self.counter.to_le_bytes());
+        self.counter = self
+            .counter
+            .checked_add(1)
+            .ok_or(ProtocolError::NonceExhausted)?;
+        Ok(nonce)
+    }
+
+    /// Seals `buf[..len - TAG_LEN]` and writes the tag into the last `TAG_LEN` bytes.
+    pub(crate) fn seal(&mut self, buf: &mut [u8]) -> Result<(), ProtocolError> {
+        let nonce = self.next_nonce()?;
+        seal_with(&self.key, nonce, buf);
+        Ok(())
+    }
+
+    /// Opens `buf` (ciphertext followed by tag) in place; returns the plaintext length.
+    pub(crate) fn open(&mut self, buf: &mut [u8]) -> Result<usize, ProtocolError> {
+        let nonce = self.next_nonce()?;
+        open_with(&self.key, nonce, buf)
+    }
+}
+
+impl std::fmt::Debug for StreamCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamCipher")
+            .field("counter", &self.counter)
+            .finish_non_exhaustive()
+    }
+}
+
+/// AES block cipher keyed with the PSK, for the 16-byte UDP separate header
+/// (SIP022 3.2.1). Key schedule is computed once.
+// One instance per server; boxing would only add an indirection per packet.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum HeaderCipher {
+    Aes128(aes::Aes128),
+    Aes256(aes::Aes256),
+}
+
+impl HeaderCipher {
+    pub(crate) fn new(psk: &Psk) -> Self {
+        let key = psk.as_bytes();
+        // Psk guarantees the key length of its method.
+        #[allow(clippy::expect_used)]
+        match psk.method() {
+            Method::Aes128Gcm => {
+                Self::Aes128(aes::Aes128::new_from_slice(key).expect("16-byte key"))
+            }
+            Method::Aes256Gcm => {
+                Self::Aes256(aes::Aes256::new_from_slice(key).expect("32-byte key"))
+            }
+        }
+    }
+
+    pub(crate) fn encrypt(&self, block: &mut [u8; 16]) {
+        let block = GenericArray::from_mut_slice(block);
+        match self {
+            Self::Aes128(c) => c.encrypt_block(block),
+            Self::Aes256(c) => c.encrypt_block(block),
+        }
+    }
+
+    pub(crate) fn decrypt(&self, block: &mut [u8; 16]) {
+        let block = GenericArray::from_mut_slice(block);
+        match self {
+            Self::Aes128(c) => c.decrypt_block(block),
+            Self::Aes256(c) => c.decrypt_block(block),
+        }
+    }
+}
+
+/// Per-session AEAD for UDP bodies; the nonce is bytes 4..16 of the plaintext
+/// separate header (SIP022 3.2.1).
+pub(crate) struct PacketCipher {
+    key: LessSafeKey,
+}
+
+impl PacketCipher {
+    pub(crate) fn new(psk: &Psk, session_id: u64) -> Self {
+        Self {
+            key: subkey(psk, &session_id.to_be_bytes()),
+        }
+    }
+
+    pub(crate) fn seal(&self, separate_header: &[u8; 16], buf: &mut [u8]) {
+        seal_with(&self.key, nonce_of(separate_header), buf);
+    }
+
+    pub(crate) fn open(
+        &self,
+        separate_header: &[u8; 16],
+        buf: &mut [u8],
+    ) -> Result<usize, ProtocolError> {
+        open_with(&self.key, nonce_of(separate_header), buf)
+    }
+}
+
+fn nonce_of(separate_header: &[u8; 16]) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&separate_header[4..16]);
+    nonce
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn psk(method: Method) -> Psk {
+        Psk::new(method, &vec![0x42; method.key_len()]).unwrap()
+    }
+
+    #[test]
+    fn subkey_is_a_prefix_of_the_derived_key() {
+        // derive_key output is an XOF prefix, so AES-128 uses its first 16 bytes.
+        let psk = psk(Method::Aes128Gcm);
+        let salt = [7u8; 16];
+        let mut material = vec![0x42; 16];
+        material.extend_from_slice(&salt);
+        let expected = blake3::derive_key(SESSION_SUBKEY_CONTEXT, &material);
+        assert_eq!(*derive_subkey(&psk, &salt), expected);
+    }
+
+    #[test]
+    fn stream_counter_advances_per_chunk() {
+        let psk = psk(Method::Aes256Gcm);
+        let salt = [1u8; 32];
+        let mut sealer = StreamCipher::new(&psk, &salt);
+        let mut opener = StreamCipher::new(&psk, &salt);
+        let mut chunks = Vec::new();
+        for i in 0..3u8 {
+            let mut buf = vec![i; 4 + TAG_LEN];
+            sealer.seal(&mut buf).unwrap();
+            chunks.push(buf);
+        }
+        // Same plaintext under different nonces gives different ciphertexts.
+        assert_ne!(chunks[0][..4], chunks[1][..4]);
+        for (i, chunk) in chunks.iter_mut().enumerate() {
+            assert_eq!(opener.open(chunk).unwrap(), 4);
+            assert_eq!(chunk[..4], [i as u8; 4]);
+        }
+    }
+
+    #[test]
+    fn out_of_order_chunk_fails() {
+        let psk = psk(Method::Aes128Gcm);
+        let mut sealer = StreamCipher::new(&psk, &[2u8; 16]);
+        let mut opener = StreamCipher::new(&psk, &[2u8; 16]);
+        let mut first = vec![0u8; 8 + TAG_LEN];
+        let mut second = vec![0u8; 8 + TAG_LEN];
+        sealer.seal(&mut first).unwrap();
+        sealer.seal(&mut second).unwrap();
+        assert_eq!(opener.open(&mut second), Err(ProtocolError::Auth));
+    }
+
+    #[test]
+    fn header_cipher_round_trips() {
+        for method in [Method::Aes128Gcm, Method::Aes256Gcm] {
+            let cipher = HeaderCipher::new(&psk(method));
+            let plain = *b"0123456789abcdef";
+            let mut block = plain;
+            cipher.encrypt(&mut block);
+            assert_ne!(block, plain);
+            cipher.decrypt(&mut block);
+            assert_eq!(block, plain);
+        }
+    }
+}
