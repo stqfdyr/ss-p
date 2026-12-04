@@ -31,7 +31,6 @@ ring = { version = "0.17", default-features = false }
 # `ssp generate psk` prints base64.
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 thiserror = "2"
-
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "macros", "sync"] }
 

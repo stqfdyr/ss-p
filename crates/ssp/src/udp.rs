@@ -54,6 +54,10 @@ const REPLY_PREFIX_MAX: usize = server_prefix_len(
 const MAX_REPLY_PAYLOAD: usize = MAX_DATAGRAM - REPLY_PREFIX_MAX - TAG_LEN;
 
 type Sessions = RefCell<HashMap<u64, Rc<Session>>>;
+/// One reply buffer per listener, shared by every session's reply task. It is
+/// only borrowed between readiness and the non-blocking send, never across an
+/// await, so per-session memory stays at a few KiB.
+type Scratch = Rc<RefCell<Box<[u8]>>>;
 
 struct Session {
     client_id: u64,
@@ -95,6 +99,9 @@ pub(crate) async fn serve(server: Rc<Server>, listener: Rc<UdpSocket>) {
         Rc::clone(&server),
         Rc::clone(&sessions),
     )));
+    let scratch: Scratch = Rc::new(RefCell::new(
+        vec![0u8; REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD + TAG_LEN].into_boxed_slice(),
+    ));
     let mut buf = vec![0u8; 65_536];
     loop {
         let (n, from) = match listener.recv_from(&mut buf).await {
@@ -104,7 +111,7 @@ pub(crate) async fn serve(server: Rc<Server>, listener: Rc<UdpSocket>) {
                 continue;
             }
         };
-        if let Err(reason) = handle(&server, &listener, &sessions, &mut buf[..n], from) {
+        if let Err(reason) = handle(&server, &listener, &sessions, &scratch, &mut buf[..n], from) {
             server.stats.udp_rejected.add(reason);
             debug!("udp {from} rejected: {}", reason.name());
         }
@@ -115,6 +122,7 @@ fn handle(
     server: &Rc<Server>,
     listener: &Rc<UdpSocket>,
     sessions: &Rc<Sessions>,
+    scratch: &Scratch,
     packet: &mut [u8],
     from: SocketAddr,
 ) -> Result<(), Reject> {
@@ -157,18 +165,26 @@ fn handle(
     };
     session.client.set(from);
     session.last_seen.set(Instant::now());
-    forward(server, listener, &session, request.target, request.payload);
+    forward(
+        server,
+        listener,
+        scratch,
+        &session,
+        request.target,
+        request.payload,
+    );
     Ok(())
 }
 
 fn forward(
     server: &Rc<Server>,
     listener: &Rc<UdpSocket>,
+    scratch: &Scratch,
     session: &Rc<Session>,
     target: Address<'_>,
     payload: &[u8],
 ) {
-    if let Err(e) = ensure_outbound(server, listener, session, target.port()) {
+    if let Err(e) = ensure_outbound(server, listener, scratch, session, target.port()) {
         debug!(error = %e, "udp outbound socket");
         return;
     }
@@ -226,6 +242,7 @@ fn send(server: &Server, session: &Session, addr: SocketAddr, payload: &[u8]) {
 fn ensure_outbound(
     server: &Rc<Server>,
     listener: &Rc<UdpSocket>,
+    scratch: &Scratch,
     session: &Rc<Session>,
     port: u16,
 ) -> io::Result<()> {
@@ -245,6 +262,7 @@ fn ensure_outbound(
     let replies = tokio::task::spawn_local(replies(
         Rc::clone(server),
         Rc::clone(listener),
+        Rc::clone(scratch),
         Rc::downgrade(session),
         Rc::clone(&socket),
         Rc::clone(&last_active),
@@ -262,52 +280,60 @@ fn ensure_outbound(
 async fn replies(
     server: Rc<Server>,
     listener: Rc<UdpSocket>,
+    scratch: Scratch,
     session: Weak<Session>,
     socket: Rc<UdpSocket>,
     last_active: Rc<Cell<Instant>>,
 ) {
-    let mut buf = vec![0u8; REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD + TAG_LEN];
     loop {
-        let (n, from) = match socket
-            .recv_from(&mut buf[REPLY_PREFIX_MAX..REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD])
-            .await
-        {
-            Ok(received) => received,
-            Err(e) => {
-                debug!(error = %e, "udp outbound receive");
-                continue;
-            }
-        };
+        if let Err(e) = socket.readable().await {
+            debug!(error = %e, "udp outbound readiness");
+            continue;
+        }
         let Some(session) = session.upgrade() else {
             return;
         };
-        last_active.set(Instant::now());
-        let source = Address::Ip(unmap(from));
-        let start = REPLY_PREFIX_MAX - server_prefix_len(&source, 0);
-        let packet_id = session.next_packet_id.get();
-        session.next_packet_id.set(packet_id.wrapping_add(1));
-        let header = ServerPacketHeader {
-            separate: SeparateHeader {
-                session_id: session.server_id,
-                packet_id,
-            },
-            client_session_id: session.client_id,
-            source,
-            padding_len: 0,
-        };
-        let frame = &mut buf[start..REPLY_PREFIX_MAX + n + TAG_LEN];
-        seal_server_packet(
-            &server.header_key,
-            &session.server_key,
-            &header,
-            now(),
-            frame,
-        );
-        let client = session.client.get();
-        drop(session);
-        match listener.send_to(frame, client).await {
-            Ok(_) => add(&server.stats.bytes_down, n),
-            Err(e) => debug!(error = %e, "udp reply to {client}"),
+        let mut buf = scratch.borrow_mut();
+        // Drain everything queued; try_recv_from clears readiness on WouldBlock.
+        loop {
+            let (n, from) = match socket
+                .try_recv_from(&mut buf[REPLY_PREFIX_MAX..REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD])
+            {
+                Ok(received) => received,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    debug!(error = %e, "udp outbound receive");
+                    break;
+                }
+            };
+            last_active.set(Instant::now());
+            let source = Address::Ip(unmap(from));
+            let start = REPLY_PREFIX_MAX - server_prefix_len(&source, 0);
+            let packet_id = session.next_packet_id.get();
+            session.next_packet_id.set(packet_id.wrapping_add(1));
+            let header = ServerPacketHeader {
+                separate: SeparateHeader {
+                    session_id: session.server_id,
+                    packet_id,
+                },
+                client_session_id: session.client_id,
+                source,
+                padding_len: 0,
+            };
+            let frame = &mut buf[start..REPLY_PREFIX_MAX + n + TAG_LEN];
+            seal_server_packet(
+                &server.header_key,
+                &session.server_key,
+                &header,
+                now(),
+                frame,
+            );
+            let client = session.client.get();
+            // A full send buffer drops the datagram, as the network would.
+            match ssp_net::send_to_now(&*listener, frame, client) {
+                Ok(_) => add(&server.stats.bytes_down, n),
+                Err(e) => debug!(error = %e, "udp reply to {client}"),
+            }
         }
     }
 }
