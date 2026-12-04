@@ -1,0 +1,31 @@
+# Example configuration; `ssp check -c config.toml` validates it.
+
+listen = ["[::]:8388"]
+method = "2022-blake3-aes-128-gcm"
+# `ssp generate psk` makes one. Under systemd see ssp.service.
+psk_file = "/run/credentials/ssp.service/psk"
+
+[control]
+socket = "/run/ssp/control.sock"
+
+[log]
+level = "info"
+
+[route]
+# Loopback, private and link-local destinations are refused, whatever the
+# rules say.
+block_private = true
+cache_dir = "/var/lib/ssp/rule-sets"
+
+[[route.rules]]
+action = "sniff"
+
+[[route.rules]]
+rule_set = "ads"
+action = "reject"
+
+[[route.rule_set]]
+tag = "ads"
+type = "remote"
+url = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
+update_interval = "24h"

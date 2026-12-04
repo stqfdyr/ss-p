@@ -759,6 +759,17 @@ mod tests {
     }
 
     #[test]
+    fn shipped_example_is_valid() {
+        let text = include_str!("../../../dist/config.toml").replace(
+            "psk_file = \"/run/credentials/ssp.service/psk\"",
+            &format!("psk = \"{PSK16}\""),
+        );
+        let config = parse(&text).unwrap();
+        assert_eq!(config.route.remotes.len(), 1);
+        assert!(config.control.is_some());
+    }
+
+    #[test]
     fn listen_addresses_are_distinct() {
         let err = parse(&format!(
             "listen = [\"[::]:8388\", \"[::]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk = \"{PSK16}\"\n"
