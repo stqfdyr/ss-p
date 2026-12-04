@@ -31,6 +31,9 @@ Usage:
   ssp status -c <config.toml>   counters of a running server (or -s <socket>)
   ssp conns -c <config.toml>    open connections and UDP sessions (or -s <socket>)
   ssp conns close <id> -c <config.toml>
+  ssp format -c <config.toml> [-w]
+                                one layout for the config, comments kept;
+                                -w rewrites the file
   ssp rule-set compile [-o out.srs] <source.json>
   ssp rule-set decompile [-o out.json] <binary.srs>
   ssp rule-set match [-f source|binary] <rule-set> <domain|ip>
@@ -89,6 +92,7 @@ fn dispatch() -> Result<(), String> {
         }
         "route" => route(&mut parser),
         "rule-set" => rule_set(&mut parser),
+        "format" => format(&mut parser),
         "generate" => generate(&mut parser),
         "version" => {
             println!("ssp {}", env!("CARGO_PKG_VERSION"));
@@ -113,6 +117,50 @@ fn config_path(parser: &mut lexopt::Parser) -> Result<PathBuf, String> {
         }
     }
     path.ok_or_else(|| "missing -c <config.toml>".to_owned())
+}
+
+/// `ssp format`: prints the formatted configuration, or with -w rewrites
+/// the file when it changes.
+fn format(parser: &mut lexopt::Parser) -> Result<(), String> {
+    let mut path: Option<PathBuf> = None;
+    let mut write = false;
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            lexopt::Arg::Short('c') | lexopt::Arg::Long("config") => {
+                path = Some(parser.value().map_err(|e| e.to_string())?.into());
+            }
+            lexopt::Arg::Short('w') | lexopt::Arg::Long("write") => write = true,
+            other => return Err(other.unexpected().to_string()),
+        }
+    }
+    let path = path.ok_or("usage: ssp format -c <config.toml> [-w]")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let formatted = ssp::format::format(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !write {
+        print!("{formatted}");
+        return Ok(());
+    }
+    if formatted == text {
+        return Ok(());
+    }
+    // Replace the file a symlink points to, keeping its permissions; the
+    // rename makes the change atomic for a server reloading it.
+    let target = std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let permissions = std::fs::metadata(&target)
+        .map_err(|e| format!("{}: {e}", target.display()))?
+        .permissions();
+    let mut temporary = target.clone().into_os_string();
+    temporary.push(".ssp-format");
+    let temporary = PathBuf::from(temporary);
+    let result = std::fs::write(&temporary, &formatted)
+        .and_then(|()| std::fs::set_permissions(&temporary, permissions))
+        .and_then(|()| std::fs::rename(&temporary, &target));
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("{}: {e}", target.display()));
+    }
+    println!("{}", path.display());
+    Ok(())
 }
 
 /// `ssp rule-set compile|decompile|match`, as in sing-box.
