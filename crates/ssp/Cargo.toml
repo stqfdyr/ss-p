@@ -1,0 +1,16 @@
+[package]
+name = "ssp"
+description = "Shadowsocks 2022 server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ssp"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

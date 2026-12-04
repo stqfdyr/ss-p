@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+ss2022 = { path = "crates/ss2022" }
+ssp-net = { path = "crates/ssp-net" }
+ssp-route = { path = "crates/ssp-route" }
+
+[workspace.lints.rust]
+# Crates forbid unsafe code in lib.rs/main.rs; ssp-net is the one exception and
+# documents every block.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+# Protocol code converts between fixed-width integers on purpose; each cast is
+# checked by the surrounding length validation.
+cast_possible_truncation = "allow"
+module_name_repetitions = "allow"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+incremental = false
+debug = "line-tables-only"
+strip = "debuginfo"
+
+# Release with full symbols, for perf, callgrind and cargo asm.
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"
