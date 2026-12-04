@@ -11,8 +11,6 @@
 //! the session's [`PacketWindow`](crate::replay::PacketWindow) and its last
 //! seen client address (SIP022 3.2.4).
 
-use std::net::SocketAddr;
-
 use crate::{
     Address, HEADER_TYPE_CLIENT, HEADER_TYPE_SERVER, ProtocolError, Psk, TAG_LEN, check_timestamp,
     crypto::{HeaderCipher, PacketCipher},
@@ -112,14 +110,20 @@ pub fn open_separate_header(
     key: &HeaderKey,
     packet: &mut [u8],
 ) -> Result<SeparateHeader, ProtocolError> {
-    let (block, body) = packet
-        .split_first_chunk_mut()
-        .ok_or(ProtocolError::Truncated)?;
-    if body.len() < TAG_LEN {
+    if packet.len() < SEPARATE_HEADER_LEN + TAG_LEN {
         return Err(ProtocolError::Truncated);
     }
+    let block = separate_block(packet);
     key.decrypt(block);
     Ok(SeparateHeader::from_bytes(block))
+}
+
+fn separate_block(packet: &mut [u8]) -> &mut [u8; 16] {
+    // Callers check the length first.
+    #[allow(clippy::expect_used)]
+    (&mut packet[..SEPARATE_HEADER_LEN])
+        .try_into()
+        .expect("packet holds a separate header")
 }
 
 /// A client-to-server packet, decrypted in place.
@@ -140,9 +144,10 @@ pub fn open_client_packet<'a>(
     packet: &'a mut [u8],
     now: u64,
 ) -> Result<ClientPacket<'a>, ProtocolError> {
-    let (header, body) = packet
-        .split_first_chunk_mut()
-        .ok_or(ProtocolError::Truncated)?;
+    let (header, body) = packet.split_at_mut(SEPARATE_HEADER_LEN);
+    let header: &[u8; 16] = (&*header)
+        .try_into()
+        .map_err(|_| ProtocolError::Truncated)?;
     let plain_len = session.open(header, body)?;
     let plain = &body[..plain_len];
     let fixed = plain
@@ -165,23 +170,20 @@ pub fn open_client_packet<'a>(
 
 /// Bytes [`seal_server_packet`] needs in front of the payload.
 #[must_use]
-pub const fn server_prefix_len(source: SocketAddr, padding_len: u16) -> usize {
-    SEPARATE_HEADER_LEN
-        + SERVER_BODY_FIXED_LEN
-        + padding_len as usize
-        + Address::Ip(source).encoded_len()
+pub const fn server_prefix_len(source: &Address<'_>, padding_len: usize) -> usize {
+    SEPARATE_HEADER_LEN + SERVER_BODY_FIXED_LEN + padding_len + source.encoded_len()
 }
 
 /// Fields of a server-to-client packet header.
 #[derive(Debug, Clone, Copy)]
-pub struct ServerPacketHeader {
+pub struct ServerPacketHeader<'a> {
     /// This server session's ID and the next server packet ID.
     pub separate: SeparateHeader,
     pub client_session_id: u64,
     /// Where the payload came from.
-    pub source: SocketAddr,
+    pub source: Address<'a>,
     /// Zero-filled padding; mind the path MTU.
-    pub padding_len: u16,
+    pub padding_len: usize,
 }
 
 /// Seals `[server_prefix_len() reserved][payload][TAG_LEN reserved]` in place
@@ -191,30 +193,32 @@ pub struct ServerPacketHeader {
 /// session, never the client's (SIP022 3.2.2).
 ///
 /// # Panics
-/// `buf` is shorter than the prefix plus the tag: a caller bug.
+/// `buf` is shorter than the prefix plus the tag, the padding is over 65535
+/// bytes, or the source address cannot be encoded: all caller bugs.
 pub fn seal_server_packet(
     key: &HeaderKey,
     session: &SessionKey,
-    header: &ServerPacketHeader,
+    header: &ServerPacketHeader<'_>,
     now: u64,
     buf: &mut [u8],
 ) {
-    let prefix_len = server_prefix_len(header.source, header.padding_len);
+    let prefix_len = server_prefix_len(&header.source, header.padding_len);
     assert!(
         buf.len() >= prefix_len + TAG_LEN,
         "buffer holds prefix and tag"
     );
+    let padding_len =
+        u16::try_from(header.padding_len).unwrap_or_else(|_| panic!("padding fits u16"));
     let separate = header.separate.to_bytes();
     let (separate_space, body) = buf.split_at_mut(SEPARATE_HEADER_LEN);
     body[0] = HEADER_TYPE_SERVER;
     body[1..9].copy_from_slice(&now.to_be_bytes());
     body[9..17].copy_from_slice(&header.client_session_id.to_be_bytes());
-    body[17..19].copy_from_slice(&header.padding_len.to_be_bytes());
-    let padding_end = SERVER_BODY_FIXED_LEN + usize::from(header.padding_len);
+    body[17..19].copy_from_slice(&padding_len.to_be_bytes());
+    let padding_end = SERVER_BODY_FIXED_LEN + header.padding_len;
     body[SERVER_BODY_FIXED_LEN..padding_end].fill(0);
-    Address::Ip(header.source).write(&mut body[padding_end..]);
+    header.source.write(&mut body[padding_end..]);
     session.seal(&separate, body);
-    let mut block = separate;
-    key.encrypt(&mut block);
-    separate_space.copy_from_slice(&block);
+    separate_space.copy_from_slice(&separate);
+    key.encrypt(separate_block(buf));
 }

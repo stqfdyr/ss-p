@@ -115,29 +115,30 @@ pub fn open_response_head(
 /// Builds a complete client-to-server packet.
 ///
 /// # Panics
-/// The target is a domain that is empty or longer than 255 bytes.
+/// The padding is over 65535 bytes or the target cannot be encoded.
 #[must_use]
 pub fn seal_client_packet(
     key: &HeaderKey,
     session: &SessionKey,
     separate: SeparateHeader,
     target: &Address<'_>,
-    padding_len: u16,
+    padding_len: usize,
     payload: &[u8],
     now: u64,
 ) -> Vec<u8> {
-    let padding = usize::from(padding_len);
-    let body_len = 1 + 8 + 2 + padding + target.encoded_len() + payload.len();
+    let padding = u16::try_from(padding_len).unwrap_or_else(|_| panic!("padding fits u16"));
+    let body_len = 1 + 8 + 2 + padding_len + target.encoded_len() + payload.len();
     let mut packet = vec![0u8; SEPARATE_HEADER_LEN + body_len + TAG_LEN];
     let separate_bytes = separate.to_bytes();
     let body = &mut packet[SEPARATE_HEADER_LEN..];
     body[0] = HEADER_TYPE_CLIENT;
     body[1..9].copy_from_slice(&now.to_be_bytes());
-    body[9..11].copy_from_slice(&padding_len.to_be_bytes());
-    let mut at = 11 + padding;
+    body[9..11].copy_from_slice(&padding.to_be_bytes());
+    let mut at = 11 + padding_len;
     at += target.write(&mut body[at..]);
     body[at..at + payload.len()].copy_from_slice(payload);
     session.seal(&separate_bytes, body);
+    packet[..SEPARATE_HEADER_LEN].copy_from_slice(&separate_bytes);
     let mut block = separate_bytes;
     key.encrypt(&mut block);
     packet[..SEPARATE_HEADER_LEN].copy_from_slice(&block);
@@ -166,9 +167,10 @@ pub fn open_server_packet<'a>(
 ) -> Result<ServerPacket<'a>, ProtocolError> {
     let separate = crate::udp::open_separate_header(key, packet)?;
     let session = SessionKey::new(psk, separate.session_id);
-    let (header, body) = packet
-        .split_first_chunk_mut()
-        .ok_or(ProtocolError::Truncated)?;
+    let (header, body) = packet.split_at_mut(SEPARATE_HEADER_LEN);
+    let header: &[u8; 16] = (&*header)
+        .try_into()
+        .map_err(|_| ProtocolError::Truncated)?;
     let plain_len = session.open(header, body)?;
     let plain = &body[..plain_len];
     let fixed = plain.get(..19).ok_or(ProtocolError::Truncated)?;

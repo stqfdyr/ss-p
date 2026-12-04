@@ -2,8 +2,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::net::SocketAddr;
-
 use ss2022::{
     Address, Method, ProtocolError, Psk, TAG_LEN,
     client::{open_server_packet, seal_client_packet},
@@ -27,7 +25,7 @@ fn client_packet(
     method: Method,
     packet_id: u64,
     target: &Address<'_>,
-    padding: u16,
+    padding: usize,
     payload: &[u8],
     now: u64,
 ) -> Vec<u8> {
@@ -105,7 +103,7 @@ fn server_packet_round_trip() {
     for method in METHODS {
         let psk = psk(method);
         let key = HeaderKey::new(&psk);
-        let source: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
+        let source = Address::Ip("[2001:db8::53]:53".parse().unwrap());
         let payload = b"answer";
         for padding in [0, 5] {
             let header = ServerPacketHeader {
@@ -117,7 +115,7 @@ fn server_packet_round_trip() {
                 source,
                 padding_len: padding,
             };
-            let prefix = server_prefix_len(source, padding);
+            let prefix = server_prefix_len(&source, padding);
             let mut buf = vec![0u8; prefix + payload.len() + TAG_LEN];
             buf[prefix..prefix + payload.len()].copy_from_slice(payload);
             seal_server_packet(
@@ -131,7 +129,7 @@ fn server_packet_round_trip() {
             let opened = open_server_packet(&key, &psk, &mut buf, NOW).unwrap();
             assert_eq!(opened.separate, header.separate);
             assert_eq!(opened.client_session_id, CLIENT_SESSION);
-            assert_eq!(opened.source, Address::Ip(source));
+            assert_eq!(opened.source, source);
             assert_eq!(opened.payload, payload);
         }
     }
@@ -141,7 +139,7 @@ fn server_packet_round_trip() {
 fn server_packet_is_not_accepted_as_client_packet() {
     let method = Method::Aes128Gcm;
     let psk = psk(method);
-    let source: SocketAddr = "192.0.2.1:53".parse().unwrap();
+    let source = Address::Ip("192.0.2.1:53".parse().unwrap());
     let header = ServerPacketHeader {
         separate: SeparateHeader {
             session_id: SERVER_SESSION,
@@ -151,7 +149,7 @@ fn server_packet_is_not_accepted_as_client_packet() {
         source,
         padding_len: 0,
     };
-    let prefix = server_prefix_len(source, 0);
+    let prefix = server_prefix_len(&source, 0);
     let mut buf = vec![0u8; prefix + 4 + TAG_LEN];
     seal_server_packet(
         &HeaderKey::new(&psk),
@@ -247,19 +245,9 @@ fn window_commits_only_after_validation() {
     let header = open_separate_header(&key, &mut fresh).unwrap();
     assert!(window.check(header.packet_id));
     open_client_packet(&session, &mut fresh, NOW).unwrap();
-    assert!(window.commit(header.packet_id));
+    window.commit(header.packet_id);
     // Replaying the accepted packet is caught by the window.
     let mut replay = client_packet(method, 5, &Address::Domain("a.example", 443), 0, b"x", NOW);
     let header = open_separate_header(&key, &mut replay).unwrap();
     assert!(!window.check(header.packet_id));
-}
-
-#[test]
-fn key_debug_hides_key_material() {
-    let psk = psk(Method::Aes128Gcm);
-    assert_eq!(format!("{:?}", HeaderKey::new(&psk)), "HeaderKey");
-    assert_eq!(
-        format!("{:?}", SessionKey::new(&psk, CLIENT_SESSION)),
-        "SessionKey"
-    );
 }

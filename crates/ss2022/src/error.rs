@@ -31,3 +31,24 @@ pub enum ProtocolError {
     #[error("nonce counter exhausted")]
     NonceExhausted,
 }
+
+impl ProtocolError {
+    /// Stable short name for counters.
+    #[must_use]
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::HeaderType(_) => "header_type",
+            Self::Timestamp(_) => "timestamp",
+            Self::Replay => "replay",
+            Self::ReplayPoolFull => "replay_pool_full",
+            Self::Address => "address",
+            Self::Padding(_) => "padding",
+            Self::EmptyHeader => "empty_header",
+            Self::Truncated => "truncated",
+            Self::RequestSalt => "request_salt",
+            Self::Length => "length",
+            Self::NonceExhausted => "nonce_exhausted",
+        }
+    }
+}
