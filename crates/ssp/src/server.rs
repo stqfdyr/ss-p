@@ -73,7 +73,7 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    fn new(mut config: Config, resolver: Rc<Resolver>) -> Self {
+    pub(crate) fn new(mut config: Config, resolver: Rc<Resolver>) -> Self {
         let tcp = &config.tcp;
         let tcp_options = TcpOptions {
             keepalive: tcp.keepalive.nonzero(),
@@ -569,7 +569,7 @@ enum ControlChange {
 }
 
 /// The configured DNS servers, or those of /etc/resolv.conf.
-fn dns_servers(config: &Config) -> io::Result<Vec<SocketAddr>> {
+pub(crate) fn dns_servers(config: &Config) -> io::Result<Vec<SocketAddr>> {
     if !config.dns.servers.is_empty() {
         return Ok(config.dns.servers.iter().map(|s| s.0).collect());
     }

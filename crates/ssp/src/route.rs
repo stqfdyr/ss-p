@@ -10,12 +10,12 @@ use std::{
 
 use ssp_route::{
     Action, Destination, Host, MAX_DOMAIN_LEN, Metadata, Network, Protocol, RejectMethod, Resolve,
-    RouteOptions, Sniff, Strategy, lowercase,
+    RouteOptions, Sniff, Sniffer, Strategy, lowercase,
 };
 use tokio::time::{Instant, timeout};
 
 use crate::{
-    config::OUTBOUND_BLOCK,
+    config::{OUTBOUND_BLOCK, OUTBOUNDS},
     dial::families,
     dns::{Addrs, LookupError},
     server::Live,
@@ -91,6 +91,7 @@ pub(crate) async fn decide(
     source: SocketAddr,
     target: &Target,
     mut sniff: impl AsyncFnMut(&Sniff) -> Option<Sniffed>,
+    mut trace: Option<&mut Vec<String>>,
 ) -> Verdict {
     let route = &live.config.route;
     let router = live.router();
@@ -116,8 +117,14 @@ pub(crate) async fn decide(
             resolved: resolved.as_deref().unwrap_or(&[]),
         };
         let Some((index, action)) = router.first_match(from, &md) else {
+            note(&mut trace, || {
+                format!("final: {}", OUTBOUNDS[route.final_outbound])
+            });
             break route.final_outbound;
         };
+        note(&mut trace, || {
+            format!("rules[{index}] {}", describe(action))
+        });
         from = index + 1;
         match action {
             Action::Route {
@@ -129,28 +136,34 @@ pub(crate) async fn decide(
             }
             Action::RouteOptions(o) => options.merge(o),
             Action::Reject(r) => {
-                let method = if r.method == RejectMethod::Default
-                    && !r.no_drop
-                    && live.flood.flooded(index, Instant::now())
-                {
-                    RejectMethod::Drop
-                } else {
-                    r.method
-                };
-                return Verdict::Reject(method);
+                return Verdict::Reject(reject_method(live, index, *r, &mut trace));
             }
             Action::Resolve(r) => {
                 if let Destination::Domain(name, _) = destination {
                     strategy = r.strategy;
                     match resolve(live, name, r).await {
-                        Ok(addrs) => resolved = Some(addrs),
+                        Ok(addrs) => {
+                            note(&mut trace, || format!("  resolved: {addrs:?}"));
+                            resolved = Some(addrs);
+                        }
                         Err(e) => return Verdict::Unresolved(e),
                     }
+                } else {
+                    note(&mut trace, || {
+                        "  not a domain: nothing to resolve".to_owned()
+                    });
                 }
             }
             Action::Sniff(s) => {
                 if sniffed.is_none() {
                     sniffed = sniff(s).await;
+                    note(&mut trace, || match &sniffed {
+                        Some((p, Some(d))) => format!("  sniffed: {} {d}", p.name()),
+                        Some((p, None)) => format!("  sniffed: {}, no domain", p.name()),
+                        None => "  sniffed: nothing".to_owned(),
+                    });
+                } else {
+                    note(&mut trace, || "  already sniffed".to_owned());
                 }
             }
         }
@@ -177,6 +190,97 @@ pub(crate) async fn decide(
         fallback_delay: options.fallback_delay,
         udp_timeout: options.udp_timeout,
     })
+}
+
+/// A default rejection becomes a drop while the rule is flooded, unless
+/// the rule says `no_drop`.
+fn reject_method(
+    live: &Live,
+    index: usize,
+    r: ssp_route::Reject,
+    trace: &mut Option<&mut Vec<String>>,
+) -> RejectMethod {
+    if r.method == RejectMethod::Default && !r.no_drop && live.flood.flooded(index, Instant::now())
+    {
+        note(trace, || "  flood guard: drop instead".to_owned());
+        RejectMethod::Drop
+    } else {
+        r.method
+    }
+}
+
+/// Adds a line to a trace, building it only when tracing.
+fn note(trace: &mut Option<&mut Vec<String>>, line: impl FnOnce() -> String) {
+    if let Some(trace) = trace {
+        trace.push(line());
+    }
+}
+
+/// An action as `ssp route trace` shows it.
+fn describe(action: &Action) -> String {
+    let options = |o: &RouteOptions| {
+        let mut parts = Vec::new();
+        if let Some(host) = &o.override_address {
+            parts.push(match host {
+                Host::Ip(ip) => format!("override_address={ip}"),
+                Host::Domain(d) => format!("override_address={d}"),
+            });
+        }
+        if let Some(port) = o.override_port {
+            parts.push(format!("override_port={port}"));
+        }
+        if let Some(d) = o.fallback_delay {
+            parts.push(format!("fallback_delay={d:?}"));
+        }
+        if let Some(d) = o.udp_timeout {
+            parts.push(format!("udp_timeout={d:?}"));
+        }
+        parts.iter().fold(String::new(), |mut out, p| {
+            out.push(' ');
+            out.push_str(p);
+            out
+        })
+    };
+    match action {
+        Action::Route {
+            outbound,
+            options: o,
+        } => format!("route {}{}", OUTBOUNDS[*outbound], options(o)),
+        Action::RouteOptions(o) => format!("route-options{}", options(o)),
+        Action::Reject(r) => format!(
+            "reject {}{}",
+            match r.method {
+                RejectMethod::Default => "default",
+                RejectMethod::Drop => "drop",
+            },
+            if r.no_drop { " no_drop" } else { "" }
+        ),
+        Action::Resolve(r) => format!("resolve {}", strategy_name(r.strategy)),
+        Action::Sniff(s) if s.sniffers.is_empty() => "sniff".to_owned(),
+        Action::Sniff(s) => {
+            let names: Vec<&str> = s
+                .sniffers
+                .iter()
+                .map(|s| match s {
+                    Sniffer::Tls => "tls",
+                    Sniffer::Http => "http",
+                    Sniffer::Quic => "quic",
+                })
+                .collect();
+            format!("sniff {}", names.join(","))
+        }
+    }
+}
+
+/// The configuration's name for a strategy.
+pub(crate) const fn strategy_name(strategy: Strategy) -> &'static str {
+    match strategy {
+        Strategy::AsIs => "as_is",
+        Strategy::PreferIpv4 => "prefer_ipv4",
+        Strategy::PreferIpv6 => "prefer_ipv6",
+        Strategy::Ipv4Only => "ipv4_only",
+        Strategy::Ipv6Only => "ipv6_only",
+    }
 }
 
 /// Both families the strategy allows, preferred first, as one list.
@@ -258,6 +362,17 @@ pub(crate) fn guard(block_private: bool, addrs: Addrs) -> Result<Addrs, LookupEr
     } else {
         Ok(kept)
     }
+}
+
+/// Whether a sniff rule with these sniffers would recognize `protocol`.
+pub(crate) fn sniffs(sniffers: &[Sniffer], protocol: Protocol) -> bool {
+    let sniffer = match protocol {
+        Protocol::Tls => Sniffer::Tls,
+        Protocol::Http => Sniffer::Http,
+        Protocol::Quic => Sniffer::Quic,
+        _ => return false,
+    };
+    sniffers.is_empty() || sniffers.contains(&sniffer)
 }
 
 #[cfg(test)]

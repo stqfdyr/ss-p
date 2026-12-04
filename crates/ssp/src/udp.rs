@@ -445,6 +445,7 @@ async fn route_destination(
         session.client.get(),
         &pending.target,
         sniff,
+        None,
     )
     .await
     else {

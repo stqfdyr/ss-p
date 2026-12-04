@@ -14,6 +14,7 @@ mod server;
 mod stats;
 mod target;
 mod tcp;
+pub mod trace;
 mod udp;
 mod upkeep;
 

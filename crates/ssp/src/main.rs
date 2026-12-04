@@ -15,7 +15,9 @@ use ssp::{
     Listeners, Reloader,
     config::{Config, ConfigError},
     control, logging,
+    trace::{self, TraceArgs},
 };
+use ssp_route::Network;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::{error, info, warn};
 
@@ -29,6 +31,9 @@ Usage:
   ssp status -c <config.toml>   counters of a running server (or -s <socket>)
   ssp conns -c <config.toml>    open connections and UDP sessions (or -s <socket>)
   ssp conns close <id> -c <config.toml>
+  ssp route trace -c <config.toml> [--udp] [--source ip:port]
+        [--sniff tls|http|quic[:domain]] <ip:port|domain:port>
+                                the rules a destination goes through
   ssp generate psk [METHOD]     print a random PSK (default 2022-blake3-aes-128-gcm)
   ssp version
 ";
@@ -78,6 +83,7 @@ fn dispatch() -> Result<(), String> {
             }
             Ok(())
         }
+        "route" => route(&mut parser),
         "generate" => generate(&mut parser),
         "version" => {
             println!("ssp {}", env!("CARGO_PKG_VERSION"));
@@ -102,6 +108,71 @@ fn config_path(parser: &mut lexopt::Parser) -> Result<PathBuf, String> {
         }
     }
     path.ok_or_else(|| "missing -c <config.toml>".to_owned())
+}
+
+/// `ssp route trace`: offline, with the rule-sets on disk.
+fn route(parser: &mut lexopt::Parser) -> Result<(), String> {
+    let usage = || {
+        "usage: ssp route trace -c <config.toml> [--udp] [--source ip:port] [--sniff tls|http|quic[:domain]] <target>".to_owned()
+    };
+    match parser.next().map_err(|e| e.to_string())? {
+        Some(lexopt::Arg::Value(v)) if v == "trace" => {}
+        _ => return Err(usage()),
+    }
+    let mut config = None;
+    let mut args = TraceArgs {
+        network: Network::Tcp,
+        source: None,
+        sniff: None,
+        target: String::new(),
+    };
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            lexopt::Arg::Short('c') | lexopt::Arg::Long("config") => {
+                config = Some(PathBuf::from(parser.value().map_err(|e| e.to_string())?));
+            }
+            lexopt::Arg::Long("udp") => args.network = Network::Udp,
+            lexopt::Arg::Long("source") => {
+                let value = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                args.source = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--source {value:?}: use ip:port"))?,
+                );
+            }
+            lexopt::Arg::Long("sniff") => {
+                args.sniff = Some(
+                    parser
+                        .value()
+                        .map_err(|e| e.to_string())?
+                        .string()
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            lexopt::Arg::Value(v) if args.target.is_empty() => {
+                args.target = v.string().map_err(|e| e.to_string())?;
+            }
+            other => return Err(other.unexpected().to_string()),
+        }
+    }
+    let (Some(config), false) = (config, args.target.is_empty()) else {
+        return Err(usage());
+    };
+    let config = Config::load(&config).map_err(|e| e.to_string())?;
+    for warning in &config.route.warnings {
+        println!("warning: {warning}");
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime: {e}"))?;
+    let out = tokio::task::LocalSet::new().block_on(&runtime, trace::trace(config, &args))?;
+    print!("{out}");
+    Ok(())
 }
 
 /// The control socket, given with -s or named by the config given with -c,

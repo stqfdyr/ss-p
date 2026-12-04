@@ -978,3 +978,44 @@ fn conns_lists_and_closes_connections_and_sessions() {
         std::fs::remove_dir_all(&dir).unwrap();
     });
 }
+
+#[test]
+fn route_trace_shows_each_step() {
+    use ssp_route::Network::{Tcp, Udp};
+    run(async || {
+        let (dns, _) = fake_dns().await;
+        let route = "[[route.rules]]\naction = \"sniff\"\n\
+             [[route.rules]]\nnetwork = \"udp\"\nprotocol = \"quic\"\naction = \"reject\"\n\
+             [[route.rules]]\ndomain = \"echo.test\"\naction = \"resolve\"\nstrategy = \"ipv4_only\"\n\
+             [[route.rules]]\nip_cidr = \"127.0.0.0/8\"\noutbound = \"block\"\n";
+        let config = || config_with(&["127.0.0.1:0"], dns, route);
+        let trace =
+            async |args: ssp::trace::TraceArgs| ssp::trace::trace(config(), &args).await.unwrap();
+        let args = |network, sniff: Option<&str>, target: &str| ssp::trace::TraceArgs {
+            network,
+            source: None,
+            sniff: sniff.map(Into::into),
+            target: target.into(),
+        };
+
+        let out = trace(args(Tcp, None, "echo.test:80")).await;
+        assert_eq!(
+            out,
+            "rules[0] sniff\n  sniffed: nothing\nrules[2] resolve ipv4_only\n  resolved: [127.0.0.1]\n\
+             rules[3] route block\n=> block\n"
+        );
+        let out = trace(args(Udp, Some("quic:Any.test"), "192.0.2.1:443")).await;
+        assert!(
+            out.ends_with("rules[1] reject default\n=> reject (reset)\n"),
+            "{out}"
+        );
+        // QUIC is not sniffed over TCP; the guard refuses private addresses.
+        let out = trace(args(Tcp, Some("quic"), "10.0.0.2:443")).await;
+        assert!(out.contains("sniffed: nothing\n"), "{out}");
+        assert!(
+            out.contains("final: direct\n=> direct to 10.0.0.2:443\n"),
+            "{out}"
+        );
+        assert!(out.contains("block_private refuses [10.0.0.2]"), "{out}");
+    });
+}

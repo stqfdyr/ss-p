@@ -284,7 +284,7 @@ async fn relay(
     };
     let sniff =
         async |s: &Sniff| payload.and_then(|b| ssp_route::sniff(Network::Tcp, b, &s.sniffers));
-    let plan = match route::decide(&live, Network::Tcp, peer, &target, sniff).await {
+    let plan = match route::decide(&live, Network::Tcp, peer, &target, sniff, None).await {
         Verdict::Direct(plan) => plan,
         Verdict::Block => return Ok(()),
         Verdict::Reject(RejectMethod::Default) => {
