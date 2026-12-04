@@ -6,6 +6,10 @@
 //! (SIP022 3.2.4). Two timeouts apply: the outbound socket closes after the
 //! protocol's idle timeout, while the session and its replay window stay at
 //! least 60 seconds after the last client packet.
+//!
+//! While a destination's route is being decided, later datagrams to it wait
+//! in a short queue and go out in order once it is known; a `sniff` rule
+//! reads them too, since a QUIC `ClientHello` can span several.
 
 use std::{
     cell::{Cell, RefCell},
@@ -25,15 +29,16 @@ use ss2022::{
     },
 };
 use ssp_dns::Family;
-use ssp_route::{Network, Strategy};
+use ssp_route::{Network, Protocol, QuicProgress, QuicSniffer, Sniff, Sniffer, Strategy};
 use tokio::{
     net::UdpSocket,
-    time::{Instant, sleep},
+    sync::Notify,
+    time::{Instant, sleep, timeout_at},
 };
 use tracing::debug;
 
 use crate::{
-    route::{self, Verdict},
+    route::{self, Sniffed, Verdict},
     server::{AbortOnDrop, Server, now},
     stats::{Reject, add},
     target::{Target, for_socket, unmap},
@@ -42,9 +47,14 @@ use crate::{
 /// SIP022 3.2.4: sessions are remembered at least this long after the last client packet.
 const SESSION_KEEP: Duration = Duration::from_secs(60);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
-/// Lookups one session may wait on; packets beyond it are dropped, as a
-/// congested network would, instead of queueing unbounded tasks.
-const MAX_PENDING_LOOKUPS: u8 = 4;
+/// Destinations one session may be routing at once; packets to further
+/// destinations are dropped, as a congested network would, instead of
+/// queueing unbounded tasks.
+const MAX_PENDING_ROUTES: usize = 4;
+/// Datagrams held for one destination while its route is decided, beyond
+/// the first. Real QUIC `ClientHello`s span at most three.
+const MAX_QUEUED_PACKETS: usize = 8;
+const MAX_QUEUED_BYTES: usize = 16 * 1024;
 /// Largest UDP payload over IPv4.
 const MAX_DATAGRAM: usize = 65_507;
 /// Prefix of a reply from an IPv6 source, the longest.
@@ -76,8 +86,8 @@ struct Session {
     client: Cell<SocketAddr>,
     last_seen: Cell<Instant>,
     outbound: RefCell<Option<Outbound>>,
-    /// Routing tasks this session's packets are waiting on.
-    pending_lookups: Cell<u8>,
+    /// Destinations being routed, at most `MAX_PENDING_ROUTES`.
+    pending: RefCell<Vec<Rc<Pending>>>,
     memo: RefCell<Option<Memo>>,
 }
 
@@ -161,7 +171,7 @@ fn handle(
             client: Cell::new(from),
             last_seen: Cell::new(Instant::now()),
             outbound: RefCell::new(None),
-            pending_lookups: Cell::new(0),
+            pending: RefCell::default(),
             memo: RefCell::new(None),
         });
         sessions
@@ -197,35 +207,57 @@ fn forward(
         return;
     }
     if let Some(memo) = session.memo.borrow().as_ref()
-        && memo.is_for(&target)
+        && is_for(&memo.target, &target)
     {
         if let Some(addr) = memo.addr {
             send(server, session, addr, payload);
         }
         return;
     }
-    let pending = session.pending_lookups.get();
-    if pending >= MAX_PENDING_LOOKUPS {
+    if let Some(pending) = session
+        .pending
+        .borrow()
+        .iter()
+        .find(|p| is_for(&p.target, &target))
+    {
+        pending.enqueue(payload);
         return;
     }
-    session.pending_lookups.set(pending + 1);
-    let target = Target::from(&target);
-    let payload = payload.to_vec();
+    if session.pending.borrow().len() >= MAX_PENDING_ROUTES {
+        return;
+    }
+    let pending = Rc::new(Pending::new(Target::from(&target), payload));
+    session.pending.borrow_mut().push(Rc::clone(&pending));
     let server = Rc::clone(server);
     let session = Rc::clone(session);
     tokio::task::spawn_local(async move {
-        let addr = route_destination(&server, &session, &target, &payload).await;
+        let addr = route_destination(&server, &session, &pending).await;
         session
-            .pending_lookups
-            .set(session.pending_lookups.get() - 1);
+            .pending
+            .borrow_mut()
+            .retain(|p| !Rc::ptr_eq(p, &pending));
+        let target = &pending.target;
         if addr.is_none() {
             debug!("udp {:016x} to {target}: not sent", session.client_id);
         }
-        *session.memo.borrow_mut() = Some(Memo { target, addr });
+        *session.memo.borrow_mut() = Some(Memo {
+            target: target.clone(),
+            addr,
+        });
         if let Some(addr) = addr {
-            send(&server, &session, addr, &payload);
+            for packet in &pending.queue.borrow().packets {
+                send(&server, &session, addr, packet);
+            }
         }
     });
+}
+
+fn is_for(target: &Target, address: &Address<'_>) -> bool {
+    match (target, address) {
+        (Target::Ip(a), Address::Ip(b)) => *a == unmap(*b),
+        (Target::Domain(h, p), Address::Domain(h2, p2)) => **h == **h2 && p == p2,
+        _ => false,
+    }
 }
 
 /// The routing outcome for a session's latest destination, so packets to the
@@ -236,12 +268,93 @@ struct Memo {
     addr: Option<SocketAddr>,
 }
 
-impl Memo {
-    fn is_for(&self, address: &Address<'_>) -> bool {
-        match (&self.target, address) {
-            (Target::Ip(a), Address::Ip(b)) => *a == unmap(*b),
-            (Target::Domain(h, p), Address::Domain(h2, p2)) => **h == **h2 && p == p2,
-            _ => false,
+/// A destination whose route is being decided.
+struct Pending {
+    target: Target,
+    queue: RefCell<Queue>,
+    /// Signalled when a datagram is queued, for a sniff waiting on more.
+    arrived: Notify,
+    quic: RefCell<QuicState>,
+}
+
+struct Queue {
+    /// In arrival order; never empty.
+    packets: Vec<Box<[u8]>>,
+    bytes: usize,
+}
+
+struct QuicState {
+    sniffer: QuicSniffer,
+    /// Queued datagrams already fed to `sniffer`.
+    fed: usize,
+    progress: QuicProgress,
+    /// A sniff already waited its full timeout; later ones do not wait again.
+    timed_out: bool,
+}
+
+impl Pending {
+    fn new(target: Target, first: &[u8]) -> Self {
+        Self {
+            target,
+            queue: RefCell::new(Queue {
+                packets: vec![first.into()],
+                bytes: first.len(),
+            }),
+            arrived: Notify::new(),
+            quic: RefCell::new(QuicState {
+                sniffer: QuicSniffer::new(),
+                fed: 0,
+                progress: QuicProgress::NeedMore,
+                timed_out: false,
+            }),
+        }
+    }
+
+    /// Holds a later datagram; beyond the limits it is dropped.
+    fn enqueue(&self, payload: &[u8]) {
+        let mut queue = self.queue.borrow_mut();
+        if queue.packets.len() > MAX_QUEUED_PACKETS
+            || queue.bytes + payload.len() > MAX_QUEUED_BYTES
+        {
+            return;
+        }
+        queue.bytes += payload.len();
+        queue.packets.push(payload.into());
+        self.arrived.notify_one();
+    }
+
+    /// A `sniff` rule for UDP: QUIC is the only datagram protocol recognized.
+    /// Waits up to the rule's timeout for the rest of a `ClientHello`; one
+    /// that never completes still counts as QUIC, without a host.
+    async fn sniff(&self, rule: &Sniff) -> Option<Sniffed> {
+        if !rule.sniffers.is_empty() && !rule.sniffers.contains(&Sniffer::Quic) {
+            return None;
+        }
+        let deadline = Instant::now() + rule.timeout.unwrap_or(route::SNIFF_TIMEOUT);
+        loop {
+            {
+                let mut quic = self.quic.borrow_mut();
+                let quic = &mut *quic;
+                let queue = self.queue.borrow();
+                while quic.progress == QuicProgress::NeedMore
+                    && let Some(packet) = queue.packets.get(quic.fed)
+                {
+                    quic.fed += 1;
+                    quic.progress = quic.sniffer.push(packet);
+                }
+                match &quic.progress {
+                    QuicProgress::NotQuic => return None,
+                    QuicProgress::Done(host) => return Some((Protocol::Quic, host.clone())),
+                    QuicProgress::NeedMore if quic.timed_out => {
+                        return Some((Protocol::Quic, None));
+                    }
+                    QuicProgress::NeedMore => {}
+                }
+            }
+            if timeout_at(deadline, self.arrived.notified()).await.is_err() {
+                self.quic.borrow_mut().timed_out = true;
+                return Some((Protocol::Quic, None));
+            }
         }
     }
 }
@@ -250,15 +363,15 @@ impl Memo {
 async fn route_destination(
     server: &Server,
     session: &Session,
-    target: &Target,
-    payload: &[u8],
+    pending: &Pending,
 ) -> Option<SocketAddr> {
+    let sniff = async |rule: &Sniff| pending.sniff(rule).await;
     let Verdict::Direct(plan) = route::decide(
         server,
         Network::Udp,
         session.client.get(),
-        target,
-        Some(payload),
+        &pending.target,
+        sniff,
     )
     .await
     else {

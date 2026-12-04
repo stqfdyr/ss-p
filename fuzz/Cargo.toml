@@ -40,6 +40,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "quic"
+path = "fuzz_targets/quic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "tcp_chunks"
 path = "fuzz_targets/tcp_chunks.rs"
 test = false

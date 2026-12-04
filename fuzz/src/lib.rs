@@ -1,5 +1,6 @@
-//! Encrypts fuzzer-chosen plaintext exactly as SIP022 specifies, written
-//! from the spec rather than from ss2022's internals.
+//! Encrypts fuzzer-chosen plaintext exactly as SIP022 (and, for the QUIC
+//! sniffer, RFC 9001) specifies, written from the specs rather than from the
+//! crates' internals.
 
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -94,5 +95,102 @@ pub fn udp_packet(psk: &Psk, session_id: u64, packet_id: u64, body: &[u8]) -> Ve
         body,
         &mut out,
     );
+    out
+}
+
+/// A client Initial packet around arbitrary frames, protected as RFC 9001
+/// (v1) or RFC 9369 (v2) specify, with a 4-byte packet number.
+pub fn quic_initial(v2: bool, dcid: &[u8], packet_number: u32, frames: &[u8]) -> Vec<u8> {
+    let (version, salt, prefix, kind): (u32, [u8; 20], &str, u8) = if v2 {
+        (
+            0x6b33_43cf,
+            hex20("0dede3def700a6db819381be6e269dcbf9bd2ed9"),
+            "quicv2 ",
+            1,
+        )
+    } else {
+        (
+            1,
+            hex20("38762cf7f55934b34d179ae6a4c80cadccbb7f0a"),
+            "quic ",
+            0,
+        )
+    };
+    let initial = hmac(&salt, dcid);
+    let secret = expand_label(&initial, "client in", 32);
+    let key = expand_label(&secret, &format!("{prefix}key"), 16);
+    let iv = expand_label(&secret, &format!("{prefix}iv"), 12);
+    let hp = expand_label(&secret, &format!("{prefix}hp"), 16);
+
+    let mut packet = vec![0xc3 | kind << 4];
+    packet.extend_from_slice(&version.to_be_bytes());
+    packet.push(dcid.len() as u8);
+    packet.extend_from_slice(dcid);
+    packet.extend_from_slice(&[0, 0]); // no source connection ID, no token
+    let length = 4 + frames.len() + 16;
+    packet.extend_from_slice(&(0x4000 | length as u16).to_be_bytes());
+    let pn_offset = packet.len();
+    packet.extend_from_slice(&packet_number.to_be_bytes());
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&iv);
+    for (n, p) in nonce[8..].iter_mut().zip(packet_number.to_be_bytes()) {
+        *n ^= p;
+    }
+    let mut body = frames.to_vec();
+    let aead = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &key).expect("key length"));
+    let tag = aead
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(&packet[..]),
+            &mut body,
+        )
+        .expect("seal");
+    packet.extend_from_slice(&body);
+    packet.extend_from_slice(tag.as_ref());
+
+    let mut mask = GenericArray::clone_from_slice(&packet[pn_offset + 4..pn_offset + 20]);
+    aes::Aes128::new_from_slice(&hp)
+        .expect("key")
+        .encrypt_block(&mut mask);
+    packet[0] ^= mask[0] & 0x0f;
+    for i in 0..4 {
+        packet[pn_offset + i] ^= mask[1 + i];
+    }
+    packet
+}
+
+fn hex20(s: &str) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("hex");
+    }
+    out
+}
+
+fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
+    ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data)
+        .as_ref()
+        .to_vec()
+}
+
+/// HKDF-Expand-Label (RFC 8446 7.1) with an empty context, from HMAC.
+fn expand_label(secret: &[u8], label: &str, len: usize) -> Vec<u8> {
+    let full = format!("tls13 {label}");
+    let mut info = (len as u16).to_be_bytes().to_vec();
+    info.push(full.len() as u8);
+    info.extend_from_slice(full.as_bytes());
+    info.push(0);
+    let (mut out, mut block) = (Vec::new(), Vec::new());
+    for i in 1u8.. {
+        let mut input = block.clone();
+        input.extend_from_slice(&info);
+        input.push(i);
+        block = hmac(secret, &input);
+        out.extend_from_slice(&block);
+        if out.len() >= len {
+            break;
+        }
+    }
+    out.truncate(len);
     out
 }

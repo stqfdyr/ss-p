@@ -466,6 +466,95 @@ fn rules_reject_block_and_sniff() {
     });
 }
 
+/// Datagrams of one client from the sniffer's QUIC test vectors.
+fn quic_datagrams(name: &str) -> Vec<Vec<u8>> {
+    let data = include_str!("../../ssp-route/tests/data/quic.json");
+    let case = &data[data.find(&format!("\"name\": \"{name}\"")).unwrap()..];
+    let list = &case[case.find("\"datagrams\"").unwrap()..];
+    let list = &list[..list.find(']').unwrap()];
+    list.split('"')
+        .skip(3)
+        .step_by(2)
+        .map(|hex| {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn udp_sniffs_quic_across_datagrams() {
+    run(async || {
+        let blocked = udp_echo().await;
+        let open = udp_echo().await;
+        let route = format!(
+            "{OPEN_ROUTE}\
+             [[route.rules]]\naction = \"sniff\"\n\
+             [[route.rules]]\nprotocol = \"quic\"\ndomain = \"quic-sniff.test\"\nport = {}\naction = \"reject\"\n",
+            blocked.port()
+        );
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        let chrome = quic_datagrams("chrome");
+        assert_eq!(chrome.len(), 6);
+        let psk = psk();
+        let key = HeaderKey::new(&psk);
+        let mut buf = vec![0u8; 4096];
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // The ClientHello spans two datagrams; the rule needs both to match.
+        for (id, datagram) in chrome.iter().enumerate() {
+            let packet = client_packet(11, id as u64, blocked, datagram);
+            socket.send_to(&packet, server.udp).await.unwrap();
+        }
+        assert!(
+            timeout(Duration::from_millis(500), socket.recv(&mut buf))
+                .await
+                .is_err()
+        );
+        // To another port the same flow passes, every datagram in order.
+        for (id, datagram) in chrome.iter().enumerate() {
+            let packet = client_packet(12, id as u64, open, datagram);
+            socket.send_to(&packet, server.udp).await.unwrap();
+        }
+        for datagram in &chrome {
+            let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let reply = open_server_packet(&key, &psk, &mut buf[..n], now()).unwrap();
+            assert_eq!(reply.payload, &datagram[..]);
+        }
+        // Not QUIC: no wait, no match.
+        let start = std::time::Instant::now();
+        socket
+            .send_to(&client_packet(13, 0, blocked, b"plain"), server.udp)
+            .await
+            .unwrap();
+        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = open_server_packet(&key, &psk, &mut buf[..n], now()).unwrap();
+        assert_eq!(reply.payload, b"plain");
+        assert!(start.elapsed() < Duration::from_millis(200));
+        // A hello whose second half never comes still counts as QUIC once
+        // the sniff times out, but without a host the rule does not match.
+        let start = std::time::Instant::now();
+        socket
+            .send_to(&client_packet(14, 0, blocked, &chrome[0]), server.udp)
+            .await
+            .unwrap();
+        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = open_server_packet(&key, &psk, &mut buf[..n], now()).unwrap();
+        assert_eq!(reply.payload, &chrome[0][..]);
+        assert!(start.elapsed() >= Duration::from_millis(300));
+    });
+}
+
 /// Serves one JSON rule-set with `ETag` `"v1"`; counts full and 304 answers.
 async fn rule_set_server(body: &'static str) -> (SocketAddr, Rc<Cell<u32>>, Rc<Cell<u32>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -19,7 +19,7 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
-use ssp_route::{Network, RejectMethod};
+use ssp_route::{Network, RejectMethod, Sniff};
 
 use crate::{
     dial,
@@ -248,7 +248,9 @@ async fn relay(
     } else {
         Some(&upstream.buf[initial_payload.clone()])
     };
-    let plan = match route::decide(server, Network::Tcp, peer, &target, payload).await {
+    let sniff =
+        async |s: &Sniff| payload.and_then(|b| ssp_route::sniff(Network::Tcp, b, &s.sniffers));
+    let plan = match route::decide(server, Network::Tcp, peer, &target, sniff).await {
         Verdict::Direct(plan) => plan,
         Verdict::Block => return Ok(()),
         Verdict::Reject(RejectMethod::Default) => {

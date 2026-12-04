@@ -1,10 +1,13 @@
 //! Recognizing a protocol, and the host it names, from the first bytes a
-//! client sends: the TLS `ClientHello` SNI and the HTTP/1 Host header.
+//! client sends: the TLS `ClientHello` SNI, the HTTP/1 Host header, and the
+//! SNI in a QUIC Initial (see [`crate::QuicSniffer`]).
 
-use crate::{MAX_DOMAIN_LEN, Network, Protocol, Sniffer};
+use crate::{MAX_DOMAIN_LEN, Network, Protocol, QuicProgress, QuicSniffer, Sniffer};
 
 /// The protocol and lowercase host found in `payload`, trying `sniffers`
-/// in order. QUIC is not recognized yet.
+/// in order. For UDP this looks at one datagram only: a QUIC `ClientHello`
+/// spread over several comes back as QUIC without a host; feed all of them
+/// to a [`QuicSniffer`] instead.
 #[must_use]
 pub fn sniff(
     network: Network,
@@ -25,12 +28,19 @@ pub fn sniff(
             return Some((Protocol::Http, host.host().map(host_name)));
         }
     }
+    if network == Network::Udp && wants(Sniffer::Quic) {
+        return match QuicSniffer::new().push(payload) {
+            QuicProgress::NotQuic => None,
+            QuicProgress::NeedMore => Some((Protocol::Quic, None)),
+            QuicProgress::Done(host) => Some((Protocol::Quic, host)),
+        };
+    }
     None
 }
 
 /// A recognized protocol, with or without a usable host name.
 #[derive(Debug, PartialEq, Eq)]
-enum Seen<'a> {
+pub(crate) enum Seen<'a> {
     Named(&'a str),
     Unnamed,
 }
@@ -40,7 +50,7 @@ impl<'a> Seen<'a> {
         valid_host(bytes).map_or(Self::Unnamed, Self::Named)
     }
 
-    fn host(self) -> Option<&'a str> {
+    pub(crate) fn host(self) -> Option<&'a str> {
         match self {
             Self::Named(host) => Some(host),
             Self::Unnamed => None,
@@ -48,7 +58,7 @@ impl<'a> Seen<'a> {
     }
 }
 
-fn host_name(host: &str) -> Box<str> {
+pub(crate) fn host_name(host: &str) -> Box<str> {
     host.to_ascii_lowercase().into_boxed_str()
 }
 
@@ -101,8 +111,13 @@ fn tls_server_name(payload: &[u8]) -> Option<Seen<'_>> {
         return None;
     }
     let record_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
-    let record = &c.0[..record_len.min(c.0.len())];
-    let mut c = Cursor(record);
+    client_hello(&c.0[..record_len.min(c.0.len())])
+}
+
+/// The SNI of a handshake message, the same way: `None` if `message` is not
+/// a `ClientHello` or ends before its extensions.
+pub(crate) fn client_hello(message: &[u8]) -> Option<Seen<'_>> {
+    let mut c = Cursor(message);
     let handshake = c.take(4)?;
     if handshake[0] != 1 {
         return None;

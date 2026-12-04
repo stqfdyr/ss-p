@@ -10,7 +10,7 @@ use std::{
 
 use ssp_route::{
     Action, Destination, Host, MAX_DOMAIN_LEN, Metadata, Network, Protocol, RejectMethod, Resolve,
-    RouteOptions, Strategy, lowercase,
+    RouteOptions, Sniff, Strategy, lowercase,
 };
 use tokio::time::{Instant, timeout};
 
@@ -79,14 +79,18 @@ impl FloodGuard {
     }
 }
 
-/// Runs the rules for one destination. `payload` is the first data from the
-/// client, for `sniff` rules.
+/// A protocol found by sniffing, with the lowercase host it names.
+pub(crate) type Sniffed = (Protocol, Option<Box<str>>);
+
+/// Runs the rules for one destination. `sniff` carries out a `sniff` rule on
+/// the client's first data; it runs only when such a rule is reached, and
+/// only until it finds something.
 pub(crate) async fn decide(
     server: &Server,
     network: Network,
     source: SocketAddr,
     target: &Target,
-    payload: Option<&[u8]>,
+    mut sniff: impl AsyncFnMut(&Sniff) -> Option<Sniffed>,
 ) -> Verdict {
     let route = &server.config.route;
     let router = server.router();
@@ -100,7 +104,7 @@ pub(crate) async fn decide(
     let mut options = RouteOptions::default();
     let mut resolved: Option<Addrs> = None;
     let mut strategy = server.config.dns.strategy.0;
-    let mut sniffed: Option<(Protocol, Option<Box<str>>)> = None;
+    let mut sniffed: Option<Sniffed> = None;
     let mut from = 0;
     let outbound = loop {
         let md = Metadata {
@@ -145,10 +149,8 @@ pub(crate) async fn decide(
                 }
             }
             Action::Sniff(s) => {
-                if sniffed.is_none()
-                    && let Some(bytes) = payload
-                {
-                    sniffed = ssp_route::sniff(network, bytes, &s.sniffers);
+                if sniffed.is_none() {
+                    sniffed = sniff(s).await;
                 }
             }
         }

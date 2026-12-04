@@ -15,6 +15,9 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 regex = "1"
 # .srs bodies are zlib streams; pure Rust, with an output limit.
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+# QUIC Initial keys (HKDF), header protection and AES-128-GCM, for sniffing
+# the server name of a QUIC ClientHello; ss2022 already uses ring.
+ring = { version = "0.17", default-features = false }
 thiserror = "2"
 
 [dev-dependencies]
