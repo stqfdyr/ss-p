@@ -1,0 +1,13 @@
+[package]
+name = "ssp-dns"
+description = "DNS for ssp: A/AAAA wire format and an answer cache, without IO."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror = "2"
+
+[lints]
+workspace = true

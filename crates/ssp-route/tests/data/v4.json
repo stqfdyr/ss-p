@@ -1,0 +1,114 @@
+{
+  "version": 4,
+  "rules": [
+    {
+      "domain": [
+        "exact.example"
+      ],
+      "domain_suffix": [
+        "root.example",
+        ".dot.example"
+      ]
+    },
+    {
+      "domain_keyword": [
+        "kwd"
+      ],
+      "domain_regex": [
+        "^re[0-9]+\\.example$"
+      ]
+    },
+    {
+      "ip_cidr": [
+        "198.51.100.0/24",
+        "2001:db8:1::/48"
+      ]
+    },
+    {
+      "source_ip_cidr": [
+        "192.0.2.0/24"
+      ],
+      "port": [
+        8443
+      ],
+      "port_range": [
+        "9000:9010"
+      ]
+    },
+    {
+      "source_port": [
+        5353
+      ],
+      "source_port_range": [
+        "60000:"
+      ],
+      "network": [
+        "udp"
+      ]
+    },
+    {
+      "type": "logical",
+      "mode": "and",
+      "rules": [
+        {
+          "domain_suffix": [
+            "and.example"
+          ]
+        },
+        {
+          "port": [
+            80
+          ],
+          "invert": true
+        }
+      ]
+    },
+    {
+      "type": "logical",
+      "mode": "or",
+      "invert": true,
+      "rules": [
+        {
+          "network": [
+            "tcp"
+          ]
+        },
+        {
+          "port": [
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "process_name": [
+        "curl"
+      ],
+      "domain": [
+        "never.example"
+      ]
+    },
+    {
+      "domain": [
+        "xn--fiqs8s.example",
+        "日本.example"
+      ]
+    },
+    {
+      "network_type": [
+        "wifi"
+      ],
+      "domain": [
+        "nt.example"
+      ]
+    },
+    {
+      "default_interface_address": [
+        "10.0.0.0/8"
+      ],
+      "domain": [
+        "dia.example"
+      ]
+    }
+  ]
+}

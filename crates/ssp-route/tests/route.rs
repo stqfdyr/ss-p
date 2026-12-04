@@ -1,0 +1,496 @@
+//! Matching semantics end to end: TOML route rules, rule-sets in both formats.
+
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+
+use serde::Deserialize;
+use ssp_route::{Action, Destination, Metadata, Network, Router, RuleOptions, RuleSet};
+
+#[derive(Deserialize)]
+struct Config {
+    rules: Vec<RuleOptions>,
+}
+
+const OUTBOUNDS: &[&str] = &["direct", "v4"];
+
+fn router(toml_text: &str, sets: &[&str]) -> Router {
+    let config: Config = toml::from_str(toml_text).unwrap();
+    Router::compile(&config.rules, sets, OUTBOUNDS).unwrap()
+}
+
+fn compile_error(toml_text: &str) -> String {
+    let config: Result<Config, _> = toml::from_str(toml_text);
+    match config {
+        Err(e) => e.to_string(),
+        Ok(config) => Router::compile(&config.rules, &["set"], OUTBOUNDS)
+            .unwrap_err()
+            .to_string(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Probe<'a> {
+    network: Network,
+    source: &'a str,
+    domain: Option<&'a str>,
+    ip: Option<&'a str>,
+    port: u16,
+    resolved: &'a [IpAddr],
+}
+
+const PROBE: Probe<'static> = Probe {
+    network: Network::Tcp,
+    source: "203.0.113.9:40000",
+    domain: None,
+    ip: None,
+    port: 443,
+    resolved: &[],
+};
+
+impl<'a> Probe<'a> {
+    fn domain(domain: &'a str) -> Self {
+        Self {
+            domain: Some(domain),
+            ..PROBE
+        }
+    }
+
+    fn ip(ip: &'a str) -> Self {
+        Self {
+            ip: Some(ip),
+            ..PROBE
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&Metadata<'_>) -> R) -> R {
+        let destination = match (self.domain, self.ip) {
+            (Some(d), _) => Destination::Domain(d, self.port),
+            (None, Some(ip)) => Destination::Ip(SocketAddr::new(ip.parse().unwrap(), self.port)),
+            (None, None) => panic!("probe needs a destination"),
+        };
+        f(&Metadata {
+            network: self.network,
+            source: self.source.parse().unwrap(),
+            destination,
+            sniffed_domain: None,
+            protocol: None,
+            resolved: self.resolved,
+        })
+    }
+}
+
+fn first(router: &Router, probe: Probe<'_>) -> Option<usize> {
+    probe.with(|md| router.first_match(0, md).map(|(i, _)| i))
+}
+
+#[test]
+fn groups_and_items() {
+    let r = router(
+        r#"
+        [[rules]]
+        domain_suffix = "example.com"
+        port = [80, 443]
+        outbound = "direct"
+
+        [[rules]]
+        domain = "only.test"
+        ip_cidr = "198.51.100.0/24"
+        outbound = "direct"
+        "#,
+        &[],
+    );
+    assert_eq!(first(&r, Probe::domain("a.example.com")), Some(0));
+    assert_eq!(
+        first(
+            &r,
+            Probe {
+                port: 22,
+                ..Probe::domain("a.example.com")
+            }
+        ),
+        None
+    );
+    // domain and ip_cidr share the destination-address group: either one.
+    assert_eq!(first(&r, Probe::domain("only.test")), Some(1));
+    assert_eq!(first(&r, Probe::ip("198.51.100.1")), Some(1));
+    assert_eq!(first(&r, Probe::ip("198.51.101.1")), None);
+    // An unresolved domain never matches ip_cidr; resolved addresses do.
+    let resolved = ["198.51.100.7".parse().unwrap()];
+    assert_eq!(
+        first(
+            &r,
+            Probe {
+                resolved: &resolved,
+                ..Probe::domain("other.test")
+            }
+        ),
+        Some(1)
+    );
+}
+
+#[test]
+fn invert_and_logical() {
+    let r = router(
+        r#"
+        [[rules]]
+        type = "logical"
+        mode = "and"
+        rules = [{ domain_suffix = "a.test" }, { port = 80, invert = true }]
+        outbound = "direct"
+
+        [[rules]]
+        network = "udp"
+        invert = true
+        outbound = "v4"
+        "#,
+        &[],
+    );
+    assert_eq!(first(&r, Probe::domain("x.a.test")), Some(0));
+    assert_eq!(
+        first(
+            &r,
+            Probe {
+                port: 80,
+                ..Probe::domain("x.a.test")
+            }
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        first(
+            &r,
+            Probe {
+                network: Network::Udp,
+                port: 80,
+                ..Probe::domain("x.a.test")
+            }
+        ),
+        None
+    );
+}
+
+#[test]
+fn single_rule_sets_merge_into_outer_groups() {
+    let mut r = router(
+        r#"
+        [[rules]]
+        domain = "outer.test"
+        rule_set = "ips"
+        outbound = "direct"
+
+        [[rules]]
+        port = 8080
+        rule_set = "two"
+        outbound = "v4"
+        "#,
+        &["ips", "two"],
+    );
+    let ips: ssp_route::PlainRuleSet =
+        serde_json::from_str(r#"{"version":3,"rules":[{"ip_cidr":"192.0.2.0/24"}]}"#).unwrap();
+    r.set_rule_set(0, Arc::new(RuleSet::from_rules(&ips.rules).unwrap()));
+    let two =
+        RuleSet::from_json(br#"{"version":3,"rules":[{"domain":"x.test"},{"domain":"y.test"}]}"#)
+            .unwrap();
+    r.set_rule_set(1, Arc::new(two));
+    // Merged: outer domain OR the set's ip_cidr.
+    assert_eq!(first(&r, Probe::domain("outer.test")), Some(0));
+    assert_eq!(first(&r, Probe::ip("192.0.2.1")), Some(0));
+    // Not mergeable (two rules): outer groups AND any rule of the set.
+    assert_eq!(
+        first(
+            &r,
+            Probe {
+                port: 8080,
+                ..Probe::domain("y.test")
+            }
+        ),
+        Some(1)
+    );
+    assert_eq!(first(&r, Probe::domain("y.test")), None);
+}
+
+#[test]
+fn ip_cidr_can_match_the_source() {
+    let mut r = router(
+        r#"
+        [[rules]]
+        rule_set = "clients"
+        rule_set_ip_cidr_match_source = true
+        outbound = "direct"
+        "#,
+        &["clients"],
+    );
+    let clients =
+        RuleSet::from_json(br#"{"version":1,"rules":[{"ip_cidr":"203.0.113.0/24"}]}"#).unwrap();
+    r.set_rule_set(0, Arc::new(clients));
+    assert_eq!(first(&r, Probe::ip("8.8.8.8")), Some(0));
+    assert_eq!(
+        first(
+            &r,
+            Probe {
+                source: "192.0.2.1:1",
+                ..Probe::ip("203.0.113.1")
+            }
+        ),
+        None
+    );
+}
+
+#[test]
+fn rule_without_conditions_matches_everything() {
+    let r = router("[[rules]]\noutbound = \"v4\"\n", &[]);
+    assert_eq!(first(&r, Probe::ip("192.0.2.1")), Some(0));
+}
+
+#[test]
+fn empty_rule_set_matches_nothing() {
+    let r = router(
+        "[[rules]]\nrule_set = \"later\"\noutbound = \"direct\"\n",
+        &["later"],
+    );
+    assert_eq!(first(&r, Probe::domain("a.test")), None);
+}
+
+#[test]
+fn non_final_actions_continue() {
+    let r = router(
+        r#"
+        [[rules]]
+        action = "sniff"
+
+        [[rules]]
+        action = "resolve"
+        strategy = "prefer_ipv4"
+
+        [[rules]]
+        ip_is_private = true
+        action = "reject"
+
+        [[rules]]
+        action = "route-options"
+        udp_timeout = "1m"
+        "#,
+        &[],
+    );
+    let resolved = ["10.1.2.3".parse().unwrap()];
+    let probe = Probe::domain("intranet.test");
+    let steps: Vec<_> = probe.with(|md| {
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some((i, action)) = r.first_match(from, md) {
+            out.push(i);
+            if action.is_final() {
+                break;
+            }
+            from = i + 1;
+        }
+        out
+    });
+    assert_eq!(steps, [0, 1, 3]);
+    let with_resolved = Probe {
+        resolved: &resolved,
+        ..probe
+    };
+    let action = with_resolved.with(|md| r.first_match(2, md).map(|(_, a)| a.clone()));
+    assert!(matches!(action, Some(Action::Reject(_))));
+    assert!(r.uses_destination_ip());
+}
+
+#[test]
+fn invalid_rules_are_named() {
+    let cases = [
+        (
+            "[[rules]]\ndomain = \"a\"\noutbund = \"direct\"\n",
+            "outbund",
+        ),
+        (
+            "[[rules]]\ndomain = \"a\"\n",
+            "route action needs an outbound",
+        ),
+        (
+            "[[rules]]\ndomain = \"a\"\noutbound = \"nope\"\n",
+            "outbound \"nope\" not found",
+        ),
+        (
+            "[[rules]]\ndomain = \"a\"\naction = \"reject\"\noutbound = \"direct\"\n",
+            "outbound does not apply",
+        ),
+        (
+            "[[rules]]\naction = \"reject\"\nmethod = \"drop\"\nno_drop = true\n",
+            "no_drop does not apply",
+        ),
+        (
+            "[[rules]]\ntype = \"logical\"\nrules = [{ domain = \"a\" }]\noutbound = \"direct\"\n",
+            "needs a mode",
+        ),
+        (
+            "[[rules]]\ntype = \"logical\"\nmode = \"and\"\nrules = [{ domain = \"a\", outbound = \"direct\" }]\noutbound = \"direct\"\n",
+            "rules[0]: rules[0]: outbound: sub-rules take no action",
+        ),
+        (
+            "[[rules]]\nrule_set = \"nope\"\noutbound = \"direct\"\n",
+            "rule-set \"nope\" not found",
+        ),
+        (
+            "[[rules]]\nip_cidr = \"10.0.0.0/33\"\noutbound = \"direct\"\n",
+            "ip_cidr: 0: invalid prefix",
+        ),
+        (
+            "[[rules]]\ndomain_regex = \"(\"\noutbound = \"direct\"\n",
+            "domain_regex",
+        ),
+        (
+            "[[rules]]\ndomain = \"a\"\naction = \"hijack-dns\"\n",
+            "not supported",
+        ),
+        (
+            "[[rules]]\ndomain = \"a\"\naction = \"sniff\"\nsniffer = \"ssh\"\n",
+            "sniffer \"ssh\"",
+        ),
+        (
+            "[[rules]]\ndomain = \"a\"\naction = \"route-options\"\n",
+            "sets nothing",
+        ),
+        (
+            "[[rules]]\nprotocol = \"tls\"\naction = \"resolve\"\ntimeout = \"5\"\n",
+            "timeout: invalid duration",
+        ),
+    ];
+    for (text, expected) in cases {
+        let error = compile_error(text);
+        assert!(error.contains(expected), "{text:?}: {error}");
+    }
+}
+
+/// The same rules as JSON source and as `.srs` compiled by sing-box 1.14.7,
+/// versions 1 to 5 (`tests/data`), must agree with each other and with the
+/// expected results.
+#[test]
+#[allow(clippy::too_many_lines)] // one table of probes
+fn binary_rule_sets_match_their_sources() {
+    let tcp = |domain| Probe::domain(domain);
+    let expected: &[(Probe<'_>, bool)] = &[
+        (tcp("exact.example"), true),
+        (tcp("a.exact.example"), false),
+        (tcp("root.example"), true),
+        (tcp("x.root.example"), true),
+        (tcp("xroot.example"), false),
+        (tcp("a.dot.example"), true),
+        (tcp("dot.example"), false),
+        (tcp("akwdb.test"), true),
+        (tcp("re12.example"), true),
+        (tcp("re.example"), false),
+        (Probe::ip("198.51.100.7"), true),
+        (Probe::ip("2001:db8:1::5"), true),
+        (Probe::ip("2001:db8:2::5"), false),
+        (
+            Probe {
+                source: "192.0.2.5:1",
+                port: 8443,
+                ..tcp("z.test")
+            },
+            true,
+        ),
+        (
+            Probe {
+                source: "192.0.2.5:1",
+                port: 9005,
+                ..tcp("z.test")
+            },
+            true,
+        ),
+        (
+            Probe {
+                source: "192.0.2.5:1",
+                port: 9011,
+                ..tcp("z.test")
+            },
+            false,
+        ),
+        (
+            Probe {
+                network: Network::Udp,
+                source: "198.18.0.1:5353",
+                port: 1,
+                ..tcp("z.test")
+            },
+            true,
+        ),
+        (
+            Probe {
+                network: Network::Udp,
+                source: "198.18.0.1:61000",
+                port: 1,
+                ..tcp("z.test")
+            },
+            true,
+        ),
+        (
+            Probe {
+                network: Network::Udp,
+                source: "198.18.0.1:1234",
+                port: 1,
+                ..tcp("z.test")
+            },
+            false,
+        ),
+        (
+            Probe {
+                network: Network::Udp,
+                port: 2,
+                ..tcp("z.test")
+            },
+            true,
+        ),
+        (tcp("b.and.example"), true),
+        (
+            Probe {
+                port: 80,
+                ..tcp("b.and.example")
+            },
+            false,
+        ),
+        (tcp("never.example"), false),
+        (tcp("nt.example"), false),
+        (tcp("dia.example"), false),
+        (tcp("pnr.example"), false),
+        (tcp("\u{65e5}\u{672c}.example"), true),
+        (tcp("xn--fiqs8s.example"), true),
+    ];
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+    for version in 1..=5 {
+        let json = std::fs::read(format!("{dir}/v{version}.json")).unwrap();
+        let srs = std::fs::read(format!("{dir}/v{version}.srs")).unwrap();
+        let from_json = RuleSet::from_json(&json).unwrap();
+        let from_srs = RuleSet::from_binary(&srs).unwrap();
+        assert_eq!(from_srs.len(), from_json.len(), "v{version}");
+        assert_eq!(
+            from_srs.client_only_fields(),
+            from_json.client_only_fields(),
+            "v{version}"
+        );
+        let mut r = router(
+            "[[rules]]\nrule_set = [\"set\"]\noutbound = \"direct\"\n",
+            &["set"],
+        );
+        let mut r2 = r.clone();
+        r.set_rule_set(0, Arc::new(from_json));
+        r2.set_rule_set(0, Arc::new(from_srs));
+        for (i, (probe, want)) in expected.iter().enumerate() {
+            assert_eq!(
+                first(&r, *probe).is_some(),
+                *want,
+                "v{version} json probe {i}"
+            );
+            assert_eq!(
+                first(&r2, *probe).is_some(),
+                *want,
+                "v{version} srs probe {i}"
+            );
+        }
+    }
+}

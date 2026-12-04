@@ -1,0 +1,194 @@
+//! Domain matching: exact names, suffixes, keywords and regular expressions.
+
+use std::collections::HashSet;
+
+use regex::RegexSet;
+
+use crate::{Error, Result};
+
+/// The three kinds of key sing-box's domain matcher stores.
+///
+/// - exact: `domain` entries.
+/// - root suffix: `domain_suffix` without a leading dot; matches the name
+///   itself and every subdomain (`example.com` matches `a.example.com`, not
+///   `aexample.com`).
+/// - string suffix: `domain_suffix` with a leading dot, and the legacy
+///   `.srs` v1 encoding; matches any name ending in the string.
+#[derive(Debug, Default)]
+pub(crate) struct DomainSet {
+    exact: HashSet<Box<str>>,
+    root: HashSet<Box<str>>,
+    suffix: HashSet<Box<str>>,
+    /// Some string suffix does not start with a dot (only crafted `.srs`
+    /// files have these), so every position must be tried, not only dots.
+    suffix_any_start: bool,
+}
+
+impl DomainSet {
+    pub(crate) fn add_domain(&mut self, domain: &str) {
+        self.exact.insert(domain.into());
+    }
+
+    /// A `domain_suffix` entry as written in rules.
+    pub(crate) fn add_suffix(&mut self, suffix: &str) {
+        if suffix.starts_with('.') {
+            self.add_string_suffix(suffix);
+        } else {
+            self.root.insert(suffix.into());
+        }
+    }
+
+    pub(crate) fn add_root_suffix(&mut self, suffix: &str) {
+        self.root.insert(suffix.into());
+    }
+
+    pub(crate) fn add_string_suffix(&mut self, suffix: &str) {
+        if !suffix.starts_with('.') {
+            self.suffix_any_start = true;
+        }
+        self.suffix.insert(suffix.into());
+    }
+
+    pub(crate) fn shrink(&mut self) {
+        self.exact.shrink_to_fit();
+        self.root.shrink_to_fit();
+        self.suffix.shrink_to_fit();
+    }
+
+    /// `domain` must be lowercase.
+    pub(crate) fn matches(&self, domain: &str) -> bool {
+        if self.exact.contains(domain) || self.root.contains(domain) || self.suffix.contains(domain)
+        {
+            return true;
+        }
+        let check_root = !self.root.is_empty();
+        let check_suffix = !self.suffix.is_empty();
+        if self.suffix_any_start
+            && domain
+                .char_indices()
+                .skip(1)
+                .any(|(i, _)| self.suffix.contains(&domain[i..]))
+        {
+            return true;
+        }
+        for (i, byte) in domain.bytes().enumerate() {
+            if byte != b'.' {
+                continue;
+            }
+            if check_root && self.root.contains(&domain[i + 1..]) {
+                return true;
+            }
+            if check_suffix && !self.suffix_any_start && self.suffix.contains(&domain[i..]) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The destination-address items of one rule: any of them matching satisfies the group.
+#[derive(Debug, Default)]
+pub(crate) struct DomainItems {
+    pub(crate) set: Option<DomainSet>,
+    pub(crate) keywords: Box<[Box<str>]>,
+    pub(crate) regex: Option<RegexSet>,
+}
+
+impl DomainItems {
+    pub(crate) fn matches(&self, domain: Option<&str>) -> bool {
+        let Some(domain) = domain else {
+            return false;
+        };
+        self.set.as_ref().is_some_and(|s| s.matches(domain))
+            || self.keywords.iter().any(|k| domain.contains(&**k))
+            || self.regex.as_ref().is_some_and(|r| r.is_match(domain))
+    }
+}
+
+/// Compile limit per rule's regular expressions, so a hostile rule-set
+/// cannot make compilation take gigabytes.
+const REGEX_SIZE_LIMIT: usize = 8 << 20;
+
+pub(crate) fn compile_regex(patterns: &[String]) -> Result<RegexSet> {
+    regex::RegexSetBuilder::new(patterns)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|e| Error::new(format!("domain_regex: {e}")))
+}
+
+/// Longest name a destination or sniffed domain can have here.
+pub const MAX_DOMAIN_LEN: usize = 255;
+
+/// ASCII-lowercases `domain` into `buf` without allocating; `None` if it is
+/// longer than [`MAX_DOMAIN_LEN`]. sing-box lowercases with full Unicode
+/// rules; non-ASCII names reach a server only as punycode, which is ASCII.
+#[must_use]
+pub fn lowercase<'a>(domain: &str, buf: &'a mut [u8; MAX_DOMAIN_LEN]) -> Option<&'a str> {
+    let out = buf.get_mut(..domain.len())?;
+    out.copy_from_slice(domain.as_bytes());
+    out.make_ascii_lowercase();
+    // ASCII lowercasing keeps UTF-8 valid.
+    std::str::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(domains: &[&str], suffixes: &[&str]) -> DomainSet {
+        let mut s = DomainSet::default();
+        for d in domains {
+            s.add_domain(d);
+        }
+        for d in suffixes {
+            s.add_suffix(d);
+        }
+        s
+    }
+
+    #[test]
+    fn sing_box_suffix_semantics() {
+        let s = set(&["exact.org"], &["example.com", ".sub.net"]);
+        assert!(s.matches("exact.org"));
+        assert!(!s.matches("a.exact.org"));
+        assert!(s.matches("example.com"));
+        assert!(s.matches("a.b.example.com"));
+        assert!(!s.matches("aexample.com"));
+        assert!(!s.matches("example.com.cn"));
+        assert!(s.matches("x.sub.net"));
+        assert!(!s.matches("sub.net"));
+        assert!(!s.matches("xsub.net"));
+    }
+
+    #[test]
+    fn suffix_without_dot_matches_any_ending() {
+        let mut s = DomainSet::default();
+        s.add_string_suffix("ample.com");
+        assert!(s.matches("example.com"));
+        assert!(s.matches("ample.com"));
+        assert!(!s.matches("mple.com"));
+    }
+
+    #[test]
+    fn keywords_and_regex() {
+        let items = DomainItems {
+            set: None,
+            keywords: vec!["goog".into()].into_boxed_slice(),
+            regex: Some(compile_regex(&["^ad[0-9]+\\.".to_owned()]).unwrap()),
+        };
+        assert!(items.matches(Some("www.google.com")));
+        assert!(items.matches(Some("ad42.example.com")));
+        assert!(!items.matches(Some("bad42.example.com")));
+        assert!(!items.matches(None));
+    }
+
+    #[test]
+    fn lowercasing() {
+        let mut buf = [0u8; MAX_DOMAIN_LEN];
+        assert_eq!(
+            lowercase("WWW.Example.COM", &mut buf),
+            Some("www.example.com")
+        );
+        assert_eq!(lowercase(&"a".repeat(256), &mut buf), None);
+    }
+}

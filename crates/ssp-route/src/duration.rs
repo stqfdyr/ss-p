@@ -1,0 +1,91 @@
+//! Go `time.ParseDuration` syntax, as sing-box writes durations.
+
+use std::time::Duration;
+
+use crate::{Error, Result};
+
+/// Parses `300ms`, `1.5s`, `1h30m` and the like; `0` alone is zero.
+/// Units: ns, us (or µs, μs), ms, s, m, h. Negative durations are rejected.
+///
+/// # Errors
+/// Malformed text, an unknown unit, or a value beyond `u64` nanoseconds.
+pub fn parse_duration(text: &str) -> Result<Duration> {
+    let bad = || Error::new(format!("invalid duration {text:?}"));
+    if text == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let mut rest = text.strip_prefix('+').unwrap_or(text);
+    if rest.is_empty() {
+        return Err(bad());
+    }
+    let mut total: u128 = 0;
+    while !rest.is_empty() {
+        let int_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let (int_part, after) = rest.split_at(int_end);
+        let (frac_part, after) = match after.strip_prefix('.') {
+            Some(frac) => {
+                let end = frac
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(frac.len());
+                frac.split_at(end)
+            }
+            None => ("", after),
+        };
+        if int_part.is_empty() && frac_part.is_empty() {
+            return Err(bad());
+        }
+        let unit_end = after
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(after.len());
+        let (unit, after) = after.split_at(unit_end);
+        let scale: u128 = match unit {
+            "ns" => 1,
+            "us" | "\u{b5}s" | "\u{3bc}s" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60_000_000_000,
+            "h" => 3_600_000_000_000,
+            _ => return Err(bad()),
+        };
+        let int: u128 = if int_part.is_empty() {
+            0
+        } else {
+            int_part.parse().map_err(|_| bad())?
+        };
+        let mut value = int.checked_mul(scale).ok_or_else(bad)?;
+        // Fraction digits beyond nanosecond precision are dropped, as Go does.
+        let mut unit_scale = scale;
+        for digit in frac_part.bytes() {
+            unit_scale /= 10;
+            value += u128::from(digit - b'0') * unit_scale;
+        }
+        total = total.checked_add(value).ok_or_else(bad)?;
+        rest = after;
+    }
+    let nanos = u64::try_from(total).map_err(|_| bad())?;
+    Ok(Duration::from_nanos(nanos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_durations() {
+        let ms = Duration::from_millis;
+        assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("300ms").unwrap(), ms(300));
+        assert_eq!(parse_duration("1.5s").unwrap(), ms(1500));
+        assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_mins(90));
+        assert_eq!(parse_duration(".5s").unwrap(), ms(500));
+        assert_eq!(
+            parse_duration("10\u{b5}s").unwrap(),
+            Duration::from_micros(10)
+        );
+        for bad in ["", "5", "s", "1d", "-1s", "1.s.", "99999999999999h"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+    }
+}

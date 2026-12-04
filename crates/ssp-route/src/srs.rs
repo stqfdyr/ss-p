@@ -1,0 +1,567 @@
+//! sing-box binary rule-sets (`common/srs/binary.go`), versions 1 to 5.
+//!
+//! `"SRS"`, a version byte, then a zlib stream holding a uvarint rule count
+//! and the rules. Input may come from a remote URL: every count is checked
+//! against the bytes left before anything is allocated, the inflated size is
+//! capped, and nesting and key length are bounded.
+
+use crate::{
+    Error, Result,
+    domain::{DomainItems, DomainSet, compile_regex},
+    ip::{IpSet, IpSetBuilder},
+    port::PortSetBuilder,
+    rule::{DefaultRule, IpItems, LogicalRule, MAX_DEPTH, Matcher, network_bit},
+    ruleset::MAX_VERSION,
+};
+
+const MAGIC: &[u8; 3] = b"SRS";
+/// Inflated size limit; the largest published sets are a few MiB.
+const MAX_INFLATED: usize = 64 << 20;
+/// Longest key in a domain trie: a 253-byte name plus a marker byte, with room.
+const MAX_KEY_LEN: usize = 300;
+
+const ITEM_QUERY_TYPE: u8 = 0;
+const ITEM_NETWORK: u8 = 1;
+const ITEM_DOMAIN: u8 = 2;
+const ITEM_DOMAIN_KEYWORD: u8 = 3;
+const ITEM_DOMAIN_REGEX: u8 = 4;
+const ITEM_SOURCE_IP_CIDR: u8 = 5;
+const ITEM_IP_CIDR: u8 = 6;
+const ITEM_SOURCE_PORT: u8 = 7;
+const ITEM_SOURCE_PORT_RANGE: u8 = 8;
+const ITEM_PORT: u8 = 9;
+const ITEM_PORT_RANGE: u8 = 10;
+const ITEM_PROCESS_NAME: u8 = 11;
+const ITEM_PROCESS_PATH: u8 = 12;
+const ITEM_PACKAGE_NAME: u8 = 13;
+const ITEM_WIFI_SSID: u8 = 14;
+const ITEM_WIFI_BSSID: u8 = 15;
+const ITEM_ADGUARD_DOMAIN: u8 = 16;
+const ITEM_PROCESS_PATH_REGEX: u8 = 17;
+const ITEM_NETWORK_TYPE: u8 = 18;
+const ITEM_NETWORK_IS_EXPENSIVE: u8 = 19;
+const ITEM_NETWORK_IS_CONSTRAINED: u8 = 20;
+const ITEM_NETWORK_INTERFACE_ADDRESS: u8 = 21;
+const ITEM_DEFAULT_INTERFACE_ADDRESS: u8 = 22;
+const ITEM_PACKAGE_NAME_REGEX: u8 = 23;
+const ITEM_FINAL: u8 = 0xFF;
+
+/// Trie markers: a key starting with `\r` is a string suffix, `\n` a root suffix.
+const PREFIX_LABEL: u8 = b'\r';
+const ROOT_LABEL: u8 = b'\n';
+
+pub(crate) fn read(bytes: &[u8], client_only: &mut Vec<&'static str>) -> Result<Vec<Matcher>> {
+    let rest = bytes
+        .strip_prefix(MAGIC)
+        .ok_or_else(|| Error::new("not a sing-box rule-set"))?;
+    let (&version, compressed) = rest
+        .split_first()
+        .ok_or_else(|| Error::new("truncated header"))?;
+    if version > MAX_VERSION {
+        return Err(Error::new(format!("unsupported version {version}")));
+    }
+    let body = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, MAX_INFLATED)
+        .map_err(|e| Error::new(format!("zlib: {:?}", e.status)))?;
+    let mut r = Reader {
+        buf: &body,
+        client_only,
+    };
+    let count = r.count(2)?;
+    (0..count)
+        .map(|i| r.rule(0).map_err(|e| e.at(format_args!("rules[{i}]"))))
+        .collect()
+}
+
+struct Reader<'a, 'c> {
+    buf: &'a [u8],
+    client_only: &'c mut Vec<&'static str>,
+}
+
+fn truncated() -> Error {
+    Error::new("unexpected end of data")
+}
+
+impl<'a> Reader<'a, '_> {
+    fn byte(&mut self) -> Result<u8> {
+        let (&b, rest) = self.buf.split_first().ok_or_else(truncated)?;
+        self.buf = rest;
+        Ok(b)
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+        if n > self.buf.len() {
+            return Err(truncated());
+        }
+        let (head, rest) = self.buf.split_at(n);
+        self.buf = rest;
+        Ok(head)
+    }
+
+    fn uvarint(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.byte()?;
+            if shift == 63 && b > 1 {
+                return Err(Error::new("uvarint overflows 64 bits"));
+            }
+            value |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(Error::new("uvarint overflows 64 bits"))
+    }
+
+    /// A uvarint element count, checked against the bytes left given each
+    /// element's minimum encoded size.
+    fn count(&mut self, min_size: usize) -> Result<usize> {
+        let n = self.uvarint()?;
+        Self::check_count(n, min_size, self.buf.len())
+    }
+
+    fn check_count(n: u64, min_size: usize, left: usize) -> Result<usize> {
+        usize::try_from(n)
+            .ok()
+            .filter(|&n| n.checked_mul(min_size).is_some_and(|need| need <= left))
+            .ok_or_else(truncated)
+    }
+
+    fn rule(&mut self, depth: usize) -> Result<Matcher> {
+        if depth > MAX_DEPTH {
+            return Err(Error::new("logical rules nested too deep"));
+        }
+        match self.byte()? {
+            0 => self.default_rule().map(Matcher::Default),
+            1 => {
+                let and = match self.byte()? {
+                    0 => true,
+                    1 => false,
+                    mode => return Err(Error::new(format!("unknown logical mode {mode}"))),
+                };
+                let count = self.count(2)?;
+                let rules = (0..count)
+                    .map(|i| {
+                        self.rule(depth + 1)
+                            .map_err(|e| e.at(format_args!("rules[{i}]")))
+                    })
+                    .collect::<Result<_>>()?;
+                let invert = self.byte()? != 0;
+                Ok(Matcher::Logical(LogicalRule { and, rules, invert }))
+            }
+            other => Err(Error::new(format!("unknown rule type {other}"))),
+        }
+    }
+
+    fn default_rule(&mut self) -> Result<DefaultRule> {
+        let mut rule = DefaultRule::default();
+        let mut source_ports: Option<PortSetBuilder> = None;
+        let mut ports: Option<PortSetBuilder> = None;
+        loop {
+            let item = self.byte()?;
+            match item {
+                ITEM_NETWORK => {
+                    // Unknown names are kept as an item that never matches, as sing-box does.
+                    let mut bits = 0;
+                    for name in self.strings()? {
+                        bits |= network_bit(name).unwrap_or(0);
+                    }
+                    rule.networks = Some(bits);
+                }
+                ITEM_DOMAIN => {
+                    let set = self.domain_set()?;
+                    rule.domain.get_or_insert_with(DomainItems::default).set = Some(set);
+                }
+                ITEM_DOMAIN_KEYWORD => {
+                    let keywords = self.strings()?.into_iter().map(Into::into).collect();
+                    rule.domain
+                        .get_or_insert_with(DomainItems::default)
+                        .keywords = keywords;
+                }
+                ITEM_DOMAIN_REGEX => {
+                    let patterns: Vec<String> =
+                        self.strings()?.into_iter().map(str::to_owned).collect();
+                    rule.domain.get_or_insert_with(DomainItems::default).regex =
+                        Some(compile_regex(&patterns)?);
+                }
+                ITEM_SOURCE_IP_CIDR => {
+                    rule.source_address
+                        .get_or_insert_with(IpItems::default)
+                        .cidr = Some(self.ip_set()?);
+                }
+                ITEM_IP_CIDR => {
+                    rule.destination_ip
+                        .get_or_insert_with(IpItems::default)
+                        .cidr = Some(self.ip_set()?);
+                }
+                ITEM_SOURCE_PORT | ITEM_PORT => {
+                    let builder = if item == ITEM_PORT {
+                        &mut ports
+                    } else {
+                        &mut source_ports
+                    };
+                    let builder = builder.get_or_insert_with(PortSetBuilder::default);
+                    let count = self.count(2)?;
+                    for _ in 0..count {
+                        let b = self.bytes(2)?;
+                        builder.add(u16::from_be_bytes([b[0], b[1]]));
+                    }
+                }
+                ITEM_SOURCE_PORT_RANGE | ITEM_PORT_RANGE => {
+                    let builder = if item == ITEM_PORT_RANGE {
+                        &mut ports
+                    } else {
+                        &mut source_ports
+                    };
+                    let builder = builder.get_or_insert_with(PortSetBuilder::default);
+                    for range in self.strings()? {
+                        builder.add_range(range)?;
+                    }
+                }
+                ITEM_FINAL => {
+                    rule.invert = self.byte()? != 0;
+                    rule.source_port = source_ports.map(PortSetBuilder::build);
+                    rule.destination_port = ports.map(PortSetBuilder::build);
+                    return Ok(rule);
+                }
+                other => {
+                    let field = self.client_only_item(other)?;
+                    self.never(&mut rule, field);
+                }
+            }
+        }
+    }
+
+    /// Skips a condition only a client device can evaluate; returns its name.
+    fn client_only_item(&mut self, item: u8) -> Result<&'static str> {
+        Ok(match item {
+            ITEM_ADGUARD_DOMAIN => {
+                // DNS filtering rules: parsed to stay in sync, never matched.
+                self.skip_succinct_set()?;
+                "adguard_domain"
+            }
+            ITEM_QUERY_TYPE => {
+                let count = self.count(2)?;
+                self.bytes(count * 2)?;
+                "query_type"
+            }
+            ITEM_NETWORK_TYPE => {
+                let count = self.count(1)?;
+                self.bytes(count)?;
+                "network_type"
+            }
+            ITEM_NETWORK_IS_EXPENSIVE => "network_is_expensive",
+            ITEM_NETWORK_IS_CONSTRAINED => "network_is_constrained",
+            ITEM_NETWORK_INTERFACE_ADDRESS => {
+                let entries = self.count(2)?;
+                for _ in 0..entries {
+                    self.byte()?;
+                    self.skip_prefixes()?;
+                }
+                "network_interface_address"
+            }
+            ITEM_DEFAULT_INTERFACE_ADDRESS => {
+                self.skip_prefixes()?;
+                "default_interface_address"
+            }
+            ITEM_PROCESS_NAME
+            | ITEM_PROCESS_PATH
+            | ITEM_PROCESS_PATH_REGEX
+            | ITEM_PACKAGE_NAME
+            | ITEM_PACKAGE_NAME_REGEX
+            | ITEM_WIFI_SSID
+            | ITEM_WIFI_BSSID => {
+                self.skip_strings()?;
+                match item {
+                    ITEM_PROCESS_NAME => "process_name",
+                    ITEM_PROCESS_PATH => "process_path",
+                    ITEM_PROCESS_PATH_REGEX => "process_path_regex",
+                    ITEM_PACKAGE_NAME => "package_name",
+                    ITEM_PACKAGE_NAME_REGEX => "package_name_regex",
+                    ITEM_WIFI_SSID => "wifi_ssid",
+                    _ => "wifi_bssid",
+                }
+            }
+            other => return Err(Error::new(format!("unknown rule item {other}"))),
+        })
+    }
+
+    fn never(&mut self, rule: &mut DefaultRule, field: &'static str) {
+        rule.never = true;
+        self.client_only.push(field);
+    }
+
+    fn strings(&mut self) -> Result<Vec<&'a str>> {
+        let count = self.count(1)?;
+        (0..count)
+            .map(|_| {
+                let len = self.count(1)?;
+                std::str::from_utf8(self.bytes(len)?).map_err(|_| Error::new("string is not UTF-8"))
+            })
+            .collect()
+    }
+
+    fn skip_strings(&mut self) -> Result<()> {
+        let count = self.count(1)?;
+        for _ in 0..count {
+            let len = self.count(1)?;
+            self.bytes(len)?;
+        }
+        Ok(())
+    }
+
+    fn skip_prefixes(&mut self) -> Result<()> {
+        let count = self.count(6)?;
+        for _ in 0..count {
+            let len = self.uvarint()?;
+            if len != 4 && len != 16 {
+                return Err(Error::new("bad prefix address length"));
+            }
+            #[allow(clippy::cast_possible_truncation)] // 4 or 16
+            self.bytes(len as usize + 1)?;
+        }
+        Ok(())
+    }
+
+    fn ip_set(&mut self) -> Result<IpSet> {
+        if self.byte()? != 1 {
+            return Err(Error::new("unknown IP set version"));
+        }
+        let raw = u64::from_be_bytes(self.bytes(8)?.try_into().map_err(|_| truncated())?);
+        let count = Self::check_count(raw, 10, self.buf.len())?;
+        let mut builder = IpSetBuilder::default();
+        for _ in 0..count {
+            let from = self.ip_bytes()?;
+            let to = self.ip_bytes()?;
+            match (from.len(), to.len()) {
+                (4, 4) => builder.add_range4(be_u32(from), be_u32(to)),
+                (16, 16) => builder.add_range6(be_u128(from), be_u128(to)),
+                _ => return Err(Error::new("IP range mixes address families")),
+            }
+        }
+        Ok(builder.build())
+    }
+
+    fn ip_bytes(&mut self) -> Result<&'a [u8]> {
+        match self.uvarint()? {
+            4 => self.bytes(4),
+            16 => self.bytes(16),
+            _ => Err(Error::new("bad IP address length")),
+        }
+    }
+
+    fn succinct(&mut self) -> Result<Succinct<'a>> {
+        self.byte()?; // Format version; sing-box ignores it.
+        let leaves = self.words()?;
+        let bitmap = self.words()?;
+        let label_count = self.count(1)?;
+        let labels = self.bytes(label_count)?;
+        Ok(Succinct {
+            leaves,
+            bitmap,
+            labels,
+        })
+    }
+
+    fn words(&mut self) -> Result<&'a [u8]> {
+        let count = self.count(8)?;
+        self.bytes(count * 8)
+    }
+
+    fn skip_succinct_set(&mut self) -> Result<()> {
+        self.succinct().map(|_| ())
+    }
+
+    fn domain_set(&mut self) -> Result<DomainSet> {
+        let trie = self.succinct()?;
+        let mut set = DomainSet::default();
+        trie.for_each_key(|key| {
+            match key.first() {
+                Some(&PREFIX_LABEL) => set.add_string_suffix(utf8(&key[1..])?),
+                Some(&ROOT_LABEL) => set.add_root_suffix(utf8(&key[1..])?),
+                Some(_) => set.add_domain(utf8(key)?),
+                None => {}
+            }
+            Ok(())
+        })?;
+        set.shrink();
+        Ok(set)
+    }
+}
+
+fn utf8(bytes: &[u8]) -> Result<&str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::new("domain is not UTF-8"))?;
+    if text.bytes().any(|b| b == PREFIX_LABEL || b == ROOT_LABEL) {
+        return Err(Error::new("marker byte inside a domain key"));
+    }
+    Ok(text)
+}
+
+fn be_u32(b: &[u8]) -> u32 {
+    let mut a = [0u8; 4];
+    a.copy_from_slice(b);
+    u32::from_be_bytes(a)
+}
+
+fn be_u128(b: &[u8]) -> u128 {
+    let mut a = [0u8; 16];
+    a.copy_from_slice(b);
+    u128::from_be_bytes(a)
+}
+
+/// A LOUDS-encoded trie of reversed keys (sing `common/domain/set.go`).
+///
+/// Nodes are numbered breadth-first; the label bitmap holds, for each node in
+/// turn, a 0 per child followed by a 1. The k-th 0 overall (with label
+/// `labels[k]`) creates node k + 1. `leaves` marks nodes that end a key.
+/// Words are big-endian u64s, bits numbered from the least significant.
+struct Succinct<'a> {
+    leaves: &'a [u8],
+    bitmap: &'a [u8],
+    labels: &'a [u8],
+}
+
+fn word(words: &[u8], i: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&words[i * 8..i * 8 + 8]);
+    u64::from_be_bytes(a)
+}
+
+fn bit(words: &[u8], i: usize) -> bool {
+    let w = i / 64;
+    w * 8 < words.len() && word(words, w) >> (i % 64) & 1 == 1
+}
+
+impl Succinct<'_> {
+    /// Calls `f` with every key, un-reversed: the original string.
+    fn for_each_key(&self, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let malformed = || Error::new("malformed domain trie");
+        let words = self.bitmap.len() / 8;
+        let Some(last_one) = (0..words).rev().find_map(|w| {
+            let v = word(self.bitmap, w);
+            (v != 0).then(|| w * 64 + 63 - v.leading_zeros() as usize)
+        }) else {
+            return Err(malformed());
+        };
+        // parent and depth of every node but the root (node 0).
+        let mut parent: Vec<u32> = Vec::with_capacity(self.labels.len());
+        let mut depth: Vec<u16> = Vec::with_capacity(self.labels.len() + 1);
+        depth.push(0);
+        let mut ones = 0usize;
+        for i in 0..=last_one {
+            if bit(self.bitmap, i) {
+                ones += 1;
+                continue;
+            }
+            let child = parent.len() + 1;
+            // Breadth-first numbering puts every parent before its children.
+            if ones >= child || parent.len() >= self.labels.len() {
+                return Err(malformed());
+            }
+            let d = depth[ones] + 1;
+            if usize::from(d) > MAX_KEY_LEN {
+                return Err(Error::new("domain key too long"));
+            }
+            parent.push(u32::try_from(ones).map_err(|_| malformed())?);
+            depth.push(d);
+        }
+        if ones != parent.len() + 1 || parent.len() != self.labels.len() {
+            return Err(malformed());
+        }
+        let mut key = Vec::with_capacity(MAX_KEY_LEN);
+        let mut reversed = Vec::with_capacity(MAX_KEY_LEN);
+        for node in 1..=parent.len() {
+            if !bit(self.leaves, node) {
+                continue;
+            }
+            // Walking up yields the stored (reversed) key backwards: byte
+            // reversed, which is the original for ASCII keys.
+            key.clear();
+            let mut n = node;
+            while n != 0 {
+                key.push(self.labels[n - 1]);
+                n = parent[n - 1] as usize;
+            }
+            if key.is_ascii() {
+                f(&key)?;
+            } else {
+                // sing-box reverses by runes: undo that on the stored order.
+                key.reverse();
+                let stored =
+                    std::str::from_utf8(&key).map_err(|_| Error::new("domain is not UTF-8"))?;
+                reversed.clear();
+                let mut buf = [0u8; 4];
+                for c in stored.chars().rev() {
+                    reversed.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+                f(&reversed)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_ok(bytes: &[u8]) -> Result<Vec<Matcher>> {
+        read(bytes, &mut Vec::new())
+    }
+
+    fn zlib(body: &[u8]) -> Vec<u8> {
+        let mut out = b"SRS\x03".to_vec();
+        out.extend(miniz_oxide::deflate::compress_to_vec_zlib(body, 6));
+        out
+    }
+
+    #[test]
+    fn rejects_bad_headers() {
+        assert!(read_ok(b"").is_err());
+        assert!(read_ok(b"SRX\x01").is_err());
+        assert!(read_ok(b"SRS\x06").is_err());
+        assert!(read_ok(b"SRS\x01garbage").is_err());
+    }
+
+    #[test]
+    fn huge_counts_fail_without_allocating() {
+        // One rule claimed, then a domain-keyword item claiming 2^60 strings.
+        let body = [
+            1,
+            0,
+            ITEM_DOMAIN_KEYWORD,
+            0x80,
+            0x80,
+            0x80,
+            0x80,
+            0x80,
+            0x80,
+            0x80,
+            0x80,
+            0x10,
+        ];
+        assert!(read_ok(&zlib(&body)).is_err());
+        // An IP set claiming u64::MAX ranges.
+        let mut body = vec![1, 0, ITEM_IP_CIDR, 1];
+        body.extend([0xff; 8]);
+        assert!(read_ok(&zlib(&body)).is_err());
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        let mut body = vec![1];
+        for _ in 0..=MAX_DEPTH + 1 {
+            body.extend([1, 0, 1]); // logical, and, one sub-rule
+        }
+        assert!(
+            read_ok(&zlib(&body))
+                .unwrap_err()
+                .to_string()
+                .contains("too deep")
+        );
+    }
+
+    #[test]
+    fn empty_set() {
+        assert_eq!(read_ok(&zlib(&[0])).unwrap().len(), 0);
+    }
+}

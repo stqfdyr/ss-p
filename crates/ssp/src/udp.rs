@@ -11,7 +11,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     io,
-    net::{Ipv6Addr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -24,21 +24,27 @@ use ss2022::{
         seal_server_packet, server_prefix_len,
     },
 };
+use ssp_dns::Family;
+use ssp_route::{Network, Strategy};
 use tokio::{
-    net::{UdpSocket, lookup_host},
+    net::UdpSocket,
     time::{Instant, sleep},
 };
 use tracing::debug;
 
 use crate::{
+    route::{self, Verdict},
     server::{AbortOnDrop, Server, now},
     stats::{Reject, add},
-    target::{for_socket, unmap},
+    target::{Target, for_socket, unmap},
 };
 
 /// SIP022 3.2.4: sessions are remembered at least this long after the last client packet.
 const SESSION_KEEP: Duration = Duration::from_secs(60);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// Lookups one session may wait on; packets beyond it are dropped, as a
+/// congested network would, instead of queueing unbounded tasks.
+const MAX_PENDING_LOOKUPS: u8 = 4;
 /// Largest UDP payload over IPv4.
 const MAX_DATAGRAM: usize = 65_507;
 /// Prefix of a reply from an IPv6 source, the longest.
@@ -70,8 +76,9 @@ struct Session {
     client: Cell<SocketAddr>,
     last_seen: Cell<Instant>,
     outbound: RefCell<Option<Outbound>>,
-    /// Last resolved domain target; real DNS caching arrives with the resolver.
-    resolved: RefCell<Option<(Box<str>, u16, SocketAddr)>>,
+    /// Routing tasks this session's packets are waiting on.
+    pending_lookups: Cell<u8>,
+    memo: RefCell<Option<Memo>>,
 }
 
 struct Outbound {
@@ -154,7 +161,8 @@ fn handle(
             client: Cell::new(from),
             last_seen: Cell::new(Instant::now()),
             outbound: RefCell::new(None),
-            resolved: RefCell::new(None),
+            pending_lookups: Cell::new(0),
+            memo: RefCell::new(None),
         });
         sessions
             .borrow_mut()
@@ -188,36 +196,123 @@ fn forward(
         debug!(error = %e, "udp outbound socket");
         return;
     }
-    let addr = match target {
-        Address::Ip(addr) => unmap(addr),
-        Address::Domain(host, port) => {
-            let cached = session
-                .resolved
-                .borrow()
-                .as_ref()
-                .filter(|(h, p, _)| **h == *host && *p == port)
-                .map(|&(_, _, addr)| addr);
-            if let Some(addr) = cached {
-                addr
-            } else {
-                let host: Box<str> = host.into();
-                let payload = payload.to_vec();
-                let server = Rc::clone(server);
-                let session = Rc::clone(session);
-                tokio::task::spawn_local(async move {
-                    let Ok(Some(addr)) = lookup_host((&*host, port)).await.map(|mut a| a.next())
-                    else {
-                        debug!("udp resolve {host} failed");
-                        return;
-                    };
-                    *session.resolved.borrow_mut() = Some((host, port, addr));
-                    send(&server, &session, addr, &payload);
-                });
-                return;
+    if let Some(memo) = session.memo.borrow().as_ref()
+        && memo.is_for(&target)
+    {
+        if let Some(addr) = memo.addr {
+            send(server, session, addr, payload);
+        }
+        return;
+    }
+    let pending = session.pending_lookups.get();
+    if pending >= MAX_PENDING_LOOKUPS {
+        return;
+    }
+    session.pending_lookups.set(pending + 1);
+    let target = Target::from(&target);
+    let payload = payload.to_vec();
+    let server = Rc::clone(server);
+    let session = Rc::clone(session);
+    tokio::task::spawn_local(async move {
+        let addr = route_destination(&server, &session, &target, &payload).await;
+        session
+            .pending_lookups
+            .set(session.pending_lookups.get() - 1);
+        if addr.is_none() {
+            debug!("udp {:016x} to {target}: not sent", session.client_id);
+        }
+        *session.memo.borrow_mut() = Some(Memo { target, addr });
+        if let Some(addr) = addr {
+            send(&server, &session, addr, &payload);
+        }
+    });
+}
+
+/// The routing outcome for a session's latest destination, so packets to the
+/// same place skip the rules and the resolver.
+struct Memo {
+    target: Target,
+    /// `None`: blocked, rejected or unresolvable; packets are dropped.
+    addr: Option<SocketAddr>,
+}
+
+impl Memo {
+    fn is_for(&self, address: &Address<'_>) -> bool {
+        match (&self.target, address) {
+            (Target::Ip(a), Address::Ip(b)) => *a == unmap(*b),
+            (Target::Domain(h, p), Address::Domain(h2, p2)) => **h == **h2 && p == p2,
+            _ => false,
+        }
+    }
+}
+
+/// Runs the rules and picks the address to send to.
+async fn route_destination(
+    server: &Server,
+    session: &Session,
+    target: &Target,
+    payload: &[u8],
+) -> Option<SocketAddr> {
+    let Verdict::Direct(plan) = route::decide(
+        server,
+        Network::Udp,
+        session.client.get(),
+        target,
+        Some(payload),
+    )
+    .await
+    else {
+        return None;
+    };
+    let dual_stack = {
+        let mut outbound = session.outbound.borrow_mut();
+        let outbound = outbound.as_mut()?;
+        if let Some(timeout) = plan.udp_timeout {
+            outbound.timeout = timeout;
+        }
+        outbound.dual_stack
+    };
+    let block_private = server.config.route.block_private;
+    let usable =
+        |ip: &IpAddr| (dual_stack || ip.is_ipv4()) && !(block_private && route::is_forbidden(*ip));
+    let port = plan.target.port();
+    let ip = match (&plan.target, &plan.resolved) {
+        (Target::Ip(addr), _) => Some(addr.ip()).filter(usable),
+        (Target::Domain(..), Some(addrs)) => addrs.iter().copied().find(usable),
+        (Target::Domain(host, _), None) => {
+            let (first, second) = udp_families(plan.strategy, dual_stack)?;
+            let resolver = &server.resolver;
+            let mut found = resolver
+                .lookup(host, first)
+                .await
+                .ok()
+                .and_then(|a| a.iter().copied().find(usable));
+            if found.is_none()
+                && let Some(second) = second
+            {
+                found = resolver
+                    .lookup(host, second)
+                    .await
+                    .ok()
+                    .and_then(|a| a.iter().copied().find(usable));
             }
+            found
         }
     };
-    send(server, session, addr, payload);
+    ip.map(|ip| SocketAddr::new(ip, port))
+}
+
+/// Families to try for a UDP domain destination, in order. A socket that is
+/// not dual-stack can only reach IPv4.
+fn udp_families(strategy: Strategy, dual_stack: bool) -> Option<(Family, Option<Family>)> {
+    let (first, second) = crate::dial::families(strategy);
+    if dual_stack {
+        Some((first, second))
+    } else if first == Family::V4 || second == Some(Family::V4) {
+        Some((Family::V4, None))
+    } else {
+        None
+    }
 }
 
 fn send(server: &Server, session: &Session, addr: SocketAddr, payload: &[u8]) {

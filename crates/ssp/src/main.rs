@@ -13,7 +13,7 @@ use ssp::{
     config::{Config, LogLevel},
 };
 use tokio::signal::unix::{SignalKind, signal};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const HELP: &str = "\
 ssp: Shadowsocks 2022 server
@@ -48,7 +48,10 @@ fn dispatch() -> Result<(), String> {
     match command.as_str() {
         "run" => run(&config_path(&mut parser)?),
         "check" => {
-            Config::load(&config_path(&mut parser)?).map_err(|e| e.to_string())?;
+            let config = Config::load(&config_path(&mut parser)?).map_err(|e| e.to_string())?;
+            for warning in &config.route.warnings {
+                println!("warning: {warning}");
+            }
             println!("ok");
             Ok(())
         }
@@ -109,6 +112,9 @@ fn generate(parser: &mut lexopt::Parser) -> Result<(), String> {
 fn run(path: &std::path::Path) -> Result<(), String> {
     let config = Config::load(path).map_err(|e| e.to_string())?;
     init_logging(config.log.level);
+    for warning in &config.route.warnings {
+        warn!("{warning}");
+    }
     let listeners = Listeners::bind(&config).map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

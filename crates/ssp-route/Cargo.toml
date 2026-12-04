@@ -7,6 +7,18 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Rule options as written in the TOML config and in JSON rule-set sources.
+serde = { version = "1", features = ["derive"] }
+# Source-format rule-sets are JSON.
+serde_json = { version = "1", default-features = false, features = ["std"] }
+# domain_regex; RE2 syntax like sing-box's Go regexp.
+regex = "1"
+# .srs bodies are zlib streams; pure Rust, with an output limit.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+thiserror = "2"
+
+[dev-dependencies]
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 
 [lints]
 workspace = true

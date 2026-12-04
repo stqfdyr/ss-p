@@ -12,14 +12,19 @@ use ss2022::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{
-        TcpListener, TcpStream, lookup_host,
+        TcpListener, TcpStream,
         tcp::{ReadHalf, WriteHalf},
     },
     time::{Instant, sleep, sleep_until, timeout_at},
 };
 use tracing::{debug, warn};
 
+use ssp_route::{Network, RejectMethod};
+
 use crate::{
+    dial,
+    dns::LookupError,
+    route::{self, Plan, Verdict},
     server::{Server, now},
     stats::{Reject, add},
     target::Target,
@@ -104,7 +109,7 @@ async fn serve(server: &Server, mut stream: TcpStream, peer: SocketAddr) {
     match handshake(server, &mut stream).await {
         Ok(accepted) => {
             debug!("[{id}] {peer} -> {}", accepted.target);
-            match relay(server, stream, accepted).await {
+            match relay(server, stream, peer, accepted).await {
                 Ok(()) => debug!("[{id}] closed after {:?}", accepted_at.elapsed()),
                 Err(e) => debug!("[{id}] closed after {:?}: {e}", accepted_at.elapsed()),
             }
@@ -173,37 +178,51 @@ async fn handshake(server: &Server, stream: &mut TcpStream) -> Result<Accepted, 
     })
 }
 
-async fn connect(server: &Server, target: &Target) -> io::Result<TcpStream> {
-    let deadline = Instant::now() + server.config.tcp.connect_timeout.get();
-    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "connect timed out");
-    let stream = match target {
-        Target::Ip(addr) => timeout_at(deadline, TcpStream::connect(*addr))
-            .await
-            .map_err(|_| timed_out())??,
-        Target::Domain(host, port) => {
-            let addrs = timeout_at(deadline, lookup_host((&**host, *port)))
-                .await
-                .map_err(|_| timed_out())??;
-            let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
-            let mut connected = None;
-            for addr in addrs {
-                match timeout_at(deadline, TcpStream::connect(addr)).await {
-                    Ok(Ok(stream)) => {
-                        connected = Some(stream);
-                        break;
-                    }
-                    Ok(Err(e)) => last = e,
-                    Err(_) => return Err(timed_out()),
-                }
+async fn connect(server: &Server, plan: &Plan) -> io::Result<TcpStream> {
+    let tcp = &server.config.tcp;
+    let block_private = server.config.route.block_private;
+    let fallback_delay = plan.fallback_delay.unwrap_or(tcp.fallback_delay.get());
+    let stream = match (&plan.target, &plan.resolved) {
+        (Target::Ip(addr), _) => {
+            if block_private && route::is_forbidden(addr.ip()) {
+                return Err(LookupError::Forbidden.into());
             }
-            connected.ok_or(last)?
+            dial::connect_one(*addr, tcp.connect_timeout.get()).await?
+        }
+        (Target::Domain(_, port), Some(addrs)) => {
+            let addrs = route::guard(block_private, addrs.clone())?;
+            dial::dial_addrs(
+                &addrs,
+                *port,
+                plan.strategy,
+                fallback_delay,
+                tcp.connect_timeout.get(),
+            )
+            .await?
+        }
+        (Target::Domain(host, port), None) => {
+            dial::dial_name(
+                &server.resolver,
+                host,
+                *port,
+                plan.strategy,
+                fallback_delay,
+                tcp.connect_timeout.get(),
+                block_private,
+            )
+            .await?
         }
     };
     ssp_net::configure_tcp(&stream, &server.tcp_options)?;
     Ok(stream)
 }
 
-async fn relay(server: &Server, mut client: TcpStream, accepted: Accepted) -> io::Result<()> {
+async fn relay(
+    server: &Server,
+    mut client: TcpStream,
+    peer: SocketAddr,
+    accepted: Accepted,
+) -> io::Result<()> {
     let Accepted {
         target,
         mut upstream,
@@ -211,12 +230,42 @@ async fn relay(server: &Server, mut client: TcpStream, accepted: Accepted) -> io
         mut reader,
         request_salt,
     } = accepted;
-    let mut remote = connect(server, &target).await?;
-    if !initial_payload.is_empty() {
-        remote
-            .write_all(&upstream.buf[initial_payload.clone()])
-            .await?;
-        add(&server.stats.bytes_up, initial_payload.len());
+    // Sniff rules need data; most clients send it with the request header.
+    let mut early = None;
+    if initial_payload.is_empty()
+        && let Some(limit) = server.router().sniff_timeout(route::SNIFF_TIMEOUT)
+    {
+        early = first_payload(
+            &mut upstream,
+            &mut reader,
+            &mut client,
+            Instant::now() + limit,
+        )
+        .await?;
+    }
+    let payload = if initial_payload.is_empty() {
+        early.as_deref()
+    } else {
+        Some(&upstream.buf[initial_payload.clone()])
+    };
+    let plan = match route::decide(server, Network::Tcp, peer, &target, payload).await {
+        Verdict::Direct(plan) => plan,
+        Verdict::Block => return Ok(()),
+        Verdict::Reject(RejectMethod::Default) => {
+            let _ = ssp_net::set_linger_zero(&client);
+            return Ok(());
+        }
+        Verdict::Reject(RejectMethod::Drop) => {
+            hold(client, Instant::now() + server.config.tcp.reject_hold.get()).await;
+            return Ok(());
+        }
+        Verdict::Unresolved(e) => return Err(e.into()),
+    };
+    let mut remote = connect(server, &plan).await?;
+    let first = early.as_deref().unwrap_or(&upstream.buf[initial_payload]);
+    if !first.is_empty() {
+        remote.write_all(first).await?;
+        add(&server.stats.bytes_up, first.len());
     }
     let mut sealer = ResponseSealer::new(&server.config.psk, server.random_salt()?, request_salt);
     let mut down_buf =
@@ -331,6 +380,28 @@ async fn pump_down(
         to.write_all(frame).await?;
         add(&server.stats.bytes_down, n);
         activity.set(Instant::now());
+    }
+}
+
+/// Reads the first payload chunk for sniffing, giving up at `deadline`.
+/// Chunk state carries over, so relaying resumes exactly where this stopped.
+async fn first_payload(
+    upstream: &mut ReadAhead,
+    reader: &mut ChunkReader,
+    from: &mut TcpStream,
+    deadline: Instant,
+) -> io::Result<Option<Vec<u8>>> {
+    loop {
+        let need = reader.needed();
+        match timeout_at(deadline, upstream.fill(from, need)).await {
+            Err(_) | Ok(Ok(false)) => return Ok(None),
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(true)) => {}
+        }
+        let chunk = upstream.take(need);
+        if let Chunk::Payload(payload) = reader.open(&mut upstream.buf[chunk]).map_err(invalid)? {
+            return Ok(Some(payload.to_vec()));
+        }
     }
 }
 

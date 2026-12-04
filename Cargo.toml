@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 ss2022 = { path = "crates/ss2022" }
+ssp-dns = { path = "crates/ssp-dns" }
 ssp-net = { path = "crates/ssp-net" }
 ssp-route = { path = "crates/ssp-route" }
 

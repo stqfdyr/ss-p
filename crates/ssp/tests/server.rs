@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::{net::SocketAddr, path::Path, time::Duration};
+use std::{cell::Cell, net::SocketAddr, path::Path, rc::Rc, time::Duration};
 
 use ss2022::{
     Address, Method, Psk, Salt, TAG_LEN,
@@ -39,11 +39,26 @@ struct Running {
     _stop: oneshot::Sender<()>,
 }
 
+/// Test targets live on loopback, so the private-address guard is off
+/// unless a test turns it on.
+const OPEN_ROUTE: &str = "[route]\nblock_private = false\n";
+
 fn start() -> Running {
+    start_with_dns("127.0.0.1:9".parse().unwrap())
+}
+
+fn start_with_dns(dns: SocketAddr) -> Running {
+    start_with(dns, OPEN_ROUTE)
+}
+
+/// Port 9 (discard) as the DNS server: nothing answers, so a test that
+/// needs DNS must bring its own.
+fn start_with(dns: SocketAddr, route: &str) -> Running {
     let config = Config::parse(
         &format!(
             "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-             [tcp]\nhandshake_timeout = \"1s\"\nreject_hold = \"2s\"\n",
+             [tcp]\nhandshake_timeout = \"1s\"\nreject_hold = \"2s\"\n\
+             [dns]\nservers = [\"{dns}\"]\ntimeout = \"1s\"\n{route}",
             METHOD.name()
         ),
         Path::new("."),
@@ -96,9 +111,13 @@ async fn udp_echo() -> SocketAddr {
 }
 
 fn request(target: SocketAddr, salt_fill: u8, payload: &[u8], extra: &[&[u8]]) -> Vec<u8> {
+    request_to(&Address::Ip(target), salt_fill, payload, extra)
+}
+
+fn request_to(target: &Address<'_>, salt_fill: u8, payload: &[u8], extra: &[&[u8]]) -> Vec<u8> {
     let mut wire = Vec::new();
     let mut sealer = RequestSealer::new(&psk(), Salt::new(&[salt_fill; 16]))
-        .seal_head(&Address::Ip(target), 0, payload, now(), &mut wire)
+        .seal_head(target, 0, payload, now(), &mut wire)
         .unwrap();
     for chunk in extra {
         let start = wire.len();
@@ -223,6 +242,10 @@ fn silent_connection_times_out_into_the_same_hold() {
 }
 
 fn client_packet(session: u64, packet_id: u64, target: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    client_packet_to(session, packet_id, &Address::Ip(target), payload)
+}
+
+fn client_packet_to(session: u64, packet_id: u64, target: &Address<'_>, payload: &[u8]) -> Vec<u8> {
     let psk = psk();
     seal_client_packet(
         &HeaderKey::new(&psk),
@@ -231,7 +254,7 @@ fn client_packet(session: u64, packet_id: u64, target: SocketAddr, payload: &[u8
             session_id: session,
             packet_id,
         },
-        &Address::Ip(target),
+        target,
         0,
         payload,
         now(),
@@ -274,5 +297,249 @@ fn udp_relays_and_rejects_replays() {
                 .await
                 .is_err()
         );
+    });
+}
+
+/// A DNS server answering A queries for `echo.test` with 127.0.0.1 and
+/// everything else with NODATA; counts the queries it gets.
+async fn fake_dns() -> (SocketAddr, Rc<Cell<u32>>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let queries = Rc::new(Cell::new(0));
+    let count = Rc::clone(&queries);
+    tokio::task::spawn_local(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            count.set(count.get() + 1);
+            // Header, question, then an 11-byte OPT record.
+            let question = &buf[12..n - 11];
+            let qtype =
+                u16::from_be_bytes([question[question.len() - 4], question[question.len() - 3]]);
+            let hit = qtype == 1 && &question[..11] == b"\x04echo\x04test\x00";
+            let mut reply = buf[..2].to_vec();
+            reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(hit), 0, 0, 0, 0]);
+            reply.extend_from_slice(question);
+            if hit {
+                reply.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            }
+            let _ = socket.send_to(&reply, from).await;
+        }
+    });
+    (addr, queries)
+}
+
+#[test]
+fn domains_resolve_through_the_cache() {
+    run(async || {
+        let (dns, queries) = fake_dns().await;
+        let server = start_with_dns(dns);
+        let echo = tcp_echo().await;
+        for salt in [11, 12] {
+            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+            let wire = request_to(&Address::Domain("Echo.Test", echo.port()), salt, b"hi", &[]);
+            stream.write_all(&wire).await.unwrap();
+            assert_eq!(read_response(&mut stream, salt, 2).await, b"hi");
+        }
+        // One A and one AAAA query for both connections.
+        assert_eq!(queries.get(), 2);
+
+        let udp_echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let packet = client_packet_to(
+            9,
+            0,
+            &Address::Domain("echo.test", udp_echo.port()),
+            b"ping",
+        );
+        socket.send_to(&packet, server.udp).await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let psk = psk();
+        let reply = open_server_packet(&HeaderKey::new(&psk), &psk, &mut buf[..n], now()).unwrap();
+        assert_eq!(reply.payload, b"ping");
+        assert_eq!(queries.get(), 2);
+
+        // An unknown name fails the connection without hanging.
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        let wire = request_to(&Address::Domain("nowhere.test", 80), 13, b"x", &[]);
+        stream.write_all(&wire).await.unwrap();
+        let mut rest = Vec::new();
+        let end = timeout(Duration::from_secs(3), stream.read_to_end(&mut rest))
+            .await
+            .unwrap();
+        assert!(end.is_ok_and(|n| n == 0) || rest.is_empty());
+    });
+}
+
+/// How a routed TCP connection ended: the echoed bytes, or the error kind.
+async fn tcp_outcome(
+    server: SocketAddr,
+    target: &Address<'_>,
+    salt: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>, std::io::ErrorKind> {
+    let mut stream = TcpStream::connect(server).await.unwrap();
+    stream
+        .write_all(&request_to(target, salt, payload, &[]))
+        .await
+        .unwrap();
+    let mut head = vec![0u8; response_fixed_len(METHOD)];
+    match timeout(Duration::from_secs(3), stream.read_exact(&mut head))
+        .await
+        .unwrap()
+    {
+        Ok(_) => {}
+        Err(e) => return Err(e.kind()),
+    }
+    let mut reader: ChunkReader =
+        open_response_head(&psk(), &mut head, &Salt::new(&[salt; 16]), now()).unwrap();
+    let mut received = Vec::new();
+    let mut buf = vec![0u8; 0x1_0000 + TAG_LEN];
+    while received.len() < payload.len() {
+        let chunk = &mut buf[..reader.needed()];
+        stream.read_exact(chunk).await.map_err(|e| e.kind())?;
+        if let Chunk::Payload(plain) = reader.open(chunk).unwrap() {
+            received.extend_from_slice(plain);
+        }
+    }
+    Ok(received)
+}
+
+#[test]
+fn private_destinations_are_blocked_by_default() {
+    run(async || {
+        let server = start_with("127.0.0.1:9".parse().unwrap(), "");
+        let echo = tcp_echo().await;
+        let outcome = tcp_outcome(server.tcp, &Address::Ip(echo), 21, b"hi").await;
+        assert_eq!(outcome, Err(std::io::ErrorKind::UnexpectedEof));
+    });
+}
+
+#[test]
+fn rules_reject_block_and_sniff() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let route = format!(
+            "{OPEN_ROUTE}\
+             [[route.rules]]\naction = \"sniff\"\n\
+             [[route.rules]]\ndomain = \"sniffed.test\"\naction = \"reject\"\n\
+             [[route.rules]]\nnetwork = \"udp\"\nrule_set = \"loopback\"\noutbound = \"block\"\n\
+             [[route.rule_set]]\ntag = \"loopback\"\ntype = \"inline\"\nrules = [{{ ip_cidr = \"127.0.0.0/8\" }}]\n"
+        );
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        // Plain data passes.
+        assert_eq!(
+            tcp_outcome(server.tcp, &Address::Ip(echo), 22, b"plain")
+                .await
+                .unwrap(),
+            b"plain"
+        );
+        // An HTTP request naming a rejected host gets a reset.
+        let http = b"GET / HTTP/1.1\r\nHost: Sniffed.Test\r\n\r\n";
+        assert_eq!(
+            tcp_outcome(server.tcp, &Address::Ip(echo), 23, http).await,
+            Err(std::io::ErrorKind::ConnectionReset)
+        );
+        let other = b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n";
+        assert_eq!(
+            tcp_outcome(server.tcp, &Address::Ip(echo), 24, other)
+                .await
+                .unwrap(),
+            other
+        );
+        // UDP to loopback is blocked by the rule-set: no reply.
+        let udp_echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket
+            .send_to(&client_packet(5, 0, udp_echo, b"x"), server.udp)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        assert!(
+            timeout(Duration::from_millis(300), socket.recv(&mut buf))
+                .await
+                .is_err()
+        );
+    });
+}
+
+/// Serves one JSON rule-set with `ETag` `"v1"`; counts full and 304 answers.
+async fn rule_set_server(body: &'static str) -> (SocketAddr, Rc<Cell<u32>>, Rc<Cell<u32>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (full, revalidated) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let (f, r) = (Rc::clone(&full), Rc::clone(&revalidated));
+    tokio::task::spawn_local(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&request);
+            let reply = if text.contains("If-None-Match: \"v1\"") {
+                r.set(r.get() + 1);
+                "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n".to_owned()
+            } else {
+                f.set(f.get() + 1);
+                format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    (addr, full, revalidated)
+}
+
+#[test]
+fn remote_rule_sets_download_revalidate_and_apply() {
+    run(async || {
+        let dir = std::env::temp_dir().join(format!("ssp-test-remote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (http, full, revalidated) =
+            rule_set_server(r#"{"version":3,"rules":[{"ip_cidr":"127.0.0.0/8"}]}"#).await;
+        let echo = tcp_echo().await;
+        let route = format!(
+            "[route]\nblock_private = false\ncache_dir = \"{}\"\n\
+             [[route.rules]]\nrule_set = \"loopback\"\naction = \"reject\"\n\
+             [[route.rule_set]]\ntag = \"loopback\"\ntype = \"remote\"\n\
+             url = \"http://{http}/loopback.json\"\nupdate_interval = \"300ms\"\n",
+            dir.display()
+        );
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        // Until the download lands the set matches nothing; then loopback is rejected.
+        let mut rejected = false;
+        for salt in 30..60 {
+            if tcp_outcome(server.tcp, &Address::Ip(echo), salt, b"x").await
+                == Err(std::io::ErrorKind::ConnectionReset)
+            {
+                rejected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(rejected, "the downloaded rule-set never applied");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(full.get(), 1);
+        assert!(revalidated.get() >= 1, "no revalidation");
+        assert!(
+            std::fs::read(dir.join("loopback.json"))
+                .unwrap()
+                .starts_with(b"{")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("loopback.etag")).unwrap(),
+            "\"v1\""
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }

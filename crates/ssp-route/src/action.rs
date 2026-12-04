@@ -1,0 +1,298 @@
+//! Rule actions (sing-box `option/rule_action.go`), restricted to what a
+//! server with direct outbounds needs.
+
+use std::{net::IpAddr, time::Duration};
+
+use crate::{Error, Result, RuleOptions, duration::parse_duration};
+
+/// What a matched rule does. [`Action::is_final`] ones end matching; the
+/// others are carried out by the caller, which then asks for the next match
+/// after this rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Connect through an outbound, given as its index in the tag list the
+    /// router was compiled with.
+    Route {
+        outbound: usize,
+        options: RouteOptions,
+    },
+    RouteOptions(RouteOptions),
+    Reject(Reject),
+    /// Resolve a domain destination so later rules can match its addresses,
+    /// and dial those addresses without resolving again.
+    Resolve(Resolve),
+    Sniff(Sniff),
+}
+
+impl Action {
+    #[must_use]
+    pub const fn is_final(&self) -> bool {
+        matches!(self, Self::Route { .. } | Self::Reject(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Host {
+    Ip(IpAddr),
+    Domain(Box<str>),
+}
+
+/// Per-connection settings; later matches override earlier ones field by field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteOptions {
+    pub override_address: Option<Host>,
+    pub override_port: Option<u16>,
+    /// Happy Eyeballs delay before the second address family.
+    pub fallback_delay: Option<Duration>,
+    pub udp_timeout: Option<Duration>,
+}
+
+impl RouteOptions {
+    /// Applies the fields `later` sets.
+    pub fn merge(&mut self, later: &Self) {
+        if later.override_address.is_some() {
+            self.override_address.clone_from(&later.override_address);
+        }
+        self.override_port = later.override_port.or(self.override_port);
+        self.fallback_delay = later.fallback_delay.or(self.fallback_delay);
+        self.udp_timeout = later.udp_timeout.or(self.udp_timeout);
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.override_address.is_none()
+            && self.override_port.is_none()
+            && self.fallback_delay.is_none()
+            && self.udp_timeout.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectMethod {
+    /// TCP reset; UDP packets dropped.
+    Default,
+    /// Close without a reset, or drop silently.
+    Drop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reject {
+    pub method: RejectMethod,
+    /// Never fall back to dropping under a flood of rejections.
+    pub no_drop: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Strategy {
+    /// Both families, IPv6 first (RFC 8305).
+    #[default]
+    AsIs,
+    PreferIpv4,
+    PreferIpv6,
+    Ipv4Only,
+    Ipv6Only,
+}
+
+impl Strategy {
+    /// sing-box names; empty means the default.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "" | "as_is" => Self::AsIs,
+            "prefer_ipv4" => Self::PreferIpv4,
+            "prefer_ipv6" => Self::PreferIpv6,
+            "ipv4_only" => Self::Ipv4Only,
+            "ipv6_only" => Self::Ipv6Only,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Resolve {
+    pub strategy: Strategy,
+    pub timeout: Option<Duration>,
+    pub disable_cache: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sniffer {
+    Tls,
+    Http,
+    Quic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sniff {
+    /// Empty: every sniffer that applies to the network.
+    pub sniffers: Box<[Sniffer]>,
+    pub timeout: Option<Duration>,
+}
+
+/// Action fields of a rule, and which actions accept each.
+const FIELDS: [(&str, &[&str]); 11] = [
+    ("outbound", &["route"]),
+    ("override_address", &["route", "route-options"]),
+    ("override_port", &["route", "route-options"]),
+    ("fallback_delay", &["route", "route-options"]),
+    ("udp_timeout", &["route", "route-options"]),
+    ("method", &["reject"]),
+    ("no_drop", &["reject"]),
+    ("strategy", &["resolve"]),
+    ("disable_cache", &["resolve"]),
+    ("timeout", &["resolve", "sniff"]),
+    ("sniffer", &["sniff"]),
+];
+
+fn present_fields(o: &RuleOptions) -> [bool; FIELDS.len()] {
+    [
+        o.outbound.is_some(),
+        o.override_address.is_some(),
+        o.override_port.is_some(),
+        o.fallback_delay.is_some(),
+        o.udp_timeout.is_some(),
+        o.method.is_some(),
+        o.no_drop,
+        o.strategy.is_some(),
+        o.disable_cache,
+        o.timeout.is_some(),
+        !o.sniffer.is_empty(),
+    ]
+}
+
+/// Sub-rules of a logical rule carry no action.
+pub(crate) fn check_no_action(o: &RuleOptions) -> Result<()> {
+    if o.action.is_some() {
+        return Err(Error::new("sub-rules take no action"));
+    }
+    match FIELDS
+        .iter()
+        .zip(present_fields(o))
+        .find(|(_, present)| *present)
+    {
+        Some(((name, _), _)) => Err(Error::new(format!("{name}: sub-rules take no action"))),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn compile(o: &RuleOptions, outbounds: &[&str]) -> Result<Action> {
+    let name = o.action.as_deref().unwrap_or("route");
+    if !matches!(
+        name,
+        "route" | "route-options" | "reject" | "resolve" | "sniff"
+    ) {
+        return Err(Error::new(match name {
+            "bypass" | "hijack-dns" => format!("action {name:?} is not supported by this server"),
+            _ => format!("unknown action {name:?}"),
+        }));
+    }
+    for ((field, actions), present) in FIELDS.iter().zip(present_fields(o)) {
+        if present && !actions.contains(&name) {
+            return Err(Error::new(format!(
+                "{field} does not apply to action {name:?}"
+            )));
+        }
+    }
+    let duration = |field: &str, value: &Option<String>| -> Result<Option<Duration>> {
+        value
+            .as_deref()
+            .map(parse_duration)
+            .transpose()
+            .map_err(|e| e.at(field))
+    };
+    let options = || -> Result<RouteOptions> {
+        Ok(RouteOptions {
+            override_address: o.override_address.as_deref().map(parse_host).transpose()?,
+            override_port: o.override_port,
+            fallback_delay: duration("fallback_delay", &o.fallback_delay)?,
+            udp_timeout: duration("udp_timeout", &o.udp_timeout)?,
+        })
+    };
+    Ok(match name {
+        "route" => {
+            let tag = o
+                .outbound
+                .as_deref()
+                .ok_or_else(|| Error::new("route action needs an outbound"))?;
+            let outbound = outbounds
+                .iter()
+                .position(|t| *t == tag)
+                .ok_or_else(|| Error::new(format!("outbound {tag:?} not found")))?;
+            Action::Route {
+                outbound,
+                options: options()?,
+            }
+        }
+        "route-options" => {
+            let options = options()?;
+            if options.is_empty() {
+                return Err(Error::new("route-options action sets nothing"));
+            }
+            Action::RouteOptions(options)
+        }
+        "reject" => Action::Reject(reject(o)?),
+        "resolve" => {
+            let strategy = o.strategy.as_deref().unwrap_or("");
+            Action::Resolve(Resolve {
+                strategy: Strategy::from_name(strategy)
+                    .ok_or_else(|| Error::new(format!("unknown strategy {strategy:?}")))?,
+                timeout: duration("timeout", &o.timeout)?,
+                disable_cache: o.disable_cache,
+            })
+        }
+        _ => {
+            let sniffers = o
+                .sniffer
+                .iter()
+                .map(|s| sniffer(s))
+                .collect::<Result<_>>()?;
+            Action::Sniff(Sniff {
+                sniffers,
+                timeout: duration("timeout", &o.timeout)?,
+            })
+        }
+    })
+}
+
+fn reject(o: &RuleOptions) -> Result<Reject> {
+    let method = match o.method.as_deref() {
+        None | Some("default") => RejectMethod::Default,
+        Some("drop") => RejectMethod::Drop,
+        Some("reply") => {
+            return Err(Error::new(
+                "reject method \"reply\" is not supported by this server",
+            ));
+        }
+        Some(other) => return Err(Error::new(format!("unknown reject method {other:?}"))),
+    };
+    if method == RejectMethod::Drop && o.no_drop {
+        return Err(Error::new("no_drop does not apply to method \"drop\""));
+    }
+    Ok(Reject {
+        method,
+        no_drop: o.no_drop,
+    })
+}
+
+fn sniffer(name: &str) -> Result<Sniffer> {
+    match name {
+        "tls" => Ok(Sniffer::Tls),
+        "http" => Ok(Sniffer::Http),
+        "quic" => Ok(Sniffer::Quic),
+        other => Err(Error::new(format!(
+            "sniffer {other:?}: this server sniffs tls, http and quic"
+        ))),
+    }
+}
+
+fn parse_host(text: &str) -> Result<Host> {
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Ok(Host::Ip(ip));
+    }
+    if text.is_empty() || text.len() > 253 || text.contains(|c: char| c.is_whitespace() || c == '/')
+    {
+        return Err(Error::new(format!(
+            "override_address {text:?}: not an IP address or domain"
+        )));
+    }
+    Ok(Host::Domain(text.to_ascii_lowercase().into()))
+}

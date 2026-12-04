@@ -6,6 +6,7 @@ use std::{
     io,
     net::SocketAddr,
     rc::Rc,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -17,12 +18,23 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, sleep},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-use crate::{config::Config, stats::Stats, tcp, udp};
+use ssp_route::{Router, RuleSet};
+use tokio_rustls::TlsConnector;
+
+use crate::{
+    config::{Config, Remote, parse_set},
+    dns::Resolver,
+    fetch::{self, Fetched},
+    route::FloodGuard,
+    stats::Stats,
+    tcp, udp,
+};
 
 /// How long shutdown waits for open TCP connections to finish.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// Interval of the rejected-traffic summary.
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -32,12 +44,16 @@ pub(crate) struct Server {
     pub(crate) salts: RefCell<SaltPool>,
     pub(crate) stats: Stats,
     pub(crate) tcp_options: TcpOptions,
+    pub(crate) resolver: Rc<Resolver>,
+    pub(crate) flood: FloodGuard,
+    /// Current rules; replaced whole when a remote rule-set updates.
+    router: RefCell<Rc<Router>>,
     rng: SystemRandom,
     next_id: Cell<u64>,
 }
 
 impl Server {
-    fn new(config: Config) -> Self {
+    fn new(config: Config, dns_servers: Vec<SocketAddr>) -> Self {
         let tcp = &config.tcp;
         let tcp_options = TcpOptions {
             keepalive: tcp.keepalive.nonzero(),
@@ -49,10 +65,24 @@ impl Server {
             salts: RefCell::new(SaltPool::new(config.limits.salt_pool, now())),
             stats: Stats::default(),
             tcp_options,
+            resolver: Rc::new(Resolver::new(&config.dns, dns_servers)),
+            flood: FloodGuard::default(),
+            router: RefCell::new(Rc::new(config.route.router.clone())),
             rng: SystemRandom::new(),
             next_id: Cell::new(1),
             config,
         }
+    }
+
+    /// The rules in force; a connection keeps the snapshot it started with.
+    pub(crate) fn router(&self) -> Rc<Router> {
+        Rc::clone(&self.router.borrow())
+    }
+
+    fn set_rule_set(&self, index: usize, set: RuleSet) {
+        let mut router = (**self.router.borrow()).clone();
+        router.set_rule_set(index, Arc::new(set));
+        *self.router.borrow_mut() = Rc::new(router);
     }
 
     /// Short per-connection ID for log lines.
@@ -162,7 +192,8 @@ impl Listeners {
     /// # Errors
     /// Registering a socket with the runtime failed.
     pub async fn serve(self, config: Config, shutdown: impl Future<Output = ()>) -> io::Result<()> {
-        let server = Rc::new(Server::new(config));
+        let dns_servers = dns_servers(&config)?;
+        let server = Rc::new(Server::new(config, dns_servers));
         let mut tasks = Vec::new();
         for listener in self.tcp {
             let listener = TcpListener::from_std(listener)?;
@@ -181,10 +212,26 @@ impl Listeners {
         tasks.push(AbortOnDrop(tokio::task::spawn_local(summaries(Rc::clone(
             &server,
         )))));
+        let remotes = server.config.route.remotes.clone();
+        if !remotes.is_empty() {
+            let tls = if remotes.iter().any(|r| r.url.https) {
+                Some(fetch::tls_connector(fetch::CA_BUNDLE).map_err(io::Error::other)?)
+            } else {
+                None
+            };
+            for remote in remotes {
+                tasks.push(AbortOnDrop(tokio::task::spawn_local(keep_updated(
+                    Rc::clone(&server),
+                    remote,
+                    tls.clone(),
+                ))));
+            }
+        }
         info!(
             listen = ?server.config.listen,
             method = %server.config.psk.method(),
             udp = server.config.udp.enabled,
+            dns = ?server.resolver.servers(),
             "serving"
         );
 
@@ -200,6 +247,102 @@ impl Listeners {
         }
         info!("stopped");
         Ok(())
+    }
+}
+
+/// The configured DNS servers, or those of /etc/resolv.conf.
+fn dns_servers(config: &Config) -> io::Result<Vec<SocketAddr>> {
+    if !config.dns.servers.is_empty() {
+        return Ok(config.dns.servers.iter().map(|s| s.0).collect());
+    }
+    let text = std::fs::read_to_string(RESOLV_CONF)
+        .map_err(|e| io::Error::new(e.kind(), format!("{RESOLV_CONF}: {e}; set dns.servers")))?;
+    let servers: Vec<SocketAddr> = ssp_dns::nameservers(&text)
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, 53))
+        .collect();
+    if servers.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no nameserver in {RESOLV_CONF}; set dns.servers"),
+        ));
+    }
+    Ok(servers)
+}
+
+/// Retry delay after a failed download, capped by the update interval.
+const RETRY_AFTER: Duration = Duration::from_mins(5);
+
+/// Downloads a remote rule-set when its copy is missing or older than the
+/// update interval, then on every interval; a valid download replaces the
+/// set in the router and the copy on disk. Failures keep what was there.
+async fn keep_updated(server: Rc<Server>, remote: Remote, tls: Option<TlsConnector>) {
+    let age = std::fs::metadata(&remote.cache)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok());
+    let mut wait = age.map_or(Duration::ZERO, |age| {
+        remote.update_interval.saturating_sub(age)
+    });
+    let mut etag = age
+        .and_then(|_| std::fs::read_to_string(&remote.etag).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    loop {
+        sleep(wait).await;
+        wait = remote.update_interval;
+        match fetch::fetch(&server, tls.as_ref(), &remote.url, etag.as_deref()).await {
+            Ok(Fetched::NotModified) => {
+                debug!(tag = %remote.tag, "rule-set unchanged");
+                // Mark the copy fresh so a restart does not download again.
+                let _ = std::fs::File::options()
+                    .append(true)
+                    .open(&remote.cache)
+                    .and_then(|f| f.set_modified(SystemTime::now()));
+            }
+            Ok(Fetched::Body {
+                body,
+                etag: new_etag,
+            }) => match parse_set(&body, remote.binary) {
+                Ok(set) => {
+                    let rules = set.len();
+                    server.set_rule_set(remote.index, set);
+                    if let Err(e) = store(&remote, &body, new_etag.as_deref()) {
+                        warn!(tag = %remote.tag, error = %e, "rule-set updated but not saved");
+                    }
+                    etag = new_etag;
+                    info!(tag = %remote.tag, rules, bytes = body.len(), "rule-set updated");
+                }
+                Err(e) => {
+                    warn!(tag = %remote.tag, error = %e, "downloaded rule-set is invalid; keeping the old one");
+                    wait = RETRY_AFTER.min(remote.update_interval);
+                }
+            },
+            Err(e) => {
+                warn!(tag = %remote.tag, url = %remote.url, error = %e, "rule-set download failed");
+                wait = RETRY_AFTER.min(remote.update_interval);
+            }
+        }
+    }
+}
+
+/// Writes the copy and its `ETag`, each through a temporary file and a rename.
+fn store(remote: &Remote, body: &[u8], etag: Option<&str>) -> io::Result<()> {
+    if let Some(dir) = remote.cache.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let replace = |path: &std::path::Path, bytes: &[u8]| {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, path)
+    };
+    replace(&remote.cache, body)?;
+    match etag {
+        Some(etag) => replace(&remote.etag, etag.as_bytes()),
+        None => match std::fs::remove_file(&remote.etag) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
     }
 }
 

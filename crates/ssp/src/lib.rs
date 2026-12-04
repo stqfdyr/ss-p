@@ -2,6 +2,10 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+mod dial;
+mod dns;
+pub mod fetch;
+mod route;
 mod server;
 mod stats;
 mod target;

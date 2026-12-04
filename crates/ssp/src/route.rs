@@ -1,0 +1,327 @@
+//! Applying the route rules to a TCP connection or a UDP destination, and
+//! the private-address guard every dial goes through.
+
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
+};
+
+use ssp_route::{
+    Action, Destination, Host, MAX_DOMAIN_LEN, Metadata, Network, Protocol, RejectMethod, Resolve,
+    RouteOptions, Strategy, lowercase,
+};
+use tokio::time::{Instant, timeout};
+
+use crate::{
+    config::OUTBOUND_BLOCK,
+    dial::families,
+    dns::{Addrs, LookupError},
+    server::Server,
+    target::{Target, unmap},
+};
+
+/// sing-box's flood guard: more than this many rejections by one rule within
+/// `FLOOD_WINDOW` turn `reject` into `drop` (unless `no_drop`).
+const FLOOD_LIMIT: usize = 50;
+const FLOOD_WINDOW: Duration = Duration::from_secs(30);
+/// sing-box's default wait for the first bytes to sniff.
+pub(crate) const SNIFF_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Debug)]
+pub(crate) enum Verdict {
+    Direct(Plan),
+    Block,
+    Reject(RejectMethod),
+    /// A `resolve` rule failed: the destination is unusable.
+    Unresolved(LookupError),
+}
+
+/// How to reach the destination.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    /// After `override_address` / `override_port`.
+    pub(crate) target: Target,
+    /// Addresses a `resolve` rule found for a domain target; dial these
+    /// instead of resolving again, so rules and dial see the same addresses.
+    pub(crate) resolved: Option<Addrs>,
+    pub(crate) strategy: Strategy,
+    pub(crate) fallback_delay: Option<Duration>,
+    pub(crate) udp_timeout: Option<Duration>,
+}
+
+/// Per-rule rejection timestamps for the flood guard.
+#[derive(Debug, Default)]
+pub(crate) struct FloodGuard(RefCell<Vec<(usize, VecDeque<Instant>)>>);
+
+impl FloodGuard {
+    fn flooded(&self, rule: usize, now: Instant) -> bool {
+        let mut all = self.0.borrow_mut();
+        let i = if let Some(i) = all.iter().position(|(r, _)| *r == rule) {
+            i
+        } else {
+            all.push((rule, VecDeque::new()));
+            all.len() - 1
+        };
+        let times = &mut all[i].1;
+        while times
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > FLOOD_WINDOW)
+        {
+            times.pop_front();
+        }
+        if times.len() > FLOOD_LIMIT {
+            return true;
+        }
+        times.push_back(now);
+        times.len() > FLOOD_LIMIT
+    }
+}
+
+/// Runs the rules for one destination. `payload` is the first data from the
+/// client, for `sniff` rules.
+pub(crate) async fn decide(
+    server: &Server,
+    network: Network,
+    source: SocketAddr,
+    target: &Target,
+    payload: Option<&[u8]>,
+) -> Verdict {
+    let route = &server.config.route;
+    let router = server.router();
+    let mut buf = [0u8; MAX_DOMAIN_LEN];
+    let destination = match target {
+        Target::Ip(addr) => Destination::Ip(*addr),
+        Target::Domain(host, port) => {
+            Destination::Domain(lowercase(host, &mut buf).unwrap_or(host), *port)
+        }
+    };
+    let mut options = RouteOptions::default();
+    let mut resolved: Option<Addrs> = None;
+    let mut strategy = server.config.dns.strategy.0;
+    let mut sniffed: Option<(Protocol, Option<Box<str>>)> = None;
+    let mut from = 0;
+    let outbound = loop {
+        let md = Metadata {
+            network,
+            source: unmap(source),
+            destination,
+            sniffed_domain: sniffed.as_ref().and_then(|(_, d)| d.as_deref()),
+            protocol: sniffed.as_ref().map(|(p, _)| *p),
+            resolved: resolved.as_deref().unwrap_or(&[]),
+        };
+        let Some((index, action)) = router.first_match(from, &md) else {
+            break route.final_outbound;
+        };
+        from = index + 1;
+        match action {
+            Action::Route {
+                outbound,
+                options: o,
+            } => {
+                options.merge(o);
+                break *outbound;
+            }
+            Action::RouteOptions(o) => options.merge(o),
+            Action::Reject(r) => {
+                let method = if r.method == RejectMethod::Default
+                    && !r.no_drop
+                    && server.flood.flooded(index, Instant::now())
+                {
+                    RejectMethod::Drop
+                } else {
+                    r.method
+                };
+                return Verdict::Reject(method);
+            }
+            Action::Resolve(r) => {
+                if let Destination::Domain(name, _) = destination {
+                    strategy = r.strategy;
+                    match resolve(server, name, r).await {
+                        Ok(addrs) => resolved = Some(addrs),
+                        Err(e) => return Verdict::Unresolved(e),
+                    }
+                }
+            }
+            Action::Sniff(s) => {
+                if sniffed.is_none()
+                    && let Some(bytes) = payload
+                {
+                    sniffed = ssp_route::sniff(network, bytes, &s.sniffers);
+                }
+            }
+        }
+    };
+    if outbound == OUTBOUND_BLOCK {
+        return Verdict::Block;
+    }
+    let mut target = target.clone();
+    if let Some(host) = &options.override_address {
+        let port = target.port();
+        target = match host {
+            Host::Ip(ip) => Target::Ip(SocketAddr::new(*ip, port)),
+            Host::Domain(d) => Target::Domain(d.clone(), port),
+        };
+        resolved = None;
+    }
+    if let Some(port) = options.override_port {
+        target.set_port(port);
+    }
+    Verdict::Direct(Plan {
+        target,
+        resolved,
+        strategy,
+        fallback_delay: options.fallback_delay,
+        udp_timeout: options.udp_timeout,
+    })
+}
+
+/// Both families the strategy allows, preferred first, as one list.
+async fn resolve(server: &Server, name: &str, r: &Resolve) -> Result<Addrs, LookupError> {
+    let (first, second) = families(r.strategy);
+    let resolver = &server.resolver;
+    let limit = r.timeout.unwrap_or(server.config.dns.timeout.get());
+    let lookups = async {
+        match second {
+            None => resolver.lookup(name, first).await,
+            Some(second) => {
+                let (a, b) =
+                    tokio::join!(resolver.lookup(name, first), resolver.lookup(name, second));
+                match (a, b) {
+                    (Ok(a), Ok(b)) => Ok(a.iter().chain(b.iter()).copied().collect()),
+                    (Ok(x), Err(_)) | (Err(_), Ok(x)) => Ok(x),
+                    (Err(e), Err(_)) => Err(e),
+                }
+            }
+        }
+    };
+    timeout(limit, lookups)
+        .await
+        .unwrap_or(Err(LookupError::Timeout))
+}
+
+/// Whether `block_private` refuses this address: anything not reachable on
+/// the public internet, including addresses embedded in IPv4-mapped and
+/// NAT64 (`64:ff9b::/96`) forms.
+pub(crate) fn is_forbidden(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => forbidden_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return forbidden_v4(v4);
+            }
+            let s = v6.segments();
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return forbidden_v4(Ipv4Addr::from(u32::from(s[6]) << 16 | u32::from(s[7])));
+            }
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                // IPv4-compatible (deprecated) and discard-only prefixes.
+                || s[..6] == [0; 6]
+                || s[..4] == [0x100, 0, 0, 0]
+        }
+    }
+}
+
+fn forbidden_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || a == 0
+        // Shared address space (carrier-grade NAT) and reserved 240/4.
+        || (a == 100 && (64..128).contains(&b))
+        || a >= 240
+}
+
+/// Drops forbidden addresses when the guard is on; an empty result is an error.
+pub(crate) fn guard(block_private: bool, addrs: Addrs) -> Result<Addrs, LookupError> {
+    if !block_private || !addrs.iter().any(|ip| is_forbidden(*ip)) {
+        return Ok(addrs);
+    }
+    let kept: Addrs = addrs
+        .iter()
+        .copied()
+        .filter(|ip| !is_forbidden(*ip))
+        .collect();
+    if kept.is_empty() {
+        Err(LookupError::Forbidden)
+    } else {
+        Ok(kept)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_destinations_are_forbidden() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "240.0.0.1",
+            "::",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "::127.0.0.1",
+            "100::1",
+        ] {
+            assert!(is_forbidden(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "1.1.1.1",
+            "100.128.0.1",
+            "198.18.0.1",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+        ] {
+            assert!(!is_forbidden(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn guard_keeps_public_addresses() {
+        let mixed: Addrs = ["10.0.0.1".parse().unwrap(), "1.1.1.1".parse().unwrap()].into();
+        assert_eq!(
+            &*guard(true, mixed.clone()).unwrap(),
+            &["1.1.1.1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(guard(false, mixed.clone()).unwrap().len(), 2);
+        let private: Addrs = ["10.0.0.1".parse().unwrap()].into();
+        assert_eq!(guard(true, private).unwrap_err(), LookupError::Forbidden);
+    }
+
+    #[test]
+    fn flood_guard_trips_after_the_limit() {
+        let guard = FloodGuard::default();
+        let t0 = Instant::now();
+        for _ in 0..FLOOD_LIMIT {
+            assert!(!guard.flooded(3, t0));
+        }
+        assert!(guard.flooded(3, t0));
+        assert!(!guard.flooded(4, t0));
+        assert!(!guard.flooded(3, t0 + FLOOD_WINDOW + Duration::from_secs(1)));
+    }
+}

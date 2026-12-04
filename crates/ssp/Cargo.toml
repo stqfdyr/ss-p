@@ -15,9 +15,12 @@ path = "src/main.rs"
 
 [dependencies]
 ss2022.workspace = true
+ssp-dns.workspace = true
 ssp-net.workspace = true
-# Single-threaded runtime: both hosts have one vCPU.
-tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "signal", "macros"] }
+ssp-route.workspace = true
+# Single-threaded runtime: both hosts have one vCPU. `sync`: watch channels
+# share one DNS query among concurrent lookups.
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "signal", "macros", "sync"] }
 # Configuration file.
 serde = { version = "1", features = ["derive"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
@@ -31,6 +34,9 @@ ring = { version = "0.17", default-features = false }
 # `ssp generate psk` prints base64.
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 thiserror = "2"
+# HTTPS for remote rule-sets; ring is already the crypto backend of ss2022.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "macros", "sync"] }
 

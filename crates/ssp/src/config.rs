@@ -1,9 +1,19 @@
 //! Configuration file (TOML). Unknown keys are errors.
 
-use std::{fmt, net::SocketAddr, path::Path, str::FromStr, time::Duration};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 
 use serde::{Deserialize, Deserializer, de};
 use ss2022::{Method, Psk};
+use ssp_dns::CacheConfig;
+use ssp_route::{HeadlessRuleOptions, Router, RuleOptions, RuleSet, Strategy};
+
+use crate::fetch::Url;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -28,6 +38,338 @@ pub struct Config {
     pub udp: UdpConfig,
     pub limits: Limits,
     pub log: LogConfig,
+    pub dns: DnsConfig,
+    pub route: Route,
+}
+
+/// Outbound tags rules may name, by index.
+pub const OUTBOUNDS: [&str; 2] = ["direct", "block"];
+pub const OUTBOUND_BLOCK: usize = 1;
+
+/// Compiled routing: rules with their rule-sets loaded.
+#[derive(Debug)]
+pub struct Route {
+    pub router: Router,
+    /// Outbound used when no rule decides.
+    pub final_outbound: usize,
+    /// Refuse to connect to loopback, private, link-local and similar
+    /// addresses, whatever the rules say (a domain can resolve to them).
+    pub block_private: bool,
+    /// Rule-sets downloaded and kept up to date at run time.
+    pub remotes: Vec<Remote>,
+    /// Problems worth a warning that do not stop the server.
+    pub warnings: Vec<String>,
+}
+
+/// A remote rule-set: where it comes from and where its copy is kept.
+#[derive(Debug, Clone)]
+pub struct Remote {
+    /// Index of the set in the router.
+    pub index: usize,
+    pub tag: String,
+    pub url: Url,
+    pub binary: bool,
+    pub update_interval: Duration,
+    /// The last good download; loaded at start so the server does not wait
+    /// for the network.
+    pub cache: PathBuf,
+    /// The `ETag` of `cache`, for revalidation.
+    pub etag: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawRoute {
+    rules: Vec<RuleOptions>,
+    rule_set: Vec<RawRuleSet>,
+    #[serde(rename = "final")]
+    final_outbound: String,
+    block_private: bool,
+    /// Directory for downloaded rule-sets; needed when any is remote.
+    cache_dir: Option<String>,
+}
+
+impl Default for RawRoute {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            rule_set: Vec::new(),
+            final_outbound: OUTBOUNDS[0].into(),
+            block_private: true,
+            cache_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRuleSet {
+    tag: String,
+    #[serde(rename = "type")]
+    kind: String,
+    /// `binary` (.srs) or `source` (JSON); defaults from the file extension.
+    format: Option<String>,
+    path: Option<String>,
+    url: Option<String>,
+    update_interval: Option<Secs>,
+    #[serde(default)]
+    rules: Vec<HeadlessRuleOptions>,
+}
+
+const DEFAULT_UPDATE_INTERVAL: Duration = Duration::from_hours(24);
+
+impl RawRoute {
+    fn compile(self, base: &Path) -> Result<Route, ConfigError> {
+        let invalid = |msg: String| ConfigError::Invalid(msg);
+        let mut tags: Vec<&str> = Vec::new();
+        for set in &self.rule_set {
+            if tags.contains(&set.tag.as_str()) {
+                return Err(invalid(format!(
+                    "route.rule_set: duplicate tag {:?}",
+                    set.tag
+                )));
+            }
+            tags.push(&set.tag);
+        }
+        let mut router = Router::compile(&self.rules, &tags, &OUTBOUNDS)
+            .map_err(|e| invalid(format!("route.{e}")))?;
+        let cache_dir = self.cache_dir.as_deref().map(|d| base.join(d));
+        let mut warnings = Vec::new();
+        let mut remotes = Vec::new();
+        for (index, raw) in self.rule_set.iter().enumerate() {
+            let context = |e: String| invalid(format!("route.rule_set {:?}: {e}", raw.tag));
+            let set = if raw.kind == "remote" {
+                let remote = raw.remote(index, cache_dir.as_deref()).map_err(context)?;
+                let cached = std::fs::read(&remote.cache)
+                    .map_err(|_| "not downloaded yet".to_owned())
+                    .and_then(|bytes| {
+                        parse_set(&bytes, remote.binary)
+                            .map_err(|e| format!("cached copy unusable ({e})"))
+                    });
+                let set = cached
+                    .map_err(|why| {
+                        warnings.push(format!(
+                            "rule-set {:?}: {why}; matching nothing until downloaded",
+                            raw.tag
+                        ));
+                    })
+                    .ok();
+                if !remote.url.https {
+                    warnings.push(format!(
+                        "rule-set {:?}: downloaded without TLS, anyone on the path can change it",
+                        raw.tag
+                    ));
+                }
+                remotes.push(remote);
+                set
+            } else {
+                Some(raw.load(base).map_err(context)?)
+            };
+            let Some(set) = set else { continue };
+            if !set.client_only_fields().is_empty() {
+                warnings.push(format!(
+                    "rule-set {:?}: conditions on {} never match on a server",
+                    raw.tag,
+                    set.client_only_fields().join(", ")
+                ));
+            }
+            router.set_rule_set(index, std::sync::Arc::new(set));
+        }
+        let final_outbound = OUTBOUNDS
+            .iter()
+            .position(|t| *t == self.final_outbound)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "route.final {:?}: use direct or block",
+                    self.final_outbound
+                ))
+            })?;
+        Ok(Route {
+            router,
+            final_outbound,
+            block_private: self.block_private,
+            remotes,
+            warnings,
+        })
+    }
+}
+
+/// Parses rule-set bytes in either format.
+///
+/// # Errors
+/// The content is not a valid rule-set.
+pub fn parse_set(bytes: &[u8], binary: bool) -> Result<RuleSet, String> {
+    if binary {
+        RuleSet::from_binary(bytes)
+    } else {
+        RuleSet::from_json(bytes)
+    }
+    .map_err(|e| e.to_string())
+}
+
+impl RawRuleSet {
+    fn check_fields(&self, wanted: &[&str]) -> Result<(), String> {
+        let fields = [
+            ("path", self.path.is_some()),
+            ("url", self.url.is_some()),
+            ("rules", !self.rules.is_empty()),
+            ("format", self.format.is_some()),
+            ("update_interval", self.update_interval.is_some()),
+        ];
+        match fields.iter().find(|(f, set)| *set && !wanted.contains(f)) {
+            Some((field, _)) => Err(format!("{field} does not apply to type {:?}", self.kind)),
+            None => Ok(()),
+        }
+    }
+
+    /// `binary` from the `format` field, else from the extension of `name`.
+    fn binary(&self, name: &str) -> Result<bool, String> {
+        match self.format.as_deref() {
+            Some("binary") => Ok(true),
+            Some("source") => Ok(false),
+            Some(other) => Err(format!("format {other:?}: use binary or source")),
+            None => match Path::new(name).extension().and_then(|e| e.to_str()) {
+                Some(e) if e.eq_ignore_ascii_case("srs") => Ok(true),
+                Some(e) if e.eq_ignore_ascii_case("json") => Ok(false),
+                _ => Err("set format to binary or source".into()),
+            },
+        }
+    }
+
+    fn load(&self, base: &Path) -> Result<RuleSet, String> {
+        match self.kind.as_str() {
+            "inline" => {
+                self.check_fields(&["rules"])?;
+                RuleSet::from_rules(&self.rules).map_err(|e| e.to_string())
+            }
+            "local" => {
+                self.check_fields(&["path", "format"])?;
+                let path = base.join(self.path.as_deref().ok_or("type \"local\" needs a path")?);
+                let binary = self.binary(&path.to_string_lossy())?;
+                let bytes =
+                    std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+                parse_set(&bytes, binary).map_err(|e| format!("{}: {e}", path.display()))
+            }
+            other => Err(format!("type {other:?}: use inline, local or remote")),
+        }
+    }
+
+    fn remote(&self, index: usize, cache_dir: Option<&Path>) -> Result<Remote, String> {
+        self.check_fields(&["url", "format", "update_interval"])?;
+        let url = Url::parse(self.url.as_deref().ok_or("type \"remote\" needs a url")?)?;
+        let binary = self.binary(url.path.split('?').next().unwrap_or_default())?;
+        let dir = cache_dir.ok_or("remote rule-sets need route.cache_dir")?;
+        if self.tag.is_empty()
+            || !self
+                .tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            || self.tag.starts_with('.')
+        {
+            return Err("tags of remote rule-sets name files: use letters, digits, - _ .".into());
+        }
+        let update_interval = self
+            .update_interval
+            .map_or(DEFAULT_UPDATE_INTERVAL, Secs::get);
+        if update_interval.is_zero() {
+            return Err("update_interval must be positive".into());
+        }
+        Ok(Remote {
+            index,
+            tag: self.tag.clone(),
+            binary,
+            update_interval,
+            cache: dir.join(format!(
+                "{}.{}",
+                self.tag,
+                if binary { "srs" } else { "json" }
+            )),
+            etag: dir.join(format!("{}.etag", self.tag)),
+            url,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DnsConfig {
+    /// `ip` or `ip:port`; empty means the nameservers in /etc/resolv.conf.
+    pub servers: Vec<DnsServer>,
+    /// Whole lookup, across servers and retries.
+    pub timeout: Secs,
+    /// Default address family policy for domain destinations.
+    pub strategy: DnsStrategy,
+    /// TTL bounds for cached answers.
+    pub min_ttl: Secs,
+    pub max_ttl: Secs,
+    /// Lifetime of a negative answer (also the cap when the server gives one).
+    pub negative_ttl: Secs,
+    /// How long past expiry an answer is still served while it refreshes; 0 disables.
+    pub stale: Secs,
+    /// Cached names per address family.
+    pub cache_size: usize,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        let cache = CacheConfig::default();
+        Self {
+            servers: Vec::new(),
+            timeout: Secs::from_secs(5),
+            strategy: DnsStrategy(Strategy::AsIs),
+            min_ttl: Secs(cache.min_ttl),
+            max_ttl: Secs(cache.max_ttl),
+            negative_ttl: Secs(cache.negative_ttl),
+            stale: Secs(cache.stale),
+            cache_size: cache.capacity,
+        }
+    }
+}
+
+impl DnsConfig {
+    #[must_use]
+    pub fn cache(&self) -> CacheConfig {
+        CacheConfig {
+            min_ttl: self.min_ttl.get(),
+            max_ttl: self.max_ttl.get(),
+            negative_ttl: self.negative_ttl.get(),
+            stale: self.stale.get(),
+            capacity: self.cache_size,
+        }
+    }
+}
+
+/// A DNS server address; the port defaults to 53.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnsServer(pub SocketAddr);
+
+impl<'de> Deserialize<'de> for DnsServer {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse::<SocketAddr>()
+            .or_else(|_| s.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+            .map(Self)
+            .map_err(|_| {
+                de::Error::custom(format!(
+                    "dns server {s:?}: use an IP address, with an optional port"
+                ))
+            })
+    }
+}
+
+/// `as_is`, `prefer_ipv4`, `prefer_ipv6`, `ipv4_only` or `ipv6_only`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnsStrategy(pub Strategy);
+
+impl<'de> Deserialize<'de> for DnsStrategy {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Strategy::from_name(&s).map(Self).ok_or_else(|| {
+            de::Error::custom(format!(
+                "strategy {s:?}: use as_is, prefer_ipv4, prefer_ipv6, ipv4_only or ipv6_only"
+            ))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -38,7 +380,10 @@ pub struct TcpConfig {
     /// How long a failed handshake is kept open, silently draining, before
     /// the RST (SIP022 3.1.4); measured from accept.
     pub reject_hold: Secs,
+    /// Each connection attempt; a domain may get several (Happy Eyeballs).
     pub connect_timeout: Secs,
+    /// Happy Eyeballs: start the next address after this long without an answer.
+    pub fallback_delay: Secs,
     /// 0 disables keepalive.
     pub keepalive: Secs,
     pub keepalive_interval: Secs,
@@ -57,6 +402,7 @@ impl Default for TcpConfig {
             handshake_timeout: Secs::from_secs(10),
             reject_hold: Secs::from_secs(60),
             connect_timeout: Secs::from_secs(5),
+            fallback_delay: Secs(Duration::from_millis(300)),
             keepalive: Secs::from_secs(60),
             keepalive_interval: Secs::from_secs(15),
             keepalive_retries: 4,
@@ -197,6 +543,10 @@ struct RawConfig {
     limits: Limits,
     #[serde(default)]
     log: LogConfig,
+    #[serde(default)]
+    dns: DnsConfig,
+    #[serde(default)]
+    route: RawRoute,
 }
 
 impl Config {
@@ -241,6 +591,13 @@ impl Config {
         if raw.limits.max_connections == 0 || raw.limits.salt_pool == 0 {
             return invalid("limits: max_connections and salt_pool must be positive".into());
         }
+        let dns = &raw.dns;
+        if dns.timeout.get().is_zero() || dns.cache_size == 0 {
+            return invalid("dns: timeout and cache_size must be positive".into());
+        }
+        if dns.min_ttl.get() > dns.max_ttl.get() {
+            return invalid("dns.min_ttl must not exceed dns.max_ttl".into());
+        }
         Ok(Self {
             listen: raw.listen,
             psk,
@@ -248,6 +605,8 @@ impl Config {
             udp: raw.udp,
             limits: raw.limits,
             log: raw.log,
+            dns: raw.dns,
+            route: raw.route.compile(base)?,
         })
     }
 }
