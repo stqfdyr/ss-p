@@ -141,6 +141,15 @@ impl Relay {
         });
     }
 
+    /// Whether `session` is still the one in the table for its client
+    /// session ID.
+    fn holds(&self, session: &Session) -> bool {
+        self.sessions
+            .borrow()
+            .get(&session.client_id)
+            .is_some_and(|s| std::ptr::eq(Rc::as_ptr(s), session))
+    }
+
     /// Removes the session whose client has been silent longest, if that is
     /// past `SESSION_KEEP`, to make room for a new one.
     fn evict(&self, now: Instant) -> Option<u64> {
@@ -174,7 +183,9 @@ struct Session {
     /// Where replies go: the source of the last valid client packet and the
     /// listener it arrived on.
     client: Cell<SocketAddr>,
-    listener: RefCell<Rc<UdpSocket>>,
+    /// Weak, so a session that outlives its listener (held by a route
+    /// task) does not keep the address bound.
+    listener: RefCell<Weak<UdpSocket>>,
     last_seen: Cell<Instant>,
     outbound: RefCell<Option<Outbound>>,
     /// Destinations waiting on their route, at most `MAX_PENDING_ROUTES`.
@@ -355,7 +366,7 @@ impl Drop for Closing {
     fn drop(&mut self) {
         self.server
             .udp
-            .retire(|s| Rc::ptr_eq(&s.listener.borrow(), &self.listener));
+            .retire(|s| std::ptr::eq(s.listener.borrow().as_ptr(), Rc::as_ptr(&self.listener)));
     }
 }
 
@@ -412,7 +423,9 @@ fn handle(
         };
         let server_id = server.random_u64().map_err(|_| Reject::Limit)?;
         // Last, so an eviction is never wasted on a session that fails to open.
-        if server.stats.udp_sessions.get() >= live.config.limits.max_udp_sessions {
+        // The table, not every session still alive: one retired while a
+        // route task holds it has given up its place.
+        if relay.sessions.borrow().len() >= live.config.limits.max_udp_sessions {
             let evicted = relay.evict(now).ok_or(Reject::Limit)?;
             server.stats.udp_rejected.add(Reject::Limit);
             debug!("udp session {evicted:016x} evicted at the session limit");
@@ -427,7 +440,7 @@ fn handle(
             server_key: SessionKey::new(&live.config.psk, server_id),
             next_packet_id: Cell::new(0),
             client: Cell::new(from),
-            listener: RefCell::new(Rc::clone(listener)),
+            listener: RefCell::new(Rc::downgrade(listener)),
             last_seen: Cell::new(now),
             outbound: RefCell::new(None),
             pending: RefCell::default(),
@@ -447,8 +460,8 @@ fn handle(
         (session, request)
     };
     session.client.set(from);
-    if !Rc::ptr_eq(&session.listener.borrow(), listener) {
-        *session.listener.borrow_mut() = Rc::clone(listener);
+    if !std::ptr::eq(session.listener.borrow().as_ptr(), Rc::as_ptr(listener)) {
+        *session.listener.borrow_mut() = Rc::downgrade(listener);
     }
     session.last_seen.set(now);
     forward(server, &session, &request.target, request.payload);
@@ -473,11 +486,21 @@ fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, pay
         pending.enqueue(payload);
         return;
     }
-    let pending = Rc::new(Pending::new(
-        Target::from(target),
-        payload,
-        Rc::clone(&server.udp.queued),
-    ));
+    let destination = Target::from(target);
+    let queued = &server.udp.queued;
+    // A domain may start a lookup, which runs on in its own task even if the
+    // route is abandoned, so one past the limits is dropped before any rule
+    // runs. An IP destination never has the client choose what is looked up.
+    if matches!(target, Address::Domain(..))
+        && let Some(full) = no_room(session, queued, payload.len())
+    {
+        debug!(
+            "udp {:016x} to {destination}: {full}, dropped",
+            session.client_id
+        );
+        return;
+    }
+    let pending = Rc::new(Pending::new(destination, payload, Rc::clone(queued)));
     let mut settle = Box::pin(settle(
         Rc::clone(server),
         Rc::clone(session),
@@ -485,8 +508,7 @@ fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, pay
     ));
     // Polled once in place: a route that needs no lookup or sniff wait is
     // decided now. Only one that waits is held against the limits; one past
-    // them is abandoned, which is safe mid-route since a lookup runs on in
-    // its own task.
+    // them is abandoned mid-route.
     if settle
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
@@ -494,20 +516,42 @@ fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, pay
     {
         return;
     }
-    if session.pending.borrow().len() >= MAX_PENDING_ROUTES || !pending.hold() {
+    if let Some(full) = no_room(session, queued, payload.len()) {
         debug!(
-            "udp {:016x} to {}: too many routes waiting, dropped",
+            "udp {:016x} to {}: {full}, dropped",
             session.client_id, pending.target
         );
         return;
     }
+    pending.hold();
     session.pending.borrow_mut().push(pending);
     tokio::task::spawn_local(settle);
+}
+
+/// Why a new destination may not wait for its route, if it may not.
+fn no_room(session: &Session, queued: &Cell<usize>, first: usize) -> Option<&'static str> {
+    if session.pending.borrow().len() >= MAX_PENDING_ROUTES {
+        Some("too many routes waiting")
+    } else if !fits(queued, first) {
+        Some("route queue full")
+    } else {
+        None
+    }
+}
+
+/// Whether `bytes` more stay within `MAX_QUEUED_TOTAL`.
+fn fits(queued: &Cell<usize>, bytes: usize) -> bool {
+    queued.get() + bytes <= MAX_QUEUED_TOTAL
 }
 
 /// Routes a new destination, remembers the outcome and sends what queued for it.
 async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) {
     let route = route_destination(&server, &session, &pending).await;
+    // A session retired meanwhile (closed, evicted, swept or its listener
+    // gone) sends nothing more.
+    if !server.udp.holds(&session) {
+        return;
+    }
     session
         .pending
         .borrow_mut()
@@ -597,30 +641,24 @@ impl Pending {
     }
 
     /// Charges the first datagram to the server-wide budget, for a route
-    /// that waits; `false` when there is no room.
-    fn hold(&self) -> bool {
+    /// that waits; the caller has checked that it `fits`.
+    fn hold(&self) {
         let bytes = self.queue.borrow().bytes;
-        let used = self.budget.get();
-        if used + bytes > MAX_QUEUED_TOTAL {
-            return false;
-        }
-        self.budget.set(used + bytes);
+        self.budget.set(self.budget.get() + bytes);
         self.charged.set(bytes);
-        true
     }
 
     /// Holds a later datagram; beyond the limits it is dropped.
     fn enqueue(&self, payload: &[u8]) {
         let mut queue = self.queue.borrow_mut();
         let later = queue.bytes - queue.packets[0].len();
-        let used = self.budget.get();
         if queue.packets.len() > MAX_QUEUED_PACKETS
             || later + payload.len() > MAX_QUEUED_BYTES
-            || used + payload.len() > MAX_QUEUED_TOTAL
+            || !fits(&self.budget, payload.len())
         {
             return;
         }
-        self.budget.set(used + payload.len());
+        self.budget.set(self.budget.get() + payload.len());
         self.charged.set(self.charged.get() + payload.len());
         queue.bytes += payload.len();
         queue.packets.push(payload.into());
@@ -794,7 +832,10 @@ async fn replies(
             );
             let client = session.client.get();
             // A full send buffer drops the datagram, as the network would.
-            match ssp_net::send_to_now(&**session.listener.borrow(), frame, client) {
+            let Some(listener) = session.listener.borrow().upgrade() else {
+                return;
+            };
+            match ssp_net::send_to_now(&*listener, frame, client) {
                 Ok(_) => {
                     add(&server.stats.bytes_down, n);
                     add(&session.down, n);
@@ -809,20 +850,21 @@ async fn replies(
 mod tests {
     use super::*;
 
-    /// A pending route that waits, its first datagram charged.
+    /// A pending route that waits, its first datagram charged if it fits.
     fn held(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Option<Pending> {
-        let pending = Pending::new(target, first, budget);
-        pending.hold().then_some(pending)
+        fits(&budget, first.len()).then(|| {
+            let pending = Pending::new(target, first, budget);
+            pending.hold();
+            pending
+        })
     }
 
     #[test]
-    fn a_route_decided_on_the_spot_is_never_charged() {
-        let budget = Rc::new(Cell::new(MAX_QUEUED_TOTAL));
+    fn an_unheld_route_charges_nothing() {
+        let budget = Rc::new(Cell::new(100));
         let target = Target::Ip("192.0.2.1:443".parse().unwrap());
-        let p = Pending::new(target, &[0; 1200], Rc::clone(&budget));
-        assert!(!p.hold());
-        drop(p);
-        assert_eq!(budget.get(), MAX_QUEUED_TOTAL);
+        drop(Pending::new(target, &[0; 1200], Rc::clone(&budget)));
+        assert_eq!(budget.get(), 100);
     }
 
     #[test]

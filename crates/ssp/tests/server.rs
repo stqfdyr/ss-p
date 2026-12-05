@@ -2,7 +2,13 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::{cell::Cell, net::SocketAddr, path::Path, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    net::SocketAddr,
+    path::Path,
+    rc::Rc,
+    time::Duration,
+};
 
 use ss2022::{
     Address, Method, Psk, Salt, TAG_LEN,
@@ -671,10 +677,12 @@ fn udp_drops_oversized_replies_whole() {
 }
 
 /// A DNS server answering every A query with 127.0.0.1, and anything else
-/// with NODATA, after `delay`.
-async fn slow_dns(delay: Duration) -> SocketAddr {
+/// with NODATA, after `delay`; keeps the questions it gets.
+async fn slow_dns(delay: Duration) -> (SocketAddr, Rc<RefCell<Vec<Vec<u8>>>>) {
     let socket = Rc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = socket.local_addr().unwrap();
+    let asked: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+    let questions = Rc::clone(&asked);
     tokio::task::spawn_local(async move {
         let mut buf = [0u8; 512];
         while let Ok((n, from)) = socket.recv_from(&mut buf).await {
@@ -683,6 +691,7 @@ async fn slow_dns(delay: Duration) -> SocketAddr {
             let qtype =
                 u16::from_be_bytes([question[question.len() - 4], question[question.len() - 3]]);
             let hit = qtype == 1;
+            questions.borrow_mut().push(question.clone());
             let mut reply = buf[..2].to_vec();
             reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(hit), 0, 0, 0, 0]);
             reply.extend_from_slice(&question);
@@ -696,13 +705,13 @@ async fn slow_dns(delay: Duration) -> SocketAddr {
             });
         }
     });
-    addr
+    (addr, asked)
 }
 
 #[test]
 fn udp_route_outlives_its_outbound_closing_meanwhile() {
     run_paused(async || {
-        let dns = slow_dns(Duration::from_millis(800)).await;
+        let (dns, _) = slow_dns(Duration::from_millis(800)).await;
         let started = tokio::time::Instant::now();
         let route = format!(
             "[udp]\ntimeout = \"1s\"\n{OPEN_ROUTE}\
@@ -743,7 +752,7 @@ fn udp_route_outlives_its_outbound_closing_meanwhile() {
 #[test]
 fn udp_holds_up_to_four_waiting_destinations() {
     run_paused(async || {
-        let dns = slow_dns(Duration::from_millis(800)).await;
+        let (dns, asked) = slow_dns(Duration::from_millis(800)).await;
         let server = start_with(dns, OPEN_ROUTE);
         let echo = udp_echo().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -775,24 +784,59 @@ fn udp_holds_up_to_four_waiting_destinations() {
             answered += 1;
         }
         assert_eq!(answered, 4, "a.test to d.test, not e.test");
+        // The dropped one was never looked up, so it held no resolver slot.
+        let e_test = b"\x01e\x04test";
+        assert!(!asked.borrow().iter().any(|q| q.starts_with(e_test)));
     });
 }
 
 /// A server with `max_udp_sessions` across two listen addresses.
-fn start_two_listeners(max_udp_sessions: usize) -> Running {
+fn start_two_listeners(max_udp_sessions: usize, dns: SocketAddr) -> Running {
     let listen = [0; 2].map(|_| format!("127.0.0.1:{}", free_port()));
     start_config(config_with(
         &[&listen[0], &listen[1]],
-        NO_DNS.parse().unwrap(),
+        dns,
         &format!("[limits]\nmax_udp_sessions = {max_udp_sessions}\n{OPEN_ROUTE}"),
     ))
+}
+
+#[test]
+fn udp_session_ended_while_its_route_waits_sends_nothing() {
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::from_millis(800)).await;
+        let server = start_two_listeners(16, dns);
+        let (a, b) = (server.udps[0], server.udps[1]);
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = Address::Domain("x.test", sink.local_addr().unwrap().port());
+        socket
+            .send_to(&client_packet_to(75, 0, &target, b"late"), b)
+            .await
+            .unwrap();
+        // Idle until the session exists and its lookup is out (0.8 s to answer).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The listener goes while the lookup runs, and can come straight
+        // back: the session waiting on its route does not keep it bound.
+        let config = |listen: &[&str]| config_with(listen, dns, OPEN_ROUTE);
+        let (a, b) = (a.to_string(), b.to_string());
+        server.reloader.reload(config(&[&a])).await.unwrap();
+        tokio::task::yield_now().await;
+        server.reloader.reload(config(&[&a, &b])).await.unwrap();
+        // Once the lookup answers, the ended session sends nothing.
+        let mut buf = [0u8; 64];
+        assert!(
+            timeout(Duration::from_secs(2), sink.recv(&mut buf))
+                .await
+                .is_err()
+        );
+    });
 }
 
 #[test]
 fn udp_session_limit_evicts_across_listeners() {
     run_paused(async || {
         let echo = udp_echo().await;
-        let server = start_two_listeners(1);
+        let server = start_two_listeners(1, NO_DNS.parse().unwrap());
         let (a, b) = (server.udps[0], server.udps[1]);
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut buf = vec![0u8; 2048];
@@ -819,7 +863,7 @@ fn udp_session_limit_evicts_across_listeners() {
 fn udp_sessions_span_listeners() {
     run(async || {
         let echo = udp_echo().await;
-        let server = start_two_listeners(16);
+        let server = start_two_listeners(16, NO_DNS.parse().unwrap());
         let (a, b) = (server.udps[0], server.udps[1]);
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut buf = vec![0u8; 2048];
