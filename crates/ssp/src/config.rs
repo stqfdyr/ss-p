@@ -92,14 +92,32 @@ pub struct Remote {
     pub loaded: Option<Stamp>,
 }
 
+/// Where the cached copy of a remote rule-set came from, by its `origin` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// This set's URL.
+    Url,
+    /// No record: a copy kept from before origins were recorded. It is used
+    /// as before but downloaded again at once.
+    Unknown,
+    /// Another URL, or a download that did not finish storing.
+    Other,
+}
+
 impl Remote {
-    /// The cached copy, when it parses and came from `url`; records its
-    /// version in `loaded`, taken before the read.
-    fn load_cache(&mut self) -> Result<RuleSet, String> {
+    /// The cached copy, when it parses and `origin` vouches for it the same
+    /// way before and after the read (a download marks the origin unfinished
+    /// before it replaces the copy); records its version in `loaded`, taken
+    /// before the read.
+    ///
+    /// # Errors
+    /// No copy, one this set cannot use, or one that does not parse.
+    pub fn load_cache(&mut self) -> Result<RuleSet, String> {
         self.loaded = None;
+        let origin = self.origin();
         let stamp = Stamp::of(&self.cache);
         let bytes = std::fs::read(&self.cache).map_err(|_| "not downloaded yet".to_owned())?;
-        if !self.cached_from_url() {
+        if origin == Origin::Other || self.origin() != origin {
             return Err("cached copy is not from this url".to_owned());
         }
         let set =
@@ -108,10 +126,14 @@ impl Remote {
         Ok(set)
     }
 
-    /// Whether `origin` names `url`.
+    /// What `origin` says about the cached copy.
     #[must_use]
-    pub fn cached_from_url(&self) -> bool {
-        std::fs::read_to_string(&self.origin).is_ok_and(|s| s.trim() == self.url.to_string())
+    pub fn origin(&self) -> Origin {
+        match std::fs::read_to_string(&self.origin) {
+            Ok(s) if s.trim() == self.url.to_string() => Origin::Url,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Origin::Unknown,
+            _ => Origin::Other,
+        }
     }
 }
 
@@ -840,22 +862,25 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), String> {
     Ok(())
 }
 
-/// The address a listener on `addr` binds.
-fn canonical(addr: SocketAddr) -> SocketAddr {
+/// The address a listener on `addr` binds: an IPv4-mapped IPv6 address is
+/// its IPv4 address.
+#[must_use]
+pub fn canonical(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
-/// Two listen addresses, written differently, that cannot both be bound, as
-/// (wide, other): on one port other than 0, either the same address or
-/// `wide` is unspecified and covers `other`'s family.
+/// Two different listen addresses that cannot both be bound, as (wide,
+/// other): one port other than 0, and `wide` is unspecified and covers
+/// `other`'s family.
 #[must_use]
 pub fn clash(a: SocketAddr, b: SocketAddr) -> Option<(SocketAddr, SocketAddr)> {
     let covers = |wide: SocketAddr, other: SocketAddr| {
         let (w, o) = (canonical(wide), canonical(other));
-        wide != other
+        w != o
             && w.port() != 0
             && w.port() == o.port()
-            && (w.ip() == o.ip() || w.ip().is_unspecified() && (w.is_ipv6() || o.is_ipv4()))
+            && w.ip().is_unspecified()
+            && (w.is_ipv6() || o.is_ipv4())
     };
     if covers(a, b) {
         Some((a, b))
@@ -1093,13 +1118,13 @@ mod tests {
     }
 
     #[test]
-    fn clash_includes_one_address_written_two_ways() {
+    fn clash_compares_ipv4_mapped_addresses_as_ipv4() {
         let clashes = |a: &str, b: &str| clash(a.parse().unwrap(), b.parse().unwrap()).is_some();
-        assert!(clashes("127.0.0.1:1", "[::ffff:127.0.0.1]:1"));
         assert!(clashes("[::ffff:0.0.0.0]:1", "127.0.0.1:1"));
         assert!(clashes("[::]:1", "127.0.0.1:1"));
-        assert!(!clashes("127.0.0.1:1", "127.0.0.1:1"));
-        assert!(!clashes("127.0.0.1:0", "[::ffff:127.0.0.1]:0"));
+        assert!(!clashes("127.0.0.1:1", "[::ffff:127.0.0.1]:1"));
+        assert!(!clashes("0.0.0.0:1", "[::ffff:0.0.0.0]:1"));
+        assert!(!clashes("[::]:0", "127.0.0.1:0"));
         assert!(!clashes("0.0.0.0:1", "[::1]:1"));
     }
 
@@ -1189,6 +1214,40 @@ mod tests {
         );
         let set = rule_set("tag = \"t\"\ntype = \"remote\"\nurl = \"https://h/a.srs\"\n");
         assert!(set.remote(0, None).unwrap_err().contains("cache_dir"));
+    }
+
+    #[test]
+    fn remote_copies_are_used_by_what_their_origin_says() {
+        let dir = scratch("origin");
+        let url = "https://h/a.srs";
+        let mut remote = rule_set(&format!(
+            "tag = \"t\"\ntype = \"remote\"\nurl = \"{url}\"\n"
+        ))
+        .remote(0, Some(&dir))
+        .unwrap();
+        let set = br#"{"version":3,"rules":[{"domain":"a.test"}]}"#;
+        std::fs::write(dir.join("t.srs"), set).unwrap();
+        remote.binary = false;
+        // Unknown: kept from before origins were recorded.
+        assert_eq!(remote.origin(), Origin::Unknown);
+        assert!(remote.load_cache().is_ok());
+        assert!(remote.loaded.is_some());
+        // A download that did not finish storing, or another URL's copy.
+        for other in ["", "https://h/b.srs"] {
+            std::fs::write(dir.join("t.url"), other).unwrap();
+            assert_eq!(remote.origin(), Origin::Other);
+            assert!(
+                remote
+                    .load_cache()
+                    .unwrap_err()
+                    .contains("not from this url")
+            );
+            assert!(remote.loaded.is_none());
+        }
+        std::fs::write(dir.join("t.url"), format!("{url}\n")).unwrap();
+        assert_eq!(remote.origin(), Origin::Url);
+        assert!(remote.load_cache().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

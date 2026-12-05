@@ -1707,6 +1707,83 @@ fn remote_rule_sets_send_only_a_stored_etag() {
 }
 
 #[test]
+fn remote_rule_set_copy_gone_after_loading_is_downloaded_without_its_etag() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let dir = scratch_dir("remote-gone");
+        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
+        std::fs::write(dir.join("loopback.json"), LOOPBACK_SET).unwrap();
+        std::fs::write(
+            dir.join("loopback.url"),
+            format!("http://{}/loopback.json", upstream.addr),
+        )
+        .unwrap();
+        std::fs::write(dir.join("loopback.etag"), "\"v1\"").unwrap();
+        let config = config_with(
+            &["127.0.0.1:0"],
+            NO_DNS.parse().unwrap(),
+            &loopback_route(&dir, upstream.addr, "1h"),
+        );
+        // The copy goes between loading the configuration and serving it: a
+        // 304 would leave nothing on disk.
+        std::fs::remove_file(dir.join("loopback.json")).unwrap();
+        let server = start_config(config);
+        // The rules loaded with the configuration stay in force meanwhile.
+        assert!(rejected_soon(server.tcp, echo, 10..60).await);
+        for _ in 0..30 {
+            if upstream.full.get() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let first = upstream.requests.borrow()[0].clone();
+        assert!(!first.contains("If-None-Match"), "{first}");
+        assert_eq!(upstream.full.get(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("loopback.json")).unwrap(),
+            LOOPBACK_SET
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn remote_rule_set_copy_of_unknown_origin_is_used_until_replaced() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let dir = scratch_dir("remote-legacy");
+        // Kept from before origins were recorded; its URL does not answer.
+        std::fs::write(dir.join("loopback.json"), LOOPBACK_SET).unwrap();
+        let dead = "127.0.0.1:1".parse().unwrap();
+        let server = start_with(NO_DNS.parse().unwrap(), &loopback_route(&dir, dead, "1h"));
+        assert!(rejected_soon(server.tcp, echo, 10..60).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn reload_keeps_a_listener_written_another_way() {
+    run(async || {
+        let port = free_port();
+        let v4 = format!("127.0.0.1:{port}");
+        let server = start_config(config_with(&[&v4], NO_DNS.parse().unwrap(), OPEN_ROUTE));
+        let mapped = format!("[::ffff:127.0.0.1]:{port}");
+        server
+            .reloader
+            .reload(config_with(&[&mapped], NO_DNS.parse().unwrap(), OPEN_ROUTE))
+            .await
+            .unwrap();
+        let echo = tcp_echo().await;
+        assert_eq!(
+            tcp_outcome(v4.parse().unwrap(), &Address::Ip(echo), 91, b"x")
+                .await
+                .unwrap(),
+            b"x"
+        );
+    });
+}
+
+#[test]
 fn reload_keeps_the_dns_cache_unless_dns_changes() {
     run(async || {
         let (dns, queries) = fake_dns().await;

@@ -14,7 +14,7 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{Config, Local, Remote, Stamp, client_only_warning, parse_set},
+    config::{Config, Local, Origin, Remote, Stamp, client_only_warning, parse_set},
     fetch::{self, Fetched},
     server::{AbortOnDrop, Live},
 };
@@ -96,32 +96,40 @@ async fn watch_local(live: Rc<Live>, local: Local) {
 /// Downloads a remote rule-set when its copy is missing or older than the
 /// update interval, then on every interval; a valid download replaces the
 /// set in the router and the copy on disk. Failures keep what was there.
-async fn keep_updated(live: Rc<Live>, remote: Remote, tls: Option<TlsConnector>) {
-    let (mut wait, mut etag) = (Duration::ZERO, None);
-    // Without a usable copy loaded (none, unparsable, or from another URL)
-    // the set matches nothing, so it downloads at once.
-    if remote.loaded.is_some() {
-        let changed = Stamp::of(&remote.cache) != remote.loaded;
-        if !changed || remote.cached_from_url() {
-            // A download that finished while this configuration loaded is
-            // on disk but not in the router.
-            if changed {
-                load_file(
-                    &live,
-                    remote.index,
-                    &remote.tag,
-                    &remote.cache,
-                    remote.binary,
-                )
-                .await;
+async fn keep_updated(live: Rc<Live>, mut remote: Remote, tls: Option<TlsConnector>) {
+    if remote.loaded.is_some() && Stamp::of(&remote.cache) != remote.loaded {
+        // The copy changed while this configuration loaded: a download that
+        // finished then is on disk but not in the router.
+        let mut copy = remote.clone();
+        let loaded =
+            tokio::task::spawn_blocking(move || copy.load_cache().map(|set| (set, copy.loaded)))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+        remote.loaded = match loaded {
+            Ok((set, stamp)) => {
+                if let Some(warning) = client_only_warning(&remote.tag, &set) {
+                    warn!("{warning}");
+                }
+                info!(tag = %remote.tag, rules = set.len(), "rule-set reloaded from its cache");
+                live.set_rule_set(remote.index, set);
+                stamp
             }
-            let age = std::fs::metadata(&remote.cache)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok());
-            wait = age.map_or(Duration::ZERO, |age| {
-                remote.update_interval.saturating_sub(age)
-            });
+            Err(e) => {
+                warn!(tag = %remote.tag, error = %e, "rule-set cache unusable; keeping the rules in force");
+                None
+            }
+        };
+    }
+    // Without a copy loaded from this URL (none, unparsable, another URL's,
+    // half-stored, or of unknown origin) it downloads at once, in full.
+    let (mut wait, mut etag) = (Duration::ZERO, None);
+    if remote.loaded.is_some() && remote.origin() == Origin::Url {
+        let age = std::fs::metadata(&remote.cache)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        if let Some(age) = age {
+            wait = remote.update_interval.saturating_sub(age);
             etag = std::fs::read_to_string(&remote.etag)
                 .ok()
                 .map(|s| s.trim().to_owned())
@@ -167,8 +175,10 @@ async fn keep_updated(live: Rc<Live>, remote: Remote, tls: Option<TlsConnector>)
 }
 
 /// Writes the copy, the URL it came from and its `ETag`, each through a
-/// temporary file and a rename. The URL goes after the copy: a crash between
-/// them leaves an older URL, which only causes a fresh download.
+/// temporary file and a rename. The origin is emptied before the copy
+/// changes and names the URL after, so neither a reader racing this (see
+/// `Remote::load_cache`) nor a restart after a crash in between takes one
+/// URL's copy for another's; they download again instead.
 fn store(remote: &Remote, body: &[u8], etag: Option<&str>) -> io::Result<()> {
     if let Some(dir) = remote.cache.parent() {
         std::fs::create_dir_all(dir)?;
@@ -178,6 +188,7 @@ fn store(remote: &Remote, body: &[u8], etag: Option<&str>) -> io::Result<()> {
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, path)
     };
+    replace(&remote.origin, b"")?;
     replace(&remote.cache, body)?;
     replace(&remote.origin, remote.url.to_string().as_bytes())?;
     match etag {
