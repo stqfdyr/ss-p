@@ -2,9 +2,9 @@
 
 #![allow(clippy::unwrap_used)]
 
-use proptest::prelude::*;
 use std::net::{IpAddr, SocketAddr};
 
+use proptest::prelude::*;
 use ss2022::{
     Address, MAX_TIME_DIFF, Method, ProtocolError, Psk, Salt, TAG_LEN,
     client::{RequestSealer, open_response_head, open_server_packet},
@@ -100,11 +100,12 @@ proptest! {
         while !rest.is_empty() {
             let (chunk, tail) = rest.split_at_mut(reader.needed());
             if let Chunk::Payload(plain) = reader.open(chunk).unwrap() {
-                received.push((plain.len(), plain.iter().all(|&b| b == plain[0])));
+                let fill = plain.first().copied();
+                received.push((plain.len(), fill, plain.iter().all(|&b| Some(b) == fill)));
             }
             rest = tail;
         }
-        let expected: Vec<_> = lens.iter().map(|&len| (len, true)).collect();
+        let expected: Vec<_> = lens.iter().enumerate().map(|(i, &len)| (len, Some(i as u8), true)).collect();
         prop_assert_eq!(received, expected);
         prop_assert!(reader.at_boundary());
     }
