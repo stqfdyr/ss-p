@@ -5,6 +5,8 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
+# Unmaintained crates anywhere in the tree, not only direct dependencies.
+unmaintained = "all"
 # Each ignored advisory says why the crate stays.
 ignore = []
 

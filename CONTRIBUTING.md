@@ -26,6 +26,19 @@ cargo xtask ci
 - 协议解析器要有 fuzz 目标；性能相关的改动附上改动前后的数字。
 - 代码注释用英文，简洁，写约束和理由。
 
+## 手动维护的版本
+
+Dependabot 只管 crate 和 action 的版本。下面这些钉在文件里，需要手动升级：
+
+| 版本 | 位置 |
+|---|---|
+| Rust 工具链 | `rust-toolchain.toml`；`clippy.toml` 和 `Cargo.toml` 里的 MSRV 一起改 |
+| fuzz 用的 nightly | `.github/workflows/ci.yml` 的 `FUZZ_TOOLCHAIN` |
+| cargo-deny、cargo-machete、cargo-nextest、cargo-fuzz | `.github/workflows/ci.yml` 里 `tool:` 后的版本 |
+| 互通测试用的 shadowsocks-rust | `.github/workflows/ci.yml` 的 `SS_RUST_VERSION` 和 `SS_RUST_SHA256` |
+
+升级工具前先看它的更新日志，默认行为变了的要在配置里写明。
+
 ## 提交
 
 - 提交信息用英文，首行 `<crate 或范围>: <祈使句>`，例如 `ss2022: reject truncated UDP packets`。
