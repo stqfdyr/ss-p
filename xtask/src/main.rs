@@ -23,8 +23,10 @@ cargo xtask <command>
                      else cargo test
   fuzz [SECONDS] [-j JOBS]
                      run every fuzz target for SECONDS (default 60), JOBS at a time
-                     (default: one per CPU); needs cargo-fuzz and the toolchain in
-                     FUZZ_TOOLCHAIN (default nightly)
+                     (default: one per CPU), then minimize its corpus in
+                     fuzz/corpus (inputs that add no coverage are deleted, the
+                     rest take libFuzzer's hash names); needs cargo-fuzz and the
+                     toolchain in FUZZ_TOOLCHAIN (default nightly)
   interop DIR        run the interop example against ssserver and sslocal in DIR,
                      including sslocal against the ssp binary
   help               this text
@@ -301,11 +303,13 @@ fn fuzz_one(
             .rev()
             .find(|line| line.starts_with("Done "))
             .unwrap_or("finished");
-        // Not a finding: the corpus stays as it was, and the run still counts.
         let merge_log = log_dir.join(format!("{target}.merge.log"));
-        let corpus = minimize(&binary, &corpus, &artifacts, &merge_log)
-            .unwrap_or_else(|err| format!("not minimized ({err})"));
-        return Ok(format!("{done}; corpus {corpus}"));
+        return match minimize(&binary, &corpus, &artifacts, &merge_log) {
+            Ok(counts) => Ok(format!("{done}; corpus {counts}")),
+            Err(MergeError::Finding(err)) => Err(err),
+            // Not a finding: the corpus stays as it was.
+            Err(MergeError::Failed(err)) => Ok(format!("{done}; corpus not minimized ({err})")),
+        };
     }
     let mut tail: Vec<&str> = text.lines().rev().take(15).collect();
     tail.reverse();
@@ -314,6 +318,15 @@ fn fuzz_one(
         log_path.display(),
         tail.join("\n")
     ))
+}
+
+/// Why a corpus was left as it was.
+enum MergeError {
+    /// An input crashed, timed out or ran out of memory while being merged:
+    /// a finding, reported like one from the fuzz run.
+    Finding(String),
+    /// Anything else.
+    Failed(String),
 }
 
 /// Keeps only the inputs that add coverage (libFuzzer `-merge=1`, as
@@ -325,15 +338,20 @@ fn minimize(
     corpus: &Path,
     artifacts: &Path,
     log_path: &Path,
-) -> Result<String, String> {
-    let fail = |path: &Path, err: io::Error| format!("{}: {err}", path.display());
+) -> Result<String, MergeError> {
+    let failed =
+        |path: &Path, err: io::Error| MergeError::Failed(format!("{}: {err}", path.display()));
     let mut merged = corpus.as_os_str().to_owned();
     merged.push(".merging");
     let merged = PathBuf::from(merged);
     let _ = fs::remove_dir_all(&merged);
-    fs::create_dir_all(&merged).map_err(|err| fail(&merged, err))?;
-    let log = fs::File::create(log_path).map_err(|err| fail(log_path, err))?;
-    let err_log = log.try_clone().map_err(|err| fail(log_path, err))?;
+    fs::create_dir_all(&merged).map_err(|err| failed(&merged, err))?;
+    // Listed first: only these inputs go through the merge, so only these
+    // may be deleted.
+    let before = names(corpus).map_err(MergeError::Failed)?;
+    let found_before = names(artifacts).map_err(MergeError::Failed)?;
+    let log = fs::File::create(log_path).map_err(|err| failed(log_path, err))?;
+    let err_log = log.try_clone().map_err(|err| failed(log_path, err))?;
     let status = Command::new(binary)
         .arg("-merge=1")
         .arg(format!("-artifact_prefix={}/", artifacts.display()))
@@ -343,27 +361,36 @@ fn minimize(
         .stdout(log)
         .stderr(err_log)
         .status()
-        .map_err(|err| fail(binary, err))?;
+        .map_err(|err| failed(binary, err))?;
+    // libFuzzer restarts the merge past an input that kills it, leaves that
+    // input out and still exits 0; the restart and the artifact give it away.
+    let text = fs::read_to_string(log_path).unwrap_or_default();
+    let found = names(artifacts).map_err(MergeError::Failed)?;
+    let new: Vec<_> = found.difference(&found_before).collect();
+    if !new.is_empty() || (status.success() && !text.contains("successful in 1 attempt")) {
+        let _ = fs::remove_dir_all(&merged);
+        return Err(MergeError::Finding(format!(
+            "an input failed during the corpus merge (new artifacts: {new:?}), log {}",
+            log_path.display()
+        )));
+    }
     if !status.success() {
         let _ = fs::remove_dir_all(&merged);
-        return Err(format!("merge {status}, log {}", log_path.display()));
+        return Err(MergeError::Failed(format!(
+            "merge {status}, log {}",
+            log_path.display()
+        )));
     }
-    let (before, after) = adopt(corpus, &merged)?;
-    Ok(format!("{before} -> {after} inputs"))
+    let after = adopt(corpus, &before, &merged).map_err(MergeError::Failed)?;
+    Ok(format!("{} -> {after} inputs", before.len()))
 }
 
-/// Makes `corpus` hold exactly the inputs in `merged`, moving them in
-/// before deleting the others, and removes `merged`. Returns the input
-/// counts before and after.
-fn adopt(corpus: &Path, merged: &Path) -> Result<(usize, usize), String> {
+/// Makes `corpus` hold the inputs in `merged` in place of `before`, moving
+/// them in before deleting the others, and removes `merged`. Inputs added
+/// to `corpus` meanwhile stay. Returns the input count of the merge.
+fn adopt(corpus: &Path, before: &HashSet<OsString>, merged: &Path) -> Result<usize, String> {
     let fail = |path: &Path, err: io::Error| format!("{}: {err}", path.display());
-    let names = |dir: &Path| -> Result<HashSet<OsString>, String> {
-        fs::read_dir(dir)
-            .and_then(|entries| entries.map(|e| e.map(|e| e.file_name())).collect())
-            .map_err(|err| fail(dir, err))
-    };
     let keep = names(merged)?;
-    let before = names(corpus)?;
     for name in &keep {
         fs::rename(merged.join(name), corpus.join(name)).map_err(|err| fail(corpus, err))?;
     }
@@ -372,7 +399,14 @@ fn adopt(corpus: &Path, merged: &Path) -> Result<(usize, usize), String> {
         fs::remove_file(&path).map_err(|err| fail(&path, err))?;
     }
     fs::remove_dir(merged).map_err(|err| fail(merged, err))?;
-    Ok((before.len(), keep.len()))
+    Ok(keep.len())
+}
+
+/// The file names in `dir`.
+fn names(dir: &Path) -> Result<HashSet<OsString>, String> {
+    fs::read_dir(dir)
+        .and_then(|entries| entries.map(|e| e.map(|e| e.file_name())).collect())
+        .map_err(|err| format!("{}: {err}", dir.display()))
 }
 
 fn host_triple(toolchain: &str) -> Result<String, String> {
@@ -522,14 +556,63 @@ mod tests {
                 fs::write(path.join(name), name).unwrap();
             }
         }
-        assert_eq!(adopt(&corpus, &merged).unwrap(), (3, 2));
-        let mut left: Vec<_> = fs::read_dir(&corpus)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
+        let before = names(&corpus).unwrap();
+        // Written while the merge ran: not part of it, so kept.
+        fs::write(corpus.join("e"), "e").unwrap();
+        assert_eq!(adopt(&corpus, &before, &merged).unwrap(), 2);
+        let mut left: Vec<_> = names(&corpus).unwrap().into_iter().collect();
         left.sort();
-        assert_eq!(left, ["b", "d"]);
+        assert_eq!(left, ["b", "d", "e"]);
         assert!(!merged.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A stand-in for a fuzz target's merge: `script` runs with libFuzzer's
+    /// arguments (`-merge=1 -artifact_prefix=P MERGED CORPUS`).
+    fn fake_merge(dir: &Path, script: &str) -> Result<String, MergeError> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (corpus, artifacts) = (dir.join("t"), dir.join("artifacts"));
+        for path in [&corpus, &artifacts] {
+            fs::create_dir_all(path).unwrap();
+        }
+        fs::write(corpus.join("a"), "a").unwrap();
+        fs::write(corpus.join("b"), "b").unwrap();
+        let binary = dir.join("target.sh");
+        fs::write(&binary, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        minimize(&binary, &corpus, &artifacts, &dir.join("merge.log"))
+    }
+
+    #[test]
+    fn merges_keep_coverage_and_report_inputs_that_fail() {
+        let dir = env::temp_dir().join(format!("xtask-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let clean = r#"cp "$4/a" "$3/"; echo 'MERGE-OUTER: successful in 1 attempt(s)'"#;
+        assert_eq!(fake_merge(&dir, clean).ok().unwrap(), "2 -> 1 inputs");
+        assert_eq!(names(&dir.join("t")).unwrap().len(), 1);
+
+        // libFuzzer restarted past a crashing input and still exited 0.
+        let _ = fs::remove_dir_all(&dir);
+        let restarted = r#"cp "$4/a" "$3/"; echo 'MERGE-OUTER: successful in 2 attempt(s)'"#;
+        assert!(matches!(
+            fake_merge(&dir, restarted),
+            Err(MergeError::Finding(_))
+        ));
+        assert_eq!(names(&dir.join("t")).unwrap().len(), 2, "corpus kept");
+
+        let _ = fs::remove_dir_all(&dir);
+        let artifact = r#"p=${2#-artifact_prefix=}; echo x > "${p}crash-1"; echo 'MERGE-OUTER: successful in 1 attempt(s)'"#;
+        assert!(matches!(
+            fake_merge(&dir, artifact),
+            Err(MergeError::Finding(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        assert!(matches!(
+            fake_merge(&dir, "exit 3"),
+            Err(MergeError::Failed(_))
+        ));
+        assert_eq!(names(&dir.join("t")).unwrap().len(), 2, "corpus kept");
         fs::remove_dir_all(&dir).unwrap();
     }
 

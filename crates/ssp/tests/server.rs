@@ -605,10 +605,11 @@ fn shutdown_gives_open_relays_a_grace_period() {
         let server = start();
         let target = tcp_echo().await;
         let mut relay = TcpStream::connect(server.tcp).await.unwrap();
-        relay
-            .write_all(&request(target, 23, b"a", &[]))
-            .await
-            .unwrap();
+        // The request carries "a"; the chunk after it, "b", is sent once
+        // shutdown has begun.
+        let wire = request(target, 23, b"a", &[b"b"]);
+        let (head_part, later) = wire.split_at(request(target, 23, b"a", &[]).len());
+        relay.write_all(head_part).await.unwrap();
         let mut head = vec![0u8; response_fixed_len(METHOD)];
         relay.read_exact(&mut head).await.unwrap();
         let mut reader: ChunkReader =
@@ -618,17 +619,18 @@ fn shutdown_gives_open_relays_a_grace_period() {
         drop(server.stop);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(TcpStream::connect(server.tcp).await.is_err());
-        // The relay still works during the grace.
+        // The relay still carries data both ways during the grace.
+        relay.write_all(later).await.unwrap();
         let mut buf = vec![0u8; 0x1_0000 + TAG_LEN];
         let mut echoed = Vec::new();
-        while echoed.is_empty() {
+        while echoed.len() < 2 {
             let chunk = &mut buf[..reader.needed()];
             relay.read_exact(chunk).await.unwrap();
             if let Chunk::Payload(plain) = reader.open(chunk).unwrap() {
                 echoed.extend_from_slice(plain);
             }
         }
-        assert_eq!(echoed, b"a");
+        assert_eq!(echoed, b"ab");
         server.served.await.unwrap();
         let took = started.elapsed();
         assert!(
