@@ -61,6 +61,12 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 
 LimitNOFILE=65536
+# A ceiling for the whole service, so running out of memory (rule-sets are
+# budgeted one by one, and connections hold up to ~200 KiB each) kills ssp
+# rather than whatever else the kernel picks on the host. systemd then stops
+# the unit and Restart= brings it back. Raise it with a drop-in on a host
+# that runs nothing else.
+MemoryMax=50%
 Restart=on-failure
 RestartSec=2s
 # Open connections get 5 s to finish on stop.

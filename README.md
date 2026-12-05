@@ -80,6 +80,8 @@ install -m 644 ssp.service /etc/systemd/system/ssp.service
 systemctl daemon-reload && systemctl enable --now ssp
 ```
 
+单元用 `MemoryMax=50%` 给整个服务设了内存上限，超出时只杀 ssp 并由 systemd 重启，不波及同机的其他服务；机器只跑 ssp 时可以用 drop-in 调高。
+
 `systemctl reload ssp` 重读配置；配置有错时 reload 失败，原因在 journal 里，运行中的服务不受影响。
 
 ## 命令
