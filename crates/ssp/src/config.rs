@@ -797,7 +797,7 @@ impl Config {
 /// where one is unspecified and takes the other's traffic. An unspecified
 /// IPv6 listener accepts IPv4 too (see `ssp_net`), and an IPv4-mapped IPv6
 /// address binds its IPv4 address. A wildcard on port 0 binds a free port,
-/// so it overlaps nothing.
+/// so it overlaps nothing; one address listed twice is refused all the same.
 fn check_listen(listen: &[SocketAddr]) -> Result<(), String> {
     if listen.is_empty() {
         return Err("listen: at least one address".into());
