@@ -149,19 +149,64 @@ pub fn clear_linger(stream: &impl AsFd) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+
+    /// `TCP_FASTOPEN` as the kernel reports it: the queue length, 0 when off.
+    fn fast_open_queue(socket: &impl AsFd) -> libc::c_int {
+        let mut value: libc::c_int = -1;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the fd is borrowed open for the call; value and len point to
+        // a c_int and its size on the stack, which the kernel writes at most.
+        let rc = unsafe {
+            libc::getsockopt(
+                socket.as_fd().as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_FASTOPEN,
+                (&raw mut value).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        value
+    }
 
     #[test]
     fn dual_stack_listener_accepts_ipv4() {
-        let Ok(listener) = tcp_listener("[::]:0".parse().unwrap(), 16) else {
+        let Ok(listener) = tcp_listener("[::]:0".parse().unwrap(), 0) else {
             return; // No IPv6 on this host.
         };
+        assert!(!SockRef::from(&listener).only_v6().unwrap());
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(false).unwrap();
-        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_, peer) = listener.accept().unwrap();
+        assert!(peer.ip().to_canonical().is_loopback(), "{peer}");
+    }
+
+    #[test]
+    fn fast_open_is_set_only_when_asked() {
+        let on = tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        assert_eq!(fast_open_queue(&on), 16);
+        let off = tcp_listener("127.0.0.1:0".parse().unwrap(), 0).unwrap();
+        assert_eq!(fast_open_queue(&off), 0);
+        set_fast_open(&off, 8).unwrap();
+        assert_eq!(fast_open_queue(&off), 8);
+    }
+
+    fn connected_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (accepted, _) = listener.accept().unwrap();
+        (client, accepted)
+    }
+
+    #[test]
+    fn tcp_options_reach_the_socket() {
+        let (_client, stream) = connected_pair();
         configure_tcp(
-            &accepted,
+            &stream,
             &TcpOptions {
                 keepalive: Some(Duration::from_secs(30)),
                 keepalive_interval: Duration::from_secs(10),
@@ -169,13 +214,73 @@ mod tests {
             },
         )
         .unwrap();
-        set_linger_zero(&accepted).unwrap();
-        drop(client);
+        let socket = SockRef::from(&stream);
+        assert!(socket.tcp_nodelay().unwrap());
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
+
+        let (_client, plain) = connected_pair();
+        configure_tcp(
+            &plain,
+            &TcpOptions {
+                keepalive: None,
+                keepalive_interval: Duration::from_secs(10),
+                keepalive_retries: 3,
+            },
+        )
+        .unwrap();
+        assert!(SockRef::from(&plain).tcp_nodelay().unwrap());
+        assert!(!SockRef::from(&plain).keepalive().unwrap());
     }
 
     #[test]
-    fn udp_binds() {
-        let socket = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
-        assert_ne!(socket.local_addr().unwrap().port(), 0);
+    fn linger_zero_is_set_and_cleared() {
+        let (_client, stream) = connected_pair();
+        set_linger_zero(&stream).unwrap();
+        assert_eq!(
+            SockRef::from(&stream).linger().unwrap(),
+            Some(Duration::ZERO)
+        );
+        clear_linger(&stream).unwrap();
+        assert_eq!(SockRef::from(&stream).linger().unwrap(), None);
+    }
+
+    #[test]
+    fn udp_sends_now_and_dual_stack_receives_ipv4() {
+        let sender = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let receiver = match udp_socket("[::]:0".parse().unwrap()) {
+            Ok(socket) => socket,
+            Err(_) => udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(), // No IPv6 on this host.
+        };
+        assert_ne!(receiver.local_addr().unwrap().port(), 0);
+        let to = SocketAddr::from(([127, 0, 0, 1], receiver.local_addr().unwrap().port()));
+        assert_eq!(send_to_now(&sender, b"datagram", to).unwrap(), 8);
+        receiver.set_nonblocking(false).unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"datagram");
+    }
+
+    #[test]
+    fn monotonic_usec_keeps_pace_with_instant() {
+        // Over a second, so a broken seconds term shows as well as the nanoseconds.
+        let (start, before) = (Instant::now(), monotonic_usec());
+        std::thread::sleep(Duration::from_millis(1100));
+        let (after, elapsed) = (monotonic_usec(), start.elapsed());
+        let measured = Duration::from_micros(after - before);
+        let skew = measured.abs_diff(elapsed);
+        assert!(
+            skew < Duration::from_millis(20),
+            "{measured:?} vs {elapsed:?}"
+        );
+        assert!(before > 0);
     }
 }

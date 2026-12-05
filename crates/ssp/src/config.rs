@@ -506,6 +506,9 @@ pub struct Limits {
     /// held after a failed handshake, else the oldest handshake. Only when
     /// every connection is authenticated is the new one refused.
     pub max_connections: usize,
+    /// UDP sessions across all listeners. At the limit a new session evicts
+    /// the listener's session whose client has been silent longest, once that
+    /// is past the 60 s a session must be kept; otherwise it is refused.
     pub max_udp_sessions: usize,
     /// Salts remembered for replay protection (60 to 120 s each).
     pub salt_pool: usize,
