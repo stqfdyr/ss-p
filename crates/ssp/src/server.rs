@@ -366,8 +366,8 @@ impl Listeners {
         }
         notify::stopping();
         drop(running);
-        // Probes in handshake or held have nothing to finish; users do.
-        server.tcp_pending.abort_all();
+        // Held connections only wait out reject_hold; handshakes may be users.
+        server.tcp_pending.abort_held();
         let deadline = Instant::now() + SHUTDOWN_GRACE;
         while server.stats.tcp_open.get() > 0 && Instant::now() < deadline {
             sleep(Duration::from_millis(50)).await;

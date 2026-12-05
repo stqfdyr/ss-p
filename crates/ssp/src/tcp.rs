@@ -167,11 +167,11 @@ impl Pending {
         Some(stage)
     }
 
-    /// Aborts every pending connection: nothing is left to finish at shutdown.
-    pub(crate) fn abort_all(&self) {
+    /// Aborts every held connection: they only wait out `reject_hold`.
+    /// Handshakes are left to finish, since they may be users.
+    pub(crate) fn abort_held(&self) {
         let held = std::mem::take(&mut *self.held.borrow_mut());
-        let handshake = std::mem::take(&mut *self.handshake.borrow_mut());
-        for task in held.into_values().chain(handshake.into_values()) {
+        for task in held.into_values() {
             task.abort();
         }
     }
@@ -469,7 +469,8 @@ async fn relay(
 }
 
 /// Resolves when the connection has been idle too long: `idle_timeout` while
-/// both directions are open, `half_close_timeout` from the moment one ends.
+/// both directions are open; from the moment one ends, the shorter of
+/// `half_close_timeout` and `idle_timeout`.
 async fn watchdog(tcp: &TcpConfig, activity: &Cell<Instant>, half_closed: &Notify) {
     tokio::select! {
         () = expiry(tcp.idle_timeout.nonzero(), activity) => return,
@@ -716,37 +717,35 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
             let pending = Pending::default();
+            let mut keys = Vec::new();
             let mut tasks = Vec::new();
             for _ in 0..4 {
                 let key = pending.reserve();
                 let task = tokio::task::spawn_local(std::future::pending::<()>());
                 pending.insert(key, task.abort_handle());
-                tasks.push((key, task));
+                keys.push(key);
+                tasks.push(task);
             }
             let entry = |i: usize| PendingEntry {
                 pending: &pending,
-                key: tasks[i].0,
+                key: keys[i],
             };
-            // 0 and 3 stay in handshake, 1 authenticates and leaves, 2 is held.
+            // 1 authenticates and leaves, 2 is held, 0 and 3 are in handshake.
             drop(entry(1));
-            let held = entry(2);
-            held.held();
+            let (_e0, e2, e3) = (entry(0), entry(2), entry(3));
+            e2.held();
             assert_eq!(pending.evict(), Some(Stage::Held));
             assert_eq!(pending.evict(), Some(Stage::Handshake));
-            drop(held);
-            let mut tasks = tasks.into_iter().map(|(_, task)| task);
-            let (first, second, third, fourth) = (
-                tasks.next().unwrap(),
-                tasks.next().unwrap(),
-                tasks.next().unwrap(),
-                tasks.next().unwrap(),
-            );
+            // At shutdown only held connections are aborted.
+            e3.held();
+            pending.abort_held();
+            assert_eq!(pending.evict(), None);
+
+            let [first, second, third, fourth] = <[_; 4]>::try_from(tasks).unwrap();
             assert!(third.await.unwrap_err().is_cancelled());
             assert!(first.await.unwrap_err().is_cancelled());
-            assert!(!second.is_finished() && !fourth.is_finished());
-            pending.abort_all();
             assert!(fourth.await.unwrap_err().is_cancelled());
-            assert_eq!(pending.evict(), None);
+            assert!(!second.is_finished());
         });
     }
 }

@@ -319,8 +319,8 @@ fn held_probes_do_not_lock_out_users() {
             .await
             .unwrap();
         assert_eq!(read_response(&mut stream, 4, 2).await, b"hi");
-        // The oldest probe made room, ending the way a hold ends; the rest
-        // are still held (the 2 s hold has not run out).
+        // One probe made room, ending the way a hold ends; the rest are still
+        // held (the 2 s hold has not run out).
         let mut buf = [0u8; 16];
         let evicted = timeout(Duration::from_millis(500), probes[0].read(&mut buf)).await;
         assert_eq!(
@@ -329,6 +329,39 @@ fn held_probes_do_not_lock_out_users() {
         );
         let held = timeout(Duration::from_millis(100), probes[1].read(&mut buf)).await;
         assert!(held.is_err(), "{held:?}");
+    });
+}
+
+#[test]
+fn held_probes_are_evicted_before_older_handshakes() {
+    run(async || {
+        let server = start_with(
+            "127.0.0.1:9".parse().unwrap(),
+            "[route]\nblock_private = false\n[limits]\nmax_connections = 2\n",
+        );
+        let echo = tcp_echo().await;
+        // Older, still in handshake: it has sent nothing.
+        let mut silent = TcpStream::connect(server.tcp).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Newer, held: a whole header that fails authentication.
+        let mut probe = TcpStream::connect(server.tcp).await.unwrap();
+        probe.write_all(&[0x5a; 128]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(echo, 4, b"hi", &[]))
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut stream, 4, 2).await, b"hi");
+        let mut buf = [0u8; 16];
+        let evicted = timeout(Duration::from_millis(500), probe.read(&mut buf)).await;
+        assert_eq!(
+            evicted.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        let waiting = timeout(Duration::from_millis(100), silent.read(&mut buf)).await;
+        assert!(waiting.is_err(), "{waiting:?}");
     });
 }
 
