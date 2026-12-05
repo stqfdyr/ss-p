@@ -7,43 +7,40 @@ use std::{cell::Cell, rc::Rc};
 
 use ss2022::ProtocolError;
 
-/// Why a TCP handshake or UDP packet was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reject {
-    /// Too short, or a header that does not fit.
-    Malformed,
-    Auth,
-    Timestamp,
-    Replay,
-    /// Authenticated but invalid: header type, padding, address.
-    Header,
-    Timeout,
-    /// A configured limit was reached.
-    Limit,
+/// Declares [`Reject`] from one list, so `ALL` (whose order the counter
+/// arrays index by) and the names cannot drift from the variants.
+macro_rules! reasons {
+    ($($(#[doc = $doc:literal])* $variant:ident => $name:literal,)+) => {
+        /// Why a TCP handshake or UDP packet was refused.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum Reject {
+            $($(#[doc = $doc])* $variant,)+
+        }
+
+        impl Reject {
+            /// Every reason, in declaration order: `ALL[r as usize] == r`.
+            const ALL: [Self; [$($name),+].len()] = [$(Self::$variant),+];
+
+            pub(crate) const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+        }
+    };
 }
 
-impl Reject {
-    const ALL: [Self; 7] = [
-        Self::Malformed,
-        Self::Auth,
-        Self::Timestamp,
-        Self::Replay,
-        Self::Header,
-        Self::Timeout,
-        Self::Limit,
-    ];
-
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::Malformed => "malformed",
-            Self::Auth => "auth",
-            Self::Timestamp => "timestamp",
-            Self::Replay => "replay",
-            Self::Header => "header",
-            Self::Timeout => "timeout",
-            Self::Limit => "limit",
-        }
-    }
+reasons! {
+    /// Too short, or a header that does not fit.
+    Malformed => "malformed",
+    Auth => "auth",
+    Timestamp => "timestamp",
+    Replay => "replay",
+    /// Authenticated but invalid: header type, padding, address.
+    Header => "header",
+    Timeout => "timeout",
+    /// A configured limit was reached.
+    Limit => "limit",
 }
 
 impl From<ProtocolError> for Reject {
@@ -54,7 +51,14 @@ impl From<ProtocolError> for Reject {
             ProtocolError::Replay => Self::Replay,
             ProtocolError::ReplayPoolFull => Self::Limit,
             ProtocolError::Truncated | ProtocolError::Length => Self::Malformed,
-            _ => Self::Header,
+            ProtocolError::HeaderType(_)
+            | ProtocolError::Address
+            | ProtocolError::Padding(_)
+            | ProtocolError::EmptyHeader
+            // The server never opens a response, and a request stream would
+            // need 2^64 chunks to run out of nonces.
+            | ProtocolError::RequestSalt
+            | ProtocolError::NonceExhausted => Self::Header,
         }
     }
 }
@@ -138,4 +142,62 @@ pub(crate) struct Stats {
 
 pub(crate) fn add(cell: &Cell<u64>, n: usize) {
     cell.set(cell.get().wrapping_add(n as u64));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_errors_map_to_their_reason() {
+        let cases = [
+            (ProtocolError::Auth, Reject::Auth),
+            (ProtocolError::Timestamp(-31), Reject::Timestamp),
+            (ProtocolError::Replay, Reject::Replay),
+            (ProtocolError::ReplayPoolFull, Reject::Limit),
+            (ProtocolError::Truncated, Reject::Malformed),
+            (ProtocolError::Length, Reject::Malformed),
+            (ProtocolError::HeaderType(1), Reject::Header),
+            (ProtocolError::Address, Reject::Header),
+            (ProtocolError::Padding(901), Reject::Header),
+            (ProtocolError::EmptyHeader, Reject::Header),
+        ];
+        for (error, reason) in cases {
+            assert_eq!(Reject::from(error), reason, "{error}");
+        }
+    }
+
+    #[test]
+    fn all_lists_every_reason_at_its_index() {
+        for (i, reason) in Reject::ALL.into_iter().enumerate() {
+            assert_eq!(reason as usize, i);
+        }
+    }
+
+    #[test]
+    fn summaries_count_since_the_last_and_totals_since_start() {
+        let counter = Counter::default();
+        assert_eq!(counter.take_summary(), None);
+        assert_eq!(counter.totals(), "none");
+        counter.add(Reject::Limit);
+        counter.add(Reject::Auth);
+        counter.add(Reject::Auth);
+        assert_eq!(counter.take_summary().as_deref(), Some("auth=2 limit=1"));
+        assert_eq!(counter.take_summary(), None);
+        counter.add(Reject::Malformed);
+        assert_eq!(counter.take_summary().as_deref(), Some("malformed=1"));
+        assert_eq!(counter.totals(), "malformed=1 auth=2 limit=1");
+    }
+
+    #[test]
+    fn counted_tracks_live_sessions() {
+        let count = Rc::new(Cell::new(0));
+        let a = Counted::new(&count);
+        let b = Counted::new(&count);
+        assert_eq!(count.get(), 2);
+        drop(a);
+        assert_eq!(count.get(), 1);
+        drop(b);
+        assert_eq!(count.get(), 0);
+    }
 }

@@ -45,7 +45,10 @@ struct Running {
     /// Every UDP listen address, `udp` first.
     udps: Vec<SocketAddr>,
     reloader: Reloader,
-    _stop: oneshot::Sender<()>,
+    /// Dropping it starts shutdown.
+    stop: oneshot::Sender<()>,
+    /// Ends when `serve` returns.
+    served: tokio::task::JoinHandle<()>,
 }
 
 /// Test targets live on loopback, so the private-address guard is off
@@ -83,7 +86,7 @@ fn start_config(config: Config) -> Running {
     let udp = udps[0];
     let (stop, stopped) = oneshot::channel();
     let (reloader, reloads) = ssp::reloader();
-    tokio::task::spawn_local(async move {
+    let served = tokio::task::spawn_local(async move {
         listeners
             .serve(config, reloads, async {
                 let _ = stopped.await;
@@ -96,7 +99,8 @@ fn start_config(config: Config) -> Running {
         udp,
         udps,
         reloader,
-        _stop: stop,
+        stop,
+        served,
     }
 }
 
@@ -549,6 +553,110 @@ fn silent_connection_times_out_into_the_same_hold() {
             .await
             .unwrap();
         assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    });
+}
+
+/// Response salts and server session IDs come from the system RNG; were
+/// either constant, connections would share keys and reuse AEAD nonces.
+#[test]
+fn salts_and_session_ids_differ_per_connection() {
+    run(async || {
+        let server = start();
+        let tcp_target = tcp_echo().await;
+        let mut salts = Vec::new();
+        for fill in [21, 22] {
+            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+            stream
+                .write_all(&request(tcp_target, fill, b"x", &[]))
+                .await
+                .unwrap();
+            let mut head = vec![0u8; response_fixed_len(METHOD)];
+            stream.read_exact(&mut head).await.unwrap();
+            head.truncate(METHOD.salt_len());
+            salts.push(head);
+        }
+        assert_ne!(salts[0], salts[1]);
+
+        let udp_target = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let psk = psk();
+        let key = HeaderKey::new(&psk);
+        let mut buf = vec![0u8; 2048];
+        let mut sessions = Vec::new();
+        for client_session in [31, 32] {
+            let packet = client_packet(client_session, 0, udp_target, b"x");
+            socket.send_to(&packet, server.udp).await.unwrap();
+            let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let reply = open_server_packet(&key, &psk, &mut buf[..n], now()).unwrap();
+            sessions.push(reply.separate.session_id);
+        }
+        assert_ne!(sessions[0], sessions[1]);
+    });
+}
+
+/// Shutdown closes the listener at once, lets relays carry on for the
+/// 5 s grace, then returns with them still open.
+#[test]
+fn shutdown_gives_open_relays_a_grace_period() {
+    run_paused(async || {
+        let server = start();
+        let target = tcp_echo().await;
+        let mut relay = TcpStream::connect(server.tcp).await.unwrap();
+        relay
+            .write_all(&request(target, 23, b"a", &[]))
+            .await
+            .unwrap();
+        let mut head = vec![0u8; response_fixed_len(METHOD)];
+        relay.read_exact(&mut head).await.unwrap();
+        let mut reader: ChunkReader =
+            open_response_head(&psk(), &mut head, &Salt::new(&[23; 16]), now()).unwrap();
+
+        let started = tokio::time::Instant::now();
+        drop(server.stop);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(TcpStream::connect(server.tcp).await.is_err());
+        // The relay still works during the grace.
+        let mut buf = vec![0u8; 0x1_0000 + TAG_LEN];
+        let mut echoed = Vec::new();
+        while echoed.is_empty() {
+            let chunk = &mut buf[..reader.needed()];
+            relay.read_exact(chunk).await.unwrap();
+            if let Chunk::Payload(plain) = reader.open(chunk).unwrap() {
+                echoed.extend_from_slice(plain);
+            }
+        }
+        assert_eq!(echoed, b"a");
+        server.served.await.unwrap();
+        let took = started.elapsed();
+        assert!(
+            (Duration::from_secs(5)..Duration::from_secs(6)).contains(&took),
+            "serve returned after {took:?}"
+        );
+    });
+}
+
+/// Probes held after a failed handshake are dropped at shutdown rather
+/// than waited for.
+#[test]
+fn shutdown_does_not_wait_for_held_probes() {
+    run_paused(async || {
+        let server = start();
+        let mut probe = TcpStream::connect(server.tcp).await.unwrap();
+        probe.write_all(&[0; 100]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let started = tokio::time::Instant::now();
+        drop(server.stop);
+        server.served.await.unwrap();
+        let took = started.elapsed();
+        // The hold would last 2 s.
+        assert!(
+            took < Duration::from_millis(500),
+            "serve returned after {took:?}"
+        );
     });
 }
 

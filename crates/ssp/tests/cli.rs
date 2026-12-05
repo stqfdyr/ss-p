@@ -1,0 +1,305 @@
+//! The `ssp` binary: commands, exit codes, and a server run from start to
+//! SIGTERM.
+
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    fs,
+    net::{SocketAddr, UdpSocket},
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+use ss2022::{
+    Address, Method, Psk,
+    client::seal_client_packet,
+    udp::{HeaderKey, SeparateHeader, SessionKey},
+};
+
+const PSK: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+const AES_128: &str = "2022-blake3-aes-128-gcm";
+const AES_256: &str = "2022-blake3-aes-256-gcm";
+
+fn ssp(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(args)
+        .env_remove("JOURNAL_STREAM")
+        .output()
+        .unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8(out.stderr.clone()).unwrap()
+}
+
+/// Asserts `args` fails with exit code 1 and `error` on stderr.
+fn fails(args: &[&str], error: &str) {
+    let out = ssp(args);
+    assert_eq!(out.status.code(), Some(1), "{args:?}");
+    assert!(stderr(&out).contains(error), "{args:?}: {}", stderr(&out));
+}
+
+/// An empty directory for one test.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ssp-test-cli-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn free_port() -> u16 {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.local_addr().unwrap().port()
+}
+
+fn config(port: u16, level: &str, extra: &str) -> String {
+    format!(
+        "listen = [\"127.0.0.1:{port}\"]\nmethod = \"{AES_128}\"\npsk = \"{PSK}\"\n\
+         [control]\nsocket = \"control.sock\"\n[dns]\nservers = [\"127.0.0.1:9\"]\n\
+         [log]\nlevel = \"{level}\"\n[route]\nblock_private = false\n{extra}"
+    )
+}
+
+/// `ssp run`, killed if the test ends without stopping it.
+struct Server(Child);
+
+impl Server {
+    fn start(config: &Path, log: &Path, journal_stream: Option<&str>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ssp"));
+        command
+            .args(["run", "-c"])
+            .arg(config)
+            .env_remove("JOURNAL_STREAM")
+            .stdout(Stdio::null())
+            .stderr(fs::File::options().append(true).open(log).unwrap());
+        if let Some(stream) = journal_stream {
+            command.env("JOURNAL_STREAM", stream);
+        }
+        Self(command.spawn().unwrap())
+    }
+
+    /// Sends SIGTERM and asserts a clean exit.
+    fn terminate(mut self) {
+        let pid = self.0.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(self.0.wait().unwrap().success());
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+/// A log file that exists before the server opens it, and the
+/// `JOURNAL_STREAM` value naming it.
+fn log_file(dir: &Path) -> (PathBuf, String) {
+    let path = dir.join("stderr");
+    fs::write(&path, "").unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    (path, format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
+#[test]
+fn generate_prints_a_fresh_key_for_the_method() {
+    for (args, method) in [
+        (&["generate", "psk"][..], Method::Aes128Gcm),
+        (&["generate", "psk", AES_256], Method::Aes256Gcm),
+    ] {
+        let first = ssp(args);
+        assert!(first.status.success(), "{args:?}");
+        let key = stdout(&first);
+        Psk::from_base64(method, key.trim()).unwrap();
+        assert_ne!(key, stdout(&ssp(args)), "{args:?}");
+    }
+    fails(&["generate"], "usage: ssp generate psk");
+    fails(&["generate", "key"], "usage: ssp generate psk");
+    fails(&["generate", "psk", "aes"], "unknown method \"aes\"");
+    fails(
+        &["generate", "psk", AES_128, AES_256],
+        "unexpected argument",
+    );
+}
+
+#[test]
+fn usage_errors_exit_with_one() {
+    let help = ssp(&[]);
+    assert!(help.status.success());
+    assert!(stdout(&help).contains("Usage:"));
+    assert_eq!(stdout(&ssp(&["help"])), stdout(&help));
+    assert_eq!(
+        stdout(&ssp(&["version"])),
+        format!("ssp {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    fails(&["bogus"], "unknown command \"bogus\"");
+    fails(&["check"], "missing -c <config.toml>");
+    fails(&["check", "-x"], "-x");
+    fails(&["status"], "give one of -c <config.toml> and -s <socket>");
+    fails(
+        &["status", "-s", "/nonexistent", "extra"],
+        "unexpected arguments",
+    );
+    fails(
+        &["conns", "close", "-s", "/nonexistent"],
+        "unexpected arguments",
+    );
+    fails(
+        &["conns", "shut", "5", "-s", "/nonexistent"],
+        "unexpected arguments",
+    );
+}
+
+#[test]
+fn check_prints_warnings_and_rejects_invalid_files() {
+    let dir = scratch("check");
+    let file = dir.join("config.toml");
+    let path = file.to_str().unwrap();
+    fs::write(&file, config(8388, "info", "")).unwrap();
+    assert_eq!(stdout(&ssp(&["check", "-c", path])), "ok\n");
+    let remote = "cache_dir = \".\"\n[[route.rule_set]]\ntag = \"x\"\ntype = \"remote\"\n\
+                  url = \"http://127.0.0.1:9/x.srs\"\n";
+    fs::write(&file, config(8388, "info", remote)).unwrap();
+    let out = stdout(&ssp(&["check", "-c", path]));
+    assert!(
+        out.contains("warning: rule-set \"x\": downloaded without TLS"),
+        "{out}"
+    );
+    assert!(out.ends_with("ok\n"), "{out}");
+    fs::write(&file, "listen = [").unwrap();
+    fails(&["check", "-c", path], "parse");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn run_serves_reloads_and_stops_on_sigterm() {
+    let dir = scratch("run");
+    let port = free_port();
+    let file = dir.join("config.toml");
+    let path = file.to_str().unwrap();
+    let socket = dir.join("control.sock");
+    let socket = socket.to_str().unwrap();
+    fs::write(&file, config(port, "warn", "")).unwrap();
+    let (log, _) = log_file(&dir);
+    let server = Server::start(&file, &log, None);
+    wait_for("the control socket", || Path::new(socket).exists());
+
+    let status = stdout(&ssp(&["status", "-c", path]));
+    assert!(status.starts_with("version "), "{status}");
+    assert!(status.contains("tcp open=0 accepted=0"), "{status}");
+    assert!(!read(&log).contains("serving"), "info line at warn level");
+
+    // A UDP session to list and close.
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
+    let target = SocketAddr::from(([127, 0, 0, 1], 9));
+    let packet = seal_client_packet(
+        &HeaderKey::new(&psk),
+        &SessionKey::new(&psk, 5),
+        SeparateHeader {
+            session_id: 5,
+            packet_id: 0,
+        },
+        &Address::Ip(target),
+        0,
+        b"x",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    );
+    client.send_to(&packet, ("127.0.0.1", port)).unwrap();
+    let mut listing = String::new();
+    wait_for("the UDP session", || {
+        listing = stdout(&ssp(&["conns", "-s", socket]));
+        !listing.is_empty()
+    });
+    let id = listing.split_whitespace().next().unwrap();
+    assert_eq!(
+        stdout(&ssp(&["conns", "close", id, "-s", socket])),
+        "closed\n"
+    );
+    fails(&["conns", "close", id, "-s", socket], "no connection");
+
+    fs::write(&file, config(port, "info", "")).unwrap();
+    assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+    wait_for("the reload log line", || {
+        read(&log).contains("configuration reloaded")
+    });
+    server.terminate();
+    assert!(read(&log).contains("stopped"));
+    assert!(!Path::new(socket).exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn under_journald_lines_carry_their_priority() {
+    let dir = scratch("journal");
+    let file = dir.join("config.toml");
+    let path = file.to_str().unwrap();
+    let remote = "cache_dir = \".\"\n[[route.rule_set]]\ntag = \"x\"\ntype = \"remote\"\n\
+                  url = \"http://127.0.0.1:9/x.srs\"\n";
+    fs::write(&file, config(free_port(), "info", remote)).unwrap();
+    let (log, stream) = log_file(&dir);
+    let server = Server::start(&file, &log, Some(&stream));
+    wait_for("the serving line", || read(&log).contains("serving"));
+    fs::write(
+        &file,
+        config(free_port(), "info", "").replace(AES_128, "bogus"),
+    )
+    .unwrap();
+    assert_eq!(ssp(&["reload", "-c", path]).status.code(), Some(1));
+    wait_for("the reload error", || read(&log).contains("reload failed"));
+    server.terminate();
+    let text = read(&log);
+    assert!(text.contains("<6> INFO serving"), "{text}");
+    assert!(text.contains("<4> WARN rule-set \"x\""), "{text}");
+    assert!(text.contains("<3>ERROR reload failed"), "{text}");
+    // No timestamps: journald adds its own.
+    assert!(text.lines().all(|line| line.starts_with('<')), "{text}");
+
+    // Errors printed on the way out: every line of a multi-line one.
+    fs::write(&file, "listen = [").unwrap();
+    for (stream, prefixed) in [(stream.as_str(), true), ("1:1", false)] {
+        fs::write(&log, "").unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_ssp"))
+            .args(["check", "-c", path])
+            .env("JOURNAL_STREAM", stream)
+            .stderr(fs::File::options().append(true).open(&log).unwrap())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(1));
+        let text = read(&log);
+        assert!(text.lines().count() > 1, "{text}");
+        assert!(
+            text.lines().all(|line| line.starts_with("<3>") == prefixed),
+            "{stream}: {text}"
+        );
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -32,6 +32,8 @@ cargo xtask <command>
 /// release except LTO, which serialises the build onto one core.
 const INTEROP_PROFILE: &str = "quick-release";
 
+const DEFAULT_FUZZ_SECONDS: NonZeroU32 = NonZeroU32::new(60).expect("non-zero");
+
 const CI_STEPS: [&str; 5] = ["fmt", "clippy", "test", "deny", "machete"];
 
 fn main() -> ExitCode {
@@ -165,7 +167,7 @@ impl FuzzArgs {
             }
         }
         Ok(Self {
-            seconds: seconds.unwrap_or(NonZeroU32::new(60).unwrap_or(NonZeroU32::MIN)),
+            seconds: seconds.unwrap_or(DEFAULT_FUZZ_SECONDS),
             jobs: jobs
                 .unwrap_or_else(|| thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)),
         })
@@ -211,21 +213,14 @@ fn fuzz(args: &FuzzArgs) -> Result<(), String> {
         args.seconds
     );
 
-    let queue = Mutex::new(targets);
     let failures = Mutex::new(Vec::new());
-    thread::scope(|scope| {
-        for _ in 0..jobs {
-            scope.spawn(|| {
-                while let Some(target) = lock(&queue).pop_front() {
-                    match fuzz_one(&target, args.seconds, &fuzz_dir, &bin_dir, &log_dir) {
-                        Ok(summary) => println!("ok   {target}: {summary}"),
-                        Err(err) => {
-                            println!("FAIL {target}: {err}");
-                            lock(&failures).push(target);
-                        }
-                    }
-                }
-            });
+    in_parallel(targets, jobs, |target| {
+        match fuzz_one(&target, args.seconds, &fuzz_dir, &bin_dir, &log_dir) {
+            Ok(summary) => println!("ok   {target}: {summary}"),
+            Err(err) => {
+                println!("FAIL {target}: {err}");
+                lock(&failures).push(target);
+            }
         }
     });
     let failures = failures
@@ -241,6 +236,26 @@ fn fuzz(args: &FuzzArgs) -> Result<(), String> {
             log_dir.display()
         ))
     }
+}
+
+/// Runs `work` on every item, `jobs` at a time.
+fn in_parallel<T: Send>(items: VecDeque<T>, jobs: usize, work: impl Fn(T) + Sync) {
+    let queue = Mutex::new(items);
+    thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    // A let statement drops the guard before `work` runs; in a
+                    // `while let` scrutinee it would be held through the body
+                    // and the threads would take turns.
+                    let Some(item) = lock(&queue).pop_front() else {
+                        break;
+                    };
+                    work(item);
+                }
+            });
+        }
+    });
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -385,6 +400,11 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
     use super::*;
 
     fn fuzz_args(args: &[&str]) -> Result<FuzzArgs, String> {
@@ -407,6 +427,24 @@ mod tests {
         ] {
             assert!(fuzz_args(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn work_runs_side_by_side() {
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let done = Mutex::new(Vec::new());
+        in_parallel((0..8).collect(), 4, |item| {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(50));
+            running.fetch_sub(1, Ordering::SeqCst);
+            lock(&done).push(item);
+        });
+        let mut done = done.into_inner().unwrap();
+        done.sort_unstable();
+        assert_eq!(done, (0..8).collect::<Vec<_>>());
+        assert!(peak.load(Ordering::SeqCst) > 1, "items ran one at a time");
     }
 
     #[test]

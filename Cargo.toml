@@ -44,7 +44,6 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 incremental = false
-debug = "line-tables-only"
 strip = "debuginfo"
 
 # Optimised like release but without LTO, whose single codegen unit

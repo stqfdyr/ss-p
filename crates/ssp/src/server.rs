@@ -125,7 +125,8 @@ impl Server {
         Rc::clone(&self.live.borrow())
     }
 
-    /// Short per-connection ID for log lines.
+    /// Per-connection ID: it tags log lines and is the key `ssp conns`
+    /// lists and closes by. TCP connections and UDP sessions share the sequence.
     pub(crate) fn next_id(&self) -> u64 {
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1));
