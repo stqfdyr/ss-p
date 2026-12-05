@@ -5,12 +5,21 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    # Dependabot waits 3 days by default; updates are taken as soon as they ship.
     cooldown:
-      default-days: 3
+      default-days: 0
     groups:
+      # Semver-compatible bumps, one pull request per directory. Dependabot
+      # counts 0.x -> 0.y as major (base64 0.22 -> 0.23 came outside this group).
       cargo:
         patterns: ["*"]
         update-types: [minor, patch]
+      # Breaking bumps touch manifests and code, so each dependency gets one
+      # pull request covering both workspaces.
+      cargo-major:
+        patterns: ["*"]
+        update-types: [major]
+        group-by: dependency-name
     commit-message:
       prefix: deps
 
@@ -20,7 +29,7 @@ updates:
       interval: weekly
       day: monday
     cooldown:
-      default-days: 3
+      default-days: 0
     groups:
       actions:
         patterns: ["*"]
