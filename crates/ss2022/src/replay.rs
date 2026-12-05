@@ -259,7 +259,6 @@ mod tests {
         );
     }
 
-    /// The server's sequence: pre-check, then record; both must agree.
     #[test]
     fn capacity_changes_take_effect_without_forgetting() {
         let mut pool = SaltPool::new(1, 0);
@@ -284,6 +283,7 @@ mod tests {
         );
     }
 
+    /// The server's sequence: pre-check, then record; both must agree.
     fn accept(window: &mut PacketWindow, id: u64) -> bool {
         let fresh = window.check(id);
         assert_eq!(

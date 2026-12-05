@@ -14,7 +14,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     error::Error,
     io::{Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
+    net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -523,9 +523,11 @@ fn serve_udp(psk: &Psk, socket: &UdpSocket) -> Result<()> {
         let target = resolve(&request.target)?;
         outbound.send_to(request.payload, target)?;
 
+        // Room for the longest (IPv6) source: the reply's source is known only after receiving.
         let mut reply = vec![0u8; 65536];
-        let prefix = server_prefix_len(target, 0);
-        let (m, from) = outbound.recv_from(&mut reply[prefix..65536 - TAG_LEN])?;
+        let room = server_prefix_len(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), 0);
+        let (m, from) = outbound.recv_from(&mut reply[room..65536 - TAG_LEN])?;
+        let start = room - server_prefix_len(from, 0);
         let header = ServerPacketHeader {
             separate: SeparateHeader {
                 session_id: session.server_session_id,
@@ -536,7 +538,7 @@ fn serve_udp(psk: &Psk, socket: &UdpSocket) -> Result<()> {
             padding_len: 0,
         };
         session.next_packet_id += 1;
-        let frame = &mut reply[..prefix + m + TAG_LEN];
+        let frame = &mut reply[start..room + m + TAG_LEN];
         seal_server_packet(&header_key, &session.server_key, &header, now(), frame);
         socket.send_to(frame, client)?;
     }
