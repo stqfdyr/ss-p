@@ -285,7 +285,15 @@ fn under_journald_lines_carry_their_priority() {
 
     // Errors printed on the way out: every line of a multi-line one.
     fs::write(&file, "listen = [").unwrap();
-    for (stream, prefixed) in [(stream.as_str(), true), ("1:1", false)] {
+    // Device and inode must both match: inherited by a child whose stderr
+    // is another file on the same device, it names something else.
+    let (dev, _) = stream.split_once(':').unwrap();
+    let same_device = format!("{dev}:1");
+    for (stream, prefixed) in [
+        (stream.as_str(), true),
+        (same_device.as_str(), false),
+        ("1:1", false),
+    ] {
         fs::write(&log, "").unwrap();
         let status = Command::new(env!("CARGO_BIN_EXE_ssp"))
             .args(["check", "-c", path])
