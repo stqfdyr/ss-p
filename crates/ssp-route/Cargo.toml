@@ -23,7 +23,7 @@ ring = { version = "0.17", default-features = false }
 thiserror = "2"
 
 [dev-dependencies]
-toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [lints]
 workspace = true
