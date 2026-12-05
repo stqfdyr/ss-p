@@ -8,8 +8,12 @@ use crate::{
     Address, HEADER_TYPE_CLIENT, HEADER_TYPE_SERVER, MAX_PADDING_LEN, ProtocolError, Psk, Salt,
     TAG_LEN, check_timestamp,
     crypto::StreamCipher,
+    read_u64,
     tcp::{ChunkReader, ChunkSealer, REQUEST_FIXED_PLAIN_LEN, response_fixed_len},
-    udp::{HeaderKey, SEPARATE_HEADER_LEN, SeparateHeader, SessionKey},
+    udp::{
+        CLIENT_BODY_FIXED_LEN, HeaderKey, SEPARATE_HEADER_LEN, SERVER_BODY_FIXED_LEN,
+        SeparateHeader, SessionKey,
+    },
 };
 
 /// Builds the head of a request stream.
@@ -39,12 +43,12 @@ impl RequestSealer {
     /// and returns the sealer for the rest of the stream.
     ///
     /// # Errors
-    /// Padding over [`MAX_PADDING_LEN`], a header over 65535 bytes, or an
-    /// address that cannot be encoded.
+    /// Padding over [`MAX_PADDING_LEN`], neither padding nor payload (SIP022
+    /// 3.1.4), a header over 65535 bytes, or an address that cannot be encoded.
     pub fn seal_head(
         mut self,
         target: &Address<'_>,
-        padding_len: usize,
+        padding_len: u16,
         initial_payload: &[u8],
         now: u64,
         out: &mut Vec<u8>,
@@ -52,10 +56,14 @@ impl RequestSealer {
         if padding_len > MAX_PADDING_LEN {
             return Err(ProtocolError::Padding(padding_len));
         }
+        if padding_len == 0 && initial_payload.is_empty() {
+            return Err(ProtocolError::EmptyHeader);
+        }
         if !target.is_encodable() {
             return Err(ProtocolError::Address);
         }
-        let variable_len = target.encoded_len() + 2 + padding_len + initial_payload.len();
+        let padding = usize::from(padding_len);
+        let variable_len = target.encoded_len() + 2 + padding + initial_payload.len();
         let variable_len = u16::try_from(variable_len).map_err(|_| ProtocolError::Length)?;
 
         out.extend_from_slice(self.salt.as_bytes());
@@ -70,8 +78,8 @@ impl RequestSealer {
         out.resize(start + usize::from(variable_len) + TAG_LEN, 0);
         let chunk = &mut out[start..];
         let mut at = target.write(chunk);
-        chunk[at..at + 2].copy_from_slice(&(padding_len as u16).to_be_bytes());
-        at += 2 + padding_len;
+        chunk[at..at + 2].copy_from_slice(&padding_len.to_be_bytes());
+        at += 2 + padding;
         chunk[at..at + initial_payload.len()].copy_from_slice(initial_payload);
         self.cipher.seal(chunk)?;
         Ok(ChunkSealer::new(self.cipher))
@@ -100,7 +108,7 @@ pub fn open_response_head(
     if chunk[0] != HEADER_TYPE_SERVER {
         return Err(ProtocolError::HeaderType(chunk[0]));
     }
-    check_timestamp(crate::tcp::read_u64(&chunk[1..9]), now)?;
+    check_timestamp(read_u64(&chunk[1..9]), now)?;
     let salt_len = method.salt_len();
     if &chunk[9..9 + salt_len] != request_salt.as_bytes() {
         return Err(ProtocolError::RequestSalt);
@@ -127,14 +135,14 @@ pub fn seal_client_packet(
     now: u64,
 ) -> Vec<u8> {
     let padding = usize::from(padding_len);
-    let body_len = 1 + 8 + 2 + padding + target.encoded_len() + payload.len();
+    let body_len = CLIENT_BODY_FIXED_LEN + padding + target.encoded_len() + payload.len();
     let mut packet = vec![0u8; SEPARATE_HEADER_LEN + body_len + TAG_LEN];
     let separate_bytes = separate.to_bytes();
     let body = &mut packet[SEPARATE_HEADER_LEN..];
     body[0] = HEADER_TYPE_CLIENT;
     body[1..9].copy_from_slice(&now.to_be_bytes());
     body[9..11].copy_from_slice(&padding_len.to_be_bytes());
-    let mut at = 11 + padding;
+    let mut at = CLIENT_BODY_FIXED_LEN + padding;
     at += target.write(&mut body[at..]);
     body[at..at + payload.len()].copy_from_slice(payload);
     session.seal(&separate_bytes, body);
@@ -171,15 +179,17 @@ pub fn open_server_packet<'a>(
         .ok_or(ProtocolError::Truncated)?;
     let plain_len = session.open(header, body)?;
     let plain = &body[..plain_len];
-    let fixed = plain.get(..19).ok_or(ProtocolError::Truncated)?;
+    let fixed = plain
+        .get(..SERVER_BODY_FIXED_LEN)
+        .ok_or(ProtocolError::Truncated)?;
     if fixed[0] != HEADER_TYPE_SERVER {
         return Err(ProtocolError::HeaderType(fixed[0]));
     }
-    check_timestamp(crate::tcp::read_u64(&fixed[1..9]), now)?;
-    let client_session_id = crate::tcp::read_u64(&fixed[9..17]);
+    check_timestamp(read_u64(&fixed[1..9]), now)?;
+    let client_session_id = read_u64(&fixed[9..17]);
     let padding_len = usize::from(u16::from_be_bytes([fixed[17], fixed[18]]));
     let rest = plain
-        .get(19 + padding_len..)
+        .get(SERVER_BODY_FIXED_LEN + padding_len..)
         .ok_or(ProtocolError::Truncated)?;
     let (source, used) = Address::parse(rest)?;
     Ok(ServerPacket {

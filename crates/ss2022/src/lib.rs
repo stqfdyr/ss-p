@@ -29,7 +29,7 @@ pub const TAG_LEN: usize = 16;
 pub const MAX_TIME_DIFF: u64 = 30;
 
 /// Maximum padding length in a TCP request header (SIP022 3.1.3).
-pub const MAX_PADDING_LEN: usize = 900;
+pub const MAX_PADDING_LEN: u16 = 900;
 
 pub(crate) const HEADER_TYPE_CLIENT: u8 = 0;
 pub(crate) const HEADER_TYPE_SERVER: u8 = 1;
@@ -42,4 +42,12 @@ pub(crate) fn check_timestamp(timestamp: u64, now: u64) -> Result<(), ProtocolEr
         return Err(ProtocolError::Timestamp(diff));
     }
     Ok(())
+}
+
+/// Reads a big-endian u64 from the first eight bytes; callers have checked
+/// that there are eight.
+pub(crate) fn read_u64(bytes: &[u8]) -> u64 {
+    let mut be = [0u8; 8];
+    be.copy_from_slice(&bytes[..8]);
+    u64::from_be_bytes(be)
 }

@@ -20,13 +20,15 @@ fuzz_target!(|data: &[u8]| {
     stream.chunk(&fixed, &mut wire);
     stream.chunk(&VARIABLE, &mut wire);
     // Each record: u16 length field, then that many plaintext bytes (or fewer).
-    let mut records = rest;
-    while let [hi, lo, tail @ ..] = records {
+    let mut records = Vec::new();
+    let mut input = rest;
+    while let [hi, lo, tail @ ..] = input {
         let claimed = usize::from(u16::from_be_bytes([*hi, *lo]));
         stream.chunk(&[*hi, *lo], &mut wire);
-        let take = claimed.min(tail.len());
-        stream.chunk(&tail[..take], &mut wire);
-        records = &tail[take..];
+        let (payload, tail) = tail.split_at(claimed.min(tail.len()));
+        stream.chunk(payload, &mut wire);
+        records.push((claimed, payload));
+        input = tail;
     }
 
     let fixed_len = request_fixed_len(psk.method());
@@ -36,11 +38,21 @@ fuzz_target!(|data: &[u8]| {
     let (_, mut reader) = head
         .open_variable(variable)
         .expect("well-formed variable header");
+    // A payload shorter than its claimed length desynchronizes the stream;
+    // until then every chunk must read back exactly as written.
+    let mut records = records.into_iter();
+    let mut current = None;
     while rest.len() >= reader.needed() {
         let (chunk, tail) = rest.split_at_mut(reader.needed());
         match reader.open(chunk) {
-            Ok(Chunk::Length(len)) => assert!(len <= 0xFFFF),
-            Ok(Chunk::Payload(_)) => {}
+            Ok(Chunk::Length(len)) => {
+                let record = records.next().expect("a length chunk per record");
+                assert_eq!(len, record.0);
+                current = Some(record.1);
+            }
+            Ok(Chunk::Payload(payload)) => {
+                assert_eq!(Some(&*payload), current.take());
+            }
             Err(_) => return,
         }
         rest = tail;

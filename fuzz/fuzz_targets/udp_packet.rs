@@ -17,5 +17,6 @@ fuzz_target!(|data: &[u8]| {
     let session = SessionKey::new(&psk, header.session_id);
     if let Ok(request) = open_client_packet(&session, &mut packet, NOW) {
         assert!(request.target.encoded_len() + request.payload.len() <= body.len());
+        assert!(body.ends_with(request.payload));
     }
 });

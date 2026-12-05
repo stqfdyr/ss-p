@@ -19,7 +19,7 @@ pub enum ProtocolError {
     #[error("malformed target address")]
     Address,
     #[error("padding length {0} exceeds the maximum")]
-    Padding(usize),
+    Padding(u16),
     #[error("request header carries neither padding nor payload")]
     EmptyHeader,
     #[error("header does not fit its chunk")]
