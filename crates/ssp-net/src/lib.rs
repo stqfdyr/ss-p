@@ -139,6 +139,14 @@ pub fn set_linger_zero(stream: &impl AsFd) -> io::Result<()> {
     SockRef::from(stream).set_linger(Some(Duration::ZERO))
 }
 
+/// Undoes [`set_linger_zero`]: the next close sends FIN again.
+///
+/// # Errors
+/// The setsockopt call failed.
+pub fn clear_linger(stream: &impl AsFd) -> io::Result<()> {
+    SockRef::from(stream).set_linger(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -55,7 +55,20 @@ fn start_with_dns(dns: SocketAddr) -> Running {
 /// Port 9 (discard) as the DNS server: nothing answers, so a test that
 /// needs DNS must bring its own.
 fn start_with(dns: SocketAddr, route: &str) -> Running {
-    let config = config_with(&["127.0.0.1:0"], dns, route);
+    start_config(config_with(&["127.0.0.1:0"], dns, route))
+}
+
+/// Extra `[tcp]` settings on top of the test defaults.
+fn start_tcp(tcp: &str) -> Running {
+    start_config(config_with_tcp(
+        &["127.0.0.1:0"],
+        "127.0.0.1:9".parse().unwrap(),
+        tcp,
+        OPEN_ROUTE,
+    ))
+}
+
+fn start_config(config: Config) -> Running {
     let listeners = Listeners::bind(&config).unwrap();
     let tcp = listeners.tcp_addrs().unwrap()[0];
     let udp = listeners.udp_addrs().unwrap()[0];
@@ -78,11 +91,15 @@ fn start_with(dns: SocketAddr, route: &str) -> Running {
 }
 
 fn config_with(listen: &[&str], dns: SocketAddr, route: &str) -> Config {
+    config_with_tcp(listen, dns, "", route)
+}
+
+fn config_with_tcp(listen: &[&str], dns: SocketAddr, tcp: &str, route: &str) -> Config {
     let listen: Vec<String> = listen.iter().map(|a| format!("\"{a}\"")).collect();
     Config::parse(
         &format!(
             "listen = [{}]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-             [tcp]\nhandshake_timeout = \"1s\"\nreject_hold = \"2s\"\n\
+             [tcp]\nhandshake_timeout = \"1s\"\nreject_hold = \"2s\"\n{tcp}\
              [dns]\nservers = [\"{dns}\"]\ntimeout = \"1s\"\n{route}",
             listen.join(", "),
             METHOD.name()
@@ -107,6 +124,37 @@ async fn tcp_echo() -> SocketAddr {
     addr
 }
 
+/// A target that reads and discards, and never writes or closes.
+async fn tcp_sink() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::task::spawn_local(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::task::spawn_local(async move {
+                let mut buf = [0u8; 1024];
+                while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    addr
+}
+
+/// Asserts the server ends `stream` no sooner than `min` and no later than `max`.
+async fn ends_between(stream: &mut TcpStream, min: Duration, max: Duration) {
+    let mut buf = [0u8; 4096];
+    let started = tokio::time::Instant::now();
+    loop {
+        match timeout(max, stream.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => {}
+            Ok(_) => break,
+            Err(elapsed) => panic!("still open: {elapsed} ({max:?})"),
+        }
+    }
+    let took = started.elapsed();
+    assert!(took >= min, "ended after {took:?}, before {min:?}");
+}
+
 async fn udp_echo() -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
@@ -129,6 +177,22 @@ fn request_to(target: &Address<'_>, salt_fill: u8, payload: &[u8], extra: &[&[u8
         .seal_head(target, 0, payload, now(), &mut wire)
         .unwrap();
     for chunk in extra {
+        let start = wire.len();
+        wire.resize(start + ChunkSealer::PREFIX_LEN + chunk.len() + TAG_LEN, 0);
+        wire[start + ChunkSealer::PREFIX_LEN..start + ChunkSealer::PREFIX_LEN + chunk.len()]
+            .copy_from_slice(chunk);
+        sealer.seal(&mut wire[start..]).unwrap();
+    }
+    wire
+}
+
+/// A request whose header carries padding and no payload; data follows in chunks.
+fn padded_request(target: SocketAddr, salt_fill: u8, chunks: &[&[u8]]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    let mut sealer = RequestSealer::new(&psk(), Salt::new(&[salt_fill; 16]))
+        .seal_head(&Address::Ip(target), 16, b"", now(), &mut wire)
+        .unwrap();
+    for chunk in chunks {
         let start = wire.len();
         wire.resize(start + ChunkSealer::PREFIX_LEN + chunk.len() + TAG_LEN, 0);
         wire[start + ChunkSealer::PREFIX_LEN..start + ChunkSealer::PREFIX_LEN + chunk.len()]
@@ -230,6 +294,171 @@ fn every_failed_handshake_looks_the_same() {
         ] {
             assert_eq!(probe(server.tcp, bytes).await, (0, "rst"), "{name}");
         }
+    });
+}
+
+#[test]
+fn held_probes_do_not_lock_out_users() {
+    run(async || {
+        let server = start_with(
+            "127.0.0.1:9".parse().unwrap(),
+            "[route]\nblock_private = false\n[limits]\nmax_connections = 8\n",
+        );
+        let echo = tcp_echo().await;
+        let mut probes = Vec::new();
+        for _ in 0..8 {
+            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+            stream.write_all(&[0]).await.unwrap();
+            probes.push(stream);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(echo, 4, b"hi", &[]))
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut stream, 4, 2).await, b"hi");
+        // The oldest probe made room, ending the way a hold ends; the rest
+        // are still held (the 2 s hold has not run out).
+        let mut buf = [0u8; 16];
+        let evicted = timeout(Duration::from_millis(500), probes[0].read(&mut buf)).await;
+        assert_eq!(
+            evicted.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        let held = timeout(Duration::from_millis(100), probes[1].read(&mut buf)).await;
+        assert!(held.is_err(), "{held:?}");
+    });
+}
+
+#[test]
+fn authenticated_connections_are_never_evicted() {
+    run(async || {
+        let server = start_with(
+            "127.0.0.1:9".parse().unwrap(),
+            "[route]\nblock_private = false\n[limits]\nmax_connections = 2\n",
+        );
+        let echo = tcp_echo().await;
+        let mut users = Vec::new();
+        for salt in [5, 6] {
+            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+            stream
+                .write_all(&request(echo, salt, b"hi", &[]))
+                .await
+                .unwrap();
+            assert_eq!(read_response(&mut stream, salt, 2).await, b"hi");
+            users.push(stream);
+        }
+        // Full of users: a newcomer is refused at once.
+        let mut late = TcpStream::connect(server.tcp).await.unwrap();
+        late.write_all(&[0]).await.unwrap();
+        let mut buf = [0u8; 16];
+        let refused = timeout(Duration::from_millis(500), late.read(&mut buf)).await;
+        assert_eq!(
+            refused.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        for user in &mut users {
+            let open = timeout(Duration::from_millis(100), user.read(&mut buf)).await;
+            assert!(open.is_err(), "{open:?}");
+        }
+    });
+}
+
+#[test]
+fn slow_clients_finish_the_handshake_and_sniff_in_time() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let route = format!(
+            "{OPEN_ROUTE}\
+             [[route.rules]]\naction = \"sniff\"\n\
+             [[route.rules]]\ndomain = \"sniffed.test\"\naction = \"reject\"\n"
+        );
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        // The variable header may trail the fixed one within the handshake timeout.
+        let wire = request(echo, 31, b"late", &[]);
+        let (fixed, rest) = wire.split_at(request_fixed_len(METHOD));
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream.write_all(fixed).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stream.write_all(rest).await.unwrap();
+        assert_eq!(read_response(&mut stream, 31, 4).await, b"late");
+        // A first chunk that trails a payload-less header is still sniffed.
+        let http = b"GET / HTTP/1.1\r\nHost: sniffed.test\r\n\r\n";
+        let wire = padded_request(echo, 32, &[http]);
+        let head_len = request_fixed_len(METHOD) + (wire.len() - request_fixed_len(METHOD))
+            - (ChunkSealer::PREFIX_LEN + http.len() + TAG_LEN);
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream.write_all(&wire[..head_len]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stream.write_all(&wire[head_len..]).await.unwrap();
+        let mut buf = [0u8; 16];
+        let end = timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+        assert_eq!(
+            end.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+    });
+}
+
+#[test]
+fn rule_drop_holds_the_connection() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let route = format!(
+            "{OPEN_ROUTE}\
+             [[route.rules]]\naction = \"sniff\"\n\
+             [[route.rules]]\ndomain = \"dropped.test\"\naction = \"reject\"\nmethod = \"drop\"\n"
+        );
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        let http = b"GET / HTTP/1.1\r\nHost: dropped.test\r\n\r\n";
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(echo, 33, http, &[]))
+            .await
+            .unwrap();
+        // Held silently until reject_hold (2 s), then reset.
+        ends_between(
+            &mut stream,
+            Duration::from_millis(1500),
+            Duration::from_secs(4),
+        )
+        .await;
+    });
+}
+
+#[test]
+fn idle_and_half_closed_connections_time_out() {
+    run(async || {
+        let sink = tcp_sink().await;
+        let server = start_tcp("idle_timeout = \"1s\"\n");
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(sink, 34, b"x", &[]))
+            .await
+            .unwrap();
+        ends_between(
+            &mut stream,
+            Duration::from_millis(700),
+            Duration::from_secs(3),
+        )
+        .await;
+
+        // Idle limits off; once one side has finished, the other gets 1 s.
+        let server = start_tcp("half_close_timeout = \"1s\"\n");
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(sink, 35, b"x", &[]))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        stream.shutdown().await.unwrap();
+        ends_between(
+            &mut stream,
+            Duration::from_millis(700),
+            Duration::from_secs(3),
+        )
+        .await;
     });
 }
 
@@ -390,11 +619,19 @@ async fn tcp_outcome(
     salt: u8,
     payload: &[u8],
 ) -> Result<Vec<u8>, std::io::ErrorKind> {
+    let wire = request_to(target, salt, payload, &[]);
+    wire_outcome(server, &wire, salt, payload.len()).await
+}
+
+/// Like [`tcp_outcome`] for a request already on the wire, expecting `want` bytes back.
+async fn wire_outcome(
+    server: SocketAddr,
+    wire: &[u8],
+    salt: u8,
+    want: usize,
+) -> Result<Vec<u8>, std::io::ErrorKind> {
     let mut stream = TcpStream::connect(server).await.unwrap();
-    stream
-        .write_all(&request_to(target, salt, payload, &[]))
-        .await
-        .unwrap();
+    stream.write_all(wire).await.unwrap();
     let mut head = vec![0u8; response_fixed_len(METHOD)];
     match timeout(Duration::from_secs(3), stream.read_exact(&mut head))
         .await
@@ -407,7 +644,7 @@ async fn tcp_outcome(
         open_response_head(&psk(), &mut head, &Salt::new(&[salt; 16]), now()).unwrap();
     let mut received = Vec::new();
     let mut buf = vec![0u8; 0x1_0000 + TAG_LEN];
-    while received.len() < payload.len() {
+    while received.len() < want {
         let chunk = &mut buf[..reader.needed()];
         stream.read_exact(chunk).await.map_err(|e| e.kind())?;
         if let Chunk::Payload(plain) = reader.open(chunk).unwrap() {
@@ -458,6 +695,20 @@ fn rules_reject_block_and_sniff() {
                 .await
                 .unwrap(),
             other
+        );
+        // A header with only padding: the first chunk is what gets sniffed,
+        // and it still reaches the target exactly once.
+        let wire = padded_request(echo, 25, &[http]);
+        assert_eq!(
+            wire_outcome(server.tcp, &wire, 25, http.len()).await,
+            Err(std::io::ErrorKind::ConnectionReset)
+        );
+        let wire = padded_request(echo, 26, &[other, b"more"]);
+        assert_eq!(
+            wire_outcome(server.tcp, &wire, 26, other.len() + 4)
+                .await
+                .unwrap(),
+            [&other[..], b"more"].concat()
         );
         // UDP to loopback is blocked by the rule-set: no reply.
         let udp_echo = udp_echo().await;

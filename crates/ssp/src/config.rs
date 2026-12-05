@@ -501,6 +501,8 @@ impl Default for UdpConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
     /// Open TCP connections, including handshakes and rejected ones being held.
+    /// At the limit a new connection evicts the oldest unauthenticated one;
+    /// only when every connection is authenticated is the new one refused.
     pub max_connections: usize,
     pub max_udp_sessions: usize,
     /// Salts remembered for replay protection (60 to 120 s each).
