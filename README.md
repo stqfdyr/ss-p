@@ -3,12 +3,12 @@
 [![CI](https://github.com/stqfdyr/ss-p/actions/workflows/ci.yml/badge.svg)](https://github.com/stqfdyr/ss-p/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-用 Rust 写的 Shadowsocks 2022（[SIP022](https://github.com/Shadowsocks-NET/shadowsocks-specs/blob/main/2022-1-shadowsocks-2022-edition.md)）服务端，带按规则分流的出站。只做服务端，只做一种协议，把这一件事做严、做小。
+Rust 实现的 Shadowsocks 2022（[SIP022](https://github.com/Shadowsocks-NET/shadowsocks-specs/blob/main/2022-1-shadowsocks-2022-edition.md)）服务端，支持按规则分流。
 
 ## 特性
 
 - **协议**：`2022-blake3-aes-128-gcm` 与 `2022-blake3-aes-256-gcm`，单用户，TCP 与 UDP。时间戳、盐重放池、UDP 滑动窗口都按规范原文实现，整包校验通过之后才更新状态。
-- **抗探测**：失败的握手不回任何数据，一律静默收下、保持到同一时刻再 RST，外部看不出失败在哪一步。
+- **抗探测**：握手失败时不回任何数据，连接保持到固定时长后 RST，从外部看不出失败在哪一步。
 - **分流**：路由规则与规则集兼容 sing-box 的格式，支持源格式 JSON 和二进制 `.srs`（v1–v5）。本地规则集文件改了自动重载；远程规则集定时更新，用 ETag 复验，下载失败时继续用缓存。动作有 `route`、`route-options`、`reject`、`resolve`、`sniff`，可嗅探 TLS、HTTP 和跨数据报的 QUIC。
 - **出站防护**：默认拒绝连回环、私网、链路本地等地址，域名解析出来的地址同样检查。
 - **DNS**：内置解析器与缓存，支持过期仍可用（stale）、负缓存，连接时用 Happy Eyeballs。
@@ -19,7 +19,7 @@
 
 ## 平台
 
-只支持 Linux。发布的二进制是 x86_64 静态 musl 程序，编译目标为 `x86-64-v3`（需要 AVX2、BMI2、AES-NI：Intel Haswell、AMD Zen 及之后），更老的 CPU 上无法启动，请从源码按本机 CPU 构建。
+只支持 Linux。发布的二进制是 x86_64 静态 musl 程序，编译目标 `x86-64-v3`（AVX2、BMI2、AES-NI；Intel Haswell、AMD Zen 及之后）。更老的 CPU 请从源码构建。
 
 ## 安装
 
@@ -69,18 +69,18 @@ ssp run -c config.toml
 
 ### systemd
 
-[`dist/ssp.service`](dist/ssp.service) 是 `Type=notify` 单元：用 `DynamicUser` 运行，PSK 经 `LoadCredential` 交给服务，服务用户本身读不到 `/etc/ssp/psk`。安装步骤写在单元文件头部的注释里。
+[`dist/ssp.service`](dist/ssp.service) 以 `DynamicUser` 运行。配置文件要让服务用户能读（0644）；PSK 只给 root 读（0600），由 `LoadCredential` 交给服务，所以配置里写 `psk_file = "/run/credentials/ssp.service/psk"`。[`dist/config.toml`](dist/config.toml) 已按这个写好。
 
 ```sh
 install -m 755 ssp /usr/local/bin/ssp
-install -d -m 700 /etc/ssp
-install -m 600 config.toml /etc/ssp/config.toml
-ssp generate psk > /etc/ssp/psk && chmod 600 /etc/ssp/psk
+install -d -m 755 /etc/ssp
+install -m 644 config.toml /etc/ssp/config.toml   # 以 dist/config.toml 为底
+(umask 077 && ssp generate psk > /etc/ssp/psk)
 install -m 644 ssp.service /etc/systemd/system/ssp.service
 systemctl daemon-reload && systemctl enable --now ssp
 ```
 
-`systemctl reload ssp` 重新读取配置；配置有错时 reload 失败，原因写进 journal，运行中的服务不受影响。
+`systemctl reload ssp` 重读配置；配置有错时 reload 失败，原因在 journal 里，运行中的服务不受影响。
 
 ## 命令
 
@@ -150,12 +150,12 @@ update_interval = "24h"
 ## 开发
 
 ```sh
-cargo xtask ci                   # fmt、clippy（pedantic，警告即错误）、测试、cargo deny、cargo machete
+cargo xtask ci [步骤...]         # fmt、clippy（pedantic，警告即错误）、test、deny、machete
 cargo xtask fuzz [秒数] [-j 并发] # 全部 fuzz 目标并发运行，需要 nightly 与 cargo-fuzz
 cargo xtask interop <目录>        # 与 <目录> 下的 shadowsocks-rust ssserver、sslocal 互通
 ```
 
-`cargo xtask ci` 需要 `cargo-deny` 与 `cargo-machete`。贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题见 [SECURITY.md](SECURITY.md)。
+`cargo xtask ci` 需要 `cargo-deny` 和 `cargo-machete`；装了 `cargo-nextest` 时用它跑测试。也可以只跑其中几步，如 `cargo xtask ci fmt clippy`。贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题见 [SECURITY.md](SECURITY.md)。
 
 ## 致谢
 

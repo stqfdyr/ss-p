@@ -14,7 +14,7 @@ ss-p 刻意保持小：只做 SIP022 的两种 AES-GCM 方法、单用户、直�
 cargo xtask ci
 ```
 
-它依次检查 fmt、clippy（pedantic，警告即错误）、测试、`cargo deny`、`cargo machete`。CI 另外会构建 musl 发布版、跑 fuzz 与 shadowsocks-rust 互通测试。
+依次是 fmt、clippy（pedantic，警告即错误）、测试、`cargo deny`、`cargo machete`。CI 还会构建 musl 静态版、跑 fuzz 和与 shadowsocks-rust 的互通测试。
 
 代码约定：
 
