@@ -8,6 +8,7 @@ use ss2022::{Method, Psk};
 
 pub const NOW: u64 = 1_700_000_000;
 
+#[must_use]
 pub fn method(selector: u8) -> Method {
     if selector & 1 == 0 {
         Method::Aes128Gcm
@@ -16,6 +17,11 @@ pub fn method(selector: u8) -> Method {
     }
 }
 
+/// A fixed key for the method.
+///
+/// # Panics
+/// Never: the key length always matches the method.
+#[must_use]
 pub fn psk(method: Method) -> Psk {
     Psk::new(method, &[0x42; 32][..method.key_len()]).expect("valid key length")
 }
@@ -54,6 +60,7 @@ pub struct Stream {
 }
 
 impl Stream {
+    #[must_use]
     pub fn new(psk: &Psk) -> Self {
         let salt = vec![0x5a; psk.method().salt_len()];
         Self {
@@ -72,6 +79,10 @@ impl Stream {
 }
 
 /// A complete client UDP packet around an arbitrary body plaintext.
+///
+/// # Panics
+/// Never: keys and nonces have the lengths the ciphers take.
+#[must_use]
 pub fn udp_packet(psk: &Psk, session_id: u64, packet_id: u64, body: &[u8]) -> Vec<u8> {
     let mut header = [0u8; 16];
     header[..8].copy_from_slice(&session_id.to_be_bytes());
@@ -100,6 +111,10 @@ pub fn udp_packet(psk: &Psk, session_id: u64, packet_id: u64, body: &[u8]) -> Ve
 
 /// A client Initial packet around arbitrary frames, protected as RFC 9001
 /// (v1) or RFC 9369 (v2) specify, with a 4-byte packet number.
+///
+/// # Panics
+/// Never: keys, nonces and the header-protection sample have fixed lengths.
+#[must_use]
 pub fn quic_initial(v2: bool, dcid: &[u8], packet_number: u32, frames: &[u8]) -> Vec<u8> {
     let (version, salt, prefix, kind): (u32, [u8; 20], &str, u8) = if v2 {
         (

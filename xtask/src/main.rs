@@ -16,8 +16,9 @@ const HELP: &str = "\
 cargo xtask <command>
 
   ci [STEP...]       quality gate; STEP is fmt, clippy, test, deny or machete
-                     (default: all, in that order). test uses cargo-nextest when
-                     installed, else cargo test
+                     (default: all, in that order). fmt and clippy also cover
+                     the fuzz workspace. test uses cargo-nextest when installed,
+                     else cargo test
   fuzz [SECONDS] [-j JOBS]
                      run every fuzz target for SECONDS (default 60), JOBS at a time
                      (default: one per CPU); needs cargo-fuzz and the toolchain in
@@ -92,15 +93,14 @@ fn ci_step(step: &str) -> Result<(), String> {
                 "--check",
             ]))
         }
-        "clippy" => run(cargo().args([
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--locked",
-            "--",
-            "-D",
-            "warnings",
-        ])),
+        "clippy" => {
+            let lints = ["--all-targets", "--locked", "--", "-D", "warnings"];
+            run(cargo().args(["clippy", "--workspace"]).args(lints))?;
+            // Fuzzing itself needs nightly; this catches a broken fuzz build on stable.
+            run(cargo()
+                .args(["clippy", "--manifest-path", "fuzz/Cargo.toml"])
+                .args(lints))
+        }
         "test" if has_nextest() => {
             run(cargo().args(["nextest", "run", "--workspace", "--locked"]))?;
             // nextest does not run doctests.

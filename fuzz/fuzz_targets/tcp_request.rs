@@ -21,7 +21,7 @@ fuzz_target!(|data: &[u8]| {
     // Mostly the valid type 0, so the fuzzer spends its time past the type check.
     fixed[0] = if *header_type < 0x80 { 0 } else { *header_type };
     fixed[1..9].copy_from_slice(
-        &NOW.wrapping_add_signed(i64::from(*skew as i8))
+        &NOW.wrapping_add_signed(i64::from(skew.cast_signed()))
             .to_be_bytes(),
     );
     fixed[9..].copy_from_slice(&(variable.len() as u16).to_be_bytes());
