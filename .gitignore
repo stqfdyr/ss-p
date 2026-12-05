@@ -13,6 +13,7 @@ flamegraph*.svg
 # Fuzzing corpora, crashes and build output
 /fuzz/corpus/
 /fuzz/artifacts/
+/fuzz/merging/
 /fuzz/target/
 /fuzz/coverage/
 
