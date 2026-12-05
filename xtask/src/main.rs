@@ -25,7 +25,8 @@ cargo xtask <command>
                      run every fuzz target for SECONDS (default 60), JOBS at a time
                      (default: one per CPU), then minimize its corpus in
                      fuzz/corpus (inputs that add no coverage are deleted, the
-                     rest take libFuzzer's hash names); needs cargo-fuzz and the
+                     rest take libFuzzer's hash names; the merge is staged in
+                     fuzz/merging, on the same file system); needs cargo-fuzz and the
                      toolchain in FUZZ_TOOLCHAIN (default nightly)
   interop DIR        run the interop example against ssserver and sslocal in DIR,
                      including sslocal against the ssp binary
@@ -296,7 +297,7 @@ fn fuzz_one(
         .stderr(err_log)
         .status()
         .map_err(|err| format!("{}: {err}", binary.display()))?;
-    let text = fs::read_to_string(&log_path).unwrap_or_default();
+    let text = read_log(&log_path).unwrap_or_default();
     if status.success() {
         let done = text
             .lines()
@@ -365,16 +366,17 @@ fn minimize(
         .status()
         .map_err(|err| failed(binary, err))?;
     // libFuzzer restarts the merge past an input that kills it, leaves that
-    // input out and still exits 0; the second attempt and the artifact give
-    // it away. Not "successful in 1 attempt" alone: with no inputs libFuzzer
-    // returns before the first attempt.
-    let text = fs::read_to_string(log_path).unwrap_or_default();
+    // input out and still exits 0: a second attempt is a finding even when
+    // the input's artifact already existed. With no inputs it exits 0 before
+    // any attempt. An unreadable log could hide a restart, so the corpus
+    // stays as it was.
+    let text = read_log(log_path).map_err(|err| failed(log_path, err))?;
     let found = names(artifacts).map_err(MergeError::Failed)?;
     let new: Vec<_> = found.difference(&found_before).collect();
     if !new.is_empty() || text.contains("MERGE-OUTER: attempt 2") {
         let _ = fs::remove_dir_all(merged);
         return Err(MergeError::Finding(format!(
-            "an input failed during the corpus merge (new artifacts: {new:?}), log {}",
+            "an input failed during the corpus merge (the merge restarted or left new artifacts: {new:?}), log {}",
             log_path.display()
         )));
     }
@@ -404,6 +406,11 @@ fn adopt(corpus: &Path, before: &HashSet<OsString>, merged: &Path) -> Result<usi
     }
     fs::remove_dir(merged).map_err(|err| fail(merged, err))?;
     Ok(keep.len())
+}
+
+/// A libFuzzer log as text; a target may print bytes that are not UTF-8.
+fn read_log(path: &Path) -> io::Result<String> {
+    fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The file names in `dir`.
@@ -553,7 +560,7 @@ mod tests {
     #[test]
     fn adopting_a_merge_keeps_only_its_inputs() {
         let dir = env::temp_dir().join(format!("xtask-adopt-{}", std::process::id()));
-        let (corpus, merged) = (dir.join("t"), dir.join("t.merging"));
+        let (corpus, merged) = (dir.join("t"), dir.join("merging").join("t"));
         for (path, names) in [(&corpus, &["a", "b", "c"][..]), (&merged, &["b", "d"])] {
             fs::create_dir_all(path).unwrap();
             for name in names {
@@ -620,6 +627,14 @@ mod tests {
             Err(MergeError::Finding(_))
         ));
         assert_eq!(names(&dir.join("t")).unwrap().len(), 2, "corpus kept");
+
+        // A restart is still seen when the log is not UTF-8.
+        let _ = fs::remove_dir_all(&dir);
+        let binary_log = r"printf '\377'; printf 'MERGE-OUTER: attempt %s\n' 1 2";
+        assert!(matches!(
+            fake_merge(&dir, ab, binary_log),
+            Err(MergeError::Finding(_))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
         let artifact = r#"p=${2#-artifact_prefix=}; echo x > "${p}crash-1"; echo 'MERGE-OUTER: successful in 1 attempt(s)'"#;
