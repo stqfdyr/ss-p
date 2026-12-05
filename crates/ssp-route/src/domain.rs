@@ -106,6 +106,10 @@ pub(crate) struct DomainItems {
 }
 
 impl DomainItems {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.set.is_none() && self.keywords.is_empty() && self.regex.is_none()
+    }
+
     pub(crate) fn matches(&self, domain: Option<&str>) -> bool {
         let Some(domain) = domain else {
             return false;

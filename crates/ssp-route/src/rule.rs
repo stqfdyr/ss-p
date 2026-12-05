@@ -13,7 +13,7 @@ use std::{net::IpAddr, sync::Arc};
 
 use crate::{
     Error, Metadata, Network, Protocol, Result, RuleSet,
-    domain::{DomainItems, DomainSet, compile_regex, keywords},
+    domain::{DomainItems, DomainSet, MAX_DOMAIN_LEN, compile_regex, keywords},
     ip::{IpSet, IpSetBuilder, is_public, parse_prefix},
     port::{PortSet, PortSetBuilder},
 };
@@ -281,15 +281,11 @@ impl DefaultRule {
         if !c.domain.is_empty() || !c.domain_suffix.is_empty() {
             let mut set = DomainSet::default();
             for d in c.domain {
-                if d.is_empty() {
-                    return Err(Error::new("domain: empty item is not allowed"));
-                }
+                check_domain_entry(d).map_err(|e| e.at("domain"))?;
                 set.add_domain(d);
             }
             for d in c.domain_suffix {
-                if d.is_empty() {
-                    return Err(Error::new("domain_suffix: empty item is not allowed"));
-                }
+                check_domain_entry(d).map_err(|e| e.at("domain_suffix"))?;
                 set.add_suffix(d);
             }
             set.shrink();
@@ -326,6 +322,23 @@ impl DefaultRule {
     }
 }
 
+/// An entry no name can match is a mistake; one with a control character
+/// would also corrupt the markers of a binary rule-set's domain trie.
+fn check_domain_entry(entry: &str) -> Result<()> {
+    if entry.is_empty() {
+        return Err(Error::new("empty item is not allowed"));
+    }
+    if entry.len() > MAX_DOMAIN_LEN {
+        return Err(Error::new(format!(
+            "{entry:.16}...: longer than {MAX_DOMAIN_LEN} bytes"
+        )));
+    }
+    if entry.bytes().any(|b| b.is_ascii_control()) {
+        return Err(Error::new(format!("{entry:?}: control character")));
+    }
+    Ok(())
+}
+
 pub(crate) fn network_bit(name: &str) -> Option<u8> {
     match name {
         "tcp" => Some(Network::Tcp.bit()),
@@ -344,7 +357,7 @@ fn ip_set(prefixes: &[String]) -> Result<IpSet> {
     Ok(builder.build())
 }
 
-pub(crate) fn port_set(ports: &[u16], ranges: &[String]) -> Result<Option<PortSet>> {
+pub(crate) fn port_set(ports: &[u16], ranges: &[impl AsRef<str>]) -> Result<Option<PortSet>> {
     if ports.is_empty() && ranges.is_empty() {
         return Ok(None);
     }
@@ -353,7 +366,7 @@ pub(crate) fn port_set(ports: &[u16], ranges: &[String]) -> Result<Option<PortSe
         builder.add(port);
     }
     for range in ranges {
-        builder.add_range(range)?;
+        builder.add_range(range.as_ref())?;
     }
     Ok(Some(builder.build()))
 }

@@ -10,8 +10,14 @@ impl PlainRuleSet {
     /// Parses a source-format (JSON) rule-set and checks its version.
     ///
     /// # Errors
-    /// Not valid JSON, or an unsupported version.
+    /// Not valid JSON, over 16 MiB, or an unsupported version.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_BODY {
+            return Err(Error::new(format!(
+                "rule-set JSON over {} MiB",
+                MAX_BODY >> 20
+            )));
+        }
         let plain: Self =
             serde_json::from_slice(bytes).map_err(|e| Error::new(format!("rule-set JSON: {e}")))?;
         if plain.version == 0 || plain.version > MAX_VERSION {
@@ -52,6 +58,64 @@ impl PlainRuleSet {
 /// Highest rule-set version read, as in sing-box 1.14.
 pub(crate) const MAX_VERSION: u8 = 5;
 
+/// Most bytes of rule-set source: JSON text, or the inflated body of a
+/// binary rule-set. Published sets are at most a few hundred KiB.
+pub(crate) const MAX_BODY: usize = 16 << 20;
+
+/// What one rule-set may compile to. A rule-set can come from a remote URL,
+/// and its size says little about its compiled size: measured, a 1 KiB
+/// `.srs` of 100 000 one-pattern `domain_regex` rules took 750 MiB, a
+/// 39 KiB one of 10 million short names 710 MiB. Published sets are one rule
+/// with a few regexes and tens of thousands of names.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    rules: usize,
+    entries: usize,
+    regex_rules: usize,
+}
+
+/// Rules at every nesting level; about 360 bytes each.
+const MAX_RULES: usize = 4096;
+/// List entries (names, keywords, patterns, prefixes, ports...); short names
+/// cost about 90 bytes each.
+const MAX_ENTRIES: usize = 1_000_000;
+/// Rules with `domain_regex`; each compiles to as much as the regex size limit.
+const MAX_REGEX_RULES: usize = 8;
+
+impl Budget {
+    pub(crate) const fn new() -> Self {
+        Self {
+            rules: MAX_RULES,
+            entries: MAX_ENTRIES,
+            regex_rules: MAX_REGEX_RULES,
+        }
+    }
+
+    pub(crate) fn rule(&mut self) -> Result<()> {
+        spend(&mut self.rules, 1, MAX_RULES, "rules")
+    }
+
+    pub(crate) fn entries(&mut self, n: usize) -> Result<()> {
+        spend(&mut self.entries, n, MAX_ENTRIES, "list entries")
+    }
+
+    pub(crate) fn regex_rule(&mut self) -> Result<()> {
+        spend(
+            &mut self.regex_rules,
+            1,
+            MAX_REGEX_RULES,
+            "rules with domain_regex",
+        )
+    }
+}
+
+fn spend(left: &mut usize, n: usize, max: usize, what: &str) -> Result<()> {
+    *left = left
+        .checked_sub(n)
+        .ok_or_else(|| Error::new(format!("more than {max} {what} in one rule-set")))?;
+    Ok(())
+}
+
 /// A compiled rule-set. Replace a loaded one with [`crate::Router::set_rule_set`].
 #[derive(Debug, Default)]
 pub struct RuleSet {
@@ -72,11 +136,13 @@ impl RuleSet {
     /// A rule is invalid; the message names it.
     pub fn from_rules(rules: &[HeadlessRuleOptions]) -> Result<Self> {
         let mut client_only = Vec::new();
+        let mut budget = Budget::new();
         let rules = rules
             .iter()
             .enumerate()
             .map(|(i, r)| {
-                compile(r, 0, &mut client_only).map_err(|e| e.at(format_args!("rules[{i}]")))
+                compile(r, 0, &mut client_only, &mut budget)
+                    .map_err(|e| e.at(format_args!("rules[{i}]")))
             })
             .collect::<Result<_>>()?;
         Ok(Self::new(rules, client_only))
@@ -155,9 +221,31 @@ fn compile(
     o: &HeadlessRuleOptions,
     depth: usize,
     client_only: &mut Vec<&'static str>,
+    budget: &mut Budget,
 ) -> Result<Matcher> {
     if depth > MAX_DEPTH {
         return Err(Error::new("logical rules nested too deep"));
+    }
+    budget.rule()?;
+    budget.entries(
+        [
+            o.network.len(),
+            o.domain.len(),
+            o.domain_suffix.len(),
+            o.domain_keyword.len(),
+            o.domain_regex.len(),
+            o.source_ip_cidr.len(),
+            o.ip_cidr.len(),
+            o.source_port.len(),
+            o.source_port_range.len(),
+            o.port.len(),
+            o.port_range.len(),
+        ]
+        .iter()
+        .sum(),
+    )?;
+    if !o.domain_regex.is_empty() {
+        budget.regex_rule()?;
     }
     let mut rule = DefaultRule {
         invert: o.invert,
@@ -199,7 +287,8 @@ fn compile(
                 .iter()
                 .enumerate()
                 .map(|(i, r)| {
-                    compile(r, depth + 1, client_only).map_err(|e| e.at(format_args!("rules[{i}]")))
+                    compile(r, depth + 1, client_only, budget)
+                        .map_err(|e| e.at(format_args!("rules[{i}]")))
                 })
                 .collect::<Result<_>>()?;
             Ok(Matcher::Logical(LogicalRule {

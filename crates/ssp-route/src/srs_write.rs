@@ -93,12 +93,8 @@ struct Writer {
 }
 
 impl Writer {
-    fn uvarint(&mut self, mut v: u64) {
-        while v >= 0x80 {
-            self.out.push((v as u8) | 0x80);
-            v >>= 7;
-        }
-        self.out.push(v as u8);
+    fn uvarint(&mut self, v: u64) {
+        uvarint(&mut self.out, v);
     }
 
     fn rule(&mut self, r: &HeadlessRuleOptions) -> Result<()> {
@@ -528,7 +524,7 @@ fn set_bit(words: &mut Vec<u64>, i: usize, value: bool) {
     words[i / 64] |= u64::from(value) << (i % 64);
 }
 
-fn uvarint(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn uvarint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;
