@@ -1170,7 +1170,15 @@ fn control_socket_reports_status_and_reloads_from_disk() {
                 .unwrap(),
             b"x"
         );
-        let status = ask("status").await.unwrap().unwrap();
+        // The server ends the relay after the client has its echo.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            let status = ask("status").await.unwrap().unwrap();
+            if status.contains("tcp open=0") || tokio::time::Instant::now() > deadline {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert!(status.contains("tcp open=0 accepted=1"), "{status}");
 
         std::fs::write(
