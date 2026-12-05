@@ -6,6 +6,8 @@ members = ["crates/*", "xtask"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/stqfdyr/ss-p"
 publish = false
 
 [workspace.dependencies]
@@ -44,6 +46,15 @@ panic = "abort"
 incremental = false
 debug = "line-tables-only"
 strip = "debuginfo"
+
+# Optimised like release but without LTO, whose single codegen unit
+# serialises the build onto one core: for interop and local runs. Shipped
+# binaries use release.
+[profile.quick-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
 
 # Release with full symbols, for perf, callgrind and cargo asm.
 [profile.profiling]

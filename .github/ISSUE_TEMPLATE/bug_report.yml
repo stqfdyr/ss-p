@@ -1,0 +1,38 @@
+name: 问题报告
+description: 程序行为与预期不符
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: 安全问题请不要在这里报告，见 SECURITY.md。
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: "`ssp version` 的输出"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么，预期是什么
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 客户端及其版本、操作步骤
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: 配置
+      description: 去掉 PSK 之后的配置文件
+      render: toml
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志
+      render: text

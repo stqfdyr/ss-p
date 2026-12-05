@@ -4,6 +4,8 @@ description = "DNS for ssp: A/AAAA wire format and an answer cache, without IO."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

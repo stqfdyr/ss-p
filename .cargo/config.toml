@@ -1,7 +1,7 @@
 [alias]
 xtask = "run --quiet --package xtask --"
 
-# Deployment target: zt (Xeon 8272CL) and dmit (EPYC 9654) both have AVX2,
-# BMI2 and AES-NI; nothing older runs this binary.
+# Binaries for the deployment target require x86-64-v3 (AVX2, BMI2, AES-NI;
+# Haswell, Zen and later) and do not start on older CPUs.
 [target.x86_64-unknown-linux-musl]
 rustflags = ["-C", "target-cpu=x86-64-v3"]

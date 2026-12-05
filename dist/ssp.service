@@ -1,8 +1,9 @@
 # ssp as a systemd service.
 #
 # Install: the binary at /usr/local/bin/ssp, the configuration at
-# /etc/ssp/config.toml, the PSK in /etc/ssp/psk (root-only; handed over
-# through LoadCredential, so the service user never reads /etc/ssp/psk).
+# /etc/ssp/config.toml (0644: the dynamic service user reads it), the PSK in
+# /etc/ssp/psk (root-only, 0600; handed over through LoadCredential, so the
+# service user never reads /etc/ssp/psk).
 # In the configuration:
 #   psk_file = "/run/credentials/ssp.service/psk"
 #   [control]
