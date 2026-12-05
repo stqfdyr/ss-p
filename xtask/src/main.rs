@@ -299,7 +299,12 @@ fn fuzz_one(
             .rev()
             .find(|line| line.starts_with("Done "))
             .unwrap_or("finished");
-        return Ok(done.to_owned());
+        let kept = minimize(
+            &binary,
+            &corpus,
+            &log_dir.join(format!("{target}.merge.log")),
+        )?;
+        return Ok(format!("{done}; corpus {kept}"));
     }
     let mut tail: Vec<&str> = text.lines().rev().take(15).collect();
     tail.reverse();
@@ -308,6 +313,38 @@ fn fuzz_one(
         log_path.display(),
         tail.join("\n")
     ))
+}
+
+/// Keeps only the inputs that add coverage (libFuzzer `-merge=1`, as
+/// `cargo fuzz cmin`), so a corpus carried from run to run stays small.
+/// Returns the input counts before and after.
+fn minimize(binary: &Path, corpus: &Path, log_path: &Path) -> Result<String, String> {
+    let count = |dir: &Path| fs::read_dir(dir).map_or(0, Iterator::count);
+    let merged = corpus.with_extension("merging");
+    let _ = fs::remove_dir_all(&merged);
+    fs::create_dir_all(&merged).map_err(|err| format!("{}: {err}", merged.display()))?;
+    let log = fs::File::create(log_path).map_err(|err| format!("{}: {err}", log_path.display()))?;
+    let err_log = log
+        .try_clone()
+        .map_err(|err| format!("{}: {err}", log_path.display()))?;
+    let status = Command::new(binary)
+        .arg("-merge=1")
+        .arg(&merged)
+        .arg(corpus)
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(err_log)
+        .status()
+        .map_err(|err| format!("{}: {err}", binary.display()))?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&merged);
+        return Err(format!("merge {status}, log {}", log_path.display()));
+    }
+    let before = count(corpus);
+    fs::remove_dir_all(corpus)
+        .and_then(|()| fs::rename(&merged, corpus))
+        .map_err(|err| format!("{}: {err}", corpus.display()))?;
+    Ok(format!("{before} -> {} inputs", count(corpus)))
 }
 
 fn host_triple(toolchain: &str) -> Result<String, String> {

@@ -158,7 +158,8 @@ jobs:
     name: Fuzz
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
-    # The weekly run is 10 targets x 600 s on 4 cores: 3 rounds of 10 minutes.
+    # The weekly run is 10 targets x 600 s, 4 at a time whatever the runner
+    # has (2 cores on a private repository): 3 rounds of 10 minutes.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -178,7 +179,8 @@ jobs:
         with:
           tool: cargo-fuzz@0.13.2
       # The corpus carries over between runs, so each one starts where the
-      # last left off. Saved from main only, like the build cache.
+      # last left off; xtask fuzz minimizes it after each target, so it only
+      # grows with coverage. Saved from main only, like the build cache.
       - name: Restore the corpus
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -188,7 +190,7 @@ jobs:
       - name: Run every target
         env:
           FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '600' || '30' }}
-        run: cargo xtask fuzz "$FUZZ_SECONDS"
+        run: cargo xtask fuzz "$FUZZ_SECONDS" -j 4
       - name: Save the corpus
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

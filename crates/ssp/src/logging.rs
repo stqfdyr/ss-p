@@ -2,7 +2,7 @@
 
 use std::{
     fmt,
-    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+    os::{fd::AsFd, unix::fs::MetadataExt as _},
     sync::OnceLock,
 };
 
@@ -39,7 +39,7 @@ pub fn init(level: LogLevel) {
         .with_target(false)
         .with_writer(std::io::stderr);
     let registry = tracing_subscriber::registry().with(layer);
-    if stderr_is_journal() {
+    if is_journal(std::io::stderr()) {
         let plain = tracing_subscriber::fmt::format()
             .with_target(false)
             .without_time()
@@ -60,29 +60,40 @@ pub(crate) fn set_level(level: LogLevel) {
     }
 }
 
-/// Whether stderr is the stream systemd connected to the journal.
-/// `JOURNAL_STREAM` names that stream's device and inode; it is inherited by
-/// children whose stderr may be something else, so the two are compared.
-#[must_use]
-pub fn stderr_is_journal() -> bool {
-    let Some(stream) = std::env::var_os("JOURNAL_STREAM") else {
+/// Whether `stream` (stdout or stderr) is the stream systemd connected to the
+/// journal. `JOURNAL_STREAM` names that stream's device and inode; it is
+/// inherited by children whose output may go elsewhere, so the two are
+/// compared.
+fn is_journal(stream: impl AsFd) -> bool {
+    let Some(named) = std::env::var_os("JOURNAL_STREAM") else {
         return false;
     };
-    let Some((dev, ino)) = stream.to_str().and_then(|s| s.split_once(':')) else {
+    let Some((dev, ino)) = named.to_str().and_then(|s| s.split_once(':')) else {
         return false;
     };
-    let Ok(stderr) = std::io::stderr().as_fd().try_clone_to_owned() else {
+    let Ok(fd) = stream.as_fd().try_clone_to_owned() else {
         return false;
     };
-    let Ok(metadata) = std::fs::File::from(stderr).metadata() else {
+    let Ok(metadata) = std::fs::File::from(fd).metadata() else {
         return false;
     };
     dev.parse() == Ok(metadata.dev()) && ino.parse() == Ok(metadata.ino())
 }
 
-/// The `sd-daemon(3)` prefix journald reads a line's priority from.
+/// What to put in front of each line written to `stream` at `level`: the
+/// priority prefix when it is the journal, else nothing.
 #[must_use]
-pub const fn priority_prefix(level: Level) -> &'static str {
+pub fn line_prefix(stream: impl AsFd, level: Level) -> &'static str {
+    if is_journal(stream) {
+        priority_prefix(level)
+    } else {
+        ""
+    }
+}
+
+/// The `sd-daemon(3)` prefix journald reads a line's priority from. It
+/// applies to one line only.
+const fn priority_prefix(level: Level) -> &'static str {
     match level {
         Level::ERROR => "<3>",
         Level::WARN => "<4>",
@@ -91,7 +102,8 @@ pub const fn priority_prefix(level: Level) -> &'static str {
     }
 }
 
-/// Puts the priority prefix in front of each event.
+/// Puts the priority prefix in front of every line of each event: journald
+/// stores each line as an entry of its own.
 struct Journal<F>(F);
 
 impl<S, N, F> FormatEvent<S, N> for Journal<F>
@@ -106,7 +118,14 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        writer.write_str(priority_prefix(*event.metadata().level()))?;
-        self.0.format_event(ctx, writer, event)
+        let mut text = String::new();
+        self.0.format_event(ctx, Writer::new(&mut text), event)?;
+        let prefix = priority_prefix(*event.metadata().level());
+        for line in text.lines() {
+            writer.write_str(prefix)?;
+            writer.write_str(line)?;
+            writer.write_char('\n')?;
+        }
+        Ok(())
     }
 }

@@ -51,11 +51,7 @@ fn main() -> ExitCode {
         Err(e) => {
             // Errors are printed here and only here; under journald every
             // line of a multi-line one carries the error priority.
-            let prefix = if logging::stderr_is_journal() {
-                logging::priority_prefix(Level::ERROR)
-            } else {
-                ""
-            };
+            let prefix = logging::line_prefix(std::io::stderr(), Level::ERROR);
             for line in format!("ssp: {e}").lines() {
                 eprintln!("{prefix}{line}");
             }
@@ -78,8 +74,10 @@ fn dispatch() -> Result<(), String> {
         "run" => run(&config_path(&mut parser)?),
         "check" => {
             let config = Config::load(&config_path(&mut parser)?).map_err(|e| e.to_string())?;
+            // Run as ExecStartPre, whose output goes to the journal.
+            let prefix = logging::line_prefix(std::io::stdout(), Level::WARN);
             for warning in &config.route.warnings {
-                println!("warning: {warning}");
+                println!("{prefix}warning: {warning}");
             }
             println!("ok");
             Ok(())

@@ -53,9 +53,15 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// A port free for both TCP and UDP right now: the server binds both.
 fn free_port() -> u16 {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap().port()
+    loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn config(port: u16, level: &str, extra: &str) -> String {
@@ -268,20 +274,38 @@ fn under_journald_lines_carry_their_priority() {
     let (log, stream) = log_file(&dir);
     let server = Server::start(&file, &log, Some(&stream));
     wait_for("the serving line", || read(&log).contains("serving"));
-    fs::write(
-        &file,
-        config(free_port(), "info", "").replace(AES_128, "bogus"),
-    )
-    .unwrap();
-    assert_eq!(ssp(&["reload", "-c", path]).status.code(), Some(1));
+    // A syntax error spans several lines; each is a journal entry.
+    fs::write(&file, "listen = [").unwrap();
+    let socket = dir.join("control.sock");
+    assert_eq!(
+        ssp(&["reload", "-s", socket.to_str().unwrap()])
+            .status
+            .code(),
+        Some(1)
+    );
     wait_for("the reload error", || read(&log).contains("reload failed"));
     server.terminate();
     let text = read(&log);
     assert!(text.contains("<6> INFO serving"), "{text}");
     assert!(text.contains("<4> WARN rule-set \"x\""), "{text}");
     assert!(text.contains("<3>ERROR reload failed"), "{text}");
+    assert!(text.contains("<3>1 | listen = ["), "{text}");
     // No timestamps: journald adds its own.
     assert!(text.lines().all(|line| line.starts_with('<')), "{text}");
+
+    // `ssp check` runs as ExecStartPre; its warnings go to stdout.
+    fs::write(&file, config(free_port(), "info", remote)).unwrap();
+    fs::write(&log, "").unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["check", "-c", path])
+        .env("JOURNAL_STREAM", &stream)
+        .stdout(fs::File::options().append(true).open(&log).unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let text = read(&log);
+    assert!(text.starts_with("<4>warning: rule-set \"x\""), "{text}");
+    assert!(text.ends_with("\nok\n"), "{text}");
 
     // Errors printed on the way out: every line of a multi-line one.
     fs::write(&file, "listen = [").unwrap();
