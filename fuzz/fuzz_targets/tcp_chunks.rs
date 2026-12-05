@@ -1,5 +1,5 @@
 //! Length and payload chunks with arbitrary length fields and sizes, fed
-//! through ChunkReader the way a server would.
+//! through `ChunkReader` the way a server would.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

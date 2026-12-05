@@ -23,6 +23,18 @@ ring = { version = "0.17", default-features = false }
 aes = "0.9"
 blake3 = "1"
 
+# The root workspace's lints; harness setup may panic on impossible failures.
+[lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+cast_possible_truncation = "allow"
+
 [lib]
 path = "src/lib.rs"
 

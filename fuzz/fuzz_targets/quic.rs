@@ -2,7 +2,7 @@
 //! sniffed host is a short lowercase ASCII name, and once a datagram held QUIC
 //! the sniffer never reports "not QUIC" again. Odd modes wrap the fuzzer's
 //! frames in authentic Initial packets so it reaches CRYPTO reassembly and
-//! the ClientHello parser.
+//! the `ClientHello` parser.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

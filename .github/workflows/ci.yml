@@ -47,6 +47,9 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          workspaces: |
+            . -> target
+            fuzz -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
@@ -195,11 +198,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Every job passed or was skipped
+      - name: Every job passed
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+        # Fuzz alone may be skipped, and only on pull requests.
         run: |
-          echo "$RESULTS"
-          for result in $RESULTS; do
-            case "$result" in success | skipped) ;; *) exit 1 ;; esac
-          done
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e --arg event "$EVENT" 'to_entries | all(.value.result == "success"
+            or (.key == "fuzz" and .value.result == "skipped" and $event == "pull_request"))' <<< "$NEEDS" > /dev/null

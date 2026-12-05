@@ -16,8 +16,9 @@ const HELP: &str = "\
 cargo xtask <command>
 
   ci [STEP...]       quality gate; STEP is fmt, clippy, test, deny or machete
-                     (default: all, in that order). test uses cargo-nextest when
-                     installed, else cargo test
+                     (default: all, in that order). fmt and clippy also cover
+                     the fuzz workspace. test uses cargo-nextest when installed,
+                     else cargo test
   fuzz [SECONDS] [-j JOBS]
                      run every fuzz target for SECONDS (default 60), JOBS at a time
                      (default: one per CPU); needs cargo-fuzz and the toolchain in
