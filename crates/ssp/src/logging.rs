@@ -118,14 +118,55 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        let mut text = String::new();
-        self.0.format_event(ctx, Writer::new(&mut text), event)?;
-        let prefix = priority_prefix(*event.metadata().level());
-        for line in text.lines() {
-            writer.write_str(prefix)?;
-            writer.write_str(line)?;
-            writer.write_char('\n')?;
+        let mut lines = Prefixed {
+            inner: &mut writer,
+            prefix: priority_prefix(*event.metadata().level()),
+            line_start: true,
+        };
+        self.0.format_event(ctx, Writer::new(&mut lines), event)
+    }
+}
+
+/// Writes `prefix` at the start of every line passing through.
+struct Prefixed<'a, W> {
+    inner: &'a mut W,
+    prefix: &'static str,
+    line_start: bool,
+}
+
+impl<W: fmt::Write> fmt::Write for Prefixed<'_, W> {
+    fn write_str(&mut self, mut s: &str) -> fmt::Result {
+        while !s.is_empty() {
+            if self.line_start {
+                self.inner.write_str(self.prefix)?;
+            }
+            let end = s.find('\n').map_or(s.len(), |i| i + 1);
+            let (line, rest) = s.split_at(end);
+            self.inner.write_str(line)?;
+            self.line_start = line.ends_with('\n');
+            s = rest;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::*;
+
+    #[test]
+    fn every_line_gets_the_prefix_however_it_is_split() {
+        let mut out = String::new();
+        let mut lines = Prefixed {
+            inner: &mut out,
+            prefix: "<3>",
+            line_start: true,
+        };
+        for piece in ["ERROR a", "\nb\n", "", "c", "\n"] {
+            lines.write_str(piece).unwrap();
+        }
+        assert_eq!(out, "<3>ERROR a\n<3>b\n<3>c\n");
     }
 }

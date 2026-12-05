@@ -159,8 +159,9 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     # The weekly run is 10 targets x 600 s, 4 at a time whatever the runner
-    # has (2 cores on a private repository): 3 rounds of 10 minutes.
-    timeout-minutes: 45
+    # has (2 cores on a private repository): 3 rounds of 10 minutes, plus a
+    # sanitizer build of up to 5 minutes and a corpus merge after each target.
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

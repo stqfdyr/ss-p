@@ -3,8 +3,10 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::{
-    collections::VecDeque,
-    env, fs,
+    collections::{HashSet, VecDeque},
+    env,
+    ffi::OsString,
+    fs, io,
     num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
@@ -299,12 +301,11 @@ fn fuzz_one(
             .rev()
             .find(|line| line.starts_with("Done "))
             .unwrap_or("finished");
-        let kept = minimize(
-            &binary,
-            &corpus,
-            &log_dir.join(format!("{target}.merge.log")),
-        )?;
-        return Ok(format!("{done}; corpus {kept}"));
+        // Not a finding: the corpus stays as it was, and the run still counts.
+        let merge_log = log_dir.join(format!("{target}.merge.log"));
+        let corpus = minimize(&binary, &corpus, &artifacts, &merge_log)
+            .unwrap_or_else(|err| format!("not minimized ({err})"));
+        return Ok(format!("{done}; corpus {corpus}"));
     }
     let mut tail: Vec<&str> = text.lines().rev().take(15).collect();
     tail.reverse();
@@ -317,34 +318,61 @@ fn fuzz_one(
 
 /// Keeps only the inputs that add coverage (libFuzzer `-merge=1`, as
 /// `cargo fuzz cmin`), so a corpus carried from run to run stays small.
-/// Returns the input counts before and after.
-fn minimize(binary: &Path, corpus: &Path, log_path: &Path) -> Result<String, String> {
-    let count = |dir: &Path| fs::read_dir(dir).map_or(0, Iterator::count);
-    let merged = corpus.with_extension("merging");
+/// Inputs move in before the rest are deleted, so an interrupted run leaves
+/// a superset. Returns the input counts before and after.
+fn minimize(
+    binary: &Path,
+    corpus: &Path,
+    artifacts: &Path,
+    log_path: &Path,
+) -> Result<String, String> {
+    let fail = |path: &Path, err: io::Error| format!("{}: {err}", path.display());
+    let mut merged = corpus.as_os_str().to_owned();
+    merged.push(".merging");
+    let merged = PathBuf::from(merged);
     let _ = fs::remove_dir_all(&merged);
-    fs::create_dir_all(&merged).map_err(|err| format!("{}: {err}", merged.display()))?;
-    let log = fs::File::create(log_path).map_err(|err| format!("{}: {err}", log_path.display()))?;
-    let err_log = log
-        .try_clone()
-        .map_err(|err| format!("{}: {err}", log_path.display()))?;
+    fs::create_dir_all(&merged).map_err(|err| fail(&merged, err))?;
+    let log = fs::File::create(log_path).map_err(|err| fail(log_path, err))?;
+    let err_log = log.try_clone().map_err(|err| fail(log_path, err))?;
     let status = Command::new(binary)
         .arg("-merge=1")
+        .arg(format!("-artifact_prefix={}/", artifacts.display()))
         .arg(&merged)
         .arg(corpus)
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(err_log)
         .status()
-        .map_err(|err| format!("{}: {err}", binary.display()))?;
+        .map_err(|err| fail(binary, err))?;
     if !status.success() {
         let _ = fs::remove_dir_all(&merged);
         return Err(format!("merge {status}, log {}", log_path.display()));
     }
-    let before = count(corpus);
-    fs::remove_dir_all(corpus)
-        .and_then(|()| fs::rename(&merged, corpus))
-        .map_err(|err| format!("{}: {err}", corpus.display()))?;
-    Ok(format!("{before} -> {} inputs", count(corpus)))
+    let (before, after) = adopt(corpus, &merged)?;
+    Ok(format!("{before} -> {after} inputs"))
+}
+
+/// Makes `corpus` hold exactly the inputs in `merged`, moving them in
+/// before deleting the others, and removes `merged`. Returns the input
+/// counts before and after.
+fn adopt(corpus: &Path, merged: &Path) -> Result<(usize, usize), String> {
+    let fail = |path: &Path, err: io::Error| format!("{}: {err}", path.display());
+    let names = |dir: &Path| -> Result<HashSet<OsString>, String> {
+        fs::read_dir(dir)
+            .and_then(|entries| entries.map(|e| e.map(|e| e.file_name())).collect())
+            .map_err(|err| fail(dir, err))
+    };
+    let keep = names(merged)?;
+    let before = names(corpus)?;
+    for name in &keep {
+        fs::rename(merged.join(name), corpus.join(name)).map_err(|err| fail(corpus, err))?;
+    }
+    for name in before.difference(&keep) {
+        let path = corpus.join(name);
+        fs::remove_file(&path).map_err(|err| fail(&path, err))?;
+    }
+    fs::remove_dir(merged).map_err(|err| fail(merged, err))?;
+    Ok((before.len(), keep.len()))
 }
 
 fn host_triple(toolchain: &str) -> Result<String, String> {
@@ -482,6 +510,27 @@ mod tests {
         done.sort_unstable();
         assert_eq!(done, (0..8).collect::<Vec<_>>());
         assert!(peak.load(Ordering::SeqCst) > 1, "items ran one at a time");
+    }
+
+    #[test]
+    fn adopting_a_merge_keeps_only_its_inputs() {
+        let dir = env::temp_dir().join(format!("xtask-adopt-{}", std::process::id()));
+        let (corpus, merged) = (dir.join("t"), dir.join("t.merging"));
+        for (path, names) in [(&corpus, &["a", "b", "c"][..]), (&merged, &["b", "d"])] {
+            fs::create_dir_all(path).unwrap();
+            for name in names {
+                fs::write(path.join(name), name).unwrap();
+            }
+        }
+        assert_eq!(adopt(&corpus, &merged).unwrap(), (3, 2));
+        let mut left: Vec<_> = fs::read_dir(&corpus)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["b", "d"]);
+        assert!(!merged.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
