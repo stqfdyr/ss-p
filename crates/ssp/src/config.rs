@@ -457,7 +457,8 @@ pub struct TcpConfig {
     pub keepalive_retries: u32,
     /// 0 disables the idle timeout; keepalive still reaps dead peers.
     pub idle_timeout: Secs,
-    /// Idle limit once one direction has closed.
+    /// Idle limit once one direction has closed; `idle_timeout` still applies
+    /// if it is shorter.
     pub half_close_timeout: Secs,
     /// TCP Fast Open queue on listeners; 0 disables.
     pub fast_open: u32,
@@ -501,6 +502,9 @@ impl Default for UdpConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
     /// Open TCP connections, including handshakes and rejected ones being held.
+    /// At the limit a new connection evicts an unauthenticated one: the oldest
+    /// held after a failed handshake, else the oldest handshake. Only when
+    /// every connection is authenticated is the new one refused.
     pub max_connections: usize,
     pub max_udp_sessions: usize,
     /// Salts remembered for replay protection (60 to 120 s each).

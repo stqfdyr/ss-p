@@ -1,7 +1,8 @@
 //! TCP: handshake, rejection, and the relay.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
     io,
     net::SocketAddr,
     ops::Range,
@@ -22,6 +23,8 @@ use tokio::{
         TcpListener, TcpStream,
         tcp::{ReadHalf, WriteHalf},
     },
+    sync::Notify,
+    task::AbortHandle,
     time::{Instant, sleep, sleep_until, timeout_at},
 };
 use tracing::{debug, warn};
@@ -42,8 +45,10 @@ use crate::{
 /// Read-ahead capacity: one maximum chunk, the next length chunk, and slack
 /// so a read can pull several small chunks at once.
 const READ_AHEAD: usize = MAX_CHUNK_PAYLOAD + TAG_LEN + LENGTH_CHUNK_LEN + 16 * 1024;
-/// Without an idle timeout the watchdog still wakes this often to notice a half-close.
-const WATCHDOG_TICK: Duration = Duration::from_secs(30);
+const _: () = assert!(
+    READ_AHEAD >= MAX_CHUNK_PAYLOAD + TAG_LEN,
+    "ReadAhead::fill needs room for the largest chunk"
+);
 
 pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
     loop {
@@ -59,42 +64,138 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
         let live = server.live();
         let stats = &server.stats;
         stats.tcp_accepted.set(stats.tcp_accepted.get() + 1);
+        // Until it authenticates, however the connection ends it ends with RST
+        // (SIP022 3.1.4, strategy 1); `serve` clears this after the handshake.
+        let _ = ssp_net::set_linger_zero(&stream);
         if stats.tcp_open.get() >= live.config.limits.max_connections {
-            stats.tcp_rejected.add(Reject::Limit);
-            let _ = ssp_net::set_linger_zero(&stream);
-            continue;
+            match server.tcp_pending.evict() {
+                Some(Stage::Handshake) => stats.tcp_rejected.add(Reject::Limit),
+                // Already counted under the reason it was rejected for.
+                Some(Stage::Held) => {}
+                None => {
+                    stats.tcp_rejected.add(Reject::Limit);
+                    continue;
+                }
+            }
         }
         if let Err(e) = ssp_net::configure_tcp(&stream, &live.tcp_options) {
             debug!(error = %e, "socket options on accepted connection");
         }
+        // Counted here, not in the task: a backlog drained in one go would
+        // otherwise see none of its own connections.
+        let open = OpenGuard::new(Rc::clone(&server));
+        let key = server.tcp_pending.reserve();
         let conn = Rc::new(TcpConn::new(peer));
         let task = tokio::task::spawn_local({
             let server = Rc::clone(&server);
             let conn = Rc::clone(&conn);
             async move {
-                let _open = OpenGuard::new(&server);
-                serve(&server, live, &conn, stream, peer).await;
+                let _open = open;
+                serve(&server, live, &conn, stream, peer, key).await;
             }
         });
+        server.tcp_pending.insert(key, task.abort_handle());
         let _ = conn.task.set(task.abort_handle());
     }
 }
 
 /// Counts a connection as open for its whole life, handshake and hold included.
-struct OpenGuard<'a>(&'a Server);
+struct OpenGuard(Rc<Server>);
 
-impl<'a> OpenGuard<'a> {
-    fn new(server: &'a Server) -> Self {
+impl OpenGuard {
+    fn new(server: Rc<Server>) -> Self {
         let open = &server.stats.tcp_open;
         open.set(open.get() + 1);
         Self(server)
     }
 }
 
-impl Drop for OpenGuard<'_> {
+impl Drop for OpenGuard {
     fn drop(&mut self) {
         let open = &self.0.stats.tcp_open;
         open.set(open.get() - 1);
+    }
+}
+
+/// Connections that have not authenticated: in handshake, or held after a
+/// failed one. At the connection limit one is evicted to admit a new
+/// connection, so peers without the key cannot lock users out by holding
+/// every slot: they would have to refill all of them within the time an
+/// honest handshake takes. Held connections go first, since they can never
+/// authenticate; then the oldest handshake. Authenticated connections are
+/// never evicted.
+///
+/// An evicted task keeps its socket and its place in `tcp_open` until the
+/// runtime next polls it, so one batch of accepts can briefly overshoot the
+/// limit by the number it evicted.
+#[derive(Default)]
+pub(crate) struct Pending {
+    next: Cell<u64>,
+    /// By arrival.
+    handshake: RefCell<BTreeMap<u64, AbortHandle>>,
+    /// By arrival.
+    held: RefCell<BTreeMap<u64, AbortHandle>>,
+}
+
+/// Where an evicted connection was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Handshake,
+    Held,
+}
+
+impl Pending {
+    fn reserve(&self) -> u64 {
+        let key = self.next.get();
+        self.next.set(key + 1);
+        key
+    }
+
+    fn insert(&self, key: u64, task: AbortHandle) {
+        self.handshake.borrow_mut().insert(key, task);
+    }
+
+    /// Aborts the oldest held connection, else the oldest handshake; `None`
+    /// when there is neither.
+    fn evict(&self) -> Option<Stage> {
+        let held = self.held.borrow_mut().pop_first();
+        let (task, stage) = match held {
+            Some((_, task)) => (task, Stage::Held),
+            None => (self.handshake.borrow_mut().pop_first()?.1, Stage::Handshake),
+        };
+        task.abort();
+        Some(stage)
+    }
+
+    /// Aborts every held connection: they only wait out `reject_hold`.
+    /// Handshakes are left to finish, since they may be users.
+    pub(crate) fn abort_held(&self) {
+        let held = std::mem::take(&mut *self.held.borrow_mut());
+        for task in held.into_values() {
+            task.abort();
+        }
+    }
+}
+
+/// A connection's place in [`Pending`], given up when it authenticates or ends.
+struct PendingEntry<'a> {
+    pending: &'a Pending,
+    key: u64,
+}
+
+impl PendingEntry<'_> {
+    fn held(&self) {
+        let task = self.pending.handshake.borrow_mut().remove(&self.key);
+        if let Some(task) = task {
+            self.pending.held.borrow_mut().insert(self.key, task);
+        }
+    }
+}
+
+impl Drop for PendingEntry<'_> {
+    fn drop(&mut self) {
+        self.pending.handshake.borrow_mut().remove(&self.key);
+        self.pending.held.borrow_mut().remove(&self.key);
     }
 }
 
@@ -124,12 +225,21 @@ async fn serve(
     conn: &Rc<TcpConn>,
     mut stream: TcpStream,
     peer: SocketAddr,
+    pending_key: u64,
 ) {
     let accepted_at = Instant::now();
     let id = server.next_id();
     let reject_hold = live.config.tcp.reject_hold.get();
+    let pending = PendingEntry {
+        pending: &server.tcp_pending,
+        key: pending_key,
+    };
     match handshake(server, &live, &mut stream).await {
         Ok(accepted) => {
+            drop(pending);
+            if let Err(e) = ssp_net::clear_linger(&stream) {
+                debug!(error = %e, "[{id}] linger");
+            }
             debug!("[{id}] {peer} -> {}", accepted.target);
             conn.set_target(accepted.target.clone());
             let weak: Weak<TcpConn> = Rc::downgrade(conn);
@@ -141,6 +251,7 @@ async fn serve(
         }
         Err(Failure::Closed) => {}
         Err(Failure::Reject(reason)) => {
+            pending.held();
             server.stats.tcp_rejected.add(reason);
             debug!("[{id}] {peer} rejected: {}", reason.name());
             drop(live);
@@ -153,6 +264,7 @@ async fn serve(
 /// same: read and discard until the peer closes or the deadline passes, then
 /// close with RST.
 async fn hold(mut stream: TcpStream, until: Instant) {
+    // Already set for an unauthenticated connection; not for a rule's drop.
     let _ = ssp_net::set_linger_zero(&stream);
     let mut sink = [0u8; 1024];
     let _ = timeout_at(until, async {
@@ -315,7 +427,7 @@ async fn relay(
     let (mut client_read, mut client_write) = client.split();
     let (mut remote_read, mut remote_write) = remote.split();
     let activity = Cell::new(Instant::now());
-    let half_closed = Cell::new(false);
+    let half_closed = Notify::new();
     let up = async {
         pump_up(
             server,
@@ -327,7 +439,9 @@ async fn relay(
             &activity,
         )
         .await?;
-        half_closed.set(true);
+        // The end of one direction starts the half-close clock.
+        activity.set(Instant::now());
+        half_closed.notify_one();
         io::Result::Ok(())
     };
     let down = async {
@@ -341,7 +455,9 @@ async fn relay(
             &activity,
         )
         .await?;
-        half_closed.set(true);
+        // The end of one direction starts the half-close clock.
+        activity.set(Instant::now());
+        half_closed.notify_one();
         io::Result::Ok(())
     };
     tokio::select! {
@@ -352,24 +468,33 @@ async fn relay(
     }
 }
 
-/// Resolves when the connection has been idle too long.
-async fn watchdog(tcp: &TcpConfig, activity: &Cell<Instant>, half_closed: &Cell<bool>) {
+/// Resolves when the connection has been idle too long: `idle_timeout` while
+/// both directions are open; from the moment one ends, the shorter of
+/// `half_close_timeout` and `idle_timeout`.
+async fn watchdog(tcp: &TcpConfig, activity: &Cell<Instant>, half_closed: &Notify) {
+    tokio::select! {
+        () = expiry(tcp.idle_timeout.nonzero(), activity) => return,
+        () = half_closed.notified() => {}
+    }
+    // The idle limit still applies after a half-close, whichever is shorter.
+    let limit = [tcp.half_close_timeout.nonzero(), tcp.idle_timeout.nonzero()]
+        .into_iter()
+        .flatten()
+        .min();
+    expiry(limit, activity).await;
+}
+
+/// Resolves once `limit` has passed without activity; never without a limit.
+async fn expiry(limit: Option<Duration>, activity: &Cell<Instant>) {
+    let Some(limit) = limit else {
+        return std::future::pending().await;
+    };
     loop {
-        let limit = if half_closed.get() {
-            tcp.half_close_timeout.nonzero()
-        } else {
-            tcp.idle_timeout.nonzero()
-        };
-        match limit {
-            Some(limit) => {
-                let expires = activity.get() + limit;
-                if Instant::now() >= expires {
-                    return;
-                }
-                sleep_until(expires.min(Instant::now() + WATCHDOG_TICK)).await;
-            }
-            None => sleep(WATCHDOG_TICK).await,
+        let expires = activity.get() + limit;
+        if Instant::now() >= expires {
+            return;
         }
+        sleep_until(expires).await;
     }
 }
 
@@ -506,5 +631,121 @@ impl ReadAhead {
             self.end = 0;
         }
         range
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use tokio::io::ReadBuf;
+
+    use super::*;
+
+    /// Hands out at most `step` bytes per read.
+    struct Trickle {
+        data: Vec<u8>,
+        at: usize,
+        step: usize,
+    }
+
+    impl AsyncRead for Trickle {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = self
+                .step
+                .min(buf.remaining())
+                .min(self.data.len() - self.at);
+            let at = self.at;
+            buf.put_slice(&self.data[at..at + n]);
+            self.at += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn read_ahead_returns_each_chunk_intact_however_reads_split() {
+        let largest = MAX_CHUNK_PAYLOAD + TAG_LEN;
+        let sizes = [18, 30_000, largest, 3, largest, 18, largest, 1];
+        let data: Vec<u8> = (0..sizes.iter().sum::<usize>())
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for step in [7, 40_000, READ_AHEAD] {
+            runtime.block_on(async {
+                let mut from = Trickle {
+                    data: data.clone(),
+                    at: 0,
+                    step,
+                };
+                let mut ahead = ReadAhead::new();
+                let mut offset = 0;
+                for n in sizes {
+                    assert!(ahead.fill(&mut from, n).await.unwrap(), "step {step}");
+                    let range = ahead.take(n);
+                    assert_eq!(&ahead.buf[range], &data[offset..offset + n], "step {step}");
+                    offset += n;
+                }
+                assert!(!ahead.fill(&mut from, 1).await.unwrap());
+            });
+        }
+        // A stream that ends inside a chunk is an error, not a clean end.
+        runtime.block_on(async {
+            let mut from = Trickle {
+                data: vec![0; 10],
+                at: 0,
+                step: 4,
+            };
+            let mut ahead = ReadAhead::new();
+            let end = ahead.fill(&mut from, 18).await.unwrap_err();
+            assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
+        });
+    }
+
+    #[test]
+    fn pending_evicts_held_before_handshakes_oldest_first() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let pending = Pending::default();
+            let mut keys = Vec::new();
+            let mut tasks = Vec::new();
+            for _ in 0..4 {
+                let key = pending.reserve();
+                let task = tokio::task::spawn_local(std::future::pending::<()>());
+                pending.insert(key, task.abort_handle());
+                keys.push(key);
+                tasks.push(task);
+            }
+            let entry = |i: usize| PendingEntry {
+                pending: &pending,
+                key: keys[i],
+            };
+            // 1 authenticates and leaves, 2 is held, 0 and 3 are in handshake.
+            drop(entry(1));
+            let (_e0, e2, e3) = (entry(0), entry(2), entry(3));
+            e2.held();
+            assert_eq!(pending.evict(), Some(Stage::Held));
+            assert_eq!(pending.evict(), Some(Stage::Handshake));
+            // At shutdown only held connections are aborted.
+            e3.held();
+            pending.abort_held();
+            assert_eq!(pending.evict(), None);
+
+            let [first, second, third, fourth] = <[_; 4]>::try_from(tasks).unwrap();
+            assert!(third.await.unwrap_err().is_cancelled());
+            assert!(first.await.unwrap_err().is_cancelled());
+            assert!(fourth.await.unwrap_err().is_cancelled());
+            assert!(!second.is_finished());
+        });
     }
 }

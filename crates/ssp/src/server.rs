@@ -56,6 +56,8 @@ pub(crate) struct Server {
     pub(crate) started: Instant,
     rng: SystemRandom,
     next_id: Cell<u64>,
+    /// TCP connections not yet authenticated, evictable at the connection limit.
+    pub(crate) tcp_pending: crate::tcp::Pending,
 }
 
 /// Everything a reload replaces at once. Work that starts takes the
@@ -115,6 +117,7 @@ impl Server {
             started: Instant::now(),
             rng: SystemRandom::new(),
             next_id: Cell::new(1),
+            tcp_pending: crate::tcp::Pending::default(),
         }
     }
 
@@ -363,6 +366,8 @@ impl Listeners {
         }
         notify::stopping();
         drop(running);
+        // Held connections only wait out reject_hold; handshakes may be users.
+        server.tcp_pending.abort_held();
         let deadline = Instant::now() + SHUTDOWN_GRACE;
         while server.stats.tcp_open.get() > 0 && Instant::now() < deadline {
             sleep(Duration::from_millis(50)).await;
