@@ -1,0 +1,166 @@
+# ss-p
+
+[![CI](https://github.com/stqfdyr/ss-p/actions/workflows/ci.yml/badge.svg)](https://github.com/stqfdyr/ss-p/actions/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+用 Rust 写的 Shadowsocks 2022（[SIP022](https://github.com/Shadowsocks-NET/shadowsocks-specs/blob/main/2022-1-shadowsocks-2022-edition.md)）服务端，带按规则分流的出站。只做服务端，只做一种协议，把这一件事做严、做小。
+
+## 特性
+
+- **协议**：`2022-blake3-aes-128-gcm` 与 `2022-blake3-aes-256-gcm`，单用户，TCP 与 UDP。时间戳、盐重放池、UDP 滑动窗口都按规范原文实现，整包校验通过之后才更新状态。
+- **抗探测**：失败的握手不回任何数据，一律静默收下、保持到同一时刻再 RST，外部看不出失败在哪一步。
+- **分流**：路由规则与规则集兼容 sing-box 的格式，支持源格式 JSON 和二进制 `.srs`（v1–v5）。本地规则集文件改了自动重载；远程规则集定时更新，用 ETag 复验，下载失败时继续用缓存。动作有 `route`、`route-options`、`reject`、`resolve`、`sniff`，可嗅探 TLS、HTTP 和跨数据报的 QUIC。
+- **出站防护**：默认拒绝连回环、私网、链路本地等地址，域名解析出来的地址同样检查。
+- **DNS**：内置解析器与缓存，支持过期仍可用（stale）、负缓存，连接时用 Happy Eyeballs。
+- **运维**：SIGHUP 或 `ssp reload` 热重载，已有连接不断；控制 socket 提供计数、连接列表、按 ID 关闭连接；`ssp route trace` 显示一个目的地址依次命中哪些规则；附带 systemd 单元，含完整的沙箱加固。
+- **实现**：tokio 单线程运行时；协议核心（`ss2022`）与路由（`ssp-route`）是不做 IO 的独立 crate；`unsafe` 只出现在 `ssp-net`。测试包括 fuzz、proptest、从 shadowsocks-rust 抓下来的已知答案向量，以及与 shadowsocks-rust 的双向互通测试。
+
+不做：chacha20 方法、SIP023 多用户、UDP over TCP、多路复用、代理出站。
+
+## 平台
+
+只支持 Linux。发布的二进制是 x86_64 静态 musl 程序，编译目标为 `x86-64-v3`（需要 AVX2、BMI2、AES-NI：Intel Haswell、AMD Zen 及之后），更老的 CPU 上无法启动，请从源码按本机 CPU 构建。
+
+## 安装
+
+### 预编译二进制
+
+从 [Releases](https://github.com/stqfdyr/ss-p/releases) 下载 `ssp-<版本>-x86_64-unknown-linux-musl.tar.gz`，核对校验和与构建来源证明：
+
+```sh
+sha256sum -c ssp-<版本>-x86_64-unknown-linux-musl.tar.gz.sha256
+gh attestation verify ssp-<版本>-x86_64-unknown-linux-musl.tar.gz --repo stqfdyr/ss-p
+```
+
+### 从源码构建
+
+工具链版本由 `rust-toolchain.toml` 固定，rustup 会自动安装。
+
+```sh
+# 与发布版相同：静态 musl、x86-64-v3（Debian/Ubuntu 需先装 musl-tools）
+cargo build --release --locked --target x86_64-unknown-linux-musl -p ssp
+
+# 按本机构建，不限 CPU 指令集
+cargo build --release --locked -p ssp
+```
+
+产物在 `target/<目标>/release/ssp` 或 `target/release/ssp`。
+
+## 快速开始
+
+```sh
+ssp generate psk > psk && chmod 600 psk   # 默认 2022-blake3-aes-128-gcm
+```
+
+`config.toml`：
+
+```toml
+listen = ["[::]:8388"]           # 每个地址同时服务 TCP 与 UDP
+method = "2022-blake3-aes-128-gcm"
+psk_file = "psk"                 # 或 psk = "<base64>"；相对路径相对于配置文件
+```
+
+```sh
+ssp check -c config.toml
+ssp run -c config.toml
+```
+
+完整的示例配置见 [`dist/config.toml`](dist/config.toml)。配置里出现不认识的键会直接报错。
+
+### systemd
+
+[`dist/ssp.service`](dist/ssp.service) 是 `Type=notify` 单元：用 `DynamicUser` 运行，PSK 经 `LoadCredential` 交给服务，服务用户本身读不到 `/etc/ssp/psk`。安装步骤写在单元文件头部的注释里。
+
+```sh
+install -m 755 ssp /usr/local/bin/ssp
+install -d -m 700 /etc/ssp
+install -m 600 config.toml /etc/ssp/config.toml
+ssp generate psk > /etc/ssp/psk && chmod 600 /etc/ssp/psk
+install -m 644 ssp.service /etc/systemd/system/ssp.service
+systemctl daemon-reload && systemctl enable --now ssp
+```
+
+`systemctl reload ssp` 重新读取配置；配置有错时 reload 失败，原因写进 journal，运行中的服务不受影响。
+
+## 命令
+
+```
+ssp run -c <config.toml>      运行；SIGHUP 重载配置
+ssp check -c <config.toml>    校验配置
+ssp reload -c <config.toml>   让运行中的服务重载（或 -s <socket>）
+ssp status -c <config.toml>   运行中服务的计数（或 -s <socket>）
+ssp conns -c <config.toml>    当前连接与 UDP 会话（或 -s <socket>）
+ssp conns close <id> -c <config.toml>
+ssp format -c <config.toml> [-w]
+                              统一配置的排版，保留注释；-w 写回文件
+ssp rule-set compile [-o out.srs] <source.json>
+ssp rule-set decompile [-o out.json] <binary.srs>
+ssp rule-set match [-f source|binary] <rule-set> <domain|ip>
+ssp route trace -c <config.toml> [--udp] [--source ip:port]
+      [--sniff tls|http|quic[:domain]] <ip:port|domain:port>
+                              一个目的地址依次经过的规则
+ssp generate psk [METHOD]     生成随机 PSK
+ssp version
+```
+
+`status`、`reload`、`conns` 需要在配置里开启控制 socket：
+
+```toml
+[control]
+socket = "/run/ssp/control.sock"
+```
+
+## 配置
+
+| 段 | 内容 |
+|---|---|
+| 顶层 | `listen`、`method`、`psk` 或 `psk_file` |
+| `[tcp]` | 握手超时、失败握手的保持时长（`reject_hold`）、连接超时、Happy Eyeballs 间隔、keepalive、空闲与半关闭超时、TCP Fast Open |
+| `[udp]` | 开关、出站 socket 的空闲超时 |
+| `[limits]` | 最大 TCP 连接数、最大 UDP 会话数、重放池容量 |
+| `[dns]` | 上游服务器（默认读 `/etc/resolv.conf`）、超时、地址族策略、TTL 上下限、负缓存、stale、缓存大小 |
+| `[log]` | 日志级别 |
+| `[control]` | 控制 socket 路径 |
+| `[route]` | `rules`、`rule_set`、`final`、`block_private`、`cache_dir` |
+
+时长写成 `500ms`、`10s`、`5m`、`1h`。路由规则的写法与 sing-box 的 `route.rules` 相同（TOML 表示），出站只有 `direct` 和 `block`：
+
+```toml
+[route]
+cache_dir = "/var/lib/ssp/rule-sets"
+
+[[route.rules]]
+action = "sniff"
+
+[[route.rules]]
+rule_set = "ads"
+action = "reject"
+
+[[route.rules]]
+domain_suffix = ["example.com"]
+outbound = "block"
+
+[[route.rule_set]]
+tag = "ads"
+type = "remote"                  # 或 "local"，配 path；或 "inline"，配 rules
+url = "https://example.com/ads.srs"
+update_interval = "24h"
+```
+
+## 开发
+
+```sh
+cargo xtask ci                   # fmt、clippy（pedantic，警告即错误）、测试、cargo deny、cargo machete
+cargo xtask fuzz [秒数] [-j 并发] # 全部 fuzz 目标并发运行，需要 nightly 与 cargo-fuzz
+cargo xtask interop <目录>        # 与 <目录> 下的 shadowsocks-rust ssserver、sslocal 互通
+```
+
+`cargo xtask ci` 需要 `cargo-deny` 与 `cargo-machete`。贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题见 [SECURITY.md](SECURITY.md)。
+
+## 致谢
+
+协议行为以 SIP022 规范为准；实现时参照了 [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) 和 [sing-box](https://github.com/SagerNet/sing-box)。ss-p 读写 sing-box 的规则与规则集格式，但与 sing-box 项目没有关联，也未经其认可。
+
+## 许可证
+
+[GPL-3.0-or-later](LICENSE)。

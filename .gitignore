@@ -1,37 +1,30 @@
 # Build output
 /target/
 **/*.rs.bk
+
+# Profiling output
 *.profraw
 *.profdata
 perf.data*
 callgrind.out.*
+cachegrind.out.*
 flamegraph*.svg
 
-# Private notes and local AI configuration
-/docs/
-/CLAUDE.md
-/AGENTS.md
-/.claude/
-
-# Local experiments and benchmark scratch crates
-/lab/
-
-# Fuzzing corpora and artifacts
+# Fuzzing corpora, crashes and build output
 /fuzz/corpus/
 /fuzz/artifacts/
 /fuzz/target/
 /fuzz/coverage/
 
-# Runtime state, secrets and deployment-specific config
-/run/
-/var/
-/local/
+# Runtime state, secrets and deployment-specific configuration
 *.local.toml
+*.psk
 .env
 .env.*
 
-# Editors and OS
+# Editors and operating systems
 .idea/
 .vscode/
 *.swp
+*~
 .DS_Store
