@@ -14,7 +14,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     error::Error,
     io::{Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
+    net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -109,7 +109,8 @@ fn main() -> Result<()> {
             std::fs::write(
                 &config,
                 format!(
-                    "listen = [\"127.0.0.1:{port}\"]\nmethod = \"{method}\"\npsk = \"{encoded}\"\n"
+                    "listen = [\"127.0.0.1:{port}\"]\nmethod = \"{method}\"\npsk = \"{encoded}\"\n\n\
+                     # The echo servers are on loopback.\n[route]\nblock_private = false\n"
                 ),
             )?;
             let _ssp = Guard(
@@ -516,25 +517,28 @@ fn serve_udp(psk: &Psk, socket: &UdpSocket) -> Result<()> {
         let Ok(request) = open_client_packet(&session.key, packet, now()) else {
             continue;
         };
-        session.window.commit(separate.packet_id);
+        if !session.window.commit(separate.packet_id) {
+            continue;
+        }
         let target = resolve(&request.target)?;
         outbound.send_to(request.payload, target)?;
 
+        // Room for the longest (IPv6) source: the reply's source is known only after receiving.
         let mut reply = vec![0u8; 65536];
-        let source = Address::Ip(target);
-        let prefix = server_prefix_len(&source, 0);
-        let (m, from) = outbound.recv_from(&mut reply[prefix..65536 - TAG_LEN])?;
+        let room = server_prefix_len(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), 0);
+        let (m, from) = outbound.recv_from(&mut reply[room..65536 - TAG_LEN])?;
+        let start = room - server_prefix_len(from, 0);
         let header = ServerPacketHeader {
             separate: SeparateHeader {
                 session_id: session.server_session_id,
                 packet_id: session.next_packet_id,
             },
             client_session_id: separate.session_id,
-            source: Address::Ip(from),
+            source: from,
             padding_len: 0,
         };
         session.next_packet_id += 1;
-        let frame = &mut reply[..prefix + m + TAG_LEN];
+        let frame = &mut reply[start..room + m + TAG_LEN];
         seal_server_packet(&header_key, &session.server_key, &header, now(), frame);
         socket.send_to(frame, client)?;
     }
