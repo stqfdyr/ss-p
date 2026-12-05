@@ -63,12 +63,19 @@ pub enum PskError {
 }
 
 /// Pre-shared key (SIP022 2.1). Wiped on drop; `Debug` never shows it.
-#[derive(Clone, ZeroizeOnDrop)]
+#[derive(Clone)]
 pub struct Psk {
-    #[zeroize(skip)]
     method: Method,
     bytes: [u8; 32],
 }
+
+impl Drop for Psk {
+    fn drop(&mut self) {
+        self.bytes.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Psk {}
 
 impl Psk {
     /// # Errors

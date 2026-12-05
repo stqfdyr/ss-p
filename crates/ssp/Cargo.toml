@@ -25,7 +25,7 @@ ssp-route.workspace = true
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "signal", "macros", "sync"] }
 # Configuration file.
 serde = { version = "1", features = ["derive"] }
-toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 # Command line; a few subcommands do not justify clap.
 lexopt = "0.3"
 # Logging.

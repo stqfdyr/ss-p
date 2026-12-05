@@ -27,7 +27,9 @@ allow = [
 ]
 
 [bans]
-multiple-versions = "warn"
+# A second version of a crate is an error; one that cannot be avoided goes in
+# `skip` with the reason.
+multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
 

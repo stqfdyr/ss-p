@@ -2,7 +2,7 @@
 //! sniffer, RFC 9001) specifies, written from the specs rather than from the
 //! crates' internals.
 
-use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ss2022::{Method, Psk};
 
@@ -79,14 +79,14 @@ pub fn udp_packet(psk: &Psk, session_id: u64, packet_id: u64, body: &[u8]) -> Ve
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&header[4..]);
     let mut out = Vec::with_capacity(16 + body.len() + 16);
-    let mut block = GenericArray::from(header);
+    let mut block = header;
     match psk.method() {
         Method::Aes128Gcm => aes::Aes128::new_from_slice(psk.as_bytes())
             .expect("key")
-            .encrypt_block(&mut block),
+            .encrypt_block((&mut block).into()),
         Method::Aes256Gcm => aes::Aes256::new_from_slice(psk.as_bytes())
             .expect("key")
-            .encrypt_block(&mut block),
+            .encrypt_block((&mut block).into()),
     }
     out.extend_from_slice(&block);
     seal(
@@ -148,10 +148,12 @@ pub fn quic_initial(v2: bool, dcid: &[u8], packet_number: u32, frames: &[u8]) ->
     packet.extend_from_slice(&body);
     packet.extend_from_slice(tag.as_ref());
 
-    let mut mask = GenericArray::clone_from_slice(&packet[pn_offset + 4..pn_offset + 20]);
+    let mut mask: [u8; 16] = packet[pn_offset + 4..pn_offset + 20]
+        .try_into()
+        .expect("16-byte sample");
     aes::Aes128::new_from_slice(&hp)
         .expect("key")
-        .encrypt_block(&mut mask);
+        .encrypt_block((&mut mask).into());
     packet[0] ^= mask[0] & 0x0f;
     for i in 0..4 {
         packet[pn_offset + i] ^= mask[1 + i];

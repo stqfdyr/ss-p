@@ -1,6 +1,6 @@
 //! Thin wrappers over ring's AES-GCM and the `aes` block cipher.
 
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use zeroize::Zeroizing;
 
@@ -127,18 +127,16 @@ impl HeaderCipher {
     }
 
     pub(crate) fn encrypt(&self, block: &mut [u8; 16]) {
-        let block = GenericArray::from_mut_slice(block);
         match self {
-            Self::Aes128(c) => c.encrypt_block(block),
-            Self::Aes256(c) => c.encrypt_block(block),
+            Self::Aes128(c) => c.encrypt_block(block.into()),
+            Self::Aes256(c) => c.encrypt_block(block.into()),
         }
     }
 
     pub(crate) fn decrypt(&self, block: &mut [u8; 16]) {
-        let block = GenericArray::from_mut_slice(block);
         match self {
-            Self::Aes128(c) => c.decrypt_block(block),
-            Self::Aes256(c) => c.decrypt_block(block),
+            Self::Aes128(c) => c.decrypt_block(block.into()),
+            Self::Aes256(c) => c.decrypt_block(block.into()),
         }
     }
 }
