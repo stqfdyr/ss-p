@@ -34,7 +34,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # Random salts and session IDs; already in the tree through ss2022.
 ring = { version = "0.17", default-features = false }
 # `ssp generate psk` prints base64.
-base64 = { version = "0.22", default-features = false, features = ["std"] }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 thiserror = "2"
 # HTTPS for remote rule-sets; ring is already the crypto backend of ss2022.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

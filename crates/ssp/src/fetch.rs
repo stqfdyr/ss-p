@@ -239,6 +239,11 @@ pub fn tls_connector(bundle: &str) -> Result<TlsConnector, String> {
     if roots.is_empty() {
         return Err(format!("{bundle}: no certificates"));
     }
+    // ring stays: aws-lc-rs, the post-quantum alternative, adds a C build.
+    #[expect(
+        deprecated,
+        reason = "post-quantum key exchange buys nothing for public rule-sets"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
