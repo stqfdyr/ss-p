@@ -385,6 +385,13 @@ mod tests {
     }
 
     #[test]
+    fn neither_padding_nor_payload_is_rejected() {
+        let mut variable = TARGET.to_vec();
+        variable.extend_from_slice(&[0, 0]);
+        assert_eq!(open_variable_of(&variable), Err(ProtocolError::EmptyHeader));
+    }
+
+    #[test]
     fn payload_without_padding_is_accepted() {
         let mut variable = TARGET.to_vec();
         variable.extend_from_slice(&[0, 0, b'h', b'i']);

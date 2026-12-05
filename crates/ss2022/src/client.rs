@@ -43,8 +43,8 @@ impl RequestSealer {
     /// and returns the sealer for the rest of the stream.
     ///
     /// # Errors
-    /// Padding over [`MAX_PADDING_LEN`], a header over 65535 bytes, or an
-    /// address that cannot be encoded.
+    /// Padding over [`MAX_PADDING_LEN`], neither padding nor payload (SIP022
+    /// 3.1.4), a header over 65535 bytes, or an address that cannot be encoded.
     pub fn seal_head(
         mut self,
         target: &Address<'_>,
@@ -55,6 +55,9 @@ impl RequestSealer {
     ) -> Result<ChunkSealer, ProtocolError> {
         if padding_len > MAX_PADDING_LEN {
             return Err(ProtocolError::Padding(padding_len));
+        }
+        if padding_len == 0 && initial_payload.is_empty() {
+            return Err(ProtocolError::EmptyHeader);
         }
         if !target.is_encodable() {
             return Err(ProtocolError::Address);

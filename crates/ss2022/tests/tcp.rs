@@ -232,14 +232,21 @@ fn timestamp_window_is_thirty_seconds() {
 }
 
 #[test]
-fn empty_header_is_rejected() {
-    for method in METHODS {
-        let (mut head, _) = request_head(method, &Address::Domain("a.example", 80), 0, b"", NOW);
-        assert_eq!(
-            accept(method, &mut head).unwrap_err(),
-            ProtocolError::EmptyHeader
-        );
-    }
+fn empty_header_is_refused_by_the_encoder() {
+    // The server side of this rule is tested in tcp.rs with a hand-made chunk.
+    let sealer = RequestSealer::new(&psk(Method::Aes128Gcm), salt(Method::Aes128Gcm, 7));
+    assert_eq!(
+        sealer
+            .seal_head(
+                &Address::Domain("a.example", 80),
+                0,
+                b"",
+                NOW,
+                &mut Vec::new()
+            )
+            .unwrap_err(),
+        ProtocolError::EmptyHeader
+    );
 }
 
 #[test]
