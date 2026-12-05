@@ -100,15 +100,17 @@ pub enum Origin {
     /// No record: a copy kept from before origins were recorded. It is used
     /// as before but downloaded again at once.
     Unknown,
-    /// Another URL, or a download that did not finish storing.
+    /// Another URL, or a download from this URL over another URL's copy
+    /// that did not finish storing.
     Other,
 }
 
 impl Remote {
     /// The cached copy, when it parses and `origin` vouches for it the same
-    /// way before and after the read (a download marks the origin unfinished
-    /// before it replaces the copy); records its version in `loaded`, taken
-    /// before the read.
+    /// way before and after the read: a download over another URL's copy
+    /// empties the origin before it replaces the copy, and one over this
+    /// URL's copy leaves it, as both copies are from this URL. Records the
+    /// version read in `loaded`, taken before the read.
     ///
     /// # Errors
     /// No copy, one this set cannot use, or one that does not parse.
@@ -412,19 +414,16 @@ impl RawRuleSet {
         if update_interval.is_zero() {
             return Err("update_interval must be positive".into());
         }
-        let cache = dir.join(format!(
-            "{}.{}",
-            self.tag,
-            if binary { "srs" } else { "json" }
-        ));
+        // The ETag and origin belong to one copy, so each format has its own.
+        let name = format!("{}.{}", self.tag, if binary { "srs" } else { "json" });
         Ok(Remote {
             index,
             tag: self.tag.clone(),
             binary,
             update_interval,
-            cache,
-            etag: dir.join(format!("{}.etag", self.tag)),
-            origin: dir.join(format!("{}.url", self.tag)),
+            cache: dir.join(&name),
+            etag: dir.join(format!("{name}.etag")),
+            origin: dir.join(format!("{name}.url")),
             loaded: None,
             url,
         })
@@ -1200,8 +1199,8 @@ mod tests {
         };
         let ok = remote("a-b_c.1", "").unwrap();
         assert_eq!(ok.cache, Path::new("/cache/a-b_c.1.srs"));
-        assert_eq!(ok.etag, Path::new("/cache/a-b_c.1.etag"));
-        assert_eq!(ok.origin, Path::new("/cache/a-b_c.1.url"));
+        assert_eq!(ok.etag, Path::new("/cache/a-b_c.1.srs.etag"));
+        assert_eq!(ok.origin, Path::new("/cache/a-b_c.1.srs.url"));
         assert_eq!(ok.update_interval, DEFAULT_UPDATE_INTERVAL);
         assert_eq!(ok.loaded, None);
         for bad in ["", ".hidden", "a/b", "a b"] {
@@ -1234,7 +1233,7 @@ mod tests {
         assert!(remote.loaded.is_some());
         // A download that did not finish storing, or another URL's copy.
         for other in ["", "https://h/b.srs"] {
-            std::fs::write(dir.join("t.url"), other).unwrap();
+            std::fs::write(dir.join("t.srs.url"), other).unwrap();
             assert_eq!(remote.origin(), Origin::Other);
             assert!(
                 remote
@@ -1244,7 +1243,7 @@ mod tests {
             );
             assert!(remote.loaded.is_none());
         }
-        std::fs::write(dir.join("t.url"), format!("{url}\n")).unwrap();
+        std::fs::write(dir.join("t.srs.url"), format!("{url}\n")).unwrap();
         assert_eq!(remote.origin(), Origin::Url);
         assert!(remote.load_cache().is_ok());
         std::fs::remove_dir_all(&dir).unwrap();

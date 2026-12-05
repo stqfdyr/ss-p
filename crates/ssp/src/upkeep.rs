@@ -139,6 +139,10 @@ async fn keep_updated(live: Rc<Live>, mut remote: Remote, tls: Option<TlsConnect
     loop {
         sleep(wait).await;
         wait = remote.update_interval;
+        // Revalidating a copy that is gone would leave the disk without one.
+        if Stamp::of(&remote.cache).is_none() {
+            etag = None;
+        }
         match fetch::fetch(&live, tls.as_ref(), &remote.url, etag.as_deref()).await {
             Ok(Fetched::NotModified) => {
                 debug!(tag = %remote.tag, "rule-set unchanged");
@@ -160,6 +164,7 @@ async fn keep_updated(live: Rc<Live>, mut remote: Remote, tls: Option<TlsConnect
                         Ok(()) => new_etag,
                         Err(e) => {
                             warn!(tag = %remote.tag, error = %e, "rule-set updated but not saved");
+                            wait = RETRY_AFTER.min(remote.update_interval);
                             None
                         }
                     };

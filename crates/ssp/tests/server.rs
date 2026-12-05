@@ -1593,7 +1593,7 @@ fn remote_rule_sets_download_revalidate_and_apply() {
                 .starts_with(b"{")
         );
         assert_eq!(
-            std::fs::read_to_string(dir.join("loopback.etag")).unwrap(),
+            std::fs::read_to_string(dir.join("loopback.json.etag")).unwrap(),
             "\"v1\""
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1617,7 +1617,7 @@ fn remote_rule_sets_without_a_usable_copy_download_at_once() {
             // Fresh copies: by their age alone none would be downloaded for an hour.
             std::fs::write(dir.join("loopback.json"), cache).unwrap();
             if origin {
-                std::fs::write(dir.join("loopback.url"), &url).unwrap();
+                std::fs::write(dir.join("loopback.json.url"), &url).unwrap();
             }
             let server = start_with(
                 NO_DNS.parse().unwrap(),
@@ -1630,7 +1630,7 @@ fn remote_rule_sets_without_a_usable_copy_download_at_once() {
             );
             assert_eq!(upstream.full.get(), 1, "{case}");
             assert_eq!(
-                std::fs::read_to_string(dir.join("loopback.url")).unwrap(),
+                std::fs::read_to_string(dir.join("loopback.json.url")).unwrap(),
                 url
             );
             let _ = std::fs::remove_dir_all(&dir);
@@ -1640,7 +1640,11 @@ fn remote_rule_sets_without_a_usable_copy_download_at_once() {
         let dir = scratch_dir("remote-moved");
         let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
         std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
-        std::fs::write(dir.join("loopback.url"), "http://127.0.0.1:1/loopback.json").unwrap();
+        std::fs::write(
+            dir.join("loopback.json.url"),
+            "http://127.0.0.1:1/loopback.json",
+        )
+        .unwrap();
         let server = start_with(
             NO_DNS.parse().unwrap(),
             &loopback_route(&dir, upstream.addr, "1h"),
@@ -1662,7 +1666,7 @@ fn remote_rule_set_saved_while_loading_is_read_at_start() {
         let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
         std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
         std::fs::write(
-            dir.join("loopback.url"),
+            dir.join("loopback.json.url"),
             format!("http://{}/loopback.json", upstream.addr),
         )
         .unwrap();
@@ -1688,11 +1692,11 @@ fn remote_rule_sets_send_only_a_stored_etag() {
         let upstream = rule_set_server(LOOPBACK_SET, None).await;
         std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
         std::fs::write(
-            dir.join("loopback.url"),
+            dir.join("loopback.json.url"),
             format!("http://{}/loopback.json", upstream.addr),
         )
         .unwrap();
-        std::fs::write(dir.join("loopback.etag"), " \n").unwrap();
+        std::fs::write(dir.join("loopback.json.etag"), " \n").unwrap();
         let server = start_with(
             NO_DNS.parse().unwrap(),
             &loopback_route(&dir, upstream.addr, "300ms"),
@@ -1701,7 +1705,7 @@ fn remote_rule_sets_send_only_a_stored_etag() {
         let first = upstream.requests.borrow()[0].clone();
         assert!(!first.contains("If-None-Match"), "{first}");
         // The answer had no ETag, so none is kept.
-        assert!(!dir.join("loopback.etag").exists());
+        assert!(!dir.join("loopback.json.etag").exists());
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
@@ -1714,11 +1718,11 @@ fn remote_rule_set_copy_gone_after_loading_is_downloaded_without_its_etag() {
         let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
         std::fs::write(dir.join("loopback.json"), LOOPBACK_SET).unwrap();
         std::fs::write(
-            dir.join("loopback.url"),
+            dir.join("loopback.json.url"),
             format!("http://{}/loopback.json", upstream.addr),
         )
         .unwrap();
-        std::fs::write(dir.join("loopback.etag"), "\"v1\"").unwrap();
+        std::fs::write(dir.join("loopback.json.etag"), "\"v1\"").unwrap();
         let config = config_with(
             &["127.0.0.1:0"],
             NO_DNS.parse().unwrap(),
@@ -1736,7 +1740,7 @@ fn remote_rule_set_copy_gone_after_loading_is_downloaded_without_its_etag() {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert_eq!(upstream.full.get(), 1, "never downloaded");
+        assert!(upstream.full.get() > 0, "never downloaded");
         let first = upstream.requests.borrow()[0].clone();
         assert!(!first.contains("If-None-Match"), "{first}");
         assert_eq!(upstream.full.get(), 1);
@@ -1744,6 +1748,32 @@ fn remote_rule_set_copy_gone_after_loading_is_downloaded_without_its_etag() {
             std::fs::read_to_string(dir.join("loopback.json")).unwrap(),
             LOOPBACK_SET
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn remote_rule_set_copy_deleted_while_running_is_downloaded_again() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let dir = scratch_dir("remote-deleted");
+        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
+        let server = start_with(
+            NO_DNS.parse().unwrap(),
+            &loopback_route(&dir, upstream.addr, "300ms"),
+        );
+        assert!(rejected_soon(server.tcp, echo, 10..60).await);
+        let copy = dir.join("loopback.json");
+        assert!(copy.exists());
+        std::fs::remove_file(&copy).unwrap();
+        for _ in 0..30 {
+            if copy.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(copy.exists(), "revalidated instead of downloading");
+        assert_eq!(upstream.full.get(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
