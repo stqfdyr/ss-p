@@ -68,7 +68,7 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
         // (SIP022 3.1.4, strategy 1); `serve` clears this after the handshake.
         let _ = ssp_net::set_linger_zero(&stream);
         if stats.tcp_open.get() >= live.config.limits.max_connections {
-            match server.tcp_pending.evict_oldest() {
+            match server.tcp_pending.evict() {
                 Some(Stage::Handshake) => stats.tcp_rejected.add(Reject::Limit),
                 // Already counted under the reason it was rejected for.
                 Some(Stage::Held) => {}
@@ -118,18 +118,26 @@ impl Drop for OpenGuard {
 }
 
 /// Connections that have not authenticated: in handshake, or held after a
-/// failed one. At the connection limit the oldest is evicted to admit a new
+/// failed one. At the connection limit one is evicted to admit a new
 /// connection, so peers without the key cannot lock users out by holding
 /// every slot: they would have to refill all of them within the time an
-/// honest handshake takes. Authenticated connections are never evicted.
+/// honest handshake takes. Held connections go first, since they can never
+/// authenticate; then the oldest handshake. Authenticated connections are
+/// never evicted.
+///
+/// An evicted task keeps its socket and its place in `tcp_open` until the
+/// runtime next polls it, so one batch of accepts can briefly overshoot the
+/// limit by the number it evicted.
 #[derive(Default)]
 pub(crate) struct Pending {
     next: Cell<u64>,
     /// By arrival.
-    tasks: RefCell<BTreeMap<u64, (AbortHandle, Stage)>>,
+    handshake: RefCell<BTreeMap<u64, AbortHandle>>,
+    /// By arrival.
+    held: RefCell<BTreeMap<u64, AbortHandle>>,
 }
 
-/// Where a pending connection is.
+/// Where an evicted connection was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Handshake,
@@ -144,16 +152,28 @@ impl Pending {
     }
 
     fn insert(&self, key: u64, task: AbortHandle) {
-        self.tasks
-            .borrow_mut()
-            .insert(key, (task, Stage::Handshake));
+        self.handshake.borrow_mut().insert(key, task);
     }
 
-    /// Aborts the oldest pending connection; `None` when there is none.
-    fn evict_oldest(&self) -> Option<Stage> {
-        let (_, (task, stage)) = self.tasks.borrow_mut().pop_first()?;
+    /// Aborts the oldest held connection, else the oldest handshake; `None`
+    /// when there is neither.
+    fn evict(&self) -> Option<Stage> {
+        let held = self.held.borrow_mut().pop_first();
+        let (task, stage) = match held {
+            Some((_, task)) => (task, Stage::Held),
+            None => (self.handshake.borrow_mut().pop_first()?.1, Stage::Handshake),
+        };
         task.abort();
         Some(stage)
+    }
+
+    /// Aborts every pending connection: nothing is left to finish at shutdown.
+    pub(crate) fn abort_all(&self) {
+        let held = std::mem::take(&mut *self.held.borrow_mut());
+        let handshake = std::mem::take(&mut *self.handshake.borrow_mut());
+        for task in held.into_values().chain(handshake.into_values()) {
+            task.abort();
+        }
     }
 }
 
@@ -165,15 +185,17 @@ struct PendingEntry<'a> {
 
 impl PendingEntry<'_> {
     fn held(&self) {
-        if let Some((_, stage)) = self.pending.tasks.borrow_mut().get_mut(&self.key) {
-            *stage = Stage::Held;
+        let task = self.pending.handshake.borrow_mut().remove(&self.key);
+        if let Some(task) = task {
+            self.pending.held.borrow_mut().insert(self.key, task);
         }
     }
 }
 
 impl Drop for PendingEntry<'_> {
     fn drop(&mut self) {
-        self.pending.tasks.borrow_mut().remove(&self.key);
+        self.pending.handshake.borrow_mut().remove(&self.key);
+        self.pending.held.borrow_mut().remove(&self.key);
     }
 }
 
@@ -453,7 +475,12 @@ async fn watchdog(tcp: &TcpConfig, activity: &Cell<Instant>, half_closed: &Notif
         () = expiry(tcp.idle_timeout.nonzero(), activity) => return,
         () = half_closed.notified() => {}
     }
-    expiry(tcp.half_close_timeout.nonzero(), activity).await;
+    // The idle limit still applies after a half-close, whichever is shorter.
+    let limit = [tcp.half_close_timeout.nonzero(), tcp.idle_timeout.nonzero()]
+        .into_iter()
+        .flatten()
+        .min();
+    expiry(limit, activity).await;
 }
 
 /// Resolves once `limit` has passed without activity; never without a limit.
@@ -683,39 +710,43 @@ mod tests {
     }
 
     #[test]
-    fn pending_evicts_oldest_first_and_knows_its_stage() {
+    fn pending_evicts_held_before_handshakes_oldest_first() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
             let pending = Pending::default();
             let mut tasks = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let key = pending.reserve();
                 let task = tokio::task::spawn_local(std::future::pending::<()>());
                 pending.insert(key, task.abort_handle());
                 tasks.push((key, task));
             }
-            let first = PendingEntry {
+            let entry = |i: usize| PendingEntry {
                 pending: &pending,
-                key: tasks[0].0,
+                key: tasks[i].0,
             };
-            first.held();
-            drop(PendingEntry {
-                pending: &pending,
-                key: tasks[1].0,
-            });
-            // The second authenticated and left; the first was rejected and held.
-            assert_eq!(pending.evict_oldest(), Some(Stage::Held));
-            assert_eq!(pending.evict_oldest(), Some(Stage::Handshake));
-            assert_eq!(pending.evict_oldest(), None);
-            drop(first);
-            let (_, first_task) = tasks.remove(0);
-            assert!(first_task.await.unwrap_err().is_cancelled());
-            let (_, second_task) = tasks.remove(0);
-            assert!(!second_task.is_finished());
-            let (_, third_task) = tasks.remove(0);
-            assert!(third_task.await.unwrap_err().is_cancelled());
+            // 0 and 3 stay in handshake, 1 authenticates and leaves, 2 is held.
+            drop(entry(1));
+            let held = entry(2);
+            held.held();
+            assert_eq!(pending.evict(), Some(Stage::Held));
+            assert_eq!(pending.evict(), Some(Stage::Handshake));
+            drop(held);
+            let mut tasks = tasks.into_iter().map(|(_, task)| task);
+            let (first, second, third, fourth) = (
+                tasks.next().unwrap(),
+                tasks.next().unwrap(),
+                tasks.next().unwrap(),
+                tasks.next().unwrap(),
+            );
+            assert!(third.await.unwrap_err().is_cancelled());
+            assert!(first.await.unwrap_err().is_cancelled());
+            assert!(!second.is_finished() && !fourth.is_finished());
+            pending.abort_all();
+            assert!(fourth.await.unwrap_err().is_cancelled());
+            assert_eq!(pending.evict(), None);
         });
     }
 }

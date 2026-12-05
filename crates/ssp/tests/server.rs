@@ -144,8 +144,9 @@ async fn tcp_sink() -> SocketAddr {
 async fn ends_between(stream: &mut TcpStream, min: Duration, max: Duration) {
     let mut buf = [0u8; 4096];
     let started = tokio::time::Instant::now();
+    let deadline = started + max;
     loop {
-        match timeout(max, stream.read(&mut buf)).await {
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
             Ok(Ok(n)) if n > 0 => {}
             Ok(_) => break,
             Err(elapsed) => panic!("still open: {elapsed} ({max:?})"),
@@ -351,7 +352,8 @@ fn authenticated_connections_are_never_evicted() {
         }
         // Full of users: a newcomer is refused at once.
         let mut late = TcpStream::connect(server.tcp).await.unwrap();
-        late.write_all(&[0]).await.unwrap();
+        // The reset may already be on its way.
+        let _ = late.write_all(&[0]).await;
         let mut buf = [0u8; 16];
         let refused = timeout(Duration::from_millis(500), late.read(&mut buf)).await;
         assert_eq!(
@@ -390,7 +392,8 @@ fn slow_clients_finish_the_handshake_and_sniff_in_time() {
             - (ChunkSealer::PREFIX_LEN + http.len() + TAG_LEN);
         let mut stream = TcpStream::connect(server.tcp).await.unwrap();
         stream.write_all(&wire[..head_len]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Well inside the 300 ms sniff wait, so a slow machine does not flake.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         stream.write_all(&wire[head_len..]).await.unwrap();
         let mut buf = [0u8; 16];
         let end = timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
@@ -452,6 +455,21 @@ fn idle_and_half_closed_connections_time_out() {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(1200)).await;
+        stream.shutdown().await.unwrap();
+        ends_between(
+            &mut stream,
+            Duration::from_millis(700),
+            Duration::from_secs(3),
+        )
+        .await;
+
+        // No half-close limit: the idle limit still ends a half-closed connection.
+        let server = start_tcp("idle_timeout = \"1s\"\nhalf_close_timeout = \"0s\"\n");
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(sink, 36, b"x", &[]))
+            .await
+            .unwrap();
         stream.shutdown().await.unwrap();
         ends_between(
             &mut stream,
