@@ -102,7 +102,17 @@ fn ci_step(step: &str) -> Result<(), String> {
             run(cargo().args(["test", "--doc", "--workspace", "--locked"]))
         }
         "test" => run(cargo().args(["test", "--workspace", "--locked"])),
-        "deny" => run(cargo().args(["deny", "--locked", "check"])),
+        "deny" => {
+            run(cargo().args(["deny", "--locked", "check"]))?;
+            // Same policy for the fuzz workspace, which has a lockfile of its own.
+            run(cargo().args([
+                "deny",
+                "--manifest-path",
+                "fuzz/Cargo.toml",
+                "--locked",
+                "check",
+            ]))
+        }
         // Invoked directly: through `cargo machete` the subcommand name arrives as a path.
         "machete" => run(&mut Command::new("cargo-machete")),
         _ => unreachable!("steps are checked against CI_STEPS"),

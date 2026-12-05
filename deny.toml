@@ -25,6 +25,10 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# libFuzzer's runtime; only in the fuzz workspace, never in a shipped binary.
+# Listed here for both workspaces, so the root never encounters it.
+unused-license-exception = "allow"
+exceptions = [{ crate = "libfuzzer-sys", allow = ["NCSA"] }]
 
 [bans]
 # A second version of a crate is an error; one that cannot be avoided goes in
