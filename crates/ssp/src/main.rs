@@ -150,24 +150,42 @@ fn format(parser: &mut lexopt::Parser) -> Result<(), String> {
     if formatted == text {
         return Ok(());
     }
-    // Replace the file a symlink points to, keeping its permissions; the
-    // rename makes the change atomic for a server reloading it.
+    // Replace the file a symlink points to.
     let target = std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let permissions = std::fs::metadata(&target)
-        .map_err(|e| format!("{}: {e}", target.display()))?
-        .permissions();
-    let mut temporary = target.clone().into_os_string();
-    temporary.push(".ssp-format");
-    let temporary = PathBuf::from(temporary);
-    let result = std::fs::write(&temporary, &formatted)
-        .and_then(|()| std::fs::set_permissions(&temporary, permissions))
-        .and_then(|()| std::fs::rename(&temporary, &target));
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(format!("{}: {e}", target.display()));
-    }
+    replace_file(&target, formatted.as_bytes())
+        .map_err(|e| format!("{}: {e}", target.display()))?;
     println!("{}", path.display());
     Ok(())
+}
+
+/// Replaces `target` with `contents` through a temporary file beside it,
+/// keeping its permissions; the rename makes the change atomic for a server
+/// reloading it.
+fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::{
+        io::Write as _,
+        os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    };
+    let permissions = std::fs::metadata(target)?.permissions();
+    let mut temporary = target.as_os_str().to_owned();
+    temporary.push(format!(".ssp-format.{}", std::process::id()));
+    let temporary = PathBuf::from(temporary);
+    // Created with the target's mode (the umask can only narrow it), so the
+    // content, a PSK perhaps, is never readable by more users than before.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(permissions.mode())
+        .open(&temporary)?;
+    let result = file
+        .set_permissions(permissions)
+        .and_then(|()| file.write_all(contents))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temporary, target));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// `ssp rule-set compile|decompile|match`, as in sing-box.

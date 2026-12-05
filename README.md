@@ -123,7 +123,7 @@ socket = "/run/ssp/control.sock"
 | `[control]` | 控制 socket 路径 |
 | `[route]` | `rules`、`rule_set`、`final`、`block_private`、`cache_dir` |
 
-时长写成 `500ms`、`10s`、`5m`、`1h`。路由规则的写法与 sing-box 的 `route.rules` 相同（TOML 表示），出站只有 `direct` 和 `block`：
+时长用 Go 的写法，如 `300ms`、`1.5s`、`10s`、`1h30m`，单写 `0` 表示零。路由规则的写法与 sing-box 的 `route.rules` 相同（TOML 表示），出站只有 `direct` 和 `block`：
 
 ```toml
 [route]
