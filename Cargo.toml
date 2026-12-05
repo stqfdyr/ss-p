@@ -45,6 +45,15 @@ incremental = false
 debug = "line-tables-only"
 strip = "debuginfo"
 
+# Optimised like release but without LTO, whose single codegen unit
+# serialises the build onto one core: for interop and local runs. Shipped
+# binaries use release.
+[profile.quick-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 # Release with full symbols, for perf, callgrind and cargo asm.
 [profile.profiling]
 inherits = "release"
