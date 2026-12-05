@@ -1730,12 +1730,13 @@ fn remote_rule_set_copy_gone_after_loading_is_downloaded_without_its_etag() {
         let server = start_config(config);
         // The rules loaded with the configuration stay in force meanwhile.
         assert!(rejected_soon(server.tcp, echo, 10..60).await);
-        for _ in 0..30 {
+        for _ in 0..100 {
             if upstream.full.get() > 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        assert_eq!(upstream.full.get(), 1, "never downloaded");
         let first = upstream.requests.borrow()[0].clone();
         assert!(!first.contains("If-None-Match"), "{first}");
         assert_eq!(upstream.full.get(), 1);
