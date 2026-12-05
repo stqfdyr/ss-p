@@ -12,14 +12,14 @@
 
 use crate::{
     Address, HEADER_TYPE_CLIENT, HEADER_TYPE_SERVER, MAX_PADDING_LEN, Method, ProtocolError, Psk,
-    Salt, TAG_LEN, check_timestamp, crypto::StreamCipher,
+    Salt, TAG_LEN, check_timestamp, crypto::StreamCipher, read_u64,
 };
 
 /// Encrypted length chunk: a u16 plus tag.
 pub const LENGTH_CHUNK_LEN: usize = 2 + TAG_LEN;
 
-/// Largest payload in one chunk (SIP022 3.1.2).
-pub const MAX_CHUNK_PAYLOAD: usize = 0xFFFF;
+/// Largest payload in one chunk (SIP022 3.1.2): the range of the u16 length.
+pub const MAX_CHUNK_PAYLOAD: usize = u16::MAX as usize;
 
 /// Type, timestamp, length.
 pub(crate) const REQUEST_FIXED_PLAIN_LEN: usize = 1 + 8 + 2;
@@ -112,15 +112,13 @@ impl RequestHead {
         let plain = &buf[..plain_len];
         let (target, used) = Address::parse(plain)?;
         let rest = &plain[used..];
-        let padding_len = rest
-            .get(..2)
-            .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
-            .ok_or(ProtocolError::Truncated)?;
+        let (padding_len, rest) = rest.split_first_chunk().ok_or(ProtocolError::Truncated)?;
+        let padding_len = u16::from_be_bytes(*padding_len);
         if padding_len > MAX_PADDING_LEN {
             return Err(ProtocolError::Padding(padding_len));
         }
         let initial_payload = rest
-            .get(2 + padding_len..)
+            .get(usize::from(padding_len)..)
             .ok_or(ProtocolError::Truncated)?;
         if padding_len == 0 && initial_payload.is_empty() {
             return Err(ProtocolError::EmptyHeader);
@@ -144,7 +142,7 @@ impl RequestHead {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request<'a> {
     pub target: Address<'a>,
-    pub padding_len: usize,
+    pub padding_len: u16,
     pub initial_payload: &'a [u8],
 }
 
@@ -231,26 +229,26 @@ impl ChunkSealer {
     pub fn seal(&mut self, buf: &mut [u8]) -> Result<(), ProtocolError> {
         let payload_len = payload_len_of(buf.len(), Self::PREFIX_LEN)?;
         let (length_chunk, payload_chunk) = buf.split_at_mut(Self::PREFIX_LEN);
-        length_chunk[..2].copy_from_slice(&(payload_len as u16).to_be_bytes());
+        length_chunk[..2].copy_from_slice(&payload_len.to_be_bytes());
         self.cipher.seal(length_chunk)?;
         self.cipher.seal(payload_chunk)
     }
 }
 
-fn payload_len_of(buf_len: usize, prefix_len: usize) -> Result<usize, ProtocolError> {
-    let payload_len = buf_len
+/// Payload length of a `[prefix][payload][tag]` buffer: 1..=[`MAX_CHUNK_PAYLOAD`].
+fn payload_len_of(buf_len: usize, prefix_len: usize) -> Result<u16, ProtocolError> {
+    buf_len
         .checked_sub(prefix_len + TAG_LEN)
-        .ok_or(ProtocolError::Length)?;
-    if payload_len == 0 || payload_len > MAX_CHUNK_PAYLOAD {
-        return Err(ProtocolError::Length);
-    }
-    Ok(payload_len)
+        .and_then(|len| u16::try_from(len).ok())
+        .filter(|&len| len != 0)
+        .ok_or(ProtocolError::Length)
 }
 
 /// Server side of the response stream.
 #[derive(Debug)]
 pub struct ResponseSealer {
     sealer: ChunkSealer,
+    method: Method,
     /// Present until the first chunk is sealed: our salt and the request's.
     head: Option<(Salt, Salt)>,
 }
@@ -262,7 +260,8 @@ impl ResponseSealer {
     /// A salt length does not match the PSK's method.
     #[must_use]
     pub fn new(psk: &Psk, salt: Salt, request_salt: Salt) -> Self {
-        let salt_len = psk.method().salt_len();
+        let method = psk.method();
+        let salt_len = method.salt_len();
         assert_eq!(salt.as_bytes().len(), salt_len, "response salt length");
         assert_eq!(
             request_salt.as_bytes().len(),
@@ -271,19 +270,18 @@ impl ResponseSealer {
         );
         Self {
             sealer: ChunkSealer::new(StreamCipher::new(psk, salt.as_bytes())),
+            method,
             head: Some((salt, request_salt)),
         }
     }
 
     /// Bytes to reserve in front of the payload for the next [`Self::seal`].
     #[must_use]
-    pub fn prefix_len(&self) -> usize {
-        match &self.head {
-            Some((salt, _)) => {
-                let salt_len = salt.as_bytes().len();
-                salt_len + 1 + 8 + salt_len + 2 + TAG_LEN
-            }
-            None => ChunkSealer::PREFIX_LEN,
+    pub const fn prefix_len(&self) -> usize {
+        if self.head.is_some() {
+            response_fixed_len(self.method)
+        } else {
+            ChunkSealer::PREFIX_LEN
         }
     }
 
@@ -310,18 +308,12 @@ impl ResponseSealer {
         let request_salt = request_salt.as_bytes();
         header[9..9 + request_salt.len()].copy_from_slice(request_salt);
         let len_at = 9 + request_salt.len();
-        header[len_at..len_at + 2].copy_from_slice(&(payload_len as u16).to_be_bytes());
+        header[len_at..len_at + 2].copy_from_slice(&payload_len.to_be_bytes());
         self.sealer.cipher.seal(header)?;
         self.sealer.cipher.seal(payload_chunk)?;
         self.head = None;
         Ok(())
     }
-}
-
-pub(crate) fn read_u64(bytes: &[u8]) -> u64 {
-    let mut be = [0u8; 8];
-    be.copy_from_slice(&bytes[..8]);
-    u64::from_be_bytes(be)
 }
 
 #[cfg(test)]

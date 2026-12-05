@@ -16,15 +16,15 @@ use std::net::SocketAddr;
 use crate::{
     Address, HEADER_TYPE_CLIENT, HEADER_TYPE_SERVER, ProtocolError, Psk, TAG_LEN, check_timestamp,
     crypto::{HeaderCipher, PacketCipher},
-    tcp::read_u64,
+    read_u64,
 };
 
 pub const SEPARATE_HEADER_LEN: usize = 16;
 
 /// Type, timestamp, padding length.
-const CLIENT_BODY_FIXED_LEN: usize = 1 + 8 + 2;
+pub(crate) const CLIENT_BODY_FIXED_LEN: usize = 1 + 8 + 2;
 /// Type, timestamp, client session ID, padding length.
-const SERVER_BODY_FIXED_LEN: usize = 1 + 8 + 8 + 2;
+pub(crate) const SERVER_BODY_FIXED_LEN: usize = 1 + 8 + 8 + 2;
 
 /// The PSK-keyed block cipher for separate headers, shared by all sessions.
 pub struct HeaderKey(HeaderCipher);

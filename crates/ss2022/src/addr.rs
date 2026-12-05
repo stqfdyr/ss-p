@@ -32,41 +32,31 @@ impl<'a> Address<'a> {
     /// domain or one that is not UTF-8.
     pub fn parse(buf: &'a [u8]) -> Result<(Self, usize), ProtocolError> {
         let (&atyp, rest) = buf.split_first().ok_or(ProtocolError::Address)?;
-        match atyp {
+        let address = match atyp {
             ATYP_IPV4 => {
-                let bytes: &[u8; 6] = rest
-                    .get(..6)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or(ProtocolError::Address)?;
-                let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
-                let port = u16::from_be_bytes([bytes[4], bytes[5]]);
-                Ok((Self::Ip(SocketAddr::V4(SocketAddrV4::new(ip, port))), 7))
+                let (&ip, rest) = rest.split_first_chunk().ok_or(ProtocolError::Address)?;
+                let addr = SocketAddrV4::new(Ipv4Addr::from(ip), port(rest)?);
+                Self::Ip(SocketAddr::V4(addr))
             }
             ATYP_IPV6 => {
-                let bytes: &[u8; 18] = rest
-                    .get(..18)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or(ProtocolError::Address)?;
-                let mut octets = [0u8; 16];
-                octets.copy_from_slice(&bytes[..16]);
-                let port = u16::from_be_bytes([bytes[16], bytes[17]]);
-                let addr = SocketAddrV6::new(Ipv6Addr::from(octets), port, 0, 0);
-                Ok((Self::Ip(SocketAddr::V6(addr)), 19))
+                let (&ip, rest) = rest.split_first_chunk().ok_or(ProtocolError::Address)?;
+                let addr = SocketAddrV6::new(Ipv6Addr::from(ip), port(rest)?, 0, 0);
+                Self::Ip(SocketAddr::V6(addr))
             }
             ATYP_DOMAIN => {
                 let (&len, rest) = rest.split_first().ok_or(ProtocolError::Address)?;
-                let len = usize::from(len);
                 if len == 0 {
                     return Err(ProtocolError::Address);
                 }
-                let field = rest.get(..len + 2).ok_or(ProtocolError::Address)?;
-                let domain =
-                    std::str::from_utf8(&field[..len]).map_err(|_| ProtocolError::Address)?;
-                let port = u16::from_be_bytes([field[len], field[len + 1]]);
-                Ok((Self::Domain(domain, port), 2 + len + 2))
+                let (domain, rest) = rest
+                    .split_at_checked(usize::from(len))
+                    .ok_or(ProtocolError::Address)?;
+                let domain = std::str::from_utf8(domain).map_err(|_| ProtocolError::Address)?;
+                Self::Domain(domain, port(rest)?)
             }
-            _ => Err(ProtocolError::Address),
-        }
+            _ => return Err(ProtocolError::Address),
+        };
+        Ok((address, address.encoded_len()))
     }
 
     #[must_use]
@@ -129,6 +119,13 @@ impl<'a> Address<'a> {
     }
 }
 
+/// The big-endian port at the start of `buf`.
+fn port(buf: &[u8]) -> Result<u16, ProtocolError> {
+    buf.first_chunk()
+        .map(|&port| u16::from_be_bytes(port))
+        .ok_or(ProtocolError::Address)
+}
+
 impl fmt::Display for Address<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -156,7 +153,16 @@ mod tests {
         round_trip(Address::Ip("192.0.2.1:443".parse().unwrap()));
         round_trip(Address::Ip("[2001:db8::1]:53".parse().unwrap()));
         round_trip(Address::Domain("example.com", 80));
-        round_trip(Address::Domain(&"a".repeat(255), 65535));
+        let longest = "a".repeat(255);
+        round_trip(Address::Domain(&longest, 65535));
+        assert_eq!(Address::Domain(&longest, 0).encoded_len(), MAX_ENCODED_LEN);
+    }
+
+    #[test]
+    fn port_of_each_kind() {
+        assert_eq!(Address::Ip("192.0.2.1:443".parse().unwrap()).port(), 443);
+        assert_eq!(Address::Ip("[2001:db8::1]:53".parse().unwrap()).port(), 53);
+        assert_eq!(Address::Domain("example.com", 8080).port(), 8080);
     }
 
     #[test]

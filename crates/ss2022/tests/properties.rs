@@ -3,12 +3,17 @@
 #![allow(clippy::unwrap_used)]
 
 use proptest::prelude::*;
+use std::net::{IpAddr, SocketAddr};
+
 use ss2022::{
     Address, MAX_TIME_DIFF, Method, ProtocolError, Psk, Salt, TAG_LEN,
-    client::RequestSealer,
+    client::{RequestSealer, open_response_head, open_server_packet},
     replay::SaltPool,
-    tcp::{Chunk, ChunkSealer, RequestHead, request_fixed_len},
-    udp::{HeaderKey, SessionKey, open_client_packet, open_separate_header},
+    tcp::{Chunk, ChunkSealer, RequestHead, ResponseSealer, request_fixed_len, response_fixed_len},
+    udp::{
+        HeaderKey, SeparateHeader, ServerPacketHeader, SessionKey, open_client_packet,
+        open_separate_header, seal_server_packet, server_prefix_len,
+    },
 };
 
 const NOW: u64 = 1_700_000_000;
@@ -32,7 +37,7 @@ proptest! {
         salt in prop::collection::vec(any::<u8>(), 32),
         domain in domain_strategy(),
         port in any::<u16>(),
-        padding in 0usize..=900,
+        padding in 0u16..=900,
         initial in prop::collection::vec(any::<u8>(), 0..2000),
         chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..3000), 0..8),
     ) {
@@ -68,6 +73,71 @@ proptest! {
             rest = tail;
         }
         prop_assert_eq!(received, chunks);
+    }
+
+    /// The response header leaves with the first chunk, and every chunk length
+    /// the writer accepts reads back intact.
+    #[test]
+    fn response_round_trip(
+        method in method_strategy(),
+        lens in prop::collection::vec(prop_oneof![1usize..=64, 0xFF00usize..=0xFFFF], 1..4),
+    ) {
+        let psk = Psk::new(method, &vec![3u8; method.key_len()]).unwrap();
+        let request_salt = Salt::new(&vec![7u8; method.salt_len()]);
+        let mut sealer = ResponseSealer::new(&psk, Salt::new(&vec![9u8; method.salt_len()]), request_salt);
+        let mut wire = Vec::new();
+        for (i, &len) in lens.iter().enumerate() {
+            let prefix = sealer.prefix_len();
+            let start = wire.len();
+            wire.resize(start + prefix + len + TAG_LEN, 0);
+            wire[start + prefix..start + prefix + len].fill(i as u8);
+            sealer.seal(&mut wire[start..], NOW).unwrap();
+        }
+
+        let (head, mut rest) = wire.split_at_mut(response_fixed_len(method));
+        let mut reader = open_response_head(&psk, head, &request_salt, NOW).unwrap();
+        let mut received = Vec::new();
+        while !rest.is_empty() {
+            let (chunk, tail) = rest.split_at_mut(reader.needed());
+            if let Chunk::Payload(plain) = reader.open(chunk).unwrap() {
+                received.push((plain.len(), plain.iter().all(|&b| b == plain[0])));
+            }
+            rest = tail;
+        }
+        let expected: Vec<_> = lens.iter().map(|&len| (len, true)).collect();
+        prop_assert_eq!(received, expected);
+        prop_assert!(reader.at_boundary());
+    }
+
+    /// Any source address and padding round-trip through a server packet.
+    #[test]
+    fn server_packet_round_trip(
+        method in method_strategy(),
+        ip in any::<IpAddr>(),
+        port in any::<u16>(),
+        padding in 0u16..=1500,
+        client_session_id in any::<u64>(),
+        payload in prop::collection::vec(any::<u8>(), 0..1500),
+    ) {
+        let psk = Psk::new(method, &vec![5u8; method.key_len()]).unwrap();
+        let key = HeaderKey::new(&psk);
+        let source = SocketAddr::new(ip, port);
+        let header = ServerPacketHeader {
+            separate: SeparateHeader { session_id: 0x5e55_1011, packet_id: 3 },
+            client_session_id,
+            source,
+            padding_len: padding,
+        };
+        let prefix = server_prefix_len(source, padding);
+        let mut buf = vec![0u8; prefix + payload.len() + TAG_LEN];
+        buf[prefix..prefix + payload.len()].copy_from_slice(&payload);
+        seal_server_packet(&key, &SessionKey::new(&psk, header.separate.session_id), &header, NOW, &mut buf);
+
+        let opened = open_server_packet(&key, &psk, &mut buf, NOW).unwrap();
+        prop_assert_eq!(opened.separate, header.separate);
+        prop_assert_eq!(opened.client_session_id, client_session_id);
+        prop_assert_eq!(opened.source, Address::Ip(source));
+        prop_assert_eq!(opened.payload, payload.as_slice());
     }
 
     /// Arbitrary bytes never panic the TCP head parser and never authenticate.

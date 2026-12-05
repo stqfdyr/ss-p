@@ -40,7 +40,10 @@ fuzz_target!(|data: &[u8]| {
     assert!(request.padding_len <= MAX_PADDING_LEN);
     assert!(request.padding_len > 0 || !request.initial_payload.is_empty());
     assert_eq!(
-        request.target.encoded_len() + 2 + request.padding_len + request.initial_payload.len(),
+        request.target.encoded_len()
+            + 2
+            + usize::from(request.padding_len)
+            + request.initial_payload.len(),
         variable.len()
     );
 });
