@@ -20,7 +20,7 @@ libfuzzer-sys = "0.4"
 # An encoder independent of ss2022's own, so the fuzzer reaches the parsers
 # behind authentication.
 ring = { version = "0.17", default-features = false }
-aes = "0.8"
+aes = "0.9"
 blake3 = "1"
 
 [lib]
