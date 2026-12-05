@@ -737,6 +737,42 @@ fn udp_route_outlives_its_outbound_closing_meanwhile() {
 }
 
 #[test]
+fn udp_holds_up_to_four_waiting_destinations() {
+    run_paused(async || {
+        let dns = slow_dns(Duration::from_millis(800)).await;
+        let server = start_with(dns, OPEN_ROUTE);
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        // Decided on the spot: it does not take one of the four places.
+        socket
+            .send_to(&client_packet(57, 0, echo, b"ip"), server.udp)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let names = ["a.test", "b.test", "c.test", "d.test", "e.test"];
+        for (id, name) in (1..).zip(names) {
+            let packet = client_packet_to(57, id, &Address::Domain(name, echo.port()), b"name");
+            socket.send_to(&packet, server.udp).await.unwrap();
+        }
+        let mut answered = 0;
+        while timeout(Duration::from_secs(3), socket.recv(&mut buf))
+            .await
+            .is_ok()
+        {
+            answered += 1;
+        }
+        assert_eq!(
+            answered, 4,
+            "four wait on their lookup, the fifth is dropped"
+        );
+    });
+}
+
+#[test]
 fn udp_outbound_closes_once_idle() {
     run_paused(async || {
         let server = start_with(
