@@ -18,7 +18,7 @@ aes = { version = "0.9", features = ["zeroize"] }
 # Subkey derivation (SIP022 2.2).
 blake3 = { version = "1", default-features = false, features = ["std"] }
 # PSKs are configured as base64.
-base64 = { version = "0.22", default-features = false, features = ["std"] }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 # Key material is wiped on drop.
 zeroize = "1"
 thiserror = "2"
