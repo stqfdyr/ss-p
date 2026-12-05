@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Check the tag matches the version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "ssp") | .version')
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match ssp ${version}"
+            exit 1
+          fi
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET" -p ssp
+      - name: Package
+        run: |
+          name="ssp-${GITHUB_REF_NAME}-${TARGET}"
+          out="${RUNNER_TEMP}/out"
+          mkdir -p "${out}/${name}"
+          cp "target/${TARGET}/release/ssp" LICENSE README.md dist/config.toml dist/ssp.service "${out}/${name}/"
+          mtime=$(git log -1 --format=%ct)
+          tar -C "$out" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${mtime}" \
+            -cf - "$name" | gzip -n > "${out}/${name}.tar.gz"
+          (cd "$out" && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
+          echo "ASSET_DIR=${out}" >> "$GITHUB_ENV"
+          echo "ASSET=${name}.tar.gz" >> "$GITHUB_ENV"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ env.ASSET_DIR }}/${{ env.ASSET }}
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --generate-notes \
+            "${ASSET_DIR}/${ASSET}" "${ASSET_DIR}/${ASSET}.sha256"

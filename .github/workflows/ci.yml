@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly: new advisories against unchanged dependencies, and a longer fuzz run.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-deny@0.21.0,cargo-machete@0.9.2
+      - name: fmt, clippy, test, deny, machete
+        run: cargo xtask ci
+
+  musl:
+    name: Release build (x86_64 musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p ssp
+      - name: Check the binary is static and runs
+        run: |
+          bin=target/x86_64-unknown-linux-musl/release/ssp
+          file "$bin"
+          file "$bin" | grep -q 'static'
+          "$bin" version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ssp-x86_64-unknown-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/ssp
+          retention-days: 14
+          if-no-files-found: error
+
+  interop:
+    name: Interop (shadowsocks-rust)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SS_RUST_VERSION: v1.25.0
+      SS_RUST_SHA256: 8439bf43c324b0fc273e663d0b1f8926fd8f666cbd1e0fd59b35096f0e778e92
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Download shadowsocks-rust
+        run: |
+          name="shadowsocks-${SS_RUST_VERSION}.x86_64-unknown-linux-musl.tar.xz"
+          dir="${RUNNER_TEMP}/ss-rust"
+          mkdir -p "$dir"
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --tlsv1.2 \
+            -o "${RUNNER_TEMP}/${name}" \
+            "https://github.com/shadowsocks/shadowsocks-rust/releases/download/${SS_RUST_VERSION}/${name}"
+          echo "${SS_RUST_SHA256}  ${RUNNER_TEMP}/${name}" | sha256sum -c -
+          tar -xJf "${RUNNER_TEMP}/${name}" -C "$dir" ssserver sslocal
+          echo "SS_RUST_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Interop
+        run: cargo xtask interop "$SS_RUST_DIR"
+
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchains
+        run: |
+          rustup toolchain install
+          rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-fuzz@0.13.2
+      - name: Run every target
+        env:
+          FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '600' || '30' }}
+        run: cargo xtask fuzz "$FUZZ_SECONDS"
+      - name: Keep crashes and logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-failures
+          path: |
+            fuzz/artifacts/
+            fuzz/target/logs/
+          retention-days: 30
