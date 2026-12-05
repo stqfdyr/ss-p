@@ -204,3 +204,62 @@ pub fn request(socket: &Path, command: &str) -> Result<String, String> {
             .to_owned()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ssp-test-control-unit-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bind_refuses_a_path_that_is_not_a_socket() {
+        let dir = scratch("file");
+        let path = dir.join("control.sock");
+        std::fs::write(&path, "keep").unwrap();
+        let err = bind(&path).unwrap_err();
+        assert!(err.to_string().contains("not a socket"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bind_replaces_a_socket_nobody_serves_and_refuses_a_served_one() {
+        let dir = scratch("stale");
+        let path = dir.join("control.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let listener = bind(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let err = bind(&path).unwrap_err();
+        assert!(err.to_string().contains("another process"), "{err}");
+        drop(listener);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_closed_connection_without_reply_is_an_error() {
+        let dir = scratch("silent");
+        let path = dir.join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // Reads the command, then closes without answering.
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(stream), &mut line).unwrap();
+        });
+        assert_eq!(
+            request(&path, "status"),
+            Err("no reply from the server".to_owned())
+        );
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

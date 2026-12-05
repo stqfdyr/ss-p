@@ -56,18 +56,6 @@ impl Registry {
         let conn = self.0.borrow().get(&id).and_then(Weak::upgrade);
         conn.map(|c| c.close()).is_some()
     }
-
-    pub(crate) fn len(&self) -> usize {
-        self.0.borrow().len()
-    }
-}
-
-impl std::fmt::Debug for Registry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Registry")
-            .field("len", &self.len())
-            .finish()
-    }
 }
 
 /// Removes its entry from the registry when dropped.
@@ -129,5 +117,32 @@ impl Conn for TcpConn {
         if let Some(task) = self.task.get() {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake;
+
+    impl Conn for Fake {
+        fn describe(&self, _: Instant) -> String {
+            "fake".to_owned()
+        }
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn entries_leave_with_their_registration() {
+        let registry = Rc::new(Registry::default());
+        let conn: Rc<dyn Conn> = Rc::new(Fake);
+        let registration = registry.add(7, Rc::downgrade(&conn));
+        assert_eq!(registry.list(), "7 fake\n");
+        assert!(registry.close(7));
+        assert!(!registry.close(8));
+        drop(registration);
+        assert!(registry.0.borrow().is_empty());
+        assert_eq!(registry.list(), "");
     }
 }

@@ -97,29 +97,37 @@ async fn watch_local(live: Rc<Live>, local: Local) {
 /// update interval, then on every interval; a valid download replaces the
 /// set in the router and the copy on disk. Failures keep what was there.
 async fn keep_updated(live: Rc<Live>, remote: Remote, tls: Option<TlsConnector>) {
-    // A download that finished while this configuration loaded is on disk
-    // but not in the router.
-    if Stamp::of(&remote.cache).is_some_and(|s| Some(s) != remote.loaded) {
-        load_file(
-            &live,
-            remote.index,
-            &remote.tag,
-            &remote.cache,
-            remote.binary,
-        )
-        .await;
+    let (mut wait, mut etag) = (Duration::ZERO, None);
+    // Without a usable copy loaded (none, unparsable, or from another URL)
+    // the set matches nothing, so it downloads at once.
+    if remote.loaded.is_some() {
+        let changed = Stamp::of(&remote.cache) != remote.loaded;
+        if !changed || remote.cached_from_url() {
+            // A download that finished while this configuration loaded is
+            // on disk but not in the router.
+            if changed {
+                load_file(
+                    &live,
+                    remote.index,
+                    &remote.tag,
+                    &remote.cache,
+                    remote.binary,
+                )
+                .await;
+            }
+            let age = std::fs::metadata(&remote.cache)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok());
+            wait = age.map_or(Duration::ZERO, |age| {
+                remote.update_interval.saturating_sub(age)
+            });
+            etag = std::fs::read_to_string(&remote.etag)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
     }
-    let age = std::fs::metadata(&remote.cache)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok());
-    let mut wait = age.map_or(Duration::ZERO, |age| {
-        remote.update_interval.saturating_sub(age)
-    });
-    let mut etag = age
-        .and_then(|_| std::fs::read_to_string(&remote.etag).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
     loop {
         sleep(wait).await;
         wait = remote.update_interval;
@@ -158,7 +166,9 @@ async fn keep_updated(live: Rc<Live>, remote: Remote, tls: Option<TlsConnector>)
     }
 }
 
-/// Writes the copy and its `ETag`, each through a temporary file and a rename.
+/// Writes the copy, the URL it came from and its `ETag`, each through a
+/// temporary file and a rename. The URL goes after the copy: a crash between
+/// them leaves an older URL, which only causes a fresh download.
 fn store(remote: &Remote, body: &[u8], etag: Option<&str>) -> io::Result<()> {
     if let Some(dir) = remote.cache.parent() {
         std::fs::create_dir_all(dir)?;
@@ -169,11 +179,43 @@ fn store(remote: &Remote, body: &[u8], etag: Option<&str>) -> io::Result<()> {
         std::fs::rename(&tmp, path)
     };
     replace(&remote.cache, body)?;
+    replace(&remote.origin, remote.url.to_string().as_bytes())?;
     match etag {
         Some(etag) => replace(&remote.etag, etag.as_bytes()),
         None => match std::fs::remove_file(&remote.etag) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(url: &str) -> Config {
+        Config::parse(
+            &format!(
+                "listen = [\"127.0.0.1:0\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
+                 psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"\n[route]\ncache_dir = \"/nonexistent\"\n\
+                 [[route.rule_set]]\ntag = \"t\"\ntype = \"remote\"\nurl = \"{url}\"\n"
+            ),
+            Path::new("."),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tls_is_set_up_only_for_https_downloads() {
+        assert!(
+            tls_for(&config("https://example.com/t.srs"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            tls_for(&config("http://example.com/t.srs"))
+                .unwrap()
+                .is_none()
+        );
     }
 }

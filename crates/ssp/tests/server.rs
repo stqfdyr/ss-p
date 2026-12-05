@@ -1464,12 +1464,21 @@ fn udp_sniffs_quic_across_datagrams() {
     });
 }
 
-/// Serves one JSON rule-set with `ETag` `"v1"`; counts full and 304 answers.
-async fn rule_set_server(body: &'static str) -> (SocketAddr, Rc<Cell<u32>>, Rc<Cell<u32>>) {
+/// Serves one JSON rule-set, with `etag` when given, and answers 304 to a
+/// request naming it.
+async fn rule_set_server(body: &'static str, etag: Option<&'static str>) -> RuleSetServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (full, revalidated) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
-    let (f, r) = (Rc::clone(&full), Rc::clone(&revalidated));
+    let upstream = RuleSetServer {
+        addr: listener.local_addr().unwrap(),
+        full: Rc::default(),
+        revalidated: Rc::default(),
+        requests: Rc::default(),
+    };
+    let (full, revalidated, requests) = (
+        Rc::clone(&upstream.full),
+        Rc::clone(&upstream.revalidated),
+        Rc::clone(&upstream.requests),
+    );
     tokio::task::spawn_local(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut request = Vec::new();
@@ -1481,21 +1490,70 @@ async fn rule_set_server(body: &'static str) -> (SocketAddr, Rc<Cell<u32>>, Rc<C
                 }
                 request.extend_from_slice(&buf[..n]);
             }
-            let text = String::from_utf8_lossy(&request);
-            let reply = if text.contains("If-None-Match: \"v1\"") {
-                r.set(r.get() + 1);
-                "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n".to_owned()
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let header = etag.map_or_else(String::new, |e| format!("ETag: {e}\r\n"));
+            let reply = if etag.is_some_and(|e| text.contains(&format!("If-None-Match: {e}"))) {
+                revalidated.set(revalidated.get() + 1);
+                format!("HTTP/1.1 304 Not Modified\r\n{header}\r\n")
             } else {
-                f.set(f.get() + 1);
+                full.set(full.get() + 1);
                 format!(
-                    "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\n{header}Content-Length: {}\r\n\r\n{body}",
                     body.len()
                 )
             };
+            requests.borrow_mut().push(text);
             let _ = stream.write_all(reply.as_bytes()).await;
         }
     });
-    (addr, full, revalidated)
+    upstream
+}
+
+struct RuleSetServer {
+    addr: SocketAddr,
+    /// 200 answers.
+    full: Rc<Cell<u32>>,
+    /// 304 answers.
+    revalidated: Rc<Cell<u32>>,
+    /// Every request head, in order.
+    requests: Rc<RefCell<Vec<String>>>,
+}
+
+const LOOPBACK_SET: &str = r#"{"version":3,"rules":[{"ip_cidr":"127.0.0.0/8"}]}"#;
+const OTHER_SET: &str = r#"{"version":3,"rules":[{"domain":"other.test"}]}"#;
+
+/// A remote set `loopback` from `http`, cached in `dir`, that rejects
+/// connections to loopback.
+fn loopback_route(dir: &Path, http: SocketAddr, update_interval: &str) -> String {
+    format!(
+        "[route]\nblock_private = false\ncache_dir = \"{}\"\n\
+         [[route.rules]]\nrule_set = \"loopback\"\naction = \"reject\"\n\
+         [[route.rule_set]]\ntag = \"loopback\"\ntype = \"remote\"\n\
+         url = \"http://{http}/loopback.json\"\nupdate_interval = \"{update_interval}\"\n",
+        dir.display()
+    )
+}
+
+/// Whether a connection to `echo` is rejected within about 3 s; each try
+/// takes the next salt from `salts`.
+async fn rejected_soon(server: SocketAddr, echo: SocketAddr, salts: std::ops::Range<u8>) -> bool {
+    for salt in salts.take(30) {
+        if tcp_outcome(server, &Address::Ip(echo), salt, b"x").await
+            == Err(std::io::ErrorKind::ConnectionReset)
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// An empty directory for one test.
+fn scratch_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ssp-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 #[test]
@@ -1503,8 +1561,8 @@ fn remote_rule_sets_download_revalidate_and_apply() {
     run(async || {
         let dir = std::env::temp_dir().join(format!("ssp-test-remote-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (http, full, revalidated) =
-            rule_set_server(r#"{"version":3,"rules":[{"ip_cidr":"127.0.0.0/8"}]}"#).await;
+        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
+        let (http, full, revalidated) = (upstream.addr, upstream.full, upstream.revalidated);
         let echo = tcp_echo().await;
         let route = format!(
             "[route]\nblock_private = false\ncache_dir = \"{}\"\n\
@@ -1539,6 +1597,172 @@ fn remote_rule_sets_download_revalidate_and_apply() {
             "\"v1\""
         );
         let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn remote_rule_sets_without_a_usable_copy_download_at_once() {
+    run(async || {
+        let echo = tcp_echo().await;
+        for (round, (case, cache, origin)) in [
+            ("corrupt", "garbage", true),
+            ("unrecorded", OTHER_SET, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = scratch_dir(&format!("remote-{case}"));
+            let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
+            let url = format!("http://{}/loopback.json", upstream.addr);
+            // Fresh copies: by their age alone none would be downloaded for an hour.
+            std::fs::write(dir.join("loopback.json"), cache).unwrap();
+            if origin {
+                std::fs::write(dir.join("loopback.url"), &url).unwrap();
+            }
+            let server = start_with(
+                NO_DNS.parse().unwrap(),
+                &loopback_route(&dir, upstream.addr, "1h"),
+            );
+            let salts = u8::try_from(round * 40 + 10).unwrap()..200;
+            assert!(
+                rejected_soon(server.tcp, echo, salts).await,
+                "{case}: never downloaded"
+            );
+            assert_eq!(upstream.full.get(), 1, "{case}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("loopback.url")).unwrap(),
+                url
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // A copy from the URL the configuration named before.
+        let dir = scratch_dir("remote-moved");
+        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
+        std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
+        std::fs::write(dir.join("loopback.url"), "http://127.0.0.1:1/loopback.json").unwrap();
+        let server = start_with(
+            NO_DNS.parse().unwrap(),
+            &loopback_route(&dir, upstream.addr, "1h"),
+        );
+        assert!(
+            rejected_soon(server.tcp, echo, 100..200).await,
+            "moved: never downloaded"
+        );
+        assert_eq!(upstream.full.get(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn remote_rule_set_saved_while_loading_is_read_at_start() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let dir = scratch_dir("remote-raced");
+        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
+        std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
+        std::fs::write(
+            dir.join("loopback.url"),
+            format!("http://{}/loopback.json", upstream.addr),
+        )
+        .unwrap();
+        let config = config_with(
+            &["127.0.0.1:0"],
+            NO_DNS.parse().unwrap(),
+            &loopback_route(&dir, upstream.addr, "1h"),
+        );
+        // A download lands between loading the configuration and serving it.
+        std::fs::write(dir.join("loopback.json"), LOOPBACK_SET).unwrap();
+        let server = start_config(config);
+        assert!(rejected_soon(server.tcp, echo, 10..60).await);
+        assert_eq!(upstream.full.get(), 0, "read from disk, not downloaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn remote_rule_sets_send_only_a_stored_etag() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let dir = scratch_dir("remote-etag");
+        let upstream = rule_set_server(LOOPBACK_SET, None).await;
+        std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
+        std::fs::write(
+            dir.join("loopback.url"),
+            format!("http://{}/loopback.json", upstream.addr),
+        )
+        .unwrap();
+        std::fs::write(dir.join("loopback.etag"), " \n").unwrap();
+        let server = start_with(
+            NO_DNS.parse().unwrap(),
+            &loopback_route(&dir, upstream.addr, "300ms"),
+        );
+        assert!(rejected_soon(server.tcp, echo, 10..60).await);
+        let first = upstream.requests.borrow()[0].clone();
+        assert!(!first.contains("If-None-Match"), "{first}");
+        // The answer had no ETag, so none is kept.
+        assert!(!dir.join("loopback.etag").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn reload_keeps_the_dns_cache_unless_dns_changes() {
+    run(async || {
+        let (dns, queries) = fake_dns().await;
+        let server = start_with_dns(dns);
+        let echo = tcp_echo().await;
+        let connect = async |salt: u8| {
+            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+            let wire = request_to(&Address::Domain("echo.test", echo.port()), salt, b"hi", &[]);
+            stream.write_all(&wire).await.unwrap();
+            assert_eq!(read_response(&mut stream, salt, 2).await, b"hi");
+        };
+        connect(81).await;
+        assert_eq!(queries.get(), 2);
+        let reject = format!("{OPEN_ROUTE}[[route.rules]]\nport = 1\naction = \"reject\"\n");
+        server
+            .reloader
+            .reload(config_with(&["127.0.0.1:0"], dns, &reject))
+            .await
+            .unwrap();
+        connect(82).await;
+        assert_eq!(queries.get(), 2, "the cache did not survive the reload");
+
+        let (other, other_queries) = fake_dns().await;
+        server
+            .reloader
+            .reload(config_with(&["127.0.0.1:0"], other, OPEN_ROUTE))
+            .await
+            .unwrap();
+        connect(83).await;
+        assert_eq!(other_queries.get(), 2);
+        assert_eq!(queries.get(), 2);
+    });
+}
+
+#[test]
+fn reload_names_a_closing_listener_it_clashes_with() {
+    run(async || {
+        let port = free_port();
+        let v4 = format!("0.0.0.0:{port}");
+        let server = start_config(config_with(&[&v4], NO_DNS.parse().unwrap(), OPEN_ROUTE));
+        let v6 = format!("[::]:{port}");
+        let err = server
+            .reloader
+            .reload(config_with(&[&v6], NO_DNS.parse().unwrap(), OPEN_ROUTE))
+            .await
+            .unwrap_err();
+        assert!(err.contains(&format!("clashes with {v4}")), "{err}");
+        // Nothing changed: the old address still serves.
+        let echo = tcp_echo().await;
+        let local = format!("127.0.0.1:{port}").parse().unwrap();
+        assert_eq!(
+            tcp_outcome(local, &Address::Ip(echo), 90, b"x")
+                .await
+                .unwrap(),
+            b"x"
+        );
     });
 }
 
@@ -1797,6 +2021,28 @@ fn control_socket_reports_status_and_reloads_from_disk() {
         assert!(err.contains("parse"), "{err}");
         let err = ask("restart").await.unwrap().unwrap_err();
         assert!(err.contains("unknown command"), "{err}");
+
+        // The socket moves, then goes.
+        let moved = dir.join("control2.sock");
+        std::fs::write(
+            &file,
+            text(OPEN_ROUTE).replace("control.sock", "control2.sock"),
+        )
+        .unwrap();
+        ask("reload").await.unwrap().unwrap();
+        assert!(!socket.exists());
+        let at = |path: &Path, command: &'static str| {
+            let path = path.to_owned();
+            tokio::task::spawn_blocking(move || ssp::control::request(&path, command))
+        };
+        at(&moved, "status").await.unwrap().unwrap();
+        std::fs::write(
+            &file,
+            text(OPEN_ROUTE).replace("[control]\nsocket = \"control.sock\"\n", ""),
+        )
+        .unwrap();
+        at(&moved, "reload").await.unwrap().unwrap();
+        assert!(!moved.exists());
 
         drop(stop);
         served.await.unwrap();

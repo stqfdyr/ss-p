@@ -26,7 +26,7 @@ use tokio_rustls::TlsConnector;
 use tracing::{error, info, warn};
 
 use crate::{
-    config::Config,
+    config::{self, Config},
     conns::Registry,
     control::{self, Control},
     dns::Resolver,
@@ -468,6 +468,20 @@ impl Running {
         let mut udp = Vec::new();
         for &addr in &config.listen {
             let slot = self.slots.iter().find(|s| s.addr == addr);
+            // A listener this reload closes is still open while it binds.
+            if let Some(old) =
+                self.slots.iter().map(|s| s.addr).find(|&old| {
+                    !config.listen.contains(&old) && config::clash(old, addr).is_some()
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "listen {addr} clashes with {old}, which stays open until the reload \
+                         succeeds: remove {old} in one reload and add {addr} in the next, or restart"
+                    ),
+                ));
+            }
             if slot.is_none() {
                 let listener = bind_tcp(addr, config.tcp.fast_open)?;
                 tcp.push((addr, Rc::new(TcpListener::from_std(listener)?)));
@@ -517,6 +531,9 @@ impl Running {
                     warn!(listen = %slot.addr, error = %e, "fast_open unchanged on this listener");
                 }
             }
+        }
+        if old.config.psk.as_bytes() != config.psk.as_bytes() {
+            info!("psk changed: clients still on the old key are refused");
         }
         if old.config.log.level != config.log.level {
             logging::set_level(config.log.level);

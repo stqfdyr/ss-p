@@ -84,8 +84,35 @@ pub struct Remote {
     pub cache: PathBuf,
     /// The `ETag` of `cache`, for revalidation.
     pub etag: PathBuf,
-    /// `cache` as it was when loaded; a later copy is read again.
+    /// The URL `cache` was downloaded from: a copy from another URL, after
+    /// the configuration changed it, is not this set.
+    pub origin: PathBuf,
+    /// `cache` as it was when loaded; a later copy is read again. `None`
+    /// when no usable copy was loaded, so the download starts at once.
     pub loaded: Option<Stamp>,
+}
+
+impl Remote {
+    /// The cached copy, when it parses and came from `url`; records its
+    /// version in `loaded`, taken before the read.
+    fn load_cache(&mut self) -> Result<RuleSet, String> {
+        self.loaded = None;
+        let stamp = Stamp::of(&self.cache);
+        let bytes = std::fs::read(&self.cache).map_err(|_| "not downloaded yet".to_owned())?;
+        if !self.cached_from_url() {
+            return Err("cached copy is not from this url".to_owned());
+        }
+        let set =
+            parse_set(&bytes, self.binary).map_err(|e| format!("cached copy unusable ({e})"))?;
+        self.loaded = stamp;
+        Ok(set)
+    }
+
+    /// Whether `origin` names `url`.
+    #[must_use]
+    pub fn cached_from_url(&self) -> bool {
+        std::fs::read_to_string(&self.origin).is_ok_and(|s| s.trim() == self.url.to_string())
+    }
 }
 
 /// A rule-set file and the version of it that was loaded.
@@ -217,14 +244,9 @@ impl RawRoute {
             let context = |e: String| invalid(format!("route.rule_set {:?}: {e}", raw.tag));
             let set = match raw.kind {
                 SetKind::Remote => {
-                    let remote = raw.remote(index, cache_dir.as_deref()).map_err(context)?;
-                    let cached = std::fs::read(&remote.cache)
-                        .map_err(|_| "not downloaded yet".to_owned())
-                        .and_then(|bytes| {
-                            parse_set(&bytes, remote.binary)
-                                .map_err(|e| format!("cached copy unusable ({e})"))
-                        });
-                    let set = cached
+                    let mut remote = raw.remote(index, cache_dir.as_deref()).map_err(context)?;
+                    let set = remote
+                        .load_cache()
                         .map_err(|why| {
                             warnings.push(format!(
                                 "rule-set {:?}: {why}; matching nothing until downloaded",
@@ -378,9 +400,10 @@ impl RawRuleSet {
             tag: self.tag.clone(),
             binary,
             update_interval,
-            loaded: Stamp::of(&cache),
             cache,
             etag: dir.join(format!("{}.etag", self.tag)),
+            origin: dir.join(format!("{}.url", self.tag)),
+            loaded: None,
             url,
         })
     }
@@ -802,26 +825,12 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), String> {
     if listen.is_empty() {
         return Err("listen: at least one address".into());
     }
-    let ip = |addr: &SocketAddr| addr.ip().to_canonical();
-    let covers = |wide: &SocketAddr, other: &SocketAddr| {
-        wide.port() != 0
-            && wide.port() == other.port()
-            && ip(wide).is_unspecified()
-            && (ip(wide).is_ipv6() || ip(other).is_ipv4())
-    };
     for (i, addr) in listen.iter().enumerate() {
         for earlier in &listen[..i] {
-            if (ip(addr), addr.port()) == (ip(earlier), earlier.port()) {
+            if canonical(*addr) == canonical(*earlier) {
                 return Err(format!("listen: {earlier} and {addr} are the same address"));
             }
-            let pair = if covers(earlier, addr) {
-                Some((earlier, addr))
-            } else if covers(addr, earlier) {
-                Some((addr, earlier))
-            } else {
-                None
-            };
-            if let Some((wide, other)) = pair {
+            if let Some((wide, other)) = clash(*earlier, *addr) {
                 return Err(format!(
                     "listen: {wide} already accepts connections to {other}; keep one"
                 ));
@@ -829,6 +838,32 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The address a listener on `addr` binds.
+fn canonical(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
+/// Two listen addresses, written differently, that cannot both be bound, as
+/// (wide, other): on one port other than 0, either the same address or
+/// `wide` is unspecified and covers `other`'s family.
+#[must_use]
+pub fn clash(a: SocketAddr, b: SocketAddr) -> Option<(SocketAddr, SocketAddr)> {
+    let covers = |wide: SocketAddr, other: SocketAddr| {
+        let (w, o) = (canonical(wide), canonical(other));
+        wide != other
+            && w.port() != 0
+            && w.port() == o.port()
+            && (w.ip() == o.ip() || w.ip().is_unspecified() && (w.is_ipv6() || o.is_ipv4()))
+    };
+    if covers(a, b) {
+        Some((a, b))
+    } else if covers(b, a) {
+        Some((b, a))
+    } else {
+        None
+    }
 }
 
 fn base_of(path: &Path) -> &Path {
@@ -1058,6 +1093,17 @@ mod tests {
     }
 
     #[test]
+    fn clash_includes_one_address_written_two_ways() {
+        let clashes = |a: &str, b: &str| clash(a.parse().unwrap(), b.parse().unwrap()).is_some();
+        assert!(clashes("127.0.0.1:1", "[::ffff:127.0.0.1]:1"));
+        assert!(clashes("[::ffff:0.0.0.0]:1", "127.0.0.1:1"));
+        assert!(clashes("[::]:1", "127.0.0.1:1"));
+        assert!(!clashes("127.0.0.1:1", "127.0.0.1:1"));
+        assert!(!clashes("127.0.0.1:0", "[::ffff:127.0.0.1]:0"));
+        assert!(!clashes("0.0.0.0:1", "[::1]:1"));
+    }
+
+    #[test]
     fn dns_settings_reach_the_cache() {
         let config = with(
             "[dns]\nmin_ttl = \"1s\"\nmax_ttl = \"2s\"\nnegative_ttl = \"3s\"\nstale = \"4s\"\ncache_size = 5\n",
@@ -1130,6 +1176,7 @@ mod tests {
         let ok = remote("a-b_c.1", "").unwrap();
         assert_eq!(ok.cache, Path::new("/cache/a-b_c.1.srs"));
         assert_eq!(ok.etag, Path::new("/cache/a-b_c.1.etag"));
+        assert_eq!(ok.origin, Path::new("/cache/a-b_c.1.url"));
         assert_eq!(ok.update_interval, DEFAULT_UPDATE_INTERVAL);
         assert_eq!(ok.loaded, None);
         for bad in ["", ".hidden", "a/b", "a b"] {
