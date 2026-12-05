@@ -19,7 +19,7 @@ use ssp::{
 };
 use ssp_route::{Destination, Metadata, Network, PlainRuleSet, RuleSet};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tracing::{error, info, warn};
+use tracing::{Level, info, warn};
 
 const HELP: &str = "\
 ssp: Shadowsocks 2022 server
@@ -49,7 +49,12 @@ fn main() -> ExitCode {
     match dispatch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("ssp: {e}");
+            // Errors are printed here and only here; under journald every
+            // line of a multi-line one carries the error priority.
+            let prefix = logging::line_prefix(std::io::stderr(), Level::ERROR);
+            for line in format!("ssp: {e}").lines() {
+                eprintln!("{prefix}{line}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -69,8 +74,10 @@ fn dispatch() -> Result<(), String> {
         "run" => run(&config_path(&mut parser)?),
         "check" => {
             let config = Config::load(&config_path(&mut parser)?).map_err(|e| e.to_string())?;
+            // Run as ExecStartPre, whose output goes to the journal.
+            let prefix = logging::line_prefix(std::io::stdout(), Level::WARN);
             for warning in &config.route.warnings {
-                println!("warning: {warning}");
+                println!("{prefix}warning: {warning}");
             }
             println!("ok");
             Ok(())
@@ -374,16 +381,17 @@ fn control_args(parser: &mut lexopt::Parser) -> Result<(PathBuf, Vec<String>), S
 
 fn generate(parser: &mut lexopt::Parser) -> Result<(), String> {
     let mut what = None;
-    let mut method = Method::Aes128Gcm;
+    let mut method = None;
     while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
         match arg {
             lexopt::Arg::Value(v) if what.is_none() => {
                 what = Some(v.string().map_err(|e| e.to_string())?);
             }
-            lexopt::Arg::Value(v) => {
+            lexopt::Arg::Value(v) if method.is_none() => {
                 let name = v.string().map_err(|e| e.to_string())?;
-                method =
-                    Method::from_name(&name).ok_or_else(|| format!("unknown method {name:?}"))?;
+                method = Some(
+                    Method::from_name(&name).ok_or_else(|| format!("unknown method {name:?}"))?,
+                );
             }
             other => return Err(other.unexpected().to_string()),
         }
@@ -391,6 +399,7 @@ fn generate(parser: &mut lexopt::Parser) -> Result<(), String> {
     if what.as_deref() != Some("psk") {
         return Err("usage: ssp generate psk [METHOD]".to_owned());
     }
+    let method = method.unwrap_or(Method::Aes128Gcm);
     let mut key = [0u8; 32];
     let key = &mut key[..method.key_len()];
     SystemRandom::new()
@@ -428,10 +437,7 @@ fn run(path: &Path) -> Result<(), String> {
             };
             listeners.serve(config, reloads, shutdown).await
         })
-        .map_err(|e| {
-            error!(error = %e, "server failed");
-            e.to_string()
-        })
+        .map_err(|e| e.to_string())
 }
 
 /// Reloads the configuration file on each SIGHUP; the server logs the outcome.

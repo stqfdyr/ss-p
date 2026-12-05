@@ -151,7 +151,7 @@ update_interval = "24h"
 
 ```sh
 cargo xtask ci [步骤...]         # fmt、clippy（pedantic，警告即错误）、test、deny、machete
-cargo xtask fuzz [秒数] [-j 并发] # 全部 fuzz 目标并发运行，需要 nightly 与 cargo-fuzz
+cargo xtask fuzz [秒数] [-j 并发] # 全部 fuzz 目标并发运行，之后精简 fuzz/corpus（不增覆盖的输入删除）；需要 nightly 与 cargo-fuzz
 cargo xtask interop <目录>        # 与 <目录> 下的 shadowsocks-rust ssserver、sslocal 互通
 ```
 
