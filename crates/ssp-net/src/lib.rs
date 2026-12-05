@@ -190,7 +190,15 @@ mod tests {
         let on = tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap();
         assert_eq!(fast_open_queue(&on), 16);
         let off = tcp_listener("127.0.0.1:0".parse().unwrap(), 0).unwrap();
-        assert_eq!(fast_open_queue(&off), 0);
+        // Hosts whose sysctl enables server TFO without the option give
+        // every listener a queue.
+        let without_option = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_fastopen")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|flags| flags & 0x402 == 0x402);
+        if !without_option {
+            assert_eq!(fast_open_queue(&off), 0);
+        }
         set_fast_open(&off, 8).unwrap();
         assert_eq!(fast_open_queue(&off), 8);
     }
@@ -271,15 +279,22 @@ mod tests {
 
     #[test]
     fn monotonic_usec_keeps_pace_with_instant() {
-        // Over a second, so a broken seconds term shows as well as the nanoseconds.
-        let (start, before) = (Instant::now(), monotonic_usec());
+        // Over a second, so a broken seconds term shows as well as the
+        // nanoseconds. `Instant` reads the same clock: bracketing each read
+        // between two of its own leaves no room for scheduling delays, only
+        // for truncation to whole microseconds.
+        let early = Instant::now();
+        let before = monotonic_usec();
+        let late = Instant::now();
         std::thread::sleep(Duration::from_millis(1100));
-        let (after, elapsed) = (monotonic_usec(), start.elapsed());
+        let shortest = late.elapsed();
+        let after = monotonic_usec();
+        let longest = early.elapsed();
         let measured = Duration::from_micros(after - before);
-        let skew = measured.abs_diff(elapsed);
+        let tick = Duration::from_micros(1);
         assert!(
-            skew < Duration::from_millis(20),
-            "{measured:?} vs {elapsed:?}"
+            shortest <= measured + tick && measured <= longest + tick,
+            "{measured:?} outside {shortest:?}..={longest:?}"
         );
         assert!(before > 0);
     }

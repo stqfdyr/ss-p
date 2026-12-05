@@ -3,12 +3,15 @@
 //! Each client session gets its own server session ID and one outbound
 //! socket. A packet only touches session state (replay window, last client
 //! address, creation of the session itself) after it fully validated
-//! (SIP022 3.2.4). Two timeouts apply: the outbound socket closes after the
-//! protocol's idle timeout, while the session and its replay window stay at
-//! least 60 seconds after the last client packet. At `max_udp_sessions` a new
-//! session evicts the one whose client has been silent longest, once that
-//! silence reaches those 60 seconds: replies alone, which anyone can send to
-//! an outbound port, never hold a slot against a new client.
+//! (SIP022 3.2.4). Sessions are server-wide: a packet replayed to another
+//! listen address meets the same replay window, and replies leave through
+//! the listener the client last sent to. Two timeouts apply: the outbound
+//! socket closes after the protocol's idle timeout, while the session and
+//! its replay window stay at least 60 seconds after the last client packet.
+//! At `max_udp_sessions` a new session evicts the one whose client has been
+//! silent longest, once that silence reaches those 60 seconds: replies alone,
+//! which anyone can send to an outbound port, never hold a slot against a
+//! new client.
 //!
 //! A destination is routed when a session first sends to it. Most routes are
 //! decided on the spot; one that waits for a lookup or a sniff holds later
@@ -46,7 +49,7 @@ use tracing::debug;
 use crate::{
     conns::{Conn, Registration},
     route::{self, Sniffed, Verdict},
-    server::{AbortOnDrop, Live, Server, now as unix_time},
+    server::{AbortOnDrop, Server, now as unix_time},
     stats::{Counted, Reject, add},
     target::{Target, for_socket, unmap},
 };
@@ -55,17 +58,18 @@ use crate::{
 const SESSION_KEEP: Duration = Duration::from_secs(60);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// Destinations one session may have waiting on a lookup or a sniff at once;
-/// packets to further new destinations are dropped, as a congested network
-/// would, instead of queueing unbounded tasks.
+/// packets to further destinations that would wait are dropped, as a
+/// congested network would, instead of queueing unbounded tasks.
 const MAX_PENDING_ROUTES: usize = 4;
 /// Datagrams held for one destination while its route is decided, beyond
 /// the first. Real QUIC `ClientHello`s span at most three.
 const MAX_QUEUED_PACKETS: usize = 8;
 const MAX_QUEUED_BYTES: usize = 16 * 1024;
-/// Datagram bytes held across all sessions, first packets included. Beyond
-/// it new destinations and later datagrams are dropped, so a client cycling
-/// destinations while DNS stalls cannot grow memory past this (plus sniffer
-/// buffers, which only hold CRYPTO data taken from these datagrams).
+/// Datagram bytes held across all sessions for routes that wait, first
+/// packets included. Beyond it such destinations and later datagrams are
+/// dropped, so a client cycling destinations while DNS stalls cannot grow
+/// memory past this (plus sniffer buffers, which only hold CRYPTO data taken
+/// from these datagrams).
 pub(crate) const MAX_QUEUED_TOTAL: usize = 8 * 1024 * 1024;
 /// Largest UDP payload over IPv4.
 const MAX_DATAGRAM: usize = 65_507;
@@ -81,19 +85,21 @@ const MAX_REPLY_PAYLOAD: usize = MAX_DATAGRAM - REPLY_PREFIX_MAX - TAG_LEN;
 const ANY_V4: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 const ANY_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
 
-/// One listener: its sessions and what their tasks share.
-struct Relay {
-    server: Rc<Server>,
-    listener: Rc<UdpSocket>,
+/// The sessions of every listener and what their tasks share.
+pub(crate) struct Relay {
     sessions: RefCell<HashMap<u64, Rc<Session>>>,
-    /// Replay windows of sessions closed through `ssp conns close`, kept
-    /// until `SESSION_KEEP` after their last packet: a replayed packet must
-    /// not open a new session (SIP022 3.2.4).
+    /// Replay windows of sessions ended early (`ssp conns close`, a listener
+    /// closing), kept until `SESSION_KEEP` after their last packet: a
+    /// replayed packet must not open a new session (SIP022 3.2.4).
     closed: RefCell<HashMap<u64, Closed>>,
+    /// While every session is recent, no eviction can succeed before this.
+    full_until: Cell<Option<Instant>>,
     /// The reply buffer every session's reply task shares. It is only
     /// borrowed between readiness and the non-blocking send, never across an
     /// await, so per-session memory stays at a few KiB.
     scratch: RefCell<Box<[u8]>>,
+    /// Bytes held by routes that wait, against `MAX_QUEUED_TOTAL`.
+    queued: Rc<Cell<usize>>,
     /// Outbound sockets are dual-stack unless the host has no IPv6; probed once.
     dual_stack: bool,
 }
@@ -103,6 +109,61 @@ struct Closed {
     last_seen: Instant,
 }
 
+impl Relay {
+    pub(crate) fn new() -> Self {
+        Self {
+            sessions: RefCell::default(),
+            closed: RefCell::default(),
+            full_until: Cell::new(None),
+            scratch: RefCell::new(
+                vec![0u8; REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD + TAG_LEN].into_boxed_slice(),
+            ),
+            queued: Rc::default(),
+            dual_stack: ssp_net::udp_socket(ANY_V6).is_ok(),
+        }
+    }
+
+    /// Ends the sessions `ends` picks; their replay windows stay in `closed`.
+    fn retire(&self, ends: impl Fn(&Session) -> bool) {
+        let mut closed = self.closed.borrow_mut();
+        self.sessions.borrow_mut().retain(|&id, session| {
+            if !ends(session) {
+                return true;
+            }
+            closed.insert(
+                id,
+                Closed {
+                    window: session.window.borrow().clone(),
+                    last_seen: session.last_seen.get(),
+                },
+            );
+            false
+        });
+    }
+
+    /// Removes the session whose client has been silent longest, if that is
+    /// past `SESSION_KEEP`, to make room for a new one.
+    fn evict(&self, now: Instant) -> Option<u64> {
+        if self.full_until.get().is_some_and(|until| now < until) {
+            return None;
+        }
+        let (id, last_seen) = idlest(
+            self.sessions
+                .borrow()
+                .values()
+                .map(|s| (s.client_id, s.last_seen.get())),
+        )?;
+        if client_recent(last_seen, now) {
+            // Sessions enter with the present and `last_seen` only moves
+            // forward, so none can be evicted sooner.
+            self.full_until.set(Some(last_seen + SESSION_KEEP));
+            return None;
+        }
+        self.sessions.borrow_mut().remove(&id);
+        Some(id)
+    }
+}
+
 struct Session {
     client_id: u64,
     key: SessionKey,
@@ -110,8 +171,10 @@ struct Session {
     server_id: u64,
     server_key: SessionKey,
     next_packet_id: Cell<u64>,
-    /// Where replies go: the source of the last valid client packet.
+    /// Where replies go: the source of the last valid client packet and the
+    /// listener it arrived on.
     client: Cell<SocketAddr>,
+    listener: RefCell<Rc<UdpSocket>>,
     last_seen: Cell<Instant>,
     outbound: RefCell<Option<Outbound>>,
     /// Destinations waiting on their route, at most `MAX_PENDING_ROUTES`.
@@ -121,7 +184,7 @@ struct Session {
     created: Instant,
     up: Cell<u64>,
     down: Cell<u64>,
-    relay: Weak<Relay>,
+    server: Weak<Server>,
     _listed: Registration,
 }
 
@@ -137,6 +200,64 @@ impl Session {
             *outbound = None;
         }
         outbound.is_some() || client_recent(self.last_seen.get(), now)
+    }
+
+    /// Sends one datagram to a routed destination, opening the outbound
+    /// socket if it is closed. A full send buffer drops the datagram rather
+    /// than stalling every session.
+    fn send(self: &Rc<Self>, server: &Rc<Server>, route: Route, payload: &[u8]) {
+        let mut slot = self.outbound.borrow_mut();
+        let outbound = match &mut *slot {
+            Some(outbound) => {
+                outbound.timeout = outbound.timeout.max(route.timeout);
+                outbound
+            }
+            empty @ None => match self.open_outbound(server, route.timeout) {
+                Ok(outbound) => empty.insert(outbound),
+                Err(e) => {
+                    debug!(error = %e, "udp outbound socket");
+                    return;
+                }
+            },
+        };
+        match ssp_net::send_to_now(
+            &*outbound.socket,
+            payload,
+            for_socket(route.addr, server.udp.dual_stack),
+        ) {
+            Ok(_) => {
+                add(&server.stats.bytes_up, payload.len());
+                add(&self.up, payload.len());
+                outbound.last_active.set(Instant::now());
+            }
+            Err(e) => debug!(error = %e, "udp send to {}", route.addr),
+        }
+    }
+
+    fn open_outbound(
+        self: &Rc<Self>,
+        server: &Rc<Server>,
+        timeout: Duration,
+    ) -> io::Result<Outbound> {
+        let any = if server.udp.dual_stack {
+            ANY_V6
+        } else {
+            ANY_V4
+        };
+        let socket = Rc::new(UdpSocket::from_std(ssp_net::udp_socket(any)?)?);
+        let last_active = Rc::new(Cell::new(Instant::now()));
+        let replies = tokio::task::spawn_local(replies(
+            Rc::downgrade(server),
+            Rc::downgrade(self),
+            Rc::clone(&socket),
+            Rc::clone(&last_active),
+        ));
+        Ok(Outbound {
+            socket,
+            last_active,
+            timeout,
+            _replies: AbortOnDrop(replies),
+        })
     }
 }
 
@@ -159,17 +280,11 @@ impl Conn for Session {
     }
 
     fn close(&self) {
-        let Some(relay) = self.relay.upgrade() else {
-            return;
-        };
-        relay.sessions.borrow_mut().remove(&self.client_id);
-        relay.closed.borrow_mut().insert(
-            self.client_id,
-            Closed {
-                window: self.window.borrow().clone(),
-                last_seen: self.last_seen.get(),
-            },
-        );
+        if let Some(server) = self.server.upgrade() {
+            // Only this session: one evicted while a route task held it may
+            // share its client session ID with a newer one.
+            server.udp.retire(|s| std::ptr::eq(s, self));
+        }
     }
 }
 
@@ -191,13 +306,9 @@ fn client_recent(last_seen: Instant, now: Instant) -> bool {
     now.duration_since(last_seen) < SESSION_KEEP
 }
 
-/// The session to evict for a new one: the client silent longest, and no
-/// longer recent.
-fn idlest(sessions: impl Iterator<Item = (u64, Instant)>, now: Instant) -> Option<u64> {
-    sessions
-        .filter(|&(_, last_seen)| !client_recent(last_seen, now))
-        .min_by_key(|&(_, last_seen)| last_seen)
-        .map(|(id, _)| id)
+/// The session whose client has been silent longest, with its last packet.
+fn idlest(sessions: impl Iterator<Item = (u64, Instant)>) -> Option<(u64, Instant)> {
+    sessions.min_by_key(|&(_, last_seen)| last_seen)
 }
 
 /// Idle timeout of an outbound socket, by destination port: request/response
@@ -211,36 +322,67 @@ fn protocol_timeout(port: u16, default: Duration) -> Duration {
     short.min(default)
 }
 
+/// Serves one listener. When it closes, the sessions replying through it end.
 pub(crate) async fn serve(server: Rc<Server>, listener: Rc<UdpSocket>) {
-    let relay = Rc::new(Relay {
-        server,
-        listener,
-        sessions: RefCell::default(),
-        closed: RefCell::default(),
-        scratch: RefCell::new(
-            vec![0u8; REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD + TAG_LEN].into_boxed_slice(),
-        ),
-        dual_stack: ssp_net::udp_socket(ANY_V6).is_ok(),
-    });
-    let _sweeper = AbortOnDrop(tokio::task::spawn_local(sweep(Rc::clone(&relay))));
+    let _closing = Closing {
+        server: Rc::clone(&server),
+        listener: Rc::clone(&listener),
+    };
     let mut buf = vec![0u8; RECV_BUF_LEN];
     loop {
-        let (n, from) = match relay.listener.recv_from(&mut buf).await {
+        let (n, from) = match listener.recv_from(&mut buf).await {
             Ok(received) => received,
             Err(e) => {
                 debug!(error = %e, "udp receive");
                 continue;
             }
         };
-        if let Err(reason) = handle(&relay, &mut buf[..n], from) {
-            relay.server.stats.udp_rejected.add(reason);
+        if let Err(reason) = handle(&server, &listener, &mut buf[..n], from) {
+            server.stats.udp_rejected.add(reason);
             debug!("udp {from} rejected: {}", reason.name());
         }
     }
 }
 
-fn handle(relay: &Rc<Relay>, packet: &mut [u8], from: SocketAddr) -> Result<(), Reject> {
-    let server = &relay.server;
+/// Ends a closed listener's sessions, which hold its socket and could no
+/// longer reply.
+struct Closing {
+    server: Rc<Server>,
+    listener: Rc<UdpSocket>,
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.server
+            .udp
+            .retire(|s| Rc::ptr_eq(&s.listener.borrow(), &self.listener));
+    }
+}
+
+/// Runs the sweeps for the life of the server.
+pub(crate) async fn sweep(server: Rc<Server>) {
+    let relay = &server.udp;
+    loop {
+        sleep(SWEEP_INTERVAL).await;
+        let now = Instant::now();
+        relay
+            .sessions
+            .borrow_mut()
+            .retain(|_, session| session.sweep(now));
+        relay
+            .closed
+            .borrow_mut()
+            .retain(|_, closed| client_recent(closed.last_seen, now));
+    }
+}
+
+fn handle(
+    server: &Rc<Server>,
+    listener: &Rc<UdpSocket>,
+    packet: &mut [u8],
+    from: SocketAddr,
+) -> Result<(), Reject> {
+    let relay = &server.udp;
     let live = server.live();
     let now = Instant::now();
     let header = open_separate_header(&live.header_key, packet)?;
@@ -257,7 +399,7 @@ fn handle(relay: &Rc<Relay>, packet: &mut [u8], from: SocketAddr) -> Result<(), 
     } else {
         let key = SessionKey::new(&live.config.psk, header.session_id);
         let request = open_client_packet(&key, packet, unix_time())?;
-        // A session closed by hand continues its old window.
+        // A session ended early continues its old window.
         let window = match relay.closed.borrow().get(&header.session_id) {
             Some(closed) => {
                 let mut window = closed.window.clone();
@@ -268,8 +410,13 @@ fn handle(relay: &Rc<Relay>, packet: &mut [u8], from: SocketAddr) -> Result<(), 
             }
             None => PacketWindow::starting_at(header.packet_id),
         };
-        relay.make_room(&live, now)?;
         let server_id = server.random_u64().map_err(|_| Reject::Limit)?;
+        // Last, so an eviction is never wasted on a session that fails to open.
+        if server.stats.udp_sessions.get() >= live.config.limits.max_udp_sessions {
+            let evicted = relay.evict(now).ok_or(Reject::Limit)?;
+            server.stats.udp_rejected.add(Reject::Limit);
+            debug!("udp session {evicted:016x} evicted at the session limit");
+        }
         relay.closed.borrow_mut().remove(&header.session_id);
         let id = server.next_id();
         let session = Rc::new_cyclic(|me: &Weak<Session>| Session {
@@ -280,6 +427,7 @@ fn handle(relay: &Rc<Relay>, packet: &mut [u8], from: SocketAddr) -> Result<(), 
             server_key: SessionKey::new(&live.config.psk, server_id),
             next_packet_id: Cell::new(0),
             client: Cell::new(from),
+            listener: RefCell::new(Rc::clone(listener)),
             last_seen: Cell::new(now),
             outbound: RefCell::new(None),
             pending: RefCell::default(),
@@ -288,7 +436,7 @@ fn handle(relay: &Rc<Relay>, packet: &mut [u8], from: SocketAddr) -> Result<(), 
             created: now,
             up: Cell::new(0),
             down: Cell::new(0),
-            relay: Rc::downgrade(relay),
+            server: Rc::downgrade(server),
             _listed: server.conns.add(id, me.clone()),
         });
         relay
@@ -299,94 +447,20 @@ fn handle(relay: &Rc<Relay>, packet: &mut [u8], from: SocketAddr) -> Result<(), 
         (session, request)
     };
     session.client.set(from);
+    if !Rc::ptr_eq(&session.listener.borrow(), listener) {
+        *session.listener.borrow_mut() = Rc::clone(listener);
+    }
     session.last_seen.set(now);
-    forward(relay, &session, &request.target, request.payload);
+    forward(server, &session, &request.target, request.payload);
     Ok(())
 }
 
-impl Relay {
-    /// At `max_udp_sessions`, evicts this listener's session whose client
-    /// has been silent longest, if that is past `SESSION_KEEP`; `Limit` when
-    /// every session is recent. An eviction counts as `limit` too.
-    fn make_room(&self, live: &Live, now: Instant) -> Result<(), Reject> {
-        if self.server.stats.udp_sessions.get() < live.config.limits.max_udp_sessions {
-            return Ok(());
-        }
-        let evict = idlest(
-            self.sessions
-                .borrow()
-                .values()
-                .map(|s| (s.client_id, s.last_seen.get())),
-            now,
-        )
-        .ok_or(Reject::Limit)?;
-        self.sessions.borrow_mut().remove(&evict);
-        self.server.stats.udp_rejected.add(Reject::Limit);
-        debug!("udp session {evict:016x} evicted at the session limit");
-        Ok(())
-    }
-
-    /// Sends one datagram to a routed destination, opening the outbound
-    /// socket if it is closed. A full send buffer drops the datagram rather
-    /// than stalling every session.
-    fn send(self: &Rc<Self>, session: &Rc<Session>, route: Route, payload: &[u8]) {
-        let mut slot = session.outbound.borrow_mut();
-        let outbound = match &mut *slot {
-            Some(outbound) => {
-                outbound.timeout = outbound.timeout.max(route.timeout);
-                outbound
-            }
-            empty @ None => match self.open_outbound(session, route.timeout) {
-                Ok(outbound) => empty.insert(outbound),
-                Err(e) => {
-                    debug!(error = %e, "udp outbound socket");
-                    return;
-                }
-            },
-        };
-        match ssp_net::send_to_now(
-            &*outbound.socket,
-            payload,
-            for_socket(route.addr, self.dual_stack),
-        ) {
-            Ok(_) => {
-                add(&self.server.stats.bytes_up, payload.len());
-                add(&session.up, payload.len());
-                outbound.last_active.set(Instant::now());
-            }
-            Err(e) => debug!(error = %e, "udp send to {}", route.addr),
-        }
-    }
-
-    fn open_outbound(
-        self: &Rc<Self>,
-        session: &Rc<Session>,
-        timeout: Duration,
-    ) -> io::Result<Outbound> {
-        let any = if self.dual_stack { ANY_V6 } else { ANY_V4 };
-        let socket = Rc::new(UdpSocket::from_std(ssp_net::udp_socket(any)?)?);
-        let last_active = Rc::new(Cell::new(Instant::now()));
-        let replies = tokio::task::spawn_local(replies(
-            Rc::downgrade(self),
-            Rc::downgrade(session),
-            Rc::clone(&socket),
-            Rc::clone(&last_active),
-        ));
-        Ok(Outbound {
-            socket,
-            last_active,
-            timeout,
-            _replies: AbortOnDrop(replies),
-        })
-    }
-}
-
-fn forward(relay: &Rc<Relay>, session: &Rc<Session>, target: &Address<'_>, payload: &[u8]) {
+fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, payload: &[u8]) {
     if let Some(memo) = session.memo.borrow().as_ref()
         && is_for(&memo.target, target)
     {
         if let Some(route) = memo.route {
-            relay.send(session, route, payload);
+            session.send(server, route, payload);
         }
         return;
     }
@@ -399,36 +473,41 @@ fn forward(relay: &Rc<Relay>, session: &Rc<Session>, target: &Address<'_>, paylo
         pending.enqueue(payload);
         return;
     }
-    if session.pending.borrow().len() >= MAX_PENDING_ROUTES {
-        return;
-    }
-    let Some(pending) = Pending::new(
+    let pending = Rc::new(Pending::new(
         Target::from(target),
         payload,
-        Rc::clone(&relay.server.udp_queued),
-    ) else {
-        return;
-    };
-    let pending = Rc::new(pending);
-    session.pending.borrow_mut().push(Rc::clone(&pending));
-    let mut settle = Box::pin(settle(Rc::downgrade(relay), Rc::clone(session), pending));
+        Rc::clone(&server.udp.queued),
+    ));
+    let mut settle = Box::pin(settle(
+        Rc::clone(server),
+        Rc::clone(session),
+        Rc::clone(&pending),
+    ));
     // Polled once in place: a route that needs no lookup or sniff wait is
-    // decided now, and only one that waits becomes a task.
+    // decided now. Only one that waits is held against the limits; one past
+    // them is abandoned, which is safe mid-route since a lookup runs on in
+    // its own task.
     if settle
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
-        .is_pending()
+        .is_ready()
     {
-        tokio::task::spawn_local(settle);
+        return;
     }
+    if session.pending.borrow().len() >= MAX_PENDING_ROUTES || !pending.hold() {
+        debug!(
+            "udp {:016x} to {}: too many routes waiting, dropped",
+            session.client_id, pending.target
+        );
+        return;
+    }
+    session.pending.borrow_mut().push(pending);
+    tokio::task::spawn_local(settle);
 }
 
 /// Routes a new destination, remembers the outcome and sends what queued for it.
-async fn settle(relay: Weak<Relay>, session: Rc<Session>, pending: Rc<Pending>) {
-    let Some((live, dual_stack)) = relay.upgrade().map(|r| (r.server.live(), r.dual_stack)) else {
-        return;
-    };
-    let route = route_destination(&live, dual_stack, &session, &pending).await;
+async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) {
+    let route = route_destination(&server, &session, &pending).await;
     session
         .pending
         .borrow_mut()
@@ -441,9 +520,9 @@ async fn settle(relay: Weak<Relay>, session: Rc<Session>, pending: Rc<Pending>) 
         target: target.clone(),
         route,
     });
-    if let (Some(route), Some(relay)) = (route, relay.upgrade()) {
+    if let Some(route) = route {
         for packet in &pending.queue.borrow().packets {
-            relay.send(&session, route, packet);
+            session.send(&server, route, packet);
         }
     }
 }
@@ -478,8 +557,10 @@ struct Pending {
     /// Signalled when a datagram is queued, for a sniff waiting on more.
     arrived: Notify,
     quic: RefCell<QuicState>,
-    /// The server-wide count of queued bytes, charged for this queue.
+    /// The server-wide count of queued bytes.
     budget: Rc<Cell<usize>>,
+    /// This queue's bytes in `budget`: none until the route has to wait.
+    charged: Cell<usize>,
 }
 
 struct Queue {
@@ -497,14 +578,8 @@ struct QuicState {
 }
 
 impl Pending {
-    /// `None` when the server-wide budget has no room for `first`.
-    fn new(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Option<Self> {
-        let used = budget.get();
-        if used + first.len() > MAX_QUEUED_TOTAL {
-            return None;
-        }
-        budget.set(used + first.len());
-        Some(Self {
+    fn new(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Self {
+        Self {
             target,
             queue: RefCell::new(Queue {
                 packets: vec![first.into()],
@@ -517,7 +592,21 @@ impl Pending {
                 progress: QuicProgress::NeedMore,
             }),
             budget,
-        })
+            charged: Cell::new(0),
+        }
+    }
+
+    /// Charges the first datagram to the server-wide budget, for a route
+    /// that waits; `false` when there is no room.
+    fn hold(&self) -> bool {
+        let bytes = self.queue.borrow().bytes;
+        let used = self.budget.get();
+        if used + bytes > MAX_QUEUED_TOTAL {
+            return false;
+        }
+        self.budget.set(used + bytes);
+        self.charged.set(bytes);
+        true
     }
 
     /// Holds a later datagram; beyond the limits it is dropped.
@@ -532,6 +621,7 @@ impl Pending {
             return;
         }
         self.budget.set(used + payload.len());
+        self.charged.set(self.charged.get() + payload.len());
         queue.bytes += payload.len();
         queue.packets.push(payload.into());
         self.arrived.notify_one();
@@ -572,21 +662,17 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        let bytes = self.queue.get_mut().bytes;
-        self.budget.set(self.budget.get() - bytes);
+        self.budget.set(self.budget.get() - self.charged.get());
     }
 }
 
 /// Runs the rules and picks the address to send to.
-async fn route_destination(
-    live: &Live,
-    dual_stack: bool,
-    session: &Session,
-    pending: &Pending,
-) -> Option<Route> {
+async fn route_destination(server: &Server, session: &Session, pending: &Pending) -> Option<Route> {
+    let live = server.live();
+    let dual_stack = server.udp.dual_stack;
     let sniff = async |rule: &Sniff| pending.sniff(rule).await;
     let Verdict::Direct(plan) = route::decide(
-        live,
+        &live,
         Network::Udp,
         session.client.get(),
         &pending.target,
@@ -650,7 +736,7 @@ fn udp_families(strategy: Strategy, dual_stack: bool) -> Option<(Family, Option<
 }
 
 async fn replies(
-    relay: Weak<Relay>,
+    server: Weak<Server>,
     session: Weak<Session>,
     socket: Rc<UdpSocket>,
     last_active: Rc<Cell<Instant>>,
@@ -660,11 +746,11 @@ async fn replies(
         if socket.readable().await.is_err() {
             return;
         }
-        let (Some(relay), Some(session)) = (relay.upgrade(), session.upgrade()) else {
+        let (Some(server), Some(session)) = (server.upgrade(), session.upgrade()) else {
             return;
         };
-        let live = relay.server.live();
-        let mut buf = relay.scratch.borrow_mut();
+        let live = server.live();
+        let mut buf = server.udp.scratch.borrow_mut();
         // Drain everything queued; try_recv_from clears readiness on WouldBlock.
         loop {
             // One byte more than a reply may carry: a longer datagram is
@@ -708,9 +794,9 @@ async fn replies(
             );
             let client = session.client.get();
             // A full send buffer drops the datagram, as the network would.
-            match ssp_net::send_to_now(&*relay.listener, frame, client) {
+            match ssp_net::send_to_now(&**session.listener.borrow(), frame, client) {
                 Ok(_) => {
-                    add(&relay.server.stats.bytes_down, n);
+                    add(&server.stats.bytes_down, n);
                     add(&session.down, n);
                 }
                 Err(e) => debug!(error = %e, "udp reply to {client}"),
@@ -719,36 +805,37 @@ async fn replies(
     }
 }
 
-async fn sweep(relay: Rc<Relay>) {
-    loop {
-        sleep(SWEEP_INTERVAL).await;
-        let now = Instant::now();
-        relay
-            .sessions
-            .borrow_mut()
-            .retain(|_, session| session.sweep(now));
-        relay
-            .closed
-            .borrow_mut()
-            .retain(|_, closed| client_recent(closed.last_seen, now));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pending route that waits, its first datagram charged.
+    fn held(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Option<Pending> {
+        let pending = Pending::new(target, first, budget);
+        pending.hold().then_some(pending)
+    }
+
+    #[test]
+    fn a_route_decided_on_the_spot_is_never_charged() {
+        let budget = Rc::new(Cell::new(MAX_QUEUED_TOTAL));
+        let target = Target::Ip("192.0.2.1:443".parse().unwrap());
+        let p = Pending::new(target, &[0; 1200], Rc::clone(&budget));
+        assert!(!p.hold());
+        drop(p);
+        assert_eq!(budget.get(), MAX_QUEUED_TOTAL);
+    }
 
     #[test]
     fn queued_bytes_stay_within_the_budget() {
         let budget = Rc::new(Cell::new(MAX_QUEUED_TOTAL - 3000));
         let target = || Target::Ip("192.0.2.1:443".parse().unwrap());
-        let a = Pending::new(target(), &[0; 1200], Rc::clone(&budget)).unwrap();
+        let a = held(target(), &[0; 1200], Rc::clone(&budget)).unwrap();
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 1800);
         a.enqueue(&[0; 1200]);
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 600);
         // No room: neither a later datagram nor a new destination is held.
         a.enqueue(&[0; 1200]);
-        assert!(Pending::new(target(), &[0; 1200], Rc::clone(&budget)).is_none());
+        assert!(held(target(), &[0; 1200], Rc::clone(&budget)).is_none());
         assert_eq!(a.queue.borrow().packets.len(), 2);
         drop(a);
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 3000);
@@ -758,7 +845,7 @@ mod tests {
     fn per_destination_limits_exclude_the_first_packet() {
         let budget = Rc::new(Cell::new(0));
         let target = Target::Ip("192.0.2.1:443".parse().unwrap());
-        let p = Pending::new(target, &vec![0; 60_000], Rc::clone(&budget)).unwrap();
+        let p = held(target, &vec![0; 60_000], Rc::clone(&budget)).unwrap();
         for _ in 0..20 {
             p.enqueue(&[0; 1000]);
         }
@@ -783,7 +870,7 @@ mod tests {
     fn queued_bytes_stop_exactly_at_the_per_destination_limit() {
         let budget = Rc::new(Cell::new(0));
         let target = Target::Ip("192.0.2.1:443".parse().unwrap());
-        let p = Pending::new(target, &[0; 100], Rc::clone(&budget)).unwrap();
+        let p = held(target, &[0; 100], Rc::clone(&budget)).unwrap();
         p.enqueue(&[0; MAX_QUEUED_BYTES / 2]);
         p.enqueue(&[0; MAX_QUEUED_BYTES / 2]);
         assert_eq!(p.queue.borrow().packets.len(), 3);
@@ -796,14 +883,14 @@ mod tests {
     fn the_server_wide_budget_fills_exactly() {
         let target = || Target::Ip("192.0.2.1:443".parse().unwrap());
         let budget = Rc::new(Cell::new(MAX_QUEUED_TOTAL - 1000));
-        let p = Pending::new(target(), &[0; 500], Rc::clone(&budget)).unwrap();
+        let p = held(target(), &[0; 500], Rc::clone(&budget)).unwrap();
         p.enqueue(&[0; 499]);
-        assert!(Pending::new(target(), &[0; 1], Rc::clone(&budget)).is_some());
+        assert!(held(target(), &[0; 1], Rc::clone(&budget)).is_some());
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 1);
         p.enqueue(&[0; 1]);
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL);
         p.enqueue(&[0; 1]);
-        assert!(Pending::new(target(), &[0; 1], Rc::clone(&budget)).is_none());
+        assert!(held(target(), &[0; 1], Rc::clone(&budget)).is_none());
         assert_eq!(p.queue.borrow().packets.len(), 3);
     }
 
@@ -869,7 +956,7 @@ mod tests {
         assert!(!outbound_idle(ago(10), timeout, now));
         assert!(outbound_idle(ago(11), timeout, now));
         let sessions = [(1, ago(61)), (2, ago(90)), (3, ago(5))];
-        assert_eq!(idlest(sessions.into_iter(), now), Some(2));
-        assert_eq!(idlest([(3, ago(5)), (4, ago(59))].into_iter(), now), None);
+        assert_eq!(idlest(sessions.into_iter()), Some((2, ago(90))));
+        assert_eq!(idlest(std::iter::empty()), None);
     }
 }

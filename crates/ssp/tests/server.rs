@@ -36,6 +36,8 @@ fn now() -> u64 {
 struct Running {
     tcp: SocketAddr,
     udp: SocketAddr,
+    /// Every UDP listen address, `udp` first.
+    udps: Vec<SocketAddr>,
     reloader: Reloader,
     _stop: oneshot::Sender<()>,
 }
@@ -71,7 +73,8 @@ fn start_tcp(tcp: &str) -> Running {
 fn start_config(config: Config) -> Running {
     let listeners = Listeners::bind(&config).unwrap();
     let tcp = listeners.tcp_addrs().unwrap()[0];
-    let udp = listeners.udp_addrs().unwrap()[0];
+    let udps = listeners.udp_addrs().unwrap();
+    let udp = udps[0];
     let (stop, stopped) = oneshot::channel();
     let (reloader, reloads) = ssp::reloader();
     tokio::task::spawn_local(async move {
@@ -85,6 +88,7 @@ fn start_config(config: Config) -> Running {
     Running {
         tcp,
         udp,
+        udps,
         reloader,
         _stop: stop,
     }
@@ -744,20 +748,25 @@ fn udp_holds_up_to_four_waiting_destinations() {
         let echo = udp_echo().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut buf = vec![0u8; 2048];
-        // Decided on the spot: it does not take one of the four places.
-        socket
-            .send_to(&client_packet(57, 0, echo, b"ip"), server.udp)
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(1), socket.recv(&mut buf))
+        let send_to = async |id: u64, target: &Address<'_>| {
+            let packet = client_packet_to(57, id, target, b"x");
+            socket.send_to(&packet, server.udp).await.unwrap();
+        };
+        let names = ["a.test", "b.test", "c.test", "d.test"];
+        for (id, name) in (1..).zip(names) {
+            send_to(id, &Address::Domain(name, echo.port())).await;
+        }
+        // Four wait on their lookups; a destination decided on the spot
+        // still goes out, at once, and a fifth that would wait is dropped.
+        send_to(5, &Address::Ip(echo)).await;
+        send_to(6, &Address::Domain("e.test", echo.port())).await;
+        let started = tokio::time::Instant::now();
+        let n = timeout(Duration::from_secs(3), socket.recv(&mut buf))
             .await
             .unwrap()
             .unwrap();
-        let names = ["a.test", "b.test", "c.test", "d.test", "e.test"];
-        for (id, name) in (1..).zip(names) {
-            let packet = client_packet_to(57, id, &Address::Domain(name, echo.port()), b"name");
-            socket.send_to(&packet, server.udp).await.unwrap();
-        }
+        assert_eq!(open_reply(&mut buf[..n]).0, Address::Ip(echo));
+        assert!(started.elapsed() < Duration::from_millis(800));
         let mut answered = 0;
         while timeout(Duration::from_secs(3), socket.recv(&mut buf))
             .await
@@ -765,10 +774,109 @@ fn udp_holds_up_to_four_waiting_destinations() {
         {
             answered += 1;
         }
-        assert_eq!(
-            answered, 4,
-            "four wait on their lookup, the fifth is dropped"
+        assert_eq!(answered, 4, "a.test to d.test, not e.test");
+    });
+}
+
+/// A server with `max_udp_sessions` across two listen addresses.
+fn start_two_listeners(max_udp_sessions: usize) -> Running {
+    let listen = [0; 2].map(|_| format!("127.0.0.1:{}", free_port()));
+    start_config(config_with(
+        &[&listen[0], &listen[1]],
+        NO_DNS.parse().unwrap(),
+        &format!("[limits]\nmax_udp_sessions = {max_udp_sessions}\n{OPEN_ROUTE}"),
+    ))
+}
+
+#[test]
+fn udp_session_limit_evicts_across_listeners() {
+    run_paused(async || {
+        let echo = udp_echo().await;
+        let server = start_two_listeners(1);
+        let (a, b) = (server.udps[0], server.udps[1]);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let mut answered = async |listener: SocketAddr, session: u64, id: u64| {
+            let packet = client_packet(session, id, echo, b"x");
+            socket.send_to(&packet, listener).await.unwrap();
+            timeout(Duration::from_millis(500), socket.recv(&mut buf))
+                .await
+                .is_ok()
+        };
+        let first = tokio::time::Instant::now();
+        assert!(answered(a, 71, 0).await);
+        assert!(!answered(b, 72, 0).await);
+        tokio::time::sleep_until(first + Duration::from_secs(59)).await;
+        assert!(!answered(b, 72, 1).await);
+        // Silent for exactly the minute it must be kept, the session on the
+        // first listener gives way to one on the second.
+        tokio::time::sleep_until(first + Duration::from_secs(60)).await;
+        assert!(answered(b, 72, 2).await);
+    });
+}
+
+#[test]
+fn udp_sessions_span_listeners() {
+    run(async || {
+        let echo = udp_echo().await;
+        let server = start_two_listeners(16);
+        let (a, b) = (server.udps[0], server.udps[1]);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let packet = client_packet(73, 0, echo, b"x");
+        socket.send_to(&packet, a).await.unwrap();
+        let (_, from) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, a);
+        // The same packet replayed to the other listener meets the same window.
+        socket.send_to(&packet, b).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), socket.recv(&mut buf))
+                .await
+                .is_err()
         );
+        // A client moving to the other listener gets its replies from there.
+        socket
+            .send_to(&client_packet(73, 1, echo, b"y"), b)
+            .await
+            .unwrap();
+        let (n, from) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((from, open_reply(&mut buf[..n]).1), (b, &b"y"[..]));
+
+        // Closing that listener ends the session, releasing the socket so
+        // the address can come back, but keeps its window.
+        let only_a = config_with(&[&a.to_string()], NO_DNS.parse().unwrap(), OPEN_ROUTE);
+        server.reloader.reload(only_a).await.unwrap();
+        tokio::task::yield_now().await;
+        let both = config_with(
+            &[&a.to_string(), &b.to_string()],
+            NO_DNS.parse().unwrap(),
+            OPEN_ROUTE,
+        );
+        server.reloader.reload(both).await.unwrap();
+        socket
+            .send_to(&client_packet(73, 1, echo, b"y"), a)
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), socket.recv(&mut buf))
+                .await
+                .is_err()
+        );
+        socket
+            .send_to(&client_packet(73, 2, echo, b"z"), a)
+            .await
+            .unwrap();
+        let (n, from) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((from, open_reply(&mut buf[..n]).1), (a, &b"z"[..]));
     });
 }
 
@@ -864,7 +972,7 @@ fn udp_session_limit_evicts_only_silent_clients() {
 
 #[test]
 fn udp_sniff_waits_only_for_quic_and_only_once() {
-    run(async || {
+    run_paused(async || {
         let echo = udp_echo().await;
         let chrome = quic_datagrams("chrome");
         // The first half of a ClientHello: a QUIC sniff waits its 300 ms out.
@@ -878,7 +986,7 @@ fn udp_sniff_waits_only_for_quic_and_only_once() {
             let server = start_with(NO_DNS.parse().unwrap(), &route);
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let mut buf = vec![0u8; 4096];
-            let started = std::time::Instant::now();
+            let started = tokio::time::Instant::now();
             socket
                 .send_to(&client_packet(55, 0, echo, &chrome[0]), server.udp)
                 .await
@@ -890,9 +998,9 @@ fn udp_sniff_waits_only_for_quic_and_only_once() {
             let took = started.elapsed();
             if waits {
                 assert!(took >= Duration::from_millis(300), "{took:?}");
-                assert!(took < Duration::from_millis(550), "waited twice: {took:?}");
+                assert!(took < Duration::from_millis(600), "waited twice: {took:?}");
             } else {
-                assert!(took < Duration::from_millis(200), "{took:?}");
+                assert!(took < Duration::from_millis(300), "{took:?}");
             }
         }
     });
