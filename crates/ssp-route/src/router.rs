@@ -95,16 +95,6 @@ impl Router {
             .map(|(i, rule)| (i, &rule.action))
     }
 
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.rules.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
-    }
-
     /// How long to wait for the client's first bytes before matching, if
     /// any rule sniffs: the longest sniff timeout, `default` where unset.
     #[must_use]
@@ -116,18 +106,6 @@ impl Router {
                 _ => None,
             })
             .max()
-    }
-
-    /// Whether any rule tests destination IP addresses, so a domain
-    /// destination is worth resolving before matching.
-    #[must_use]
-    pub fn uses_destination_ip(&self) -> bool {
-        let mut found = false;
-        for rule in self.rules.iter() {
-            rule.matcher
-                .visit(&mut |r: &DefaultRule| found |= r.destination_ip.is_some());
-        }
-        found
     }
 }
 

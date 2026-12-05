@@ -27,7 +27,6 @@ pub use action::{
 pub use domain::{MAX_DOMAIN_LEN, lowercase};
 pub use duration::parse_duration;
 pub use error::{Error, Result};
-pub use ip::is_public;
 pub use options::{HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, RuleOptions};
 pub use quic::{MAX_HELLO, QuicProgress, QuicSniffer};
 pub use router::Router;
@@ -52,54 +51,49 @@ impl Network {
     }
 }
 
-/// Application protocol found by sniffing; names as in sing-box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Protocol {
-    Tls,
-    Http,
-    Quic,
-    Dns,
-    Stun,
-    Bittorrent,
-    Dtls,
-    Ssh,
-    Rdp,
-    Ntp,
+/// Declares [`Protocol`] from one list, so a name cannot parse to one
+/// variant and print as another.
+macro_rules! protocols {
+    ($($variant:ident => $name:literal,)+) => {
+        /// Application protocol found by sniffing; names as in sing-box.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Protocol {
+            $($variant,)+
+        }
+
+        impl Protocol {
+            #[must_use]
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+
+            #[cfg(test)]
+            const ALL: [Self; [$($name),+].len()] = [$(Self::$variant),+];
+        }
+    };
 }
 
-impl Protocol {
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "tls" => Self::Tls,
-            "http" => Self::Http,
-            "quic" => Self::Quic,
-            "dns" => Self::Dns,
-            "stun" => Self::Stun,
-            "bittorrent" => Self::Bittorrent,
-            "dtls" => Self::Dtls,
-            "ssh" => Self::Ssh,
-            "rdp" => Self::Rdp,
-            "ntp" => Self::Ntp,
-            _ => return None,
-        })
-    }
-
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Tls => "tls",
-            Self::Http => "http",
-            Self::Quic => "quic",
-            Self::Dns => "dns",
-            Self::Stun => "stun",
-            Self::Bittorrent => "bittorrent",
-            Self::Dtls => "dtls",
-            Self::Ssh => "ssh",
-            Self::Rdp => "rdp",
-            Self::Ntp => "ntp",
-        }
-    }
+protocols! {
+    Tls => "tls",
+    Http => "http",
+    Quic => "quic",
+    Dns => "dns",
+    Stun => "stun",
+    Bittorrent => "bittorrent",
+    Dtls => "dtls",
+    Ssh => "ssh",
+    Rdp => "rdp",
+    Ntp => "ntp",
 }
 
 /// Where the client asked to go.
@@ -148,5 +142,19 @@ impl Metadata<'_> {
             Destination::Ip(addr) => Some(addr.ip()),
             Destination::Domain(..) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_names_round_trip() {
+        for protocol in Protocol::ALL {
+            assert_eq!(Protocol::from_name(protocol.name()), Some(protocol));
+        }
+        assert_eq!(Protocol::from_name("TLS"), None);
+        assert_eq!(Protocol::from_name(""), None);
     }
 }

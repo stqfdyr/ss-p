@@ -192,8 +192,7 @@ pub(crate) fn parse_prefix(text: &str) -> Result<(IpAddr, u8)> {
 /// sing-box `N.IsPublicAddr` (Go `netip` classes): not private, loopback,
 /// multicast, link-local unicast, interface-local multicast or unspecified.
 /// CGNAT, documentation and reserved ranges count as public, as in sing-box.
-#[must_use]
-pub fn is_public(ip: IpAddr) -> bool {
+pub(crate) fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => !is_private_v4(ip),
         IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
@@ -325,6 +324,7 @@ mod tests {
             "ff02::1",
             "::",
             "::ffff:192.168.1.1",
+            "::ffff:127.0.0.1",
         ] {
             assert!(!is_public(ip(private)), "{private}");
         }
@@ -335,6 +335,9 @@ mod tests {
             "255.255.255.255",
             "2001:db8::1",
             "64:ff9b::a00:1",
+            "::ffff:8.8.8.8",
+            // Go's IsUnspecified does not unmap.
+            "::ffff:0.0.0.0",
         ] {
             assert!(is_public(ip(public)), "{public}");
         }

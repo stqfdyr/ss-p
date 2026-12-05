@@ -13,7 +13,7 @@ use std::{net::IpAddr, sync::Arc};
 
 use crate::{
     Error, Metadata, Network, Protocol, Result, RuleSet,
-    domain::{DomainItems, DomainSet, compile_regex},
+    domain::{DomainItems, DomainSet, compile_regex, keywords},
     ip::{IpSet, IpSetBuilder, is_public, parse_prefix},
     port::{PortSet, PortSetBuilder},
 };
@@ -22,6 +22,9 @@ const SOURCE_ADDRESS: u8 = 1;
 const SOURCE_PORT: u8 = 2;
 const DESTINATION_ADDRESS: u8 = 4;
 const DESTINATION_PORT: u8 = 8;
+
+/// sing-box's third network; a server never routes ICMP.
+const ICMP: u8 = 4;
 
 /// Deepest nesting of logical rules accepted, in configs and rule-sets alike.
 pub(crate) const MAX_DEPTH: usize = 32;
@@ -79,35 +82,24 @@ pub(crate) struct IpItems {
 }
 
 impl IpItems {
-    fn source(&self, md: &Metadata<'_>) -> bool {
-        let ip = md.source.ip();
+    fn contains(&self, ip: IpAddr) -> bool {
         self.cidr.as_ref().is_some_and(|c| c.contains(ip)) || (self.private && !is_public(ip))
     }
 
+    /// The destination IP; for a domain, any address a `resolve` found.
     fn destination(&self, md: &Metadata<'_>) -> bool {
-        let any = |f: &dyn Fn(IpAddr) -> bool| match md.destination_ip() {
-            Some(ip) => f(ip),
-            None => md.resolved.iter().any(|&ip| f(ip)),
-        };
-        self.cidr
-            .as_ref()
-            .is_some_and(|c| any(&|ip| c.contains(ip)))
-            || (self.private && any(&|ip| !is_public(ip)))
+        match md.destination_ip() {
+            Some(ip) => self.contains(ip),
+            None => md.resolved.iter().any(|&ip| self.contains(ip)),
+        }
     }
 
-    /// Destination items evaluated with `match_source`: sing-box switches
-    /// `ip_cidr` to the source address but `ip_is_private` keeps testing the
-    /// destination.
-    fn destination_as_source(&self, md: &Metadata<'_>) -> bool {
+    /// `ip_cidr` of a rule-set rule under `match_source`. Rule-set rules
+    /// have no `ip_is_private` (sing-box would keep that on the destination).
+    fn cidr_contains_source(&self, md: &Metadata<'_>) -> bool {
         self.cidr
             .as_ref()
             .is_some_and(|c| c.contains(md.source.ip()))
-            || (self.private
-                && IpItems {
-                    cidr: None,
-                    private: true,
-                }
-                .destination(md))
     }
 }
 
@@ -119,7 +111,7 @@ pub(crate) struct RuleSetRef {
 
 #[derive(Debug, Default)]
 pub(crate) struct DefaultRule {
-    /// Bits of [`Network::bit`] (and 4 for `icmp`, which never occurs here).
+    /// Bits of [`Network::bit`] and [`ICMP`].
     pub(crate) networks: Option<u8>,
     /// `Some(true)` for `ip_version = 6`.
     pub(crate) ipv6: Option<bool>,
@@ -166,10 +158,10 @@ impl DefaultRule {
         let md = cx.md;
         let mut groups = Groups::default();
         if let Some(items) = &self.source_address {
-            groups.require(SOURCE_ADDRESS, || items.source(md));
+            groups.require(SOURCE_ADDRESS, || items.contains(md.source.ip()));
         }
         if let Some(items) = self.destination_ip.as_ref().filter(|_| cx.match_source) {
-            groups.require(SOURCE_ADDRESS, || items.destination_as_source(md));
+            groups.require(SOURCE_ADDRESS, || items.cidr_contains_source(md));
         }
         if let Some(ports) = &self.source_port {
             groups.require(SOURCE_PORT, || ports.contains(md.source.port()));
@@ -258,14 +250,6 @@ impl Matcher {
             _ => None,
         }
     }
-
-    /// Calls `f` on this rule and every nested one.
-    pub(crate) fn visit(&self, f: &mut impl FnMut(&DefaultRule)) {
-        match self {
-            Self::Default(rule) => f(rule),
-            Self::Logical(rule) => rule.rules.iter().for_each(|r| r.visit(f)),
-        }
-    }
 }
 
 /// Condition fields shared by route rules and rule-set rules.
@@ -313,7 +297,7 @@ impl DefaultRule {
         if !c.domain_keyword.is_empty() {
             self.domain
                 .get_or_insert_with(DomainItems::default)
-                .keywords = c.domain_keyword.iter().map(|k| k.as_str().into()).collect();
+                .keywords = keywords(c.domain_keyword.iter().map(String::as_str));
         }
         if !c.domain_regex.is_empty() {
             self.domain.get_or_insert_with(DomainItems::default).regex =
@@ -345,7 +329,7 @@ pub(crate) fn network_bit(name: &str) -> Option<u8> {
     match name {
         "tcp" => Some(Network::Tcp.bit()),
         "udp" => Some(Network::Udp.bit()),
-        "icmp" => Some(4),
+        "icmp" => Some(ICMP),
         _ => None,
     }
 }

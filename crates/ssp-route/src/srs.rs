@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     Error, HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, Result,
-    domain::{DomainItems, DomainSet, compile_regex},
+    domain::{DomainItems, DomainSet, compile_regex, keywords},
     ip::{IpSet, IpSetBuilder, prefixes},
     port::PortSetBuilder,
     rule::{DefaultRule, IpItems, LogicalRule, MAX_DEPTH, Matcher, network_bit},
@@ -203,7 +203,7 @@ impl<'a> Reader<'a, '_> {
                     rule.domain.get_or_insert_with(DomainItems::default).set = Some(set);
                 }
                 ITEM_DOMAIN_KEYWORD => {
-                    let keywords = self.strings()?.into_iter().map(Into::into).collect();
+                    let keywords = keywords(self.strings()?);
                     rule.domain
                         .get_or_insert_with(DomainItems::default)
                         .keywords = keywords;
