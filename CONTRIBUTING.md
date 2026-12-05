@@ -14,7 +14,7 @@ ss-p 刻意保持小：只做 SIP022 的两种 AES-GCM 方法、单用户、直�
 cargo xtask ci
 ```
 
-依次是 fmt、clippy（pedantic，警告即错误）、测试、`cargo deny`、`cargo machete`。CI 还会构建 musl 静态版、跑 fuzz 和与 shadowsocks-rust 的互通测试。
+依次是 fmt、clippy（pedantic，警告即错误）、测试、`cargo deny`、`cargo machete`。CI 还会构建 musl 静态版、跑与 shadowsocks-rust 的互通测试；fuzz 在合入 main 后和每周定时跑，PR 上只检查 fuzz 工程能编译。改了解析器的话，提交前在本地跑 `cargo xtask fuzz`。
 
 代码约定：
 
