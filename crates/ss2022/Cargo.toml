@@ -14,7 +14,7 @@ publish.workspace = true
 ring = { version = "0.17", default-features = false }
 # Single-block AES for the UDP separate header; ring does not expose raw AES.
 # `zeroize` wipes the key schedule on drop: its first round key is the PSK itself.
-aes = { version = "0.8", features = ["zeroize"] }
+aes = { version = "0.9", features = ["zeroize"] }
 # Subkey derivation (SIP022 2.2).
 blake3 = { version = "1", default-features = false, features = ["std"] }
 # PSKs are configured as base64.
