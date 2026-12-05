@@ -3,20 +3,29 @@
 //! Each client session gets its own server session ID and one outbound
 //! socket. A packet only touches session state (replay window, last client
 //! address, creation of the session itself) after it fully validated
-//! (SIP022 3.2.4). Two timeouts apply: the outbound socket closes after the
-//! protocol's idle timeout, while the session and its replay window stay at
-//! least 60 seconds after the last client packet.
+//! (SIP022 3.2.4). Sessions are server-wide: a packet replayed to another
+//! listen address meets the same replay window, and replies leave through
+//! the listener the client last sent to. Two timeouts apply: the outbound
+//! socket closes after the protocol's idle timeout, while the session and
+//! its replay window stay at least 60 seconds after the last client packet.
+//! At `max_udp_sessions` a new session evicts the one whose client has been
+//! silent longest, once that silence reaches those 60 seconds: replies alone,
+//! which anyone can send to an outbound port, never hold a slot against a
+//! new client.
 //!
-//! While a destination's route is being decided, later datagrams to it wait
-//! in a short queue and go out in order once it is known; a `sniff` rule
-//! reads them too, since a QUIC `ClientHello` can span several.
+//! A destination is routed when a session first sends to it. Most routes are
+//! decided on the spot; one that waits for a lookup or a sniff holds later
+//! datagrams to the destination in a short queue and sends them in order once
+//! it is known. A `sniff` rule reads them too, since a QUIC `ClientHello`
+//! can span several.
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     rc::{Rc, Weak},
+    task::{Context, Waker},
     time::Duration,
 };
 
@@ -40,7 +49,7 @@ use tracing::debug;
 use crate::{
     conns::{Conn, Registration},
     route::{self, Sniffed, Verdict},
-    server::{AbortOnDrop, Live, Server, now},
+    server::{AbortOnDrop, Server, now as unix_time},
     stats::{Counted, Reject, add},
     target::{Target, for_socket, unmap},
 };
@@ -48,33 +57,121 @@ use crate::{
 /// SIP022 3.2.4: sessions are remembered at least this long after the last client packet.
 const SESSION_KEEP: Duration = Duration::from_secs(60);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
-/// Destinations one session may be routing at once; packets to further
-/// destinations are dropped, as a congested network would, instead of
-/// queueing unbounded tasks.
+/// Destinations one session may have waiting on a lookup or a sniff at once;
+/// packets to further destinations that would wait are dropped, as a
+/// congested network would, instead of queueing unbounded tasks.
 const MAX_PENDING_ROUTES: usize = 4;
 /// Datagrams held for one destination while its route is decided, beyond
 /// the first. Real QUIC `ClientHello`s span at most three.
 const MAX_QUEUED_PACKETS: usize = 8;
 const MAX_QUEUED_BYTES: usize = 16 * 1024;
-/// Datagram bytes held across all sessions, first packets included. Beyond
-/// it new destinations and later datagrams are dropped, so a client cycling
-/// destinations while DNS stalls cannot grow memory past this (plus sniffer
-/// buffers, which only hold CRYPTO data taken from these datagrams).
+/// Datagram bytes held across all sessions for routes that wait, first
+/// packets included. Beyond it such destinations and later datagrams are
+/// dropped, so a client cycling destinations while DNS stalls cannot grow
+/// memory past this (plus sniffer buffers, which only hold CRYPTO data taken
+/// from these datagrams).
 pub(crate) const MAX_QUEUED_TOTAL: usize = 8 * 1024 * 1024;
 /// Largest UDP payload over IPv4.
 const MAX_DATAGRAM: usize = 65_507;
+/// Client packets are read whole: this exceeds the largest UDP payload over
+/// IPv6 (65 527 bytes).
+const RECV_BUF_LEN: usize = 65_536;
 /// Prefix of a reply from an IPv6 source, the longest.
 const REPLY_PREFIX_MAX: usize = server_prefix_len(
     SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
     0,
 );
 const MAX_REPLY_PAYLOAD: usize = MAX_DATAGRAM - REPLY_PREFIX_MAX - TAG_LEN;
+const ANY_V4: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+const ANY_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
 
-type Sessions = RefCell<HashMap<u64, Rc<Session>>>;
-/// One reply buffer per listener, shared by every session's reply task. It is
-/// only borrowed between readiness and the non-blocking send, never across an
-/// await, so per-session memory stays at a few KiB.
-type Scratch = Rc<RefCell<Box<[u8]>>>;
+/// The sessions of every listener and what their tasks share.
+pub(crate) struct Relay {
+    sessions: RefCell<HashMap<u64, Rc<Session>>>,
+    /// Replay windows of sessions ended early (`ssp conns close`, a listener
+    /// closing), kept until `SESSION_KEEP` after their last packet: a
+    /// replayed packet must not open a new session (SIP022 3.2.4).
+    closed: RefCell<HashMap<u64, Closed>>,
+    /// While every session is recent, no eviction can succeed before this.
+    full_until: Cell<Option<Instant>>,
+    /// The reply buffer every session's reply task shares. It is only
+    /// borrowed between readiness and the non-blocking send, never across an
+    /// await, so per-session memory stays at a few KiB.
+    scratch: RefCell<Box<[u8]>>,
+    /// Bytes held by routes that wait, against `MAX_QUEUED_TOTAL`.
+    queued: Rc<Cell<usize>>,
+    /// Outbound sockets are dual-stack unless the host has no IPv6; probed once.
+    dual_stack: bool,
+}
+
+struct Closed {
+    window: PacketWindow,
+    last_seen: Instant,
+}
+
+impl Relay {
+    pub(crate) fn new() -> Self {
+        Self {
+            sessions: RefCell::default(),
+            closed: RefCell::default(),
+            full_until: Cell::new(None),
+            scratch: RefCell::new(
+                vec![0u8; REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD + TAG_LEN].into_boxed_slice(),
+            ),
+            queued: Rc::default(),
+            dual_stack: ssp_net::udp_socket(ANY_V6).is_ok(),
+        }
+    }
+
+    /// Ends the sessions `ends` picks; their replay windows stay in `closed`.
+    fn retire(&self, ends: impl Fn(&Session) -> bool) {
+        let mut closed = self.closed.borrow_mut();
+        self.sessions.borrow_mut().retain(|&id, session| {
+            if !ends(session) {
+                return true;
+            }
+            closed.insert(
+                id,
+                Closed {
+                    window: session.window.borrow().clone(),
+                    last_seen: session.last_seen.get(),
+                },
+            );
+            false
+        });
+    }
+
+    /// Whether `session` is still the one in the table for its client
+    /// session ID.
+    fn holds(&self, session: &Session) -> bool {
+        self.sessions
+            .borrow()
+            .get(&session.client_id)
+            .is_some_and(|s| std::ptr::eq(Rc::as_ptr(s), session))
+    }
+
+    /// Removes the session whose client has been silent longest, if that is
+    /// past `SESSION_KEEP`, to make room for a new one.
+    fn evict(&self, now: Instant) -> Option<u64> {
+        if self.full_until.get().is_some_and(|until| now < until) {
+            return None;
+        }
+        let (id, last_seen) = idlest(
+            self.sessions
+                .borrow()
+                .values()
+                .map(|s| (s.client_id, s.last_seen.get())),
+        )?;
+        if client_recent(last_seen, now) {
+            // Sessions enter with the present and `last_seen` only moves
+            // forward, so none can be evicted sooner.
+            self.full_until.set(Some(last_seen + SESSION_KEEP));
+            return None;
+        }
+        self.sessions.borrow_mut().remove(&id);
+        Some(id)
+    }
+}
 
 struct Session {
     client_id: u64,
@@ -83,20 +180,96 @@ struct Session {
     server_id: u64,
     server_key: SessionKey,
     next_packet_id: Cell<u64>,
-    /// Where replies go: the source of the last valid client packet.
+    /// Where replies go: the source of the last valid client packet and the
+    /// listener it arrived on.
     client: Cell<SocketAddr>,
+    /// Weak, so a session that outlives its listener (held by a route
+    /// task) does not keep the address bound.
+    listener: RefCell<Weak<UdpSocket>>,
     last_seen: Cell<Instant>,
     outbound: RefCell<Option<Outbound>>,
-    /// Destinations being routed, at most `MAX_PENDING_ROUTES`.
+    /// Destinations waiting on their route, at most `MAX_PENDING_ROUTES`.
     pending: RefCell<Vec<Rc<Pending>>>,
     memo: RefCell<Option<Memo>>,
     _counted: Counted,
     created: Instant,
     up: Cell<u64>,
     down: Cell<u64>,
-    /// The table holding this session, for `ssp conns close`.
-    table: Weak<Sessions>,
+    server: Weak<Server>,
     _listed: Registration,
+}
+
+impl Session {
+    /// Closes the outbound socket once idle past its timeout; whether the
+    /// session itself stays.
+    fn sweep(&self, now: Instant) -> bool {
+        let mut outbound = self.outbound.borrow_mut();
+        if outbound
+            .as_ref()
+            .is_some_and(|o| outbound_idle(o.last_active.get(), o.timeout, now))
+        {
+            *outbound = None;
+        }
+        outbound.is_some() || client_recent(self.last_seen.get(), now)
+    }
+
+    /// Sends one datagram to a routed destination, opening the outbound
+    /// socket if it is closed. A full send buffer drops the datagram rather
+    /// than stalling every session.
+    fn send(self: &Rc<Self>, server: &Rc<Server>, route: Route, payload: &[u8]) {
+        let mut slot = self.outbound.borrow_mut();
+        let outbound = match &mut *slot {
+            Some(outbound) => {
+                outbound.timeout = outbound.timeout.max(route.timeout);
+                outbound
+            }
+            empty @ None => match self.open_outbound(server, route.timeout) {
+                Ok(outbound) => empty.insert(outbound),
+                Err(e) => {
+                    debug!(error = %e, "udp outbound socket");
+                    return;
+                }
+            },
+        };
+        match ssp_net::send_to_now(
+            &*outbound.socket,
+            payload,
+            for_socket(route.addr, server.udp.dual_stack),
+        ) {
+            Ok(_) => {
+                add(&server.stats.bytes_up, payload.len());
+                add(&self.up, payload.len());
+                outbound.last_active.set(Instant::now());
+            }
+            Err(e) => debug!(error = %e, "udp send to {}", route.addr),
+        }
+    }
+
+    fn open_outbound(
+        self: &Rc<Self>,
+        server: &Rc<Server>,
+        timeout: Duration,
+    ) -> io::Result<Outbound> {
+        let any = if server.udp.dual_stack {
+            ANY_V6
+        } else {
+            ANY_V4
+        };
+        let socket = Rc::new(UdpSocket::from_std(ssp_net::udp_socket(any)?)?);
+        let last_active = Rc::new(Cell::new(Instant::now()));
+        let replies = tokio::task::spawn_local(replies(
+            Rc::downgrade(server),
+            Rc::downgrade(self),
+            Rc::clone(&socket),
+            Rc::clone(&last_active),
+        ));
+        Ok(Outbound {
+            socket,
+            last_active,
+            timeout,
+            _replies: AbortOnDrop(replies),
+        })
+    }
 }
 
 impl Conn for Session {
@@ -118,18 +291,35 @@ impl Conn for Session {
     }
 
     fn close(&self) {
-        if let Some(table) = self.table.upgrade() {
-            table.borrow_mut().remove(&self.client_id);
+        if let Some(server) = self.server.upgrade() {
+            // Only this session: one evicted while a route task held it may
+            // share its client session ID with a newer one.
+            server.udp.retire(|s| std::ptr::eq(s, self));
         }
     }
 }
 
 struct Outbound {
     socket: Rc<UdpSocket>,
-    dual_stack: bool,
     last_active: Rc<Cell<Instant>>,
+    /// The longest timeout of the destinations sent to since the socket opened.
     timeout: Duration,
     _replies: AbortOnDrop,
+}
+
+/// Whether an outbound socket has been idle past its timeout.
+fn outbound_idle(last_active: Instant, timeout: Duration, now: Instant) -> bool {
+    now.duration_since(last_active) > timeout
+}
+
+/// Whether the client sent within `SESSION_KEEP`, so its session must stay.
+fn client_recent(last_seen: Instant, now: Instant) -> bool {
+    now.duration_since(last_seen) < SESSION_KEEP
+}
+
+/// The session whose client has been silent longest, with its last packet.
+fn idlest(sessions: impl Iterator<Item = (u64, Instant)>) -> Option<(u64, Instant)> {
+    sessions.min_by_key(|&(_, last_seen)| last_seen)
 }
 
 /// Idle timeout of an outbound socket, by destination port: request/response
@@ -143,13 +333,13 @@ fn protocol_timeout(port: u16, default: Duration) -> Duration {
     short.min(default)
 }
 
+/// Serves one listener. When it closes, the sessions replying through it end.
 pub(crate) async fn serve(server: Rc<Server>, listener: Rc<UdpSocket>) {
-    let sessions: Rc<Sessions> = Rc::default();
-    let _sweeper = AbortOnDrop(tokio::task::spawn_local(sweep(Rc::clone(&sessions))));
-    let scratch: Scratch = Rc::new(RefCell::new(
-        vec![0u8; REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD + TAG_LEN].into_boxed_slice(),
-    ));
-    let mut buf = vec![0u8; 65_536];
+    let _closing = Closing {
+        server: Rc::clone(&server),
+        listener: Rc::clone(&listener),
+    };
+    let mut buf = vec![0u8; RECV_BUF_LEN];
     loop {
         let (n, from) = match listener.recv_from(&mut buf).await {
             Ok(received) => received,
@@ -158,41 +348,89 @@ pub(crate) async fn serve(server: Rc<Server>, listener: Rc<UdpSocket>) {
                 continue;
             }
         };
-        if let Err(reason) = handle(&server, &listener, &sessions, &scratch, &mut buf[..n], from) {
+        if let Err(reason) = handle(&server, &listener, &mut buf[..n], from) {
             server.stats.udp_rejected.add(reason);
             debug!("udp {from} rejected: {}", reason.name());
         }
     }
 }
 
+/// Ends a closed listener's sessions, which hold its socket and could no
+/// longer reply.
+struct Closing {
+    server: Rc<Server>,
+    listener: Rc<UdpSocket>,
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.server
+            .udp
+            .retire(|s| std::ptr::eq(s.listener.borrow().as_ptr(), Rc::as_ptr(&self.listener)));
+    }
+}
+
+/// Runs the sweeps for the life of the server.
+pub(crate) async fn sweep(server: Rc<Server>) {
+    let relay = &server.udp;
+    loop {
+        sleep(SWEEP_INTERVAL).await;
+        let now = Instant::now();
+        relay
+            .sessions
+            .borrow_mut()
+            .retain(|_, session| session.sweep(now));
+        relay
+            .closed
+            .borrow_mut()
+            .retain(|_, closed| client_recent(closed.last_seen, now));
+    }
+}
+
 fn handle(
     server: &Rc<Server>,
     listener: &Rc<UdpSocket>,
-    sessions: &Rc<Sessions>,
-    scratch: &Scratch,
     packet: &mut [u8],
     from: SocketAddr,
 ) -> Result<(), Reject> {
+    let relay = &server.udp;
     let live = server.live();
+    let now = Instant::now();
     let header = open_separate_header(&live.header_key, packet)?;
-    let existing = sessions.borrow().get(&header.session_id).cloned();
+    let existing = relay.sessions.borrow().get(&header.session_id).cloned();
     let (session, request) = if let Some(session) = existing {
         if !session.window.borrow().check(header.packet_id) {
             return Err(Reject::Replay);
         }
-        let request = open_client_packet(&session.key, packet, now())?;
+        let request = open_client_packet(&session.key, packet, unix_time())?;
         if !session.window.borrow_mut().commit(header.packet_id) {
             return Err(Reject::Replay);
         }
         (session, request)
     } else {
-        if server.stats.udp_sessions.get() >= live.config.limits.max_udp_sessions {
-            return Err(Reject::Limit);
-        }
         let key = SessionKey::new(&live.config.psk, header.session_id);
-        let request = open_client_packet(&key, packet, now())?;
+        let request = open_client_packet(&key, packet, unix_time())?;
+        // A session ended early continues its old window.
+        let window = match relay.closed.borrow().get(&header.session_id) {
+            Some(closed) => {
+                let mut window = closed.window.clone();
+                if !window.commit(header.packet_id) {
+                    return Err(Reject::Replay);
+                }
+                window
+            }
+            None => PacketWindow::starting_at(header.packet_id),
+        };
         let server_id = server.random_u64().map_err(|_| Reject::Limit)?;
-        let window = PacketWindow::starting_at(header.packet_id);
+        // Last, so an eviction is never wasted on a session that fails to open.
+        // The table, not every session still alive: one retired while a
+        // route task holds it has given up its place.
+        if relay.sessions.borrow().len() >= live.config.limits.max_udp_sessions {
+            let evicted = relay.evict(now).ok_or(Reject::Limit)?;
+            server.stats.udp_rejected.add(Reject::Limit);
+            debug!("udp session {evicted:016x} evicted at the session limit");
+        }
+        relay.closed.borrow_mut().remove(&header.session_id);
         let id = server.next_id();
         let session = Rc::new_cyclic(|me: &Weak<Session>| Session {
             client_id: header.session_id,
@@ -202,56 +440,40 @@ fn handle(
             server_key: SessionKey::new(&live.config.psk, server_id),
             next_packet_id: Cell::new(0),
             client: Cell::new(from),
-            last_seen: Cell::new(Instant::now()),
+            listener: RefCell::new(Rc::downgrade(listener)),
+            last_seen: Cell::new(now),
             outbound: RefCell::new(None),
             pending: RefCell::default(),
             memo: RefCell::new(None),
             _counted: Counted::new(&server.stats.udp_sessions),
-            created: Instant::now(),
+            created: now,
             up: Cell::new(0),
             down: Cell::new(0),
-            table: Rc::downgrade(sessions),
+            server: Rc::downgrade(server),
             _listed: server.conns.add(id, me.clone()),
         });
-        sessions
+        relay
+            .sessions
             .borrow_mut()
             .insert(header.session_id, Rc::clone(&session));
         debug!("udp session {:016x} from {from}", header.session_id);
         (session, request)
     };
     session.client.set(from);
-    session.last_seen.set(Instant::now());
-    forward(
-        server,
-        &live,
-        listener,
-        scratch,
-        &session,
-        request.target,
-        request.payload,
-    );
+    if !std::ptr::eq(session.listener.borrow().as_ptr(), Rc::as_ptr(listener)) {
+        *session.listener.borrow_mut() = Rc::downgrade(listener);
+    }
+    session.last_seen.set(now);
+    forward(server, &session, &request.target, request.payload);
     Ok(())
 }
 
-fn forward(
-    server: &Rc<Server>,
-    live: &Live,
-    listener: &Rc<UdpSocket>,
-    scratch: &Scratch,
-    session: &Rc<Session>,
-    target: Address<'_>,
-    payload: &[u8],
-) {
-    let timeout = protocol_timeout(target.port(), live.config.udp.timeout.get());
-    if let Err(e) = ensure_outbound(server, listener, scratch, session, timeout) {
-        debug!(error = %e, "udp outbound socket");
-        return;
-    }
+fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, payload: &[u8]) {
     if let Some(memo) = session.memo.borrow().as_ref()
-        && is_for(&memo.target, &target)
+        && is_for(&memo.target, target)
     {
-        if let Some(addr) = memo.addr {
-            send(server, session, addr, payload);
+        if let Some(route) = memo.route {
+            session.send(server, route, payload);
         }
         return;
     }
@@ -259,45 +481,94 @@ fn forward(
         .pending
         .borrow()
         .iter()
-        .find(|p| is_for(&p.target, &target))
+        .find(|p| is_for(&p.target, target))
     {
         pending.enqueue(payload);
         return;
     }
-    if session.pending.borrow().len() >= MAX_PENDING_ROUTES {
+    let destination = Target::from(target);
+    let queued = &server.udp.queued;
+    // A domain may start a lookup, which runs on in its own task even if the
+    // route is abandoned, so one past the limits is dropped before any rule
+    // runs. An IP destination never has the client choose what is looked up.
+    if matches!(target, Address::Domain(..))
+        && let Some(full) = no_room(session, queued, payload.len())
+    {
+        debug!(
+            "udp {:016x} to {destination}: {full}, dropped",
+            session.client_id
+        );
         return;
     }
-    let Some(pending) = Pending::new(
-        Target::from(&target),
-        payload,
-        Rc::clone(&server.udp_queued),
-    ) else {
+    let pending = Rc::new(Pending::new(destination, payload, Rc::clone(queued)));
+    let mut settle = Box::pin(settle(
+        Rc::clone(server),
+        Rc::clone(session),
+        Rc::clone(&pending),
+    ));
+    // Polled once in place: a route that needs no lookup or sniff wait is
+    // decided now. Only one that waits is held against the limits; one past
+    // them is abandoned mid-route.
+    if settle
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
+    {
         return;
-    };
-    let pending = Rc::new(pending);
-    session.pending.borrow_mut().push(Rc::clone(&pending));
-    let server = Rc::clone(server);
-    let session = Rc::clone(session);
-    tokio::task::spawn_local(async move {
-        let addr = route_destination(&server.live(), &session, &pending).await;
-        session
-            .pending
-            .borrow_mut()
-            .retain(|p| !Rc::ptr_eq(p, &pending));
-        let target = &pending.target;
-        if addr.is_none() {
-            debug!("udp {:016x} to {target}: not sent", session.client_id);
-        }
-        *session.memo.borrow_mut() = Some(Memo {
-            target: target.clone(),
-            addr,
-        });
-        if let Some(addr) = addr {
-            for packet in &pending.queue.borrow().packets {
-                send(&server, &session, addr, packet);
-            }
-        }
+    }
+    if let Some(full) = no_room(session, queued, payload.len()) {
+        debug!(
+            "udp {:016x} to {}: {full}, dropped",
+            session.client_id, pending.target
+        );
+        return;
+    }
+    pending.hold();
+    session.pending.borrow_mut().push(pending);
+    tokio::task::spawn_local(settle);
+}
+
+/// Why a new destination may not wait for its route, if it may not.
+fn no_room(session: &Session, queued: &Cell<usize>, first: usize) -> Option<&'static str> {
+    if session.pending.borrow().len() >= MAX_PENDING_ROUTES {
+        Some("too many routes waiting")
+    } else if !fits(queued, first) {
+        Some("route queue full")
+    } else {
+        None
+    }
+}
+
+/// Whether `bytes` more stay within `MAX_QUEUED_TOTAL`.
+fn fits(queued: &Cell<usize>, bytes: usize) -> bool {
+    queued.get() + bytes <= MAX_QUEUED_TOTAL
+}
+
+/// Routes a new destination, remembers the outcome and sends what queued for it.
+async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) {
+    let route = route_destination(&server, &session, &pending).await;
+    // A session retired meanwhile (closed, evicted, swept or its listener
+    // gone) sends nothing more.
+    if !server.udp.holds(&session) {
+        return;
+    }
+    session
+        .pending
+        .borrow_mut()
+        .retain(|p| !Rc::ptr_eq(p, &pending));
+    let target = &pending.target;
+    if route.is_none() {
+        debug!("udp {:016x} to {target}: not sent", session.client_id);
+    }
+    *session.memo.borrow_mut() = Some(Memo {
+        target: target.clone(),
+        route,
     });
+    if let Some(route) = route {
+        for packet in &pending.queue.borrow().packets {
+            session.send(&server, route, packet);
+        }
+    }
 }
 
 fn is_for(target: &Target, address: &Address<'_>) -> bool {
@@ -308,12 +579,19 @@ fn is_for(target: &Target, address: &Address<'_>) -> bool {
     }
 }
 
-/// The routing outcome for a session's latest destination, so packets to the
-/// same place skip the rules and the resolver.
+/// The routing outcome for a session's latest new destination, so packets to
+/// the same place skip the rules and the resolver.
 struct Memo {
     target: Target,
     /// `None`: blocked, rejected or unresolvable; packets are dropped.
-    addr: Option<SocketAddr>,
+    route: Option<Route>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Route {
+    addr: SocketAddr,
+    /// Idle timeout this destination asks of the outbound socket.
+    timeout: Duration,
 }
 
 /// A destination whose route is being decided.
@@ -323,8 +601,10 @@ struct Pending {
     /// Signalled when a datagram is queued, for a sniff waiting on more.
     arrived: Notify,
     quic: RefCell<QuicState>,
-    /// The server-wide count of queued bytes, charged for this queue.
+    /// The server-wide count of queued bytes.
     budget: Rc<Cell<usize>>,
+    /// This queue's bytes in `budget`: none until the route has to wait.
+    charged: Cell<usize>,
 }
 
 struct Queue {
@@ -339,19 +619,11 @@ struct QuicState {
     /// Queued datagrams already fed to `sniffer`.
     fed: usize,
     progress: QuicProgress,
-    /// A sniff already waited its full timeout; later ones do not wait again.
-    timed_out: bool,
 }
 
 impl Pending {
-    /// `None` when the server-wide budget has no room for `first`.
-    fn new(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Option<Self> {
-        let used = budget.get();
-        if used + first.len() > MAX_QUEUED_TOTAL {
-            return None;
-        }
-        budget.set(used + first.len());
-        Some(Self {
+    fn new(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Self {
+        Self {
             target,
             queue: RefCell::new(Queue {
                 packets: vec![first.into()],
@@ -362,24 +634,32 @@ impl Pending {
                 sniffer: QuicSniffer::new(),
                 fed: 0,
                 progress: QuicProgress::NeedMore,
-                timed_out: false,
             }),
             budget,
-        })
+            charged: Cell::new(0),
+        }
+    }
+
+    /// Charges the first datagram to the server-wide budget, for a route
+    /// that waits; the caller has checked that it `fits`.
+    fn hold(&self) {
+        let bytes = self.queue.borrow().bytes;
+        self.budget.set(self.budget.get() + bytes);
+        self.charged.set(bytes);
     }
 
     /// Holds a later datagram; beyond the limits it is dropped.
     fn enqueue(&self, payload: &[u8]) {
         let mut queue = self.queue.borrow_mut();
         let later = queue.bytes - queue.packets[0].len();
-        let used = self.budget.get();
         if queue.packets.len() > MAX_QUEUED_PACKETS
             || later + payload.len() > MAX_QUEUED_BYTES
-            || used + payload.len() > MAX_QUEUED_TOTAL
+            || !fits(&self.budget, payload.len())
         {
             return;
         }
-        self.budget.set(used + payload.len());
+        self.budget.set(self.budget.get() + payload.len());
+        self.charged.set(self.charged.get() + payload.len());
         queue.bytes += payload.len();
         queue.packets.push(payload.into());
         self.arrived.notify_one();
@@ -387,7 +667,8 @@ impl Pending {
 
     /// A `sniff` rule for UDP: QUIC is the only datagram protocol recognized.
     /// Waits up to the rule's timeout for the rest of a `ClientHello`; one
-    /// that never completes still counts as QUIC, without a host.
+    /// that never completes still counts as QUIC, without a host. A decision
+    /// sniffs at most once with a result, so a timeout is never waited twice.
     async fn sniff(&self, rule: &Sniff) -> Option<Sniffed> {
         if !rule.sniffers.is_empty() && !rule.sniffers.contains(&Sniffer::Quic) {
             return None;
@@ -407,14 +688,10 @@ impl Pending {
                 match &quic.progress {
                     QuicProgress::NotQuic => return None,
                     QuicProgress::Done(host) => return Some((Protocol::Quic, host.clone())),
-                    QuicProgress::NeedMore if quic.timed_out => {
-                        return Some((Protocol::Quic, None));
-                    }
                     QuicProgress::NeedMore => {}
                 }
             }
             if timeout_at(deadline, self.arrived.notified()).await.is_err() {
-                self.quic.borrow_mut().timed_out = true;
                 return Some((Protocol::Quic, None));
             }
         }
@@ -423,20 +700,17 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        let bytes = self.queue.get_mut().bytes;
-        self.budget.set(self.budget.get() - bytes);
+        self.budget.set(self.budget.get() - self.charged.get());
     }
 }
 
 /// Runs the rules and picks the address to send to.
-async fn route_destination(
-    live: &Live,
-    session: &Session,
-    pending: &Pending,
-) -> Option<SocketAddr> {
+async fn route_destination(server: &Server, session: &Session, pending: &Pending) -> Option<Route> {
+    let live = server.live();
+    let dual_stack = server.udp.dual_stack;
     let sniff = async |rule: &Sniff| pending.sniff(rule).await;
     let Verdict::Direct(plan) = route::decide(
-        live,
+        &live,
         Network::Udp,
         session.client.get(),
         &pending.target,
@@ -447,17 +721,8 @@ async fn route_destination(
     else {
         return None;
     };
-    let dual_stack = {
-        let mut outbound = session.outbound.borrow_mut();
-        let outbound = outbound.as_mut()?;
-        if let Some(timeout) = plan.udp_timeout {
-            outbound.timeout = timeout;
-        }
-        outbound.dual_stack
-    };
     let block_private = live.config.route.block_private;
-    let usable =
-        |ip: &IpAddr| (dual_stack || ip.is_ipv4()) && !(block_private && route::is_forbidden(*ip));
+    let usable = |ip: &IpAddr| usable(*ip, dual_stack, block_private);
     let port = plan.target.port();
     let ip = match (&plan.target, &plan.resolved) {
         (Target::Ip(addr), _) => Some(addr.ip()).filter(usable),
@@ -481,8 +746,18 @@ async fn route_destination(
             }
             found
         }
-    };
-    ip.map(|ip| SocketAddr::new(ip, port))
+    }?;
+    Some(Route {
+        addr: SocketAddr::new(ip, port),
+        timeout: plan
+            .udp_timeout
+            .unwrap_or_else(|| protocol_timeout(port, live.config.udp.timeout.get())),
+    })
+}
+
+/// Whether an outbound socket may send to `ip`.
+fn usable(ip: IpAddr, dual_stack: bool, block_private: bool) -> bool {
+    (dual_stack || ip.is_ipv4()) && !(block_private && route::is_forbidden(ip))
 }
 
 /// Families to try for a UDP domain destination, in order. A socket that is
@@ -498,95 +773,42 @@ fn udp_families(strategy: Strategy, dual_stack: bool) -> Option<(Family, Option<
     }
 }
 
-fn send(server: &Server, session: &Session, addr: SocketAddr, payload: &[u8]) {
-    let outbound = session.outbound.borrow();
-    let Some(outbound) = outbound.as_ref() else {
-        return;
-    };
-    // UDP may drop; a full send buffer drops this datagram rather than stalling every session.
-    match ssp_net::send_to_now(
-        &*outbound.socket,
-        payload,
-        for_socket(addr, outbound.dual_stack),
-    ) {
-        Ok(_) => {
-            add(&server.stats.bytes_up, payload.len());
-            add(&session.up, payload.len());
-            outbound.last_active.set(Instant::now());
-        }
-        Err(e) => debug!(error = %e, "udp send to {addr}"),
-    }
-}
-
-fn ensure_outbound(
-    server: &Rc<Server>,
-    listener: &Rc<UdpSocket>,
-    scratch: &Scratch,
-    session: &Rc<Session>,
-    timeout: Duration,
-) -> io::Result<()> {
-    if session.outbound.borrow().is_some() {
-        return Ok(());
-    }
-    let (socket, dual_stack) =
-        match ssp_net::udp_socket("[::]:0".parse().map_err(io::Error::other)?) {
-            Ok(socket) => (socket, true),
-            Err(_) => (
-                ssp_net::udp_socket("0.0.0.0:0".parse().map_err(io::Error::other)?)?,
-                false,
-            ),
-        };
-    let socket = Rc::new(UdpSocket::from_std(socket)?);
-    let last_active = Rc::new(Cell::new(Instant::now()));
-    let replies = tokio::task::spawn_local(replies(
-        Rc::clone(server),
-        Rc::clone(listener),
-        Rc::clone(scratch),
-        Rc::downgrade(session),
-        Rc::clone(&socket),
-        Rc::clone(&last_active),
-    ));
-    *session.outbound.borrow_mut() = Some(Outbound {
-        socket,
-        dual_stack,
-        last_active,
-        timeout,
-        _replies: AbortOnDrop(replies),
-    });
-    Ok(())
-}
-
 async fn replies(
-    server: Rc<Server>,
-    listener: Rc<UdpSocket>,
-    scratch: Scratch,
+    server: Weak<Server>,
     session: Weak<Session>,
     socket: Rc<UdpSocket>,
     last_active: Rc<Cell<Instant>>,
 ) {
     loop {
-        if let Err(e) = socket.readable().await {
-            debug!(error = %e, "udp outbound readiness");
-            continue;
+        // Fails only once the runtime is shutting down.
+        if socket.readable().await.is_err() {
+            return;
         }
-        let Some(session) = session.upgrade() else {
+        let (Some(server), Some(session)) = (server.upgrade(), session.upgrade()) else {
             return;
         };
         let live = server.live();
-        let mut buf = scratch.borrow_mut();
+        let mut buf = server.udp.scratch.borrow_mut();
         // Drain everything queued; try_recv_from clears readiness on WouldBlock.
         loop {
+            // One byte more than a reply may carry: a longer datagram is
+            // dropped whole instead of relayed truncated.
             let (n, from) = match socket
-                .try_recv_from(&mut buf[REPLY_PREFIX_MAX..REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD])
+                .try_recv_from(&mut buf[REPLY_PREFIX_MAX..=REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD])
             {
                 Ok(received) => received,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => {
-                    debug!(error = %e, "udp outbound receive");
+                    if e.kind() != io::ErrorKind::WouldBlock {
+                        debug!(error = %e, "udp outbound receive");
+                    }
                     break;
                 }
             };
             last_active.set(Instant::now());
+            if n > MAX_REPLY_PAYLOAD {
+                debug!("udp reply from {from} over {MAX_REPLY_PAYLOAD} bytes: dropped");
+                continue;
+            }
             let source = unmap(from);
             let start = REPLY_PREFIX_MAX - server_prefix_len(source, 0);
             let packet_id = session.next_packet_id.get();
@@ -601,9 +823,18 @@ async fn replies(
                 padding_len: 0,
             };
             let frame = &mut buf[start..REPLY_PREFIX_MAX + n + TAG_LEN];
-            seal_server_packet(&live.header_key, &session.server_key, &header, now(), frame);
+            seal_server_packet(
+                &live.header_key,
+                &session.server_key,
+                &header,
+                unix_time(),
+                frame,
+            );
             let client = session.client.get();
             // A full send buffer drops the datagram, as the network would.
+            let Some(listener) = session.listener.borrow().upgrade() else {
+                return;
+            };
             match ssp_net::send_to_now(&*listener, frame, client) {
                 Ok(_) => {
                     add(&server.stats.bytes_down, n);
@@ -615,39 +846,38 @@ async fn replies(
     }
 }
 
-async fn sweep(sessions: Rc<Sessions>) {
-    loop {
-        sleep(SWEEP_INTERVAL).await;
-        let now = Instant::now();
-        let mut sessions = sessions.borrow_mut();
-        sessions.retain(|_, session| {
-            let mut outbound = session.outbound.borrow_mut();
-            if outbound
-                .as_ref()
-                .is_some_and(|o| now.duration_since(o.last_active.get()) > o.timeout)
-            {
-                *outbound = None;
-            }
-            outbound.is_some() || now.duration_since(session.last_seen.get()) < SESSION_KEEP
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pending route that waits, its first datagram charged if it fits.
+    fn held(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Option<Pending> {
+        fits(&budget, first.len()).then(|| {
+            let pending = Pending::new(target, first, budget);
+            pending.hold();
+            pending
+        })
+    }
+
+    #[test]
+    fn an_unheld_route_charges_nothing() {
+        let budget = Rc::new(Cell::new(100));
+        let target = Target::Ip("192.0.2.1:443".parse().unwrap());
+        drop(Pending::new(target, &[0; 1200], Rc::clone(&budget)));
+        assert_eq!(budget.get(), 100);
+    }
 
     #[test]
     fn queued_bytes_stay_within_the_budget() {
         let budget = Rc::new(Cell::new(MAX_QUEUED_TOTAL - 3000));
         let target = || Target::Ip("192.0.2.1:443".parse().unwrap());
-        let a = Pending::new(target(), &[0; 1200], Rc::clone(&budget)).unwrap();
+        let a = held(target(), &[0; 1200], Rc::clone(&budget)).unwrap();
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 1800);
         a.enqueue(&[0; 1200]);
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 600);
         // No room: neither a later datagram nor a new destination is held.
         a.enqueue(&[0; 1200]);
-        assert!(Pending::new(target(), &[0; 1200], Rc::clone(&budget)).is_none());
+        assert!(held(target(), &[0; 1200], Rc::clone(&budget)).is_none());
         assert_eq!(a.queue.borrow().packets.len(), 2);
         drop(a);
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 3000);
@@ -657,7 +887,7 @@ mod tests {
     fn per_destination_limits_exclude_the_first_packet() {
         let budget = Rc::new(Cell::new(0));
         let target = Target::Ip("192.0.2.1:443".parse().unwrap());
-        let p = Pending::new(target, &vec![0; 60_000], Rc::clone(&budget)).unwrap();
+        let p = held(target, &vec![0; 60_000], Rc::clone(&budget)).unwrap();
         for _ in 0..20 {
             p.enqueue(&[0; 1000]);
         }
@@ -676,5 +906,99 @@ mod tests {
             protocol_timeout(53, Duration::from_secs(5)),
             Duration::from_secs(5)
         );
+    }
+
+    #[test]
+    fn queued_bytes_stop_exactly_at_the_per_destination_limit() {
+        let budget = Rc::new(Cell::new(0));
+        let target = Target::Ip("192.0.2.1:443".parse().unwrap());
+        let p = held(target, &[0; 100], Rc::clone(&budget)).unwrap();
+        p.enqueue(&[0; MAX_QUEUED_BYTES / 2]);
+        p.enqueue(&[0; MAX_QUEUED_BYTES / 2]);
+        assert_eq!(p.queue.borrow().packets.len(), 3);
+        p.enqueue(&[0; 1]);
+        assert_eq!(p.queue.borrow().packets.len(), 3);
+        assert_eq!(budget.get(), 100 + MAX_QUEUED_BYTES);
+    }
+
+    #[test]
+    fn the_server_wide_budget_fills_exactly() {
+        let target = || Target::Ip("192.0.2.1:443".parse().unwrap());
+        let budget = Rc::new(Cell::new(MAX_QUEUED_TOTAL - 1000));
+        let p = held(target(), &[0; 500], Rc::clone(&budget)).unwrap();
+        p.enqueue(&[0; 499]);
+        assert!(held(target(), &[0; 1], Rc::clone(&budget)).is_some());
+        assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 1);
+        p.enqueue(&[0; 1]);
+        assert_eq!(budget.get(), MAX_QUEUED_TOTAL);
+        p.enqueue(&[0; 1]);
+        assert!(held(target(), &[0; 1], Rc::clone(&budget)).is_none());
+        assert_eq!(p.queue.borrow().packets.len(), 3);
+    }
+
+    #[test]
+    fn limits_are_what_the_docs_say() {
+        // 65 507 bytes less the 54-byte prefix of a reply from IPv6, less the tag.
+        assert_eq!(REPLY_PREFIX_MAX, 54);
+        assert_eq!(MAX_REPLY_PAYLOAD, 65_437);
+        assert_eq!(MAX_QUEUED_TOTAL, 8 << 20);
+    }
+
+    #[test]
+    fn a_memo_matches_only_its_destination() {
+        let ip = Target::Ip("192.0.2.1:53".parse().unwrap());
+        assert!(is_for(
+            &ip,
+            &Address::Ip("[::ffff:192.0.2.1]:53".parse().unwrap())
+        ));
+        assert!(!is_for(&ip, &Address::Ip("192.0.2.1:54".parse().unwrap())));
+        assert!(!is_for(&ip, &Address::Domain("192.0.2.1", 53)));
+        let domain = Target::Domain("example.com".into(), 53);
+        assert!(is_for(&domain, &Address::Domain("example.com", 53)));
+        assert!(!is_for(&domain, &Address::Domain("example.com", 54)));
+        assert!(!is_for(&domain, &Address::Domain("example.org", 53)));
+        assert!(!is_for(
+            &domain,
+            &Address::Ip("192.0.2.1:53".parse().unwrap())
+        ));
+    }
+
+    #[test]
+    fn ipv4_only_sockets_look_up_ipv4_only() {
+        use Family::{V4, V6};
+        assert_eq!(
+            udp_families(Strategy::PreferIpv6, true),
+            Some((V6, Some(V4)))
+        );
+        assert_eq!(udp_families(Strategy::PreferIpv6, false), Some((V4, None)));
+        assert_eq!(udp_families(Strategy::PreferIpv4, false), Some((V4, None)));
+        assert_eq!(udp_families(Strategy::Ipv4Only, false), Some((V4, None)));
+        assert_eq!(udp_families(Strategy::Ipv6Only, false), None);
+    }
+
+    #[test]
+    fn usable_addresses_follow_the_socket_family_and_block_private() {
+        let public4: IpAddr = "8.8.8.8".parse().unwrap();
+        let public6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
+        let private: IpAddr = "10.0.0.1".parse().unwrap();
+        assert!(usable(public4, false, true));
+        assert!(!usable(public6, false, false));
+        assert!(usable(public6, true, true));
+        assert!(!usable(private, true, true));
+        assert!(usable(private, true, false));
+    }
+
+    #[test]
+    fn sessions_stay_while_recent_and_the_silent_longest_goes_first() {
+        let now = Instant::now() + Duration::from_secs(100);
+        let ago = |s| now - Duration::from_secs(s);
+        assert!(client_recent(ago(59), now));
+        assert!(!client_recent(ago(60), now));
+        let timeout = Duration::from_secs(10);
+        assert!(!outbound_idle(ago(10), timeout, now));
+        assert!(outbound_idle(ago(11), timeout, now));
+        let sessions = [(1, ago(61)), (2, ago(90)), (3, ago(5))];
+        assert_eq!(idlest(sessions.into_iter()), Some((2, ago(90))));
+        assert_eq!(idlest(std::iter::empty()), None);
     }
 }

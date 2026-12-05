@@ -1,6 +1,6 @@
 [package]
 name = "ssp-net"
-description = "Linux socket layer: socket options, TCP Fast Open, batched UDP I/O."
+description = "Linux socket layer: socket options, TCP Fast Open, unbuffered UDP sends, the monotonic clock."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

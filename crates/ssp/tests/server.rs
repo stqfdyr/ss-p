@@ -2,7 +2,13 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::{cell::Cell, net::SocketAddr, path::Path, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    net::SocketAddr,
+    path::Path,
+    rc::Rc,
+    time::Duration,
+};
 
 use ss2022::{
     Address, Method, Psk, Salt, TAG_LEN,
@@ -36,6 +42,8 @@ fn now() -> u64 {
 struct Running {
     tcp: SocketAddr,
     udp: SocketAddr,
+    /// Every UDP listen address, `udp` first.
+    udps: Vec<SocketAddr>,
     reloader: Reloader,
     _stop: oneshot::Sender<()>,
 }
@@ -71,7 +79,8 @@ fn start_tcp(tcp: &str) -> Running {
 fn start_config(config: Config) -> Running {
     let listeners = Listeners::bind(&config).unwrap();
     let tcp = listeners.tcp_addrs().unwrap()[0];
-    let udp = listeners.udp_addrs().unwrap()[0];
+    let udps = listeners.udp_addrs().unwrap();
+    let udp = udps[0];
     let (stop, stopped) = oneshot::channel();
     let (reloader, reloads) = ssp::reloader();
     tokio::task::spawn_local(async move {
@@ -85,6 +94,7 @@ fn start_config(config: Config) -> Running {
     Running {
         tcp,
         udp,
+        udps,
         reloader,
         _stop: stop,
     }
@@ -223,6 +233,18 @@ async fn read_response(stream: &mut TcpStream, salt_fill: u8, want: usize) -> Ve
 fn run(test: impl AsyncFnOnce()) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .build()
+        .unwrap();
+    LocalSet::new().block_on(&runtime, test());
+}
+
+/// On a paused clock that jumps to the next timer whenever every task
+/// waits: minutes of session timeouts pass at once. Packet timestamps still
+/// follow the wall clock.
+fn run_paused(test: impl AsyncFnOnce()) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
         .build()
         .unwrap();
     LocalSet::new().block_on(&runtime, test());
@@ -585,6 +607,472 @@ fn udp_relays_and_rejects_replays() {
             timeout(Duration::from_millis(300), socket.recv(&mut buf))
                 .await
                 .is_err()
+        );
+    });
+}
+
+/// Opens a reply from the server and returns its source and payload.
+fn open_reply(buf: &mut [u8]) -> (Address<'_>, &[u8]) {
+    let psk = psk();
+    let reply = open_server_packet(&HeaderKey::new(&psk), &psk, buf, now()).unwrap();
+    (reply.source, reply.payload)
+}
+
+#[test]
+fn udp_routes_many_new_destinations_at_once() {
+    run(async || {
+        let server = start();
+        let mut echoes = Vec::new();
+        for _ in 0..8 {
+            echoes.push(udp_echo().await);
+        }
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // One burst: the server reads all eight before any task of its own runs.
+        for (id, echo) in echoes.iter().enumerate() {
+            let packet = client_packet(51, id as u64, *echo, b"x");
+            socket.send_to(&packet, server.udp).await.unwrap();
+        }
+        let mut buf = vec![0u8; 2048];
+        let mut sources = Vec::new();
+        for _ in &echoes {
+            let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let (Address::Ip(source), _) = open_reply(&mut buf[..n]) else {
+                panic!("reply from a domain");
+            };
+            sources.push(source);
+        }
+        sources.sort_unstable();
+        echoes.sort_unstable();
+        assert_eq!(sources, echoes);
+    });
+}
+
+#[test]
+fn udp_drops_oversized_replies_whole() {
+    run(async || {
+        let server = start();
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 70_000];
+        // One byte more than a reply can carry: dropped, not cut short.
+        let packet = client_packet(52, 0, echo, &vec![1; 65_438]);
+        socket.send_to(&packet, server.udp).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), socket.recv(&mut buf))
+                .await
+                .is_err()
+        );
+        // The longest that fits comes back whole.
+        let packet = client_packet(52, 1, echo, &vec![2; 65_437]);
+        socket.send_to(&packet, server.udp).await.unwrap();
+        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_reply(&mut buf[..n]).1, vec![2; 65_437]);
+    });
+}
+
+/// A DNS server answering every A query with 127.0.0.1, and anything else
+/// with NODATA, after `delay`; keeps the questions it gets.
+async fn slow_dns(delay: Duration) -> (SocketAddr, Rc<RefCell<Vec<Vec<u8>>>>) {
+    let socket = Rc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = socket.local_addr().unwrap();
+    let asked: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+    let questions = Rc::clone(&asked);
+    tokio::task::spawn_local(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            // Header, question, then an 11-byte OPT record.
+            let question = buf[12..n - 11].to_vec();
+            let qtype =
+                u16::from_be_bytes([question[question.len() - 4], question[question.len() - 3]]);
+            let hit = qtype == 1;
+            questions.borrow_mut().push(question.clone());
+            let mut reply = buf[..2].to_vec();
+            reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(hit), 0, 0, 0, 0]);
+            reply.extend_from_slice(&question);
+            if hit {
+                reply.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            }
+            let socket = Rc::clone(&socket);
+            tokio::task::spawn_local(async move {
+                tokio::time::sleep(delay).await;
+                let _ = socket.send_to(&reply, from).await;
+            });
+        }
+    });
+    (addr, asked)
+}
+
+#[test]
+fn udp_route_outlives_its_outbound_closing_meanwhile() {
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::from_millis(800)).await;
+        let started = tokio::time::Instant::now();
+        let route = format!(
+            "[udp]\ntimeout = \"1s\"\n{OPEN_ROUTE}\
+             [[route.rules]]\ndomain = \"echo.test\"\naction = \"resolve\"\nstrategy = \"ipv4_only\"\n"
+        );
+        let server = start_with(dns, &route);
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        // The first sweep runs 5 s after the start; an outbound socket last
+        // used at 3.2 s is past its 1 s timeout then.
+        tokio::time::sleep_until(started + Duration::from_millis(3200)).await;
+        socket
+            .send_to(&client_packet(53, 0, echo, b"ip"), server.udp)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        // A new destination at 4.5 s: its lookup (0.8 s) spans that sweep.
+        tokio::time::sleep_until(started + Duration::from_millis(4500)).await;
+        let target = Address::Domain("echo.test", echo.port());
+        for id in 1..=2 {
+            socket
+                .send_to(&client_packet_to(53, id, &target, b"name"), server.udp)
+                .await
+                .unwrap();
+            let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+                .await
+                .expect("the queued packet and the next one both go out")
+                .unwrap();
+            assert_eq!(open_reply(&mut buf[..n]).1, b"name");
+        }
+    });
+}
+
+#[test]
+fn udp_holds_up_to_four_waiting_destinations() {
+    run_paused(async || {
+        let (dns, asked) = slow_dns(Duration::from_millis(800)).await;
+        let server = start_with(dns, OPEN_ROUTE);
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let send_to = async |id: u64, target: &Address<'_>| {
+            let packet = client_packet_to(57, id, target, b"x");
+            socket.send_to(&packet, server.udp).await.unwrap();
+        };
+        let names = ["a.test", "b.test", "c.test", "d.test"];
+        for (id, name) in (1..).zip(names) {
+            send_to(id, &Address::Domain(name, echo.port())).await;
+        }
+        // Four wait on their lookups; a destination decided on the spot
+        // still goes out, at once, and a fifth that would wait is dropped.
+        send_to(5, &Address::Ip(echo)).await;
+        send_to(6, &Address::Domain("e.test", echo.port())).await;
+        let started = tokio::time::Instant::now();
+        let n = timeout(Duration::from_secs(3), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_reply(&mut buf[..n]).0, Address::Ip(echo));
+        assert!(started.elapsed() < Duration::from_millis(800));
+        let mut answered = 0;
+        while timeout(Duration::from_secs(3), socket.recv(&mut buf))
+            .await
+            .is_ok()
+        {
+            answered += 1;
+        }
+        assert_eq!(answered, 4, "a.test to d.test, not e.test");
+        // The dropped one was never looked up, so it held no resolver slot.
+        let e_test = b"\x01e\x04test";
+        assert!(!asked.borrow().iter().any(|q| q.starts_with(e_test)));
+    });
+}
+
+/// A server with `max_udp_sessions` across two listen addresses.
+fn start_two_listeners(max_udp_sessions: usize, dns: SocketAddr) -> Running {
+    let listen = [0; 2].map(|_| format!("127.0.0.1:{}", free_port()));
+    start_config(config_with(
+        &[&listen[0], &listen[1]],
+        dns,
+        &format!("[limits]\nmax_udp_sessions = {max_udp_sessions}\n{OPEN_ROUTE}"),
+    ))
+}
+
+#[test]
+fn udp_session_ended_while_its_route_waits_sends_nothing() {
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::from_millis(800)).await;
+        let server = start_two_listeners(16, dns);
+        let (a, b) = (server.udps[0], server.udps[1]);
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = Address::Domain("x.test", sink.local_addr().unwrap().port());
+        socket
+            .send_to(&client_packet_to(75, 0, &target, b"late"), b)
+            .await
+            .unwrap();
+        // Idle until the session exists and its lookup is out (0.8 s to answer).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The listener goes while the lookup runs, and can come straight
+        // back: the session waiting on its route does not keep it bound.
+        let config = |listen: &[&str]| config_with(listen, dns, OPEN_ROUTE);
+        let (a, b) = (a.to_string(), b.to_string());
+        server.reloader.reload(config(&[&a])).await.unwrap();
+        tokio::task::yield_now().await;
+        server.reloader.reload(config(&[&a, &b])).await.unwrap();
+        // Once the lookup answers, the ended session sends nothing.
+        let mut buf = [0u8; 64];
+        assert!(
+            timeout(Duration::from_secs(2), sink.recv(&mut buf))
+                .await
+                .is_err()
+        );
+    });
+}
+
+#[test]
+fn udp_session_limit_evicts_across_listeners() {
+    run_paused(async || {
+        let echo = udp_echo().await;
+        let server = start_two_listeners(1, NO_DNS.parse().unwrap());
+        let (a, b) = (server.udps[0], server.udps[1]);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let mut answered = async |listener: SocketAddr, session: u64, id: u64| {
+            let packet = client_packet(session, id, echo, b"x");
+            socket.send_to(&packet, listener).await.unwrap();
+            timeout(Duration::from_millis(500), socket.recv(&mut buf))
+                .await
+                .is_ok()
+        };
+        let first = tokio::time::Instant::now();
+        assert!(answered(a, 71, 0).await);
+        assert!(!answered(b, 72, 0).await);
+        tokio::time::sleep_until(first + Duration::from_secs(59)).await;
+        assert!(!answered(b, 72, 1).await);
+        // Silent for exactly the minute it must be kept, the session on the
+        // first listener gives way to one on the second.
+        tokio::time::sleep_until(first + Duration::from_secs(60)).await;
+        assert!(answered(b, 72, 2).await);
+    });
+}
+
+#[test]
+fn udp_sessions_span_listeners() {
+    run(async || {
+        let echo = udp_echo().await;
+        let server = start_two_listeners(16, NO_DNS.parse().unwrap());
+        let (a, b) = (server.udps[0], server.udps[1]);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let packet = client_packet(73, 0, echo, b"x");
+        socket.send_to(&packet, a).await.unwrap();
+        let (_, from) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, a);
+        // The same packet replayed to the other listener meets the same window.
+        socket.send_to(&packet, b).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), socket.recv(&mut buf))
+                .await
+                .is_err()
+        );
+        // A client moving to the other listener gets its replies from there.
+        socket
+            .send_to(&client_packet(73, 1, echo, b"y"), b)
+            .await
+            .unwrap();
+        let (n, from) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((from, open_reply(&mut buf[..n]).1), (b, &b"y"[..]));
+
+        // Closing that listener ends the session, releasing the socket so
+        // the address can come back, but keeps its window.
+        let only_a = config_with(&[&a.to_string()], NO_DNS.parse().unwrap(), OPEN_ROUTE);
+        server.reloader.reload(only_a).await.unwrap();
+        tokio::task::yield_now().await;
+        let both = config_with(
+            &[&a.to_string(), &b.to_string()],
+            NO_DNS.parse().unwrap(),
+            OPEN_ROUTE,
+        );
+        server.reloader.reload(both).await.unwrap();
+        socket
+            .send_to(&client_packet(73, 1, echo, b"y"), a)
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), socket.recv(&mut buf))
+                .await
+                .is_err()
+        );
+        socket
+            .send_to(&client_packet(73, 2, echo, b"z"), a)
+            .await
+            .unwrap();
+        let (n, from) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((from, open_reply(&mut buf[..n]).1), (a, &b"z"[..]));
+    });
+}
+
+#[test]
+fn udp_outbound_closes_once_idle() {
+    run_paused(async || {
+        let server = start_with(
+            NO_DNS.parse().unwrap(),
+            &format!("[udp]\ntimeout = \"1s\"\n{OPEN_ROUTE}"),
+        );
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let packet = client_packet(54, 0, target.local_addr().unwrap(), b"hi");
+        client.send_to(&packet, server.udp).await.unwrap();
+        let (_, outbound) = timeout(Duration::from_secs(1), target.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        target.send_to(b"early", outbound).await.unwrap();
+        let n = timeout(Duration::from_secs(1), client.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_reply(&mut buf[..n]).1, b"early");
+        // Idle past 1 s when the sweep runs at 5 s: the socket is gone.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        target.send_to(b"late", outbound).await.unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), client.recv(&mut buf))
+                .await
+                .is_err()
+        );
+    });
+}
+
+#[test]
+fn udp_session_limit_evicts_only_silent_clients() {
+    run_paused(async || {
+        let echo = udp_echo().await;
+        let dir = std::env::temp_dir().join(format!("ssp-test-udp-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control = dir.join("control.sock");
+        let config = Config::parse(
+            &format!(
+                "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
+                 [limits]\nmax_udp_sessions = 1\n\
+                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n{OPEN_ROUTE}",
+                METHOD.name(),
+                control.display()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let server = start_config(config);
+        let status = async || {
+            let control = control.clone();
+            let status =
+                tokio::task::spawn_blocking(move || ssp::control::request(&control, "status"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            status
+                .lines()
+                .find(|l| l.starts_with("udp "))
+                .unwrap()
+                .to_owned()
+        };
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let mut answered = async |session: u64, id: u64| {
+            let packet = client_packet(session, id, echo, b"x");
+            socket.send_to(&packet, server.udp).await.unwrap();
+            timeout(Duration::from_millis(500), socket.recv(&mut buf))
+                .await
+                .is_ok()
+        };
+        assert!(answered(61, 0).await);
+        // While its client is recent the one session holds its slot. A
+        // packet that does not validate is counted as such, not as the limit.
+        assert!(!answered(62, 0).await);
+        socket.send_to(&[0x55; 64], server.udp).await.unwrap();
+        assert_eq!(status().await, "udp sessions=1 rejected: auth=1 limit=1");
+        // Its client silent for over a minute, the session gives way, though
+        // its outbound socket (5 min timeout) is still open.
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert!(answered(62, 1).await);
+        assert_eq!(status().await, "udp sessions=1 rejected: auth=1 limit=2");
+        assert!(!answered(61, 1).await);
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}
+
+#[test]
+fn udp_sniff_waits_only_for_quic_and_only_once() {
+    run_paused(async || {
+        let echo = udp_echo().await;
+        let chrome = quic_datagrams("chrome");
+        // The first half of a ClientHello: a QUIC sniff waits its 300 ms out.
+        // A second sniff rule does not wait again; one for HTTP only does not wait.
+        let sniff_twice = format!(
+            "{OPEN_ROUTE}[[route.rules]]\naction = \"sniff\"\n[[route.rules]]\naction = \"sniff\"\n"
+        );
+        let http_only =
+            format!("{OPEN_ROUTE}[[route.rules]]\naction = \"sniff\"\nsniffer = [\"http\"]\n");
+        for (route, waits) in [(sniff_twice, true), (http_only, false)] {
+            let server = start_with(NO_DNS.parse().unwrap(), &route);
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let started = tokio::time::Instant::now();
+            socket
+                .send_to(&client_packet(55, 0, echo, &chrome[0]), server.udp)
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(2), socket.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let took = started.elapsed();
+            if waits {
+                assert!(took >= Duration::from_millis(300), "{took:?}");
+                assert!(took < Duration::from_millis(600), "waited twice: {took:?}");
+            } else {
+                assert!(took < Duration::from_millis(300), "{took:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn udp_override_port_redirects_the_destination() {
+    run(async || {
+        let echo = udp_echo().await;
+        let route = format!(
+            "{OPEN_ROUTE}[[route.rules]]\nport = 9\naction = \"route-options\"\noverride_port = {}\n",
+            echo.port()
+        );
+        let server = start_with(NO_DNS.parse().unwrap(), &route);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let discard: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        socket
+            .send_to(&client_packet(56, 0, discard, b"moved"), server.udp)
+            .await
+            .unwrap();
+        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            open_reply(&mut buf[..n]),
+            (Address::Ip(echo), &b"moved"[..])
         );
     });
 }
@@ -1283,6 +1771,25 @@ fn conns_lists_and_closes_connections_and_sessions() {
             .unwrap();
         let list = ask("conns".into()).await.unwrap().unwrap();
         assert_eq!(list, "", "{list}");
+        // The closed session's replay window stays: a replay opens nothing,
+        // a fresh packet reopens the session.
+        client
+            .send_to(&client_packet(31, 0, udp_target, b"u"), udp)
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), client.recv(&mut buf))
+                .await
+                .is_err()
+        );
+        client
+            .send_to(&client_packet(31, 1, udp_target, b"v"), udp)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(2), client.recv(&mut buf))
+            .await
+            .expect("a new packet ID reopens the session")
+            .unwrap();
         let err = ask("close 999999".into()).await.unwrap().unwrap_err();
         assert!(err.contains("no connection"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();

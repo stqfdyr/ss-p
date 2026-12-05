@@ -47,9 +47,8 @@ const SUMMARY_INTERVAL: Duration = Duration::from_secs(600);
 pub(crate) struct Server {
     pub(crate) salts: RefCell<SaltPool>,
     pub(crate) stats: Stats,
-    /// Bytes of UDP datagrams held while their routes are decided, across
-    /// all sessions; see `udp::MAX_QUEUED_TOTAL`.
-    pub(crate) udp_queued: Rc<Cell<usize>>,
+    /// UDP sessions of every listener.
+    pub(crate) udp: udp::Relay,
     /// Relayed TCP connections and UDP sessions, for `ssp conns`.
     pub(crate) conns: Rc<Registry>,
     live: RefCell<Rc<Live>>,
@@ -111,7 +110,7 @@ impl Server {
         Self {
             salts: RefCell::new(SaltPool::new(live.config.limits.salt_pool, now())),
             stats: Stats::default(),
-            udp_queued: Rc::default(),
+            udp: udp::Relay::new(),
             conns: Rc::default(),
             live: RefCell::new(live),
             started: Instant::now(),
@@ -336,6 +335,7 @@ impl Listeners {
             running.open_control(path, UnixListener::from_std(listener)?);
         }
         let _summaries = AbortOnDrop(tokio::task::spawn_local(summaries(Rc::clone(&server))));
+        let _sweeper = AbortOnDrop(tokio::task::spawn_local(udp::sweep(Rc::clone(&server))));
         info!(
             listen = ?live.config.listen,
             method = %live.config.psk.method(),
