@@ -5,20 +5,23 @@
 use std::{
     collections::VecDeque,
     env, fs,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard, PoisonError},
     thread,
 };
 
 const HELP: &str = "\
 cargo xtask <command>
 
-  ci                 fmt check, clippy (warnings are errors), tests, cargo deny, cargo machete
+  ci [STEP...]       quality gate; STEP is fmt, clippy, test, deny or machete
+                     (default: all, in that order). test uses cargo-nextest when
+                     installed, else cargo test
   fuzz [SECONDS] [-j JOBS]
                      run every fuzz target for SECONDS (default 60), JOBS at a time
-                     (default: one per CPU); needs nightly and cargo-fuzz
+                     (default: one per CPU); needs cargo-fuzz and the toolchain in
+                     FUZZ_TOOLCHAIN (default nightly)
   interop DIR        run the interop example against ssserver and sslocal in DIR,
                      including sslocal against the ssp binary
   help               this text
@@ -28,13 +31,15 @@ cargo xtask <command>
 /// release except LTO, which serialises the build onto one core.
 const INTEROP_PROFILE: &str = "quick-release";
 
+const CI_STEPS: [&str; 5] = ["fmt", "clippy", "test", "deny", "machete"];
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let (cmd, rest) = args
         .split_first()
         .map_or(("", &[][..]), |(c, r)| (c.as_str(), r));
     let result = match cmd {
-        "ci" => ci(),
+        "ci" => ci(rest),
         "fuzz" => FuzzArgs::parse(rest).and_then(|args| fuzz(&args)),
         "interop" => interop(rest.first().map(String::as_str)),
         "" | "help" | "-h" | "--help" => {
@@ -52,47 +57,69 @@ fn main() -> ExitCode {
     }
 }
 
-fn ci() -> Result<(), String> {
-    let steps: &[(&str, &[&str])] = &[
-        ("fmt", &["fmt", "--all", "--check"]),
-        (
-            "fmt fuzz",
-            &[
+fn ci(steps: &[String]) -> Result<(), String> {
+    if let Some(unknown) = steps.iter().find(|s| !CI_STEPS.contains(&s.as_str())) {
+        return Err(format!(
+            "ci: unknown step {unknown}; steps are {}",
+            CI_STEPS.join(", ")
+        ));
+    }
+    for step in CI_STEPS {
+        if steps.is_empty() || steps.iter().any(|s| s == step) {
+            println!("==> {step}");
+            ci_step(step)?;
+        }
+    }
+    println!("ci: all steps passed");
+    Ok(())
+}
+
+fn ci_step(step: &str) -> Result<(), String> {
+    let cargo = || Command::new("cargo");
+    match step {
+        "fmt" => {
+            run(cargo().args(["fmt", "--all", "--check"]))?;
+            run(cargo().args([
                 "fmt",
                 "--manifest-path",
                 "fuzz/Cargo.toml",
                 "--all",
                 "--check",
-            ],
-        ),
-        (
+            ]))
+        }
+        "clippy" => run(cargo().args([
             "clippy",
-            &[
-                "clippy",
-                "--workspace",
-                "--all-targets",
-                "--locked",
-                "--",
-                "-D",
-                "warnings",
-            ],
-        ),
-        ("test", &["test", "--workspace", "--locked"]),
-        ("deny", &["deny", "--locked", "check"]),
-    ];
-    for (name, args) in steps {
-        println!("==> {name}");
-        run(Command::new("cargo").args(*args))?;
+            "--workspace",
+            "--all-targets",
+            "--locked",
+            "--",
+            "-D",
+            "warnings",
+        ])),
+        "test" if has_nextest() => {
+            run(cargo().args(["nextest", "run", "--workspace", "--locked"]))?;
+            // nextest does not run doctests.
+            run(cargo().args(["test", "--doc", "--workspace", "--locked"]))
+        }
+        "test" => run(cargo().args(["test", "--workspace", "--locked"])),
+        "deny" => run(cargo().args(["deny", "--locked", "check"])),
+        // Invoked directly: through `cargo machete` the subcommand name arrives as a path.
+        "machete" => run(&mut Command::new("cargo-machete")),
+        _ => unreachable!("steps are checked against CI_STEPS"),
     }
-    // Invoked directly: through `cargo machete` the subcommand name arrives as a path.
-    println!("==> machete");
-    run(&mut Command::new("cargo-machete"))?;
-    println!("ci: all steps passed");
-    Ok(())
+}
+
+fn has_nextest() -> bool {
+    Command::new("cargo")
+        .args(["nextest", "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 struct FuzzArgs {
-    seconds: u32,
+    seconds: NonZeroU32,
     jobs: NonZeroUsize,
 }
 
@@ -102,27 +129,28 @@ impl FuzzArgs {
         let mut jobs = None;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "-j" | "--jobs" => {
-                    let value = args.next().ok_or("fuzz: -j needs a number")?;
-                    jobs = Some(
-                        value
-                            .parse()
-                            .map_err(|_| "fuzz: JOBS must be a positive whole number")?,
-                    );
-                }
-                value if seconds.is_none() => {
-                    seconds = Some(
-                        value
-                            .parse()
-                            .map_err(|_| "fuzz: SECONDS must be a whole number")?,
-                    );
-                }
-                other => return Err(format!("fuzz: unexpected argument {other}")),
+            let value = match arg.as_str() {
+                "-j" | "--jobs" => Some(args.next().ok_or("fuzz: -j needs a number")?.as_str()),
+                other => other
+                    .strip_prefix("--jobs=")
+                    .or_else(|| other.strip_prefix("-j").filter(|v| !v.is_empty())),
+            };
+            if let Some(value) = value {
+                jobs = Some(value.parse().map_err(|_| {
+                    format!("fuzz: JOBS must be a positive whole number, not {value}")
+                })?);
+            } else if arg.starts_with('-') {
+                return Err(format!("fuzz: unknown option {arg}"));
+            } else if seconds.is_none() {
+                seconds = Some(arg.parse().map_err(|_| {
+                    format!("fuzz: SECONDS must be a positive whole number, not {arg}")
+                })?);
+            } else {
+                return Err(format!("fuzz: unexpected argument {arg}"));
             }
         }
         Ok(Self {
-            seconds: seconds.unwrap_or(60),
+            seconds: seconds.unwrap_or(NonZeroU32::new(60).unwrap_or(NonZeroU32::MIN)),
             jobs: jobs
                 .unwrap_or_else(|| thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)),
         })
@@ -132,12 +160,18 @@ impl FuzzArgs {
 /// Builds every target once, then runs them side by side: libFuzzer uses one
 /// core per process, so running them in turn leaves the others idle.
 fn fuzz(args: &FuzzArgs) -> Result<(), String> {
+    let toolchain = format!(
+        "+{}",
+        env::var("FUZZ_TOOLCHAIN").unwrap_or_else(|_| "nightly".to_owned())
+    );
     let listed = Command::new("cargo")
-        .args(["+nightly", "fuzz", "list"])
+        .args([&toolchain, "fuzz", "list"])
         .output()
         .map_err(|err| format!("cargo fuzz list: {err}"))?;
     if !listed.status.success() {
-        return Err("cargo fuzz list failed: install nightly and cargo-fuzz".to_owned());
+        return Err(format!(
+            "cargo {toolchain} fuzz list failed: install the toolchain and cargo-fuzz"
+        ));
     }
     let targets: VecDeque<String> = String::from_utf8_lossy(&listed.stdout)
         .lines()
@@ -146,13 +180,14 @@ fn fuzz(args: &FuzzArgs) -> Result<(), String> {
         .collect();
     // Explicit: cargo-fuzz otherwise targets the triple it was built for,
     // and a musl build of it cannot link the sanitizers.
-    let host = host_triple()?;
+    let host = host_triple(&toolchain)?;
     println!("==> fuzz build ({} targets)", targets.len());
-    run(Command::new("cargo").args(["+nightly", "fuzz", "build", "-O", "--target", &host]))?;
+    run(Command::new("cargo").args([&toolchain, "fuzz", "build", "-O", "--target", &host]))?;
 
     let fuzz_dir = workspace_root().join("fuzz");
-    let bin_dir = fuzz_dir.join("target").join(&host).join("release");
-    let log_dir = fuzz_dir.join("target").join("logs");
+    let target_dir = target_dir(Some(&fuzz_dir.join("Cargo.toml")))?;
+    let bin_dir = target_dir.join(&host).join("release");
+    let log_dir = target_dir.join("fuzz-logs");
     fs::create_dir_all(&log_dir).map_err(|err| format!("{}: {err}", log_dir.display()))?;
     let jobs = args.jobs.get().min(targets.len().max(1));
     println!(
@@ -166,16 +201,12 @@ fn fuzz(args: &FuzzArgs) -> Result<(), String> {
     thread::scope(|scope| {
         for _ in 0..jobs {
             scope.spawn(|| {
-                while let Some(target) = next(&queue) {
-                    let outcome = fuzz_one(&target, args.seconds, &fuzz_dir, &bin_dir, &log_dir);
-                    match outcome {
+                while let Some(target) = lock(&queue).pop_front() {
+                    match fuzz_one(&target, args.seconds, &fuzz_dir, &bin_dir, &log_dir) {
                         Ok(summary) => println!("ok   {target}: {summary}"),
                         Err(err) => {
                             println!("FAIL {target}: {err}");
-                            failures
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(target);
+                            lock(&failures).push(target);
                         }
                     }
                 }
@@ -184,7 +215,7 @@ fn fuzz(args: &FuzzArgs) -> Result<(), String> {
     });
     let failures = failures
         .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(PoisonError::into_inner);
     if failures.is_empty() {
         println!("fuzz: no crashes");
         Ok(())
@@ -197,18 +228,15 @@ fn fuzz(args: &FuzzArgs) -> Result<(), String> {
     }
 }
 
-fn next(queue: &Mutex<VecDeque<String>>) -> Option<String> {
-    queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .pop_front()
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Runs one target as `cargo fuzz run` would: its corpus directory and its
 /// artifact prefix, output to a log of its own. Returns libFuzzer's closing line.
 fn fuzz_one(
     target: &str,
-    seconds: u32,
+    seconds: NonZeroU32,
     fuzz_dir: &Path,
     bin_dir: &Path,
     log_dir: &Path,
@@ -224,7 +252,8 @@ fn fuzz_one(
     let err_log = log
         .try_clone()
         .map_err(|err| format!("{}: {err}", log_path.display()))?;
-    let status = Command::new(bin_dir.join(target))
+    let binary = bin_dir.join(target);
+    let status = Command::new(&binary)
         .arg(&corpus)
         .arg(format!("-artifact_prefix={}/", artifacts.display()))
         .arg(format!("-max_total_time={seconds}"))
@@ -232,7 +261,7 @@ fn fuzz_one(
         .stdout(log)
         .stderr(err_log)
         .status()
-        .map_err(|err| format!("{target}: {err}"))?;
+        .map_err(|err| format!("{}: {err}", binary.display()))?;
     let text = fs::read_to_string(&log_path).unwrap_or_default();
     if status.success() {
         let done = text
@@ -242,8 +271,8 @@ fn fuzz_one(
             .unwrap_or("finished");
         return Ok(done.to_owned());
     }
-    let tail: Vec<&str> = text.lines().rev().take(15).collect();
-    let tail: Vec<&str> = tail.into_iter().rev().collect();
+    let mut tail: Vec<&str> = text.lines().rev().take(15).collect();
+    tail.reverse();
     Err(format!(
         "{status}, log {}\n{}",
         log_path.display(),
@@ -251,9 +280,9 @@ fn fuzz_one(
     ))
 }
 
-fn host_triple() -> Result<String, String> {
+fn host_triple(toolchain: &str) -> Result<String, String> {
     let out = Command::new("rustc")
-        .args(["+nightly", "-vV"])
+        .args([toolchain, "-vV"])
         .output()
         .map_err(|err| format!("rustc -vV: {err}"))?;
     String::from_utf8_lossy(&out.stdout)
@@ -269,7 +298,7 @@ fn interop(dir: Option<&str>) -> Result<(), String> {
     run(Command::new("cargo")
         .args(["build", "-p", "ssp"])
         .args(profile))?;
-    let ssp = target_dir().join(INTEROP_PROFILE).join("ssp");
+    let ssp = target_dir(None)?.join(INTEROP_PROFILE).join("ssp");
     run(Command::new("cargo")
         .args(["run", "-p", "ss2022", "--example", "interop"])
         .args(profile)
@@ -285,10 +314,49 @@ fn workspace_root() -> PathBuf {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
-/// Where cargo puts build output: `CARGO_TARGET_DIR` when set (relative to the
-/// working directory, as cargo reads it), else `target` in the workspace.
-fn target_dir() -> PathBuf {
-    env::var_os("CARGO_TARGET_DIR").map_or_else(|| workspace_root().join("target"), PathBuf::from)
+/// Where cargo puts build output for a manifest (default: the workspace), as
+/// cargo itself resolves it: `CARGO_TARGET_DIR`, `build.target-dir` or `target`.
+fn target_dir(manifest: Option<&Path>) -> Result<PathBuf, String> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--format-version", "1", "--no-deps", "--locked"]);
+    if let Some(manifest) = manifest {
+        cmd.arg("--manifest-path").arg(manifest);
+    }
+    let out = cmd
+        .output()
+        .map_err(|err| format!("cargo metadata: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    json_string(&String::from_utf8_lossy(&out.stdout), "target_directory")
+        .map(PathBuf::from)
+        .ok_or_else(|| "cargo metadata printed no target_directory".to_owned())
+}
+
+/// The string value of `key` in compact JSON, unescaped. Enough for
+/// cargo's own output; xtask has no dependencies.
+fn json_string(json: &str, key: &str) -> Option<String> {
+    let start = json.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    let mut out = String::new();
+    let mut chars = json[start..].chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
 }
 
 fn run(cmd: &mut Command) -> Result<(), String> {
@@ -297,5 +365,48 @@ fn run(cmd: &mut Command) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{cmd:?} failed: {status}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fuzz_args(args: &[&str]) -> Result<FuzzArgs, String> {
+        FuzzArgs::parse(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn fuzz_arguments() {
+        let args = fuzz_args(&["20", "-j", "3"]).unwrap();
+        assert_eq!((args.seconds.get(), args.jobs.get()), (20, 3));
+        assert_eq!(fuzz_args(&["--jobs=2"]).unwrap().jobs.get(), 2);
+        assert_eq!(fuzz_args(&["-j5", "7"]).unwrap().seconds.get(), 7);
+        assert_eq!(fuzz_args(&[]).unwrap().seconds.get(), 60);
+        for bad in [
+            &["0"][..],
+            &["-j", "0"],
+            &["--jobs=x"],
+            &["--seconds"],
+            &["1", "2"],
+        ] {
+            assert!(fuzz_args(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn target_directory_from_metadata() {
+        let json = [
+            r#"{"packages":[],"target_directory":"/a \"b\"\\c"#,
+            "\\",
+            "u00e9",
+            r#"","version":1}"#,
+        ]
+        .concat();
+        assert_eq!(
+            json_string(&json, "target_directory").unwrap(),
+            "/a \"b\"\\c\u{e9}"
+        );
+        assert_eq!(json_string(&json, "missing"), None);
     }
 }

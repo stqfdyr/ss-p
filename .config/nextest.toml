@@ -1,0 +1,6 @@
+# A test still running after two minutes is killed rather than hanging the run.
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[profile.ci]
+fail-fast = false
