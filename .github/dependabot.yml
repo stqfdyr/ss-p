@@ -5,12 +5,20 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    # Dependabot waits 3 days by default; updates are taken as soon as they ship.
     cooldown:
-      default-days: 3
+      default-days: 0
     groups:
+      # Lockfile-only bumps, one pull request per directory.
       cargo:
         patterns: ["*"]
         update-types: [minor, patch]
+      # Breaking bumps touch manifests and code, so each dependency gets one
+      # pull request covering both workspaces.
+      cargo-major:
+        patterns: ["*"]
+        update-types: [major]
+        group-by: dependency-name
     commit-message:
       prefix: deps
 
@@ -20,7 +28,7 @@ updates:
       interval: weekly
       day: monday
     cooldown:
-      default-days: 3
+      default-days: 0
     groups:
       actions:
         patterns: ["*"]
