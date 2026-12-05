@@ -164,9 +164,10 @@ fn format(parser: &mut lexopt::Parser) -> Result<(), String> {
 fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::{
         io::Write as _,
-        os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     };
-    let permissions = std::fs::metadata(target)?.permissions();
+    let metadata = std::fs::metadata(target)?;
+    let permissions = metadata.permissions();
     let mut temporary = target.as_os_str().to_owned();
     temporary.push(format!(".ssp-format.{}", std::process::id()));
     let temporary = PathBuf::from(temporary);
@@ -177,6 +178,10 @@ fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
         .create_new(true)
         .mode(permissions.mode())
         .open(&temporary)?;
+    // The owner and group too, so a group that could read it still can. Only
+    // root may give a file away; anyone else keeps the file as their own, as
+    // with any other edit. Before the chmod, which a chown may clear bits of.
+    let _ = std::os::unix::fs::fchown(&file, Some(metadata.uid()), Some(metadata.gid()));
     let result = file
         .set_permissions(permissions)
         .and_then(|()| file.write_all(contents))
@@ -184,8 +189,13 @@ fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
         .and_then(|()| std::fs::rename(&temporary, target));
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
+        return result;
     }
-    result
+    // The rename survives a crash only once the directory is on disk.
+    match target.parent() {
+        Some(dir) => std::fs::File::open(dir)?.sync_all(),
+        None => Ok(()),
+    }
 }
 
 /// `ssp rule-set compile|decompile|match`, as in sing-box.

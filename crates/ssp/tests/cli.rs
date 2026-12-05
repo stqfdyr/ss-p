@@ -220,6 +220,13 @@ fn format_prints_or_rewrites_in_place() {
     fs::write(&file, messy).unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
     std::os::unix::fs::symlink(&file, &link).unwrap();
+    // As root, give the file away to check the owner and group are kept.
+    let owner = if fs::metadata(&file).unwrap().uid() == 0 {
+        std::os::unix::fs::chown(&file, Some(65_534), Some(65_534)).unwrap();
+        65_534
+    } else {
+        fs::metadata(&file).unwrap().uid()
+    };
 
     assert_eq!(stdout(&ssp(&["format", "-c", path])), tidy);
     assert_eq!(read(&file), messy, "printing leaves the file alone");
@@ -231,6 +238,10 @@ fn format_prints_or_rewrites_in_place() {
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
     let metadata = fs::metadata(&file).unwrap();
     assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+    assert_eq!(metadata.uid(), owner);
+    if owner == 65_534 {
+        assert_eq!(metadata.gid(), 65_534);
+    }
     let names: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name())

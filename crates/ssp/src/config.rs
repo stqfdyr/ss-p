@@ -580,7 +580,7 @@ impl Default for UdpConfig {
 
 impl UdpConfig {
     fn check(&self) -> Result<(), String> {
-        if self.timeout.get().is_zero() {
+        if self.enabled && self.timeout.get().is_zero() {
             return Err("udp.timeout must be positive; udp.enabled = false turns UDP off".into());
         }
         Ok(())
@@ -614,10 +614,14 @@ impl Default for Limits {
 }
 
 impl Limits {
-    fn check(&self) -> Result<(), String> {
-        if self.max_connections == 0 || self.max_udp_sessions == 0 || self.salt_pool == 0 {
+    fn check(&self, udp: bool) -> Result<(), String> {
+        if self.max_connections == 0 || self.salt_pool == 0 {
+            return Err("limits: max_connections and salt_pool must be positive".into());
+        }
+        if udp && self.max_udp_sessions == 0 {
             return Err(
-                "limits: max_connections, max_udp_sessions and salt_pool must be positive".into(),
+                "limits.max_udp_sessions must be positive; udp.enabled = false turns UDP off"
+                    .into(),
             );
         }
         Ok(())
@@ -772,7 +776,7 @@ impl Config {
             Psk::from_base64(method, encoded.trim()).map_err(|e| invalid(format!("psk: {e}")))?;
         raw.tcp.check().map_err(invalid)?;
         raw.udp.check().map_err(invalid)?;
-        raw.limits.check().map_err(invalid)?;
+        raw.limits.check(raw.udp.enabled).map_err(invalid)?;
         raw.dns.check().map_err(invalid)?;
         Ok(Self {
             listen: raw.listen,
@@ -790,23 +794,25 @@ impl Config {
 }
 
 /// Addresses that can all be bound at once: distinct, and no two on one port
-/// where one is unspecified and takes the other's traffic (an unspecified
-/// IPv6 listener accepts IPv4 too, see `ssp_net`). Port 0 binds a free port
-/// for each address, so it never clashes.
+/// where one is unspecified and takes the other's traffic. An unspecified
+/// IPv6 listener accepts IPv4 too (see `ssp_net`), and an IPv4-mapped IPv6
+/// address binds its IPv4 address. A wildcard on port 0 binds a free port,
+/// so it overlaps nothing.
 fn check_listen(listen: &[SocketAddr]) -> Result<(), String> {
     if listen.is_empty() {
         return Err("listen: at least one address".into());
     }
+    let ip = |addr: &SocketAddr| addr.ip().to_canonical();
     let covers = |wide: &SocketAddr, other: &SocketAddr| {
         wide.port() != 0
             && wide.port() == other.port()
-            && wide.ip().is_unspecified()
-            && (wide.is_ipv6() || other.is_ipv4())
+            && ip(wide).is_unspecified()
+            && (ip(wide).is_ipv6() || ip(other).is_ipv4())
     };
     for (i, addr) in listen.iter().enumerate() {
         for earlier in &listen[..i] {
-            if addr == earlier {
-                return Err(format!("listen: {addr} appears twice"));
+            if (ip(addr), addr.port()) == (ip(earlier), earlier.port()) {
+                return Err(format!("listen: {earlier} and {addr} are the same address"));
             }
             let pair = if covers(earlier, addr) {
                 Some((earlier, addr))
@@ -990,7 +996,7 @@ mod tests {
             ("[tcp]\nkeepalive_retries = 128\n", "keepalive_retries"),
             ("[udp]\ntimeout = \"0\"\n", "udp.timeout"),
             ("[limits]\nmax_connections = 0\n", "limits"),
-            ("[limits]\nmax_udp_sessions = 0\n", "limits"),
+            ("[limits]\nmax_udp_sessions = 0\n", "max_udp_sessions"),
             ("[limits]\nsalt_pool = 0\n", "limits"),
             ("[dns]\ntimeout = \"0\"\n", "dns: timeout"),
             ("[dns]\ncache_size = 0\n", "dns: timeout"),
@@ -1005,6 +1011,7 @@ mod tests {
             "[tcp]\nkeepalive_retries = 1\n",
             "[tcp]\nkeepalive = \"0\"\nkeepalive_interval = \"0\"\nkeepalive_retries = 0\n",
             "[dns]\nmin_ttl = \"1m\"\nmax_ttl = \"1m\"\n",
+            "[udp]\nenabled = false\ntimeout = \"0\"\n[limits]\nmax_udp_sessions = 0\n",
         ] {
             with(extra).unwrap();
         }
@@ -1016,13 +1023,23 @@ mod tests {
             check_listen(&addrs.iter().map(|a| a.parse().unwrap()).collect::<Vec<_>>())
         };
         assert!(listen(&[]).is_err());
-        assert!(listen(&["[::]:1", "[::]:1"]).unwrap_err().contains("twice"));
+        for same in [
+            ["[::]:1", "[::]:1"],
+            ["127.0.0.1:1", "[::ffff:127.0.0.1]:1"],
+        ] {
+            assert!(
+                listen(&same).unwrap_err().contains("same address"),
+                "{same:?}"
+            );
+        }
         for clash in [
             ["[::]:1", "0.0.0.0:1"],
             ["0.0.0.0:1", "[::]:1"],
             ["127.0.0.1:1", "[::]:1"],
             ["[::]:1", "[::1]:1"],
             ["0.0.0.0:1", "127.0.0.1:1"],
+            ["0.0.0.0:1", "[::ffff:127.0.0.1]:1"],
+            ["[::ffff:0.0.0.0]:1", "127.0.0.1:1"],
         ] {
             assert!(
                 listen(&clash).unwrap_err().contains("already accepts"),
@@ -1034,6 +1051,7 @@ mod tests {
             ["0.0.0.0:1", "[::1]:1"],
             ["127.0.0.1:1", "[::1]:1"],
             ["[::]:0", "0.0.0.0:0"],
+            ["[::ffff:0.0.0.0]:1", "[::1]:1"],
         ] {
             listen(&fine).unwrap();
         }
