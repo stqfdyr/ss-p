@@ -26,7 +26,7 @@ use tokio_rustls::TlsConnector;
 use tracing::{error, info, warn};
 
 use crate::{
-    config::Config,
+    config::{self, Config},
     conns::Registry,
     control::{self, Control},
     dns::Resolver,
@@ -415,7 +415,7 @@ impl Running {
 
     fn open_udp(&mut self, addr: SocketAddr, socket: Rc<UdpSocket>) {
         let task = tokio::task::spawn_local(udp::serve(Rc::clone(&self.server), socket));
-        if let Some(slot) = self.slots.iter_mut().find(|s| s.addr == addr) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| same(s.addr, addr)) {
             slot.udp = Some(AbortOnDrop(task));
         }
     }
@@ -467,7 +467,19 @@ impl Running {
         let mut tcp = Vec::new();
         let mut udp = Vec::new();
         for &addr in &config.listen {
-            let slot = self.slots.iter().find(|s| s.addr == addr);
+            let slot = self.slots.iter().find(|s| same(s.addr, addr));
+            // A listener this reload closes is still open while it binds.
+            if let Some(old) = self.slots.iter().map(|s| s.addr).find(|&old| {
+                !config.listen.iter().any(|&a| same(a, old)) && config::clash(old, addr).is_some()
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "listen {addr} clashes with {old}, which stays open until the reload \
+                         succeeds: remove {old} in one reload and add {addr} in the next, or restart"
+                    ),
+                ));
+            }
             if slot.is_none() {
                 let listener = bind_tcp(addr, config.tcp.fast_open)?;
                 tcp.push((addr, Rc::new(TcpListener::from_std(listener)?)));
@@ -518,6 +530,9 @@ impl Running {
                 }
             }
         }
+        if old.config.psk.as_bytes() != config.psk.as_bytes() {
+            info!("psk changed: clients still on the old key are refused");
+        }
         if old.config.log.level != config.log.level {
             logging::set_level(config.log.level);
         }
@@ -530,7 +545,8 @@ impl Running {
         *self.server.live.borrow_mut() = Rc::clone(&live);
 
         let listen = &live.config.listen;
-        self.slots.retain(|s| listen.contains(&s.addr));
+        self.slots
+            .retain(|s| listen.iter().any(|&a| same(a, s.addr)));
         if !live.config.udp.enabled {
             for slot in &mut self.slots {
                 slot.udp = None;
@@ -609,4 +625,10 @@ async fn summaries(server: Rc<Server>) {
             );
         }
     }
+}
+
+/// Whether two listen addresses bind the same socket address, so a listener
+/// on one serves the other.
+fn same(a: SocketAddr, b: SocketAddr) -> bool {
+    config::canonical(a) == config::canonical(b)
 }

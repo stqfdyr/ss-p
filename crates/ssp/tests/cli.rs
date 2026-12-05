@@ -83,16 +83,24 @@ struct Server(Child);
 
 impl Server {
     fn start(config: &Path, log: &Path, journal_stream: Option<&str>) -> Self {
+        match journal_stream {
+            Some(stream) => Self::start_with_env(config, log, &[("JOURNAL_STREAM", stream)]),
+            None => Self::start_with_env(config, log, &[]),
+        }
+    }
+
+    /// `ssp run` with these variables set; `JOURNAL_STREAM` and
+    /// `NOTIFY_SOCKET` are cleared otherwise.
+    fn start_with_env(config: &Path, log: &Path, env: &[(&str, &str)]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ssp"));
         command
             .args(["run", "-c"])
             .arg(config)
             .env_remove("JOURNAL_STREAM")
+            .env_remove("NOTIFY_SOCKET")
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(fs::File::options().append(true).open(log).unwrap());
-        if let Some(stream) = journal_stream {
-            command.env("JOURNAL_STREAM", stream);
-        }
         Self(command.spawn().unwrap())
     }
 
@@ -205,6 +213,62 @@ fn check_prints_warnings_and_rejects_invalid_files() {
     assert!(out.ends_with("ok\n"), "{out}");
     fs::write(&file, "listen = [").unwrap();
     fails(&["check", "-c", path], "parse");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Datagrams the server sends to `NOTIFY_SOCKET`, in order.
+fn notifications(socket: &std::os::unix::net::UnixDatagram, count: usize) -> Vec<String> {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut buf = [0u8; 256];
+    (0..count)
+        .map(|_| {
+            let n = socket.recv(&mut buf).unwrap();
+            String::from_utf8(buf[..n].to_vec()).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn systemd_hears_ready_reloading_and_stopping_and_sighup_reloads() {
+    use std::os::linux::net::SocketAddrExt as _;
+    let dir = scratch("notify");
+    let file = dir.join("config.toml");
+    fs::write(&file, config(free_port(), "info", "")).unwrap();
+    let (log, _) = log_file(&dir);
+    let path = dir.join("notify");
+    let abstract_name = format!("ssp-test-notify-{}", std::process::id());
+    let by_path = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+    let by_name = std::os::unix::net::UnixDatagram::bind_addr(
+        &std::os::unix::net::SocketAddr::from_abstract_name(&abstract_name).unwrap(),
+    )
+    .unwrap();
+    for (socket, value) in [
+        (&by_path, path.to_str().unwrap().to_owned()),
+        (&by_name, format!("@{abstract_name}")),
+    ] {
+        let server = Server::start_with_env(&file, &log, &[("NOTIFY_SOCKET", &value)]);
+        assert_eq!(notifications(socket, 1), ["READY=1"]);
+        let pid = server.0.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let reload = notifications(socket, 2);
+        let usec = reload[0]
+            .strip_prefix("RELOADING=1\nMONOTONIC_USEC=")
+            .unwrap();
+        assert!(usec.parse::<u64>().unwrap() > 0, "{}", reload[0]);
+        assert_eq!(reload[1], "READY=1");
+        server.terminate();
+        assert_eq!(notifications(socket, 1), ["STOPPING=1"]);
+    }
+    let log = read(&log);
+    assert_eq!(log.matches("configuration reloaded").count(), 2, "{log}");
     fs::remove_dir_all(&dir).unwrap();
 }
 

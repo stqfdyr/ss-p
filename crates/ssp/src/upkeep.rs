@@ -14,7 +14,7 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{Config, Local, Remote, Stamp, client_only_warning, parse_set},
+    config::{Config, Local, Origin, Remote, Stamp, client_only_warning, parse_set},
     fetch::{self, Fetched},
     server::{AbortOnDrop, Live},
 };
@@ -96,33 +96,53 @@ async fn watch_local(live: Rc<Live>, local: Local) {
 /// Downloads a remote rule-set when its copy is missing or older than the
 /// update interval, then on every interval; a valid download replaces the
 /// set in the router and the copy on disk. Failures keep what was there.
-async fn keep_updated(live: Rc<Live>, remote: Remote, tls: Option<TlsConnector>) {
-    // A download that finished while this configuration loaded is on disk
-    // but not in the router.
-    if Stamp::of(&remote.cache).is_some_and(|s| Some(s) != remote.loaded) {
-        load_file(
-            &live,
-            remote.index,
-            &remote.tag,
-            &remote.cache,
-            remote.binary,
-        )
-        .await;
+async fn keep_updated(live: Rc<Live>, mut remote: Remote, tls: Option<TlsConnector>) {
+    if remote.loaded.is_some() && Stamp::of(&remote.cache) != remote.loaded {
+        // The copy changed while this configuration loaded: a download that
+        // finished then is on disk but not in the router.
+        let mut copy = remote.clone();
+        let loaded =
+            tokio::task::spawn_blocking(move || copy.load_cache().map(|set| (set, copy.loaded)))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+        remote.loaded = match loaded {
+            Ok((set, stamp)) => {
+                if let Some(warning) = client_only_warning(&remote.tag, &set) {
+                    warn!("{warning}");
+                }
+                info!(tag = %remote.tag, rules = set.len(), "rule-set reloaded from its cache");
+                live.set_rule_set(remote.index, set);
+                stamp
+            }
+            Err(e) => {
+                warn!(tag = %remote.tag, error = %e, "rule-set cache unusable; keeping the rules in force");
+                None
+            }
+        };
     }
-    let age = std::fs::metadata(&remote.cache)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok());
-    let mut wait = age.map_or(Duration::ZERO, |age| {
-        remote.update_interval.saturating_sub(age)
-    });
-    let mut etag = age
-        .and_then(|_| std::fs::read_to_string(&remote.etag).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    // Without a copy loaded from this URL (none, unparsable, another URL's,
+    // half-stored, or of unknown origin) it downloads at once, in full.
+    let (mut wait, mut etag) = (Duration::ZERO, None);
+    if remote.loaded.is_some() && remote.origin() == Origin::Url {
+        let age = std::fs::metadata(&remote.cache)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        if let Some(age) = age {
+            wait = remote.update_interval.saturating_sub(age);
+            etag = std::fs::read_to_string(&remote.etag)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+    }
     loop {
         sleep(wait).await;
         wait = remote.update_interval;
+        // Revalidating a copy that is gone would leave the disk without one.
+        if Stamp::of(&remote.cache).is_none() {
+            etag = None;
+        }
         match fetch::fetch(&live, tls.as_ref(), &remote.url, etag.as_deref()).await {
             Ok(Fetched::NotModified) => {
                 debug!(tag = %remote.tag, "rule-set unchanged");
@@ -139,10 +159,15 @@ async fn keep_updated(live: Rc<Live>, remote: Remote, tls: Option<TlsConnector>)
                 Ok(set) => {
                     let rules = set.len();
                     live.set_rule_set(remote.index, set);
-                    if let Err(e) = store(&remote, &body, new_etag.as_deref()) {
-                        warn!(tag = %remote.tag, error = %e, "rule-set updated but not saved");
-                    }
-                    etag = new_etag;
+                    // An ETag is only sent for the copy on disk it names.
+                    etag = match store(&remote, &body, new_etag.as_deref()) {
+                        Ok(()) => new_etag,
+                        Err(e) => {
+                            warn!(tag = %remote.tag, error = %e, "rule-set updated but not saved");
+                            wait = RETRY_AFTER.min(remote.update_interval);
+                            None
+                        }
+                    };
                     info!(tag = %remote.tag, rules, bytes = body.len(), "rule-set updated");
                 }
                 Err(e) => {
@@ -158,7 +183,14 @@ async fn keep_updated(live: Rc<Live>, remote: Remote, tls: Option<TlsConnector>)
     }
 }
 
-/// Writes the copy and its `ETag`, each through a temporary file and a rename.
+/// Writes the copy, the URL it came from and its `ETag`, each through a
+/// temporary file and a rename. The copy and its origin cannot change at
+/// once: an origin naming another URL (or none) is emptied before the copy
+/// changes, so neither a reader racing this (see `Remote::load_cache`) nor a
+/// restart after a crash in between takes one URL's copy for another's; an
+/// origin naming this URL stays, true of the old copy and the new. The
+/// `ETag` goes before the copy changes and comes back after, so it never
+/// names another copy.
 fn store(remote: &Remote, body: &[u8], etag: Option<&str>) -> io::Result<()> {
     if let Some(dir) = remote.cache.parent() {
         std::fs::create_dir_all(dir)?;
@@ -168,12 +200,86 @@ fn store(remote: &Remote, body: &[u8], etag: Option<&str>) -> io::Result<()> {
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, path)
     };
+    if remote.origin() != Origin::Url {
+        replace(&remote.origin, b"")?;
+    }
+    match std::fs::remove_file(&remote.etag) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     replace(&remote.cache, body)?;
-    match etag {
-        Some(etag) => replace(&remote.etag, etag.as_bytes()),
-        None => match std::fs::remove_file(&remote.etag) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        },
+    replace(&remote.origin, remote.url.to_string().as_bytes())?;
+    etag.map_or(Ok(()), |etag| replace(&remote.etag, etag.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(url: &str) -> Config {
+        Config::parse(
+            &format!(
+                "listen = [\"127.0.0.1:0\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
+                 psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"\n[route]\ncache_dir = \"/nonexistent\"\n\
+                 [[route.rule_set]]\ntag = \"t\"\ntype = \"remote\"\nurl = \"{url}\"\n"
+            ),
+            Path::new("."),
+        )
+        .unwrap()
+    }
+
+    /// The remote set of a configuration whose cache is in `dir`.
+    fn remote_in(dir: &Path, url: &str) -> Remote {
+        let text = format!(
+            "listen = [\"127.0.0.1:0\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
+             psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"\n[route]\ncache_dir = \"{}\"\n\
+             [[route.rule_set]]\ntag = \"t\"\ntype = \"remote\"\nurl = \"{url}\"\n",
+            dir.display()
+        );
+        Config::parse(&text, Path::new("."))
+            .unwrap()
+            .route
+            .remotes
+            .remove(0)
+    }
+
+    #[test]
+    fn a_failed_store_keeps_an_origin_naming_this_url_and_drops_the_etag() {
+        let dir = std::env::temp_dir().join(format!("ssp-test-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://h/t.srs";
+        let remote = remote_in(&dir, url);
+        std::fs::write(&remote.origin, url).unwrap();
+        std::fs::write(&remote.etag, "\"v1\"").unwrap();
+        // The copy cannot be replaced: a directory with something in it.
+        std::fs::create_dir_all(remote.cache.join("x")).unwrap();
+        assert!(store(&remote, b"new", Some("\"v2\"")).is_err());
+        assert_eq!(std::fs::read_to_string(&remote.origin).unwrap(), url);
+        assert!(!remote.etag.exists());
+        // An origin naming another URL is emptied first and stays so.
+        std::fs::write(&remote.origin, "https://h/other.srs").unwrap();
+        assert!(store(&remote, b"new", None).is_err());
+        assert_eq!(std::fs::read_to_string(&remote.origin).unwrap(), "");
+        std::fs::remove_dir_all(&remote.cache).unwrap();
+        store(&remote, b"new", Some("\"v2\"")).unwrap();
+        assert_eq!(std::fs::read(&remote.cache).unwrap(), b"new");
+        assert_eq!(remote.origin(), Origin::Url);
+        assert_eq!(std::fs::read_to_string(&remote.etag).unwrap(), "\"v2\"");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tls_is_set_up_only_for_https_downloads() {
+        assert!(
+            tls_for(&config("https://example.com/t.srs"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            tls_for(&config("http://example.com/t.srs"))
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -84,8 +84,59 @@ pub struct Remote {
     pub cache: PathBuf,
     /// The `ETag` of `cache`, for revalidation.
     pub etag: PathBuf,
-    /// `cache` as it was when loaded; a later copy is read again.
+    /// The URL `cache` was downloaded from: a copy from another URL, after
+    /// the configuration changed it, is not this set.
+    pub origin: PathBuf,
+    /// `cache` as it was when loaded; a later copy is read again. `None`
+    /// when no usable copy was loaded, so the download starts at once.
     pub loaded: Option<Stamp>,
+}
+
+/// Where the cached copy of a remote rule-set came from, by its `origin` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// This set's URL.
+    Url,
+    /// No record: a copy kept from before origins were recorded. It is used
+    /// as before but downloaded again at once.
+    Unknown,
+    /// Another URL, or a download from this URL over another URL's copy
+    /// that did not finish storing.
+    Other,
+}
+
+impl Remote {
+    /// The cached copy, when it parses and `origin` vouches for it the same
+    /// way before and after the read: a download over another URL's copy
+    /// empties the origin before it replaces the copy, and one over this
+    /// URL's copy leaves it, as both copies are from this URL. Records the
+    /// version read in `loaded`, taken before the read.
+    ///
+    /// # Errors
+    /// No copy, one this set cannot use, or one that does not parse.
+    pub fn load_cache(&mut self) -> Result<RuleSet, String> {
+        self.loaded = None;
+        let origin = self.origin();
+        let stamp = Stamp::of(&self.cache);
+        let bytes = std::fs::read(&self.cache).map_err(|_| "not downloaded yet".to_owned())?;
+        if origin == Origin::Other || self.origin() != origin {
+            return Err("cached copy is not from this url".to_owned());
+        }
+        let set =
+            parse_set(&bytes, self.binary).map_err(|e| format!("cached copy unusable ({e})"))?;
+        self.loaded = stamp;
+        Ok(set)
+    }
+
+    /// What `origin` says about the cached copy.
+    #[must_use]
+    pub fn origin(&self) -> Origin {
+        match std::fs::read_to_string(&self.origin) {
+            Ok(s) if s.trim() == self.url.to_string() => Origin::Url,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Origin::Unknown,
+            _ => Origin::Other,
+        }
+    }
 }
 
 /// A rule-set file and the version of it that was loaded.
@@ -217,14 +268,9 @@ impl RawRoute {
             let context = |e: String| invalid(format!("route.rule_set {:?}: {e}", raw.tag));
             let set = match raw.kind {
                 SetKind::Remote => {
-                    let remote = raw.remote(index, cache_dir.as_deref()).map_err(context)?;
-                    let cached = std::fs::read(&remote.cache)
-                        .map_err(|_| "not downloaded yet".to_owned())
-                        .and_then(|bytes| {
-                            parse_set(&bytes, remote.binary)
-                                .map_err(|e| format!("cached copy unusable ({e})"))
-                        });
-                    let set = cached
+                    let mut remote = raw.remote(index, cache_dir.as_deref()).map_err(context)?;
+                    let set = remote
+                        .load_cache()
                         .map_err(|why| {
                             warnings.push(format!(
                                 "rule-set {:?}: {why}; matching nothing until downloaded",
@@ -368,19 +414,17 @@ impl RawRuleSet {
         if update_interval.is_zero() {
             return Err("update_interval must be positive".into());
         }
-        let cache = dir.join(format!(
-            "{}.{}",
-            self.tag,
-            if binary { "srs" } else { "json" }
-        ));
+        // The ETag and origin belong to one copy, so each format has its own.
+        let name = format!("{}.{}", self.tag, if binary { "srs" } else { "json" });
         Ok(Remote {
             index,
             tag: self.tag.clone(),
             binary,
             update_interval,
-            loaded: Stamp::of(&cache),
-            cache,
-            etag: dir.join(format!("{}.etag", self.tag)),
+            cache: dir.join(&name),
+            etag: dir.join(format!("{name}.etag")),
+            origin: dir.join(format!("{name}.url")),
+            loaded: None,
             url,
         })
     }
@@ -802,26 +846,12 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), String> {
     if listen.is_empty() {
         return Err("listen: at least one address".into());
     }
-    let ip = |addr: &SocketAddr| addr.ip().to_canonical();
-    let covers = |wide: &SocketAddr, other: &SocketAddr| {
-        wide.port() != 0
-            && wide.port() == other.port()
-            && ip(wide).is_unspecified()
-            && (ip(wide).is_ipv6() || ip(other).is_ipv4())
-    };
     for (i, addr) in listen.iter().enumerate() {
         for earlier in &listen[..i] {
-            if (ip(addr), addr.port()) == (ip(earlier), earlier.port()) {
+            if canonical(*addr) == canonical(*earlier) {
                 return Err(format!("listen: {earlier} and {addr} are the same address"));
             }
-            let pair = if covers(earlier, addr) {
-                Some((earlier, addr))
-            } else if covers(addr, earlier) {
-                Some((addr, earlier))
-            } else {
-                None
-            };
-            if let Some((wide, other)) = pair {
+            if let Some((wide, other)) = clash(*earlier, *addr) {
                 return Err(format!(
                     "listen: {wide} already accepts connections to {other}; keep one"
                 ));
@@ -829,6 +859,35 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The address a listener on `addr` binds: an IPv4-mapped IPv6 address is
+/// its IPv4 address.
+#[must_use]
+pub fn canonical(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
+/// Two different listen addresses that cannot both be bound, as (wide,
+/// other): one port other than 0, and `wide` is unspecified and covers
+/// `other`'s family.
+#[must_use]
+pub fn clash(a: SocketAddr, b: SocketAddr) -> Option<(SocketAddr, SocketAddr)> {
+    let covers = |wide: SocketAddr, other: SocketAddr| {
+        let (w, o) = (canonical(wide), canonical(other));
+        w != o
+            && w.port() != 0
+            && w.port() == o.port()
+            && w.ip().is_unspecified()
+            && (w.is_ipv6() || o.is_ipv4())
+    };
+    if covers(a, b) {
+        Some((a, b))
+    } else if covers(b, a) {
+        Some((b, a))
+    } else {
+        None
+    }
 }
 
 fn base_of(path: &Path) -> &Path {
@@ -1058,6 +1117,17 @@ mod tests {
     }
 
     #[test]
+    fn clash_compares_ipv4_mapped_addresses_as_ipv4() {
+        let clashes = |a: &str, b: &str| clash(a.parse().unwrap(), b.parse().unwrap()).is_some();
+        assert!(clashes("[::ffff:0.0.0.0]:1", "127.0.0.1:1"));
+        assert!(clashes("[::]:1", "127.0.0.1:1"));
+        assert!(!clashes("127.0.0.1:1", "[::ffff:127.0.0.1]:1"));
+        assert!(!clashes("0.0.0.0:1", "[::ffff:0.0.0.0]:1"));
+        assert!(!clashes("[::]:0", "127.0.0.1:0"));
+        assert!(!clashes("0.0.0.0:1", "[::1]:1"));
+    }
+
+    #[test]
     fn dns_settings_reach_the_cache() {
         let config = with(
             "[dns]\nmin_ttl = \"1s\"\nmax_ttl = \"2s\"\nnegative_ttl = \"3s\"\nstale = \"4s\"\ncache_size = 5\n",
@@ -1129,7 +1199,8 @@ mod tests {
         };
         let ok = remote("a-b_c.1", "").unwrap();
         assert_eq!(ok.cache, Path::new("/cache/a-b_c.1.srs"));
-        assert_eq!(ok.etag, Path::new("/cache/a-b_c.1.etag"));
+        assert_eq!(ok.etag, Path::new("/cache/a-b_c.1.srs.etag"));
+        assert_eq!(ok.origin, Path::new("/cache/a-b_c.1.srs.url"));
         assert_eq!(ok.update_interval, DEFAULT_UPDATE_INTERVAL);
         assert_eq!(ok.loaded, None);
         for bad in ["", ".hidden", "a/b", "a b"] {
@@ -1142,6 +1213,40 @@ mod tests {
         );
         let set = rule_set("tag = \"t\"\ntype = \"remote\"\nurl = \"https://h/a.srs\"\n");
         assert!(set.remote(0, None).unwrap_err().contains("cache_dir"));
+    }
+
+    #[test]
+    fn remote_copies_are_used_by_what_their_origin_says() {
+        let dir = scratch("origin");
+        let url = "https://h/a.srs";
+        let mut remote = rule_set(&format!(
+            "tag = \"t\"\ntype = \"remote\"\nurl = \"{url}\"\n"
+        ))
+        .remote(0, Some(&dir))
+        .unwrap();
+        let set = br#"{"version":3,"rules":[{"domain":"a.test"}]}"#;
+        std::fs::write(dir.join("t.srs"), set).unwrap();
+        remote.binary = false;
+        // Unknown: kept from before origins were recorded.
+        assert_eq!(remote.origin(), Origin::Unknown);
+        assert!(remote.load_cache().is_ok());
+        assert!(remote.loaded.is_some());
+        // A download that did not finish storing, or another URL's copy.
+        for other in ["", "https://h/b.srs"] {
+            std::fs::write(dir.join("t.srs.url"), other).unwrap();
+            assert_eq!(remote.origin(), Origin::Other);
+            assert!(
+                remote
+                    .load_cache()
+                    .unwrap_err()
+                    .contains("not from this url")
+            );
+            assert!(remote.loaded.is_none());
+        }
+        std::fs::write(dir.join("t.srs.url"), format!("{url}\n")).unwrap();
+        assert_eq!(remote.origin(), Origin::Url);
+        assert!(remote.load_cache().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
