@@ -144,11 +144,14 @@ fn fuzz(args: &FuzzArgs) -> Result<(), String> {
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect();
+    // Explicit: cargo-fuzz otherwise targets the triple it was built for,
+    // and a musl build of it cannot link the sanitizers.
+    let host = host_triple()?;
     println!("==> fuzz build ({} targets)", targets.len());
-    run(Command::new("cargo").args(["+nightly", "fuzz", "build", "-O"]))?;
+    run(Command::new("cargo").args(["+nightly", "fuzz", "build", "-O", "--target", &host]))?;
 
     let fuzz_dir = workspace_root().join("fuzz");
-    let bin_dir = fuzz_dir.join("target").join(host_triple()?).join("release");
+    let bin_dir = fuzz_dir.join("target").join(&host).join("release");
     let log_dir = fuzz_dir.join("target").join("logs");
     fs::create_dir_all(&log_dir).map_err(|err| format!("{}: {err}", log_dir.display()))?;
     let jobs = args.jobs.get().min(targets.len().max(1));
