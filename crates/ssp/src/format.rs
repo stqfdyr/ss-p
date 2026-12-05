@@ -10,8 +10,8 @@ use toml_edit::{Decor, DocumentMut, Item, RawString, Table};
 /// The formatted text of a configuration file.
 ///
 /// # Errors
-/// The text is not TOML, or formatting would change a value (trailing
-/// spaces inside a multi-line string).
+/// The text is not TOML, or formatting would change a value (a multi-line
+/// string with trailing spaces or consecutive blank lines).
 pub fn format(text: &str) -> Result<String, String> {
     let mut doc: DocumentMut = text
         .parse()

@@ -3,6 +3,7 @@
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
@@ -151,14 +152,44 @@ impl Default for RawRoute {
 struct RawRuleSet {
     tag: String,
     #[serde(rename = "type")]
-    kind: String,
-    /// `binary` (.srs) or `source` (JSON); defaults from the file extension.
-    format: Option<String>,
+    kind: SetKind,
+    /// Defaults from the file extension.
+    format: Option<SetFormat>,
     path: Option<String>,
     url: Option<String>,
-    update_interval: Option<Secs>,
+    update_interval: Option<Span>,
     #[serde(default)]
     rules: Vec<HeadlessRuleOptions>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SetKind {
+    /// Rules written in the configuration.
+    Inline,
+    /// A file, reloaded when it changes.
+    Local,
+    /// Downloaded and kept up to date.
+    Remote,
+}
+
+impl fmt::Display for SetKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Inline => "inline",
+            Self::Local => "local",
+            Self::Remote => "remote",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SetFormat {
+    /// sing-box `.srs`.
+    Binary,
+    /// sing-box JSON.
+    Source,
 }
 
 const DEFAULT_UPDATE_INTERVAL: Duration = Duration::from_hours(24);
@@ -184,41 +215,42 @@ impl RawRoute {
         let mut locals = Vec::new();
         for (index, raw) in self.rule_set.iter().enumerate() {
             let context = |e: String| invalid(format!("route.rule_set {:?}: {e}", raw.tag));
-            let set = if raw.kind == "remote" {
-                let mut remote = raw.remote(index, cache_dir.as_deref()).map_err(context)?;
-                remote.loaded = Stamp::of(&remote.cache);
-                let cached = std::fs::read(&remote.cache)
-                    .map_err(|_| "not downloaded yet".to_owned())
-                    .and_then(|bytes| {
-                        parse_set(&bytes, remote.binary)
-                            .map_err(|e| format!("cached copy unusable ({e})"))
-                    });
-                let set = cached
-                    .map_err(|why| {
+            let set = match raw.kind {
+                SetKind::Remote => {
+                    let remote = raw.remote(index, cache_dir.as_deref()).map_err(context)?;
+                    let cached = std::fs::read(&remote.cache)
+                        .map_err(|_| "not downloaded yet".to_owned())
+                        .and_then(|bytes| {
+                            parse_set(&bytes, remote.binary)
+                                .map_err(|e| format!("cached copy unusable ({e})"))
+                        });
+                    let set = cached
+                        .map_err(|why| {
+                            warnings.push(format!(
+                                "rule-set {:?}: {why}; matching nothing until downloaded",
+                                raw.tag
+                            ));
+                        })
+                        .ok();
+                    if !remote.url.https {
                         warnings.push(format!(
-                            "rule-set {:?}: {why}; matching nothing until downloaded",
+                            "rule-set {:?}: downloaded without TLS, anyone on the path can change it",
                             raw.tag
                         ));
-                    })
-                    .ok();
-                if !remote.url.https {
-                    warnings.push(format!(
-                        "rule-set {:?}: downloaded without TLS, anyone on the path can change it",
-                        raw.tag
-                    ));
+                    }
+                    remotes.push(remote);
+                    set
                 }
-                remotes.push(remote);
-                set
-            } else if raw.kind == "local" {
-                let local = raw.local(index, base).map_err(context)?;
-                let bytes = std::fs::read(&local.path)
-                    .map_err(|e| context(format!("read {}: {e}", local.path.display())))?;
-                let set = parse_set(&bytes, local.binary)
-                    .map_err(|e| context(format!("{}: {e}", local.path.display())))?;
-                locals.push(local);
-                Some(set)
-            } else {
-                Some(raw.inline().map_err(context)?)
+                SetKind::Local => {
+                    let local = raw.local(index, base).map_err(context)?;
+                    let bytes = std::fs::read(&local.path)
+                        .map_err(|e| context(format!("read {}: {e}", local.path.display())))?;
+                    let set = parse_set(&bytes, local.binary)
+                        .map_err(|e| context(format!("{}: {e}", local.path.display())))?;
+                    locals.push(local);
+                    Some(set)
+                }
+                SetKind::Inline => Some(raw.inline().map_err(context)?),
             };
             let Some(set) = set else { continue };
             warnings.extend(client_only_warning(&raw.tag, &set));
@@ -280,17 +312,16 @@ impl RawRuleSet {
             ("update_interval", self.update_interval.is_some()),
         ];
         match fields.iter().find(|(f, set)| *set && !wanted.contains(f)) {
-            Some((field, _)) => Err(format!("{field} does not apply to type {:?}", self.kind)),
+            Some((field, _)) => Err(format!("{field} does not apply to type \"{}\"", self.kind)),
             None => Ok(()),
         }
     }
 
     /// `binary` from the `format` field, else from the extension of `name`.
     fn binary(&self, name: &str) -> Result<bool, String> {
-        match self.format.as_deref() {
-            Some("binary") => Ok(true),
-            Some("source") => Ok(false),
-            Some(other) => Err(format!("format {other:?}: use binary or source")),
+        match self.format {
+            Some(SetFormat::Binary) => Ok(true),
+            Some(SetFormat::Source) => Ok(false),
             None => match Path::new(name).extension().and_then(|e| e.to_str()) {
                 Some(e) if e.eq_ignore_ascii_case("srs") => Ok(true),
                 Some(e) if e.eq_ignore_ascii_case("json") => Ok(false),
@@ -300,9 +331,6 @@ impl RawRuleSet {
     }
 
     fn inline(&self) -> Result<RuleSet, String> {
-        if self.kind != "inline" {
-            return Err(format!("type {:?}: use inline, local or remote", self.kind));
-        }
         self.check_fields(&["rules"])?;
         RuleSet::from_rules(&self.rules).map_err(|e| e.to_string())
     }
@@ -336,22 +364,23 @@ impl RawRuleSet {
         }
         let update_interval = self
             .update_interval
-            .map_or(DEFAULT_UPDATE_INTERVAL, Secs::get);
+            .map_or(DEFAULT_UPDATE_INTERVAL, Span::get);
         if update_interval.is_zero() {
             return Err("update_interval must be positive".into());
         }
+        let cache = dir.join(format!(
+            "{}.{}",
+            self.tag,
+            if binary { "srs" } else { "json" }
+        ));
         Ok(Remote {
             index,
             tag: self.tag.clone(),
             binary,
             update_interval,
-            cache: dir.join(format!(
-                "{}.{}",
-                self.tag,
-                if binary { "srs" } else { "json" }
-            )),
+            loaded: Stamp::of(&cache),
+            cache,
             etag: dir.join(format!("{}.etag", self.tag)),
-            loaded: None,
             url,
         })
     }
@@ -363,16 +392,16 @@ pub struct DnsConfig {
     /// `ip` or `ip:port`; empty means the nameservers in /etc/resolv.conf.
     pub servers: Vec<DnsServer>,
     /// Whole lookup, across servers and retries.
-    pub timeout: Secs,
+    pub timeout: Span,
     /// Default address family policy for domain destinations.
     pub strategy: DnsStrategy,
     /// TTL bounds for cached answers.
-    pub min_ttl: Secs,
-    pub max_ttl: Secs,
+    pub min_ttl: Span,
+    pub max_ttl: Span,
     /// Lifetime of a negative answer (also the cap when the server gives one).
-    pub negative_ttl: Secs,
+    pub negative_ttl: Span,
     /// How long past expiry an answer is still served while it refreshes; 0 disables.
-    pub stale: Secs,
+    pub stale: Span,
     /// Cached names per address family.
     pub cache_size: usize,
 }
@@ -382,18 +411,28 @@ impl Default for DnsConfig {
         let cache = CacheConfig::default();
         Self {
             servers: Vec::new(),
-            timeout: Secs::from_secs(5),
+            timeout: Span::from_secs(5),
             strategy: DnsStrategy(Strategy::AsIs),
-            min_ttl: Secs(cache.min_ttl),
-            max_ttl: Secs(cache.max_ttl),
-            negative_ttl: Secs(cache.negative_ttl),
-            stale: Secs(cache.stale),
+            min_ttl: Span(cache.min_ttl),
+            max_ttl: Span(cache.max_ttl),
+            negative_ttl: Span(cache.negative_ttl),
+            stale: Span(cache.stale),
             cache_size: cache.capacity,
         }
     }
 }
 
 impl DnsConfig {
+    fn check(&self) -> Result<(), String> {
+        if self.timeout.get().is_zero() || self.cache_size == 0 {
+            return Err("dns: timeout and cache_size must be positive".into());
+        }
+        if self.min_ttl.get() > self.max_ttl.get() {
+            return Err("dns.min_ttl must not exceed dns.max_ttl".into());
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn cache(&self) -> CacheConfig {
         CacheConfig {
@@ -415,10 +454,12 @@ impl<'de> Deserialize<'de> for DnsServer {
         let s = String::deserialize(d)?;
         s.parse::<SocketAddr>()
             .or_else(|_| s.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+            .ok()
+            .filter(|addr| addr.port() != 0)
             .map(Self)
-            .map_err(|_| {
+            .ok_or_else(|| {
                 de::Error::custom(format!(
-                    "dns server {s:?}: use an IP address, with an optional port"
+                    "dns server {s:?}: use an IP address, with an optional port other than 0"
                 ))
             })
     }
@@ -443,23 +484,23 @@ impl<'de> Deserialize<'de> for DnsStrategy {
 #[serde(deny_unknown_fields, default)]
 pub struct TcpConfig {
     /// Time allowed to receive the complete request header.
-    pub handshake_timeout: Secs,
+    pub handshake_timeout: Span,
     /// How long a failed handshake is kept open, silently draining, before
     /// the RST (SIP022 3.1.4); measured from accept.
-    pub reject_hold: Secs,
+    pub reject_hold: Span,
     /// Each connection attempt; a domain may get several (Happy Eyeballs).
-    pub connect_timeout: Secs,
+    pub connect_timeout: Span,
     /// Happy Eyeballs: start the next address after this long without an answer.
-    pub fallback_delay: Secs,
+    pub fallback_delay: Span,
     /// 0 disables keepalive.
-    pub keepalive: Secs,
-    pub keepalive_interval: Secs,
+    pub keepalive: Span,
+    pub keepalive_interval: Span,
     pub keepalive_retries: u32,
     /// 0 disables the idle timeout; keepalive still reaps dead peers.
-    pub idle_timeout: Secs,
+    pub idle_timeout: Span,
     /// Idle limit once one direction has closed; `idle_timeout` still applies
     /// if it is shorter.
-    pub half_close_timeout: Secs,
+    pub half_close_timeout: Span,
     /// TCP Fast Open queue on listeners; 0 disables.
     pub fast_open: u32,
 }
@@ -467,17 +508,56 @@ pub struct TcpConfig {
 impl Default for TcpConfig {
     fn default() -> Self {
         Self {
-            handshake_timeout: Secs::from_secs(10),
-            reject_hold: Secs::from_secs(60),
-            connect_timeout: Secs::from_secs(5),
-            fallback_delay: Secs(Duration::from_millis(300)),
-            keepalive: Secs::from_secs(60),
-            keepalive_interval: Secs::from_secs(15),
+            handshake_timeout: Span::from_secs(10),
+            reject_hold: Span::from_secs(60),
+            connect_timeout: Span::from_secs(5),
+            fallback_delay: Span(Duration::from_millis(300)),
+            keepalive: Span::from_secs(60),
+            keepalive_interval: Span::from_secs(15),
             keepalive_retries: 4,
-            idle_timeout: Secs::from_secs(0),
-            half_close_timeout: Secs::from_secs(60),
+            idle_timeout: Span::from_secs(0),
+            half_close_timeout: Span::from_secs(60),
             fast_open: 256,
         }
+    }
+}
+
+/// Linux bounds on `TCP_KEEPIDLE` and `TCP_KEEPINTVL` (whole seconds) and on
+/// `TCP_KEEPCNT`; outside them setsockopt fails and so would every connection.
+const KEEPALIVE_SECS: RangeInclusive<u64> = 1..=32_767;
+const KEEPALIVE_RETRIES: RangeInclusive<u32> = 1..=127;
+
+impl TcpConfig {
+    fn check(&self) -> Result<(), String> {
+        if self.handshake_timeout.get().is_zero() || self.connect_timeout.get().is_zero() {
+            return Err("tcp: handshake_timeout and connect_timeout must be positive".into());
+        }
+        if self.reject_hold.get() < self.handshake_timeout.get() {
+            return Err("tcp.reject_hold must be at least handshake_timeout".into());
+        }
+        if self.keepalive.nonzero().is_some() {
+            for (name, span) in [
+                ("keepalive", self.keepalive),
+                ("keepalive_interval", self.keepalive_interval),
+            ] {
+                let d = span.get();
+                if d.subsec_nanos() != 0 || !KEEPALIVE_SECS.contains(&d.as_secs()) {
+                    return Err(format!(
+                        "tcp.{name} must be whole seconds from {}s to {}s",
+                        KEEPALIVE_SECS.start(),
+                        KEEPALIVE_SECS.end()
+                    ));
+                }
+            }
+            if !KEEPALIVE_RETRIES.contains(&self.keepalive_retries) {
+                return Err(format!(
+                    "tcp.keepalive_retries must be from {} to {}",
+                    KEEPALIVE_RETRIES.start(),
+                    KEEPALIVE_RETRIES.end()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -486,15 +566,24 @@ impl Default for TcpConfig {
 pub struct UdpConfig {
     pub enabled: bool,
     /// Outbound socket idle timeout for traffic without a shorter protocol default.
-    pub timeout: Secs,
+    pub timeout: Span,
 }
 
 impl Default for UdpConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            timeout: Secs::from_secs(300),
+            timeout: Span::from_secs(300),
         }
+    }
+}
+
+impl UdpConfig {
+    fn check(&self) -> Result<(), String> {
+        if self.enabled && self.timeout.get().is_zero() {
+            return Err("udp.timeout must be positive; udp.enabled = false turns UDP off".into());
+        }
+        Ok(())
     }
 }
 
@@ -524,6 +613,21 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    fn check(&self, udp: bool) -> Result<(), String> {
+        if self.max_connections == 0 || self.salt_pool == 0 {
+            return Err("limits: max_connections and salt_pool must be positive".into());
+        }
+        if udp && self.max_udp_sessions == 0 {
+            return Err(
+                "limits.max_udp_sessions must be positive; udp.enabled = false turns UDP off"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LogConfig {
@@ -548,11 +652,13 @@ pub enum LogLevel {
     Trace,
 }
 
-/// A duration written as `500ms`, `10s`, `5m` or `1h`.
+/// A span of time in Go's duration syntax, as in sing-box: `300ms`, `1.5s`,
+/// `1h30m`; a bare `0` is zero. At most `u64::MAX` nanoseconds (about 584
+/// years), so adding one to an `Instant` cannot overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Secs(Duration);
+pub struct Span(Duration);
 
-impl Secs {
+impl Span {
     #[must_use]
     pub const fn from_secs(secs: u64) -> Self {
         Self(Duration::from_secs(secs))
@@ -570,32 +676,17 @@ impl Secs {
     }
 }
 
-impl FromStr for Secs {
+impl FromStr for Span {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-        let (number, unit) = s.split_at(split);
-        let n: u64 = number.parse().map_err(|_| format!("bad duration {s:?}"))?;
-        let duration = match unit {
-            "ms" => Duration::from_millis(n),
-            "s" => Duration::from_secs(n),
-            "m" => Duration::from_secs(n * 60),
-            "h" => Duration::from_secs(n * 3600),
-            "" if n == 0 => Duration::ZERO,
-            _ => return Err(format!("bad duration {s:?}: use ms, s, m or h")),
-        };
-        Ok(Self(duration))
+        ssp_route::parse_duration(s)
+            .map(Self)
+            .map_err(|e| format!("{e}: write it as 300ms, 1.5s, 10s, 5m or 1h30m"))
     }
 }
 
-impl fmt::Display for Secs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for Secs {
+impl<'de> Deserialize<'de> for Span {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
         s.parse().map_err(de::Error::custom)
@@ -668,47 +759,25 @@ impl Config {
     /// The PSK file cannot be read, or the content is invalid.
     pub fn parse(text: &str, base: &Path) -> Result<Self, ConfigError> {
         let raw: RawConfig = toml::from_str(text)?;
-        let invalid = |msg: String| Err(ConfigError::Invalid(msg));
-        if raw.listen.is_empty() {
-            return invalid("listen: at least one address".into());
-        }
-        if let Some(dup) = raw
-            .listen
-            .iter()
-            .enumerate()
-            .find_map(|(i, a)| raw.listen[..i].contains(a).then_some(a))
-        {
-            return invalid(format!("listen: {dup} appears twice"));
-        }
+        let invalid = ConfigError::Invalid;
+        check_listen(&raw.listen).map_err(invalid)?;
         let Some(method) = Method::from_name(&raw.method) else {
-            return invalid(format!(
+            return Err(invalid(format!(
                 "method {:?}: use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm",
                 raw.method
-            ));
+            )));
         };
         let encoded = match (raw.psk, raw.psk_file) {
             (Some(psk), None) => psk,
             (None, Some(file)) => read(&base.join(file))?,
-            _ => return invalid("set exactly one of psk and psk_file".into()),
+            _ => return Err(invalid("set exactly one of psk and psk_file".into())),
         };
-        let psk = Psk::from_base64(method, encoded.trim())
-            .map_err(|e| ConfigError::Invalid(format!("psk: {e}")))?;
-        if raw.tcp.handshake_timeout.get().is_zero() || raw.tcp.connect_timeout.get().is_zero() {
-            return invalid("tcp: handshake_timeout and connect_timeout must be positive".into());
-        }
-        if raw.tcp.reject_hold.get() < raw.tcp.handshake_timeout.get() {
-            return invalid("tcp.reject_hold must be at least handshake_timeout".into());
-        }
-        if raw.limits.max_connections == 0 || raw.limits.salt_pool == 0 {
-            return invalid("limits: max_connections and salt_pool must be positive".into());
-        }
-        let dns = &raw.dns;
-        if dns.timeout.get().is_zero() || dns.cache_size == 0 {
-            return invalid("dns: timeout and cache_size must be positive".into());
-        }
-        if dns.min_ttl.get() > dns.max_ttl.get() {
-            return invalid("dns.min_ttl must not exceed dns.max_ttl".into());
-        }
+        let psk =
+            Psk::from_base64(method, encoded.trim()).map_err(|e| invalid(format!("psk: {e}")))?;
+        raw.tcp.check().map_err(invalid)?;
+        raw.udp.check().map_err(invalid)?;
+        raw.limits.check(raw.udp.enabled).map_err(invalid)?;
+        raw.dns.check().map_err(invalid)?;
         Ok(Self {
             listen: raw.listen,
             psk,
@@ -722,6 +791,44 @@ impl Config {
             source: None,
         })
     }
+}
+
+/// Addresses that can all be bound at once: distinct, and no two on one port
+/// where one is unspecified and takes the other's traffic. An unspecified
+/// IPv6 listener accepts IPv4 too (see `ssp_net`), and an IPv4-mapped IPv6
+/// address binds its IPv4 address. A wildcard on port 0 binds a free port,
+/// so it overlaps nothing; one address listed twice is refused all the same.
+fn check_listen(listen: &[SocketAddr]) -> Result<(), String> {
+    if listen.is_empty() {
+        return Err("listen: at least one address".into());
+    }
+    let ip = |addr: &SocketAddr| addr.ip().to_canonical();
+    let covers = |wide: &SocketAddr, other: &SocketAddr| {
+        wide.port() != 0
+            && wide.port() == other.port()
+            && ip(wide).is_unspecified()
+            && (ip(wide).is_ipv6() || ip(other).is_ipv4())
+    };
+    for (i, addr) in listen.iter().enumerate() {
+        for earlier in &listen[..i] {
+            if (ip(addr), addr.port()) == (ip(earlier), earlier.port()) {
+                return Err(format!("listen: {earlier} and {addr} are the same address"));
+            }
+            let pair = if covers(earlier, addr) {
+                Some((earlier, addr))
+            } else if covers(addr, earlier) {
+                Some((addr, earlier))
+            } else {
+                None
+            };
+            if let Some((wide, other)) = pair {
+                return Err(format!(
+                    "listen: {wide} already accepts connections to {other}; keep one"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn base_of(path: &Path) -> &Path {
@@ -777,15 +884,6 @@ mod tests {
     }
 
     #[test]
-    fn listen_addresses_are_distinct() {
-        let err = parse(&format!(
-            "listen = [\"[::]:8388\", \"[::]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk = \"{PSK16}\"\n"
-        ))
-        .unwrap_err();
-        assert!(err.to_string().contains("twice"), "{err}");
-    }
-
-    #[test]
     fn psk_must_match_method() {
         let err = parse(&format!(
             "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-256-gcm\"\npsk = \"{PSK16}\"\n"
@@ -794,18 +892,270 @@ mod tests {
         assert!(matches!(err, ConfigError::Invalid(_)), "{err}");
     }
 
+    /// A minimal valid configuration followed by `extra`.
+    fn with(extra: &str) -> Result<Config, ConfigError> {
+        parse(&format!(
+            "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk = \"{PSK16}\"\n{extra}"
+        ))
+    }
+
+    fn rejected(extra: &str, message: &str) {
+        match with(extra) {
+            Ok(_) => panic!("accepted: {extra}"),
+            Err(e) => assert!(e.to_string().contains(message), "{extra}: {e}"),
+        }
+    }
+
+    /// An empty directory for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ssp-test-config-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn durations() {
-        assert_eq!(
-            "500ms".parse::<Secs>().unwrap().get(),
-            Duration::from_millis(500)
+    fn durations_use_go_syntax_and_are_bounded() {
+        let span = |s: &str| s.parse::<Span>().map(Span::get);
+        assert_eq!(span("500ms"), Ok(Duration::from_millis(500)));
+        assert_eq!(span("1.5s"), Ok(Duration::from_millis(1500)));
+        assert_eq!(span("1h30m"), Ok(Duration::from_mins(90)));
+        assert_eq!("0".parse::<Span>().unwrap().nonzero(), None);
+        for bad in [
+            "5",
+            "5d",
+            "-1s",
+            "18446744073709551615s",
+            "307445734561825861m",
+        ] {
+            assert!(span(bad).is_err(), "{bad}");
+        }
+        // The largest span still fits on an Instant, twice over (a deadline
+        // plus a stale window).
+        let max = span("5124095h").unwrap();
+        let _ = std::time::Instant::now() + max + max;
+        rejected(
+            "[tcp]\nhandshake_timeout = \"18446744073709551615s\"\n",
+            "invalid duration",
         );
-        assert_eq!(
-            "5m".parse::<Secs>().unwrap().get(),
-            Duration::from_secs(300)
+    }
+
+    #[test]
+    fn psk_file_is_read_relative_to_the_config_and_trimmed() {
+        let dir = scratch("psk");
+        std::fs::write(dir.join("psk"), "\n  MDEyMzQ1Njc4OWFiY2RlZg==  \n").unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk_file = \"psk\"\n",
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.source.as_deref(), Some(path.as_path()));
+        assert_eq!(config.psk.as_bytes(), b"0123456789abcdef");
+        std::fs::write(
+            &path,
+            format!("listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk = \"{PSK16}\"\npsk_file = \"psk\"\n"),
+        )
+        .unwrap();
+        assert!(
+            Config::load(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("exactly one")
         );
-        assert_eq!("0".parse::<Secs>().unwrap().nonzero(), None);
-        assert!("5".parse::<Secs>().is_err());
-        assert!("5d".parse::<Secs>().is_err());
+        std::fs::write(
+            &path,
+            "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n",
+        )
+        .unwrap();
+        assert!(
+            Config::load(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("exactly one")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn values_that_would_break_the_server_are_rejected() {
+        for (extra, message) in [
+            ("[tcp]\nhandshake_timeout = \"0\"\n", "handshake_timeout"),
+            ("[tcp]\nconnect_timeout = \"0\"\n", "connect_timeout"),
+            ("[tcp]\nreject_hold = \"9s\"\n", "reject_hold"),
+            ("[tcp]\nkeepalive_interval = \"0s\"\n", "keepalive_interval"),
+            ("[tcp]\nkeepalive = \"500ms\"\n", "tcp.keepalive must"),
+            ("[tcp]\nkeepalive = \"1500ms\"\n", "tcp.keepalive must"),
+            (
+                "[tcp]\nkeepalive_interval = \"32768s\"\n",
+                "keepalive_interval",
+            ),
+            ("[tcp]\nkeepalive_retries = 0\n", "keepalive_retries"),
+            ("[tcp]\nkeepalive_retries = 128\n", "keepalive_retries"),
+            ("[udp]\ntimeout = \"0\"\n", "udp.timeout"),
+            ("[limits]\nmax_connections = 0\n", "limits"),
+            ("[limits]\nmax_udp_sessions = 0\n", "max_udp_sessions"),
+            ("[limits]\nsalt_pool = 0\n", "limits"),
+            ("[dns]\ntimeout = \"0\"\n", "dns: timeout"),
+            ("[dns]\ncache_size = 0\n", "dns: timeout"),
+            ("[dns]\nmin_ttl = \"2m\"\nmax_ttl = \"1m\"\n", "min_ttl"),
+            ("[dns]\nservers = [\"1.1.1.1:0\"]\n", "other than 0"),
+        ] {
+            rejected(extra, message);
+        }
+        // The edges of each range are fine; keepalive off ignores the rest.
+        for extra in [
+            "[tcp]\nreject_hold = \"10s\"\nkeepalive = \"1s\"\nkeepalive_interval = \"32767s\"\nkeepalive_retries = 127\n",
+            "[tcp]\nkeepalive_retries = 1\n",
+            "[tcp]\nkeepalive = \"0\"\nkeepalive_interval = \"0\"\nkeepalive_retries = 0\n",
+            "[dns]\nmin_ttl = \"1m\"\nmax_ttl = \"1m\"\n",
+            "[udp]\nenabled = false\ntimeout = \"0\"\n[limits]\nmax_udp_sessions = 0\n",
+        ] {
+            with(extra).unwrap();
+        }
+    }
+
+    #[test]
+    fn listen_addresses_must_be_bindable_together() {
+        let listen = |addrs: &[&str]| {
+            check_listen(&addrs.iter().map(|a| a.parse().unwrap()).collect::<Vec<_>>())
+        };
+        assert!(listen(&[]).is_err());
+        for same in [
+            ["[::]:1", "[::]:1"],
+            ["127.0.0.1:1", "[::ffff:127.0.0.1]:1"],
+        ] {
+            assert!(
+                listen(&same).unwrap_err().contains("same address"),
+                "{same:?}"
+            );
+        }
+        for clash in [
+            ["[::]:1", "0.0.0.0:1"],
+            ["0.0.0.0:1", "[::]:1"],
+            ["127.0.0.1:1", "[::]:1"],
+            ["[::]:1", "[::1]:1"],
+            ["0.0.0.0:1", "127.0.0.1:1"],
+            ["0.0.0.0:1", "[::ffff:127.0.0.1]:1"],
+            ["[::ffff:0.0.0.0]:1", "127.0.0.1:1"],
+        ] {
+            assert!(
+                listen(&clash).unwrap_err().contains("already accepts"),
+                "{clash:?}"
+            );
+        }
+        for fine in [
+            ["[::]:1", "0.0.0.0:2"],
+            ["0.0.0.0:1", "[::1]:1"],
+            ["127.0.0.1:1", "[::1]:1"],
+            ["[::]:0", "0.0.0.0:0"],
+            ["[::ffff:0.0.0.0]:1", "[::1]:1"],
+        ] {
+            listen(&fine).unwrap();
+        }
+    }
+
+    #[test]
+    fn dns_settings_reach_the_cache() {
+        let config = with(
+            "[dns]\nmin_ttl = \"1s\"\nmax_ttl = \"2s\"\nnegative_ttl = \"3s\"\nstale = \"4s\"\ncache_size = 5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.dns.cache(),
+            CacheConfig {
+                min_ttl: Duration::from_secs(1),
+                max_ttl: Duration::from_secs(2),
+                negative_ttl: Duration::from_secs(3),
+                stale: Duration::from_secs(4),
+                capacity: 5,
+            }
+        );
+    }
+
+    fn rule_set(toml: &str) -> RawRuleSet {
+        toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn rule_set_format_follows_the_field_then_the_extension() {
+        let set = |extra: &str| rule_set(&format!("tag = \"t\"\ntype = \"local\"\n{extra}"));
+        assert_eq!(set("").binary("a.srs"), Ok(true));
+        assert_eq!(set("").binary("a.SRS"), Ok(true));
+        assert_eq!(set("").binary("a.json"), Ok(false));
+        assert_eq!(set("").binary("a.JSON"), Ok(false));
+        assert!(set("").binary("a.txt").is_err());
+        assert_eq!(set("format = \"source\"").binary("a.srs"), Ok(false));
+        assert_eq!(set("format = \"binary\"").binary("a.json"), Ok(true));
+        assert!(toml::from_str::<RawRuleSet>("tag = \"t\"\ntype = \"x\"\n").is_err());
+        assert!(
+            toml::from_str::<RawRuleSet>("tag = \"t\"\ntype = \"local\"\nformat = \"x\"\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rule_set_fields_must_fit_the_type() {
+        let inline = rule_set("tag = \"t\"\ntype = \"inline\"\npath = \"a.srs\"\n");
+        assert!(
+            inline
+                .inline()
+                .unwrap_err()
+                .contains("path does not apply to type \"inline\"")
+        );
+        let local = rule_set(
+            "tag = \"t\"\ntype = \"local\"\npath = \"a.srs\"\nurl = \"https://h/a.srs\"\n",
+        );
+        assert!(
+            local
+                .local(0, Path::new("."))
+                .unwrap_err()
+                .contains("url does not apply")
+        );
+        let local =
+            rule_set("tag = \"t\"\ntype = \"local\"\npath = \"a.srs\"\nformat = \"binary\"\n");
+        assert!(local.local(0, Path::new(".")).unwrap().binary);
+    }
+
+    #[test]
+    fn remote_rule_sets_need_a_cache_and_a_file_name_tag() {
+        let remote = |tag: &str, extra: &str| {
+            rule_set(&format!(
+                "tag = {tag:?}\ntype = \"remote\"\nurl = \"https://h/a.srs\"\n{extra}"
+            ))
+            .remote(0, Some(Path::new("/cache")))
+        };
+        let ok = remote("a-b_c.1", "").unwrap();
+        assert_eq!(ok.cache, Path::new("/cache/a-b_c.1.srs"));
+        assert_eq!(ok.etag, Path::new("/cache/a-b_c.1.etag"));
+        assert_eq!(ok.update_interval, DEFAULT_UPDATE_INTERVAL);
+        assert_eq!(ok.loaded, None);
+        for bad in ["", ".hidden", "a/b", "a b"] {
+            assert!(remote(bad, "").unwrap_err().contains("tags"), "{bad:?}");
+        }
+        assert!(
+            remote("t", "update_interval = \"0\"")
+                .unwrap_err()
+                .contains("positive")
+        );
+        let set = rule_set("tag = \"t\"\ntype = \"remote\"\nurl = \"https://h/a.srs\"\n");
+        assert!(set.remote(0, None).unwrap_err().contains("cache_dir"));
+    }
+
+    #[test]
+    fn client_only_conditions_are_warned_about() {
+        let config = with(
+            "[[route.rule_set]]\ntag = \"apps\"\ntype = \"inline\"\n\
+             [[route.rule_set.rules]]\nprocess_name = [\"x\"]\n\
+             [[route.rule_set]]\ntag = \"plain\"\ntype = \"inline\"\n\
+             [[route.rule_set.rules]]\ndomain = [\"a.example\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.route.warnings,
+            ["rule-set \"apps\": conditions on process_name never match on a server"]
+        );
     }
 }

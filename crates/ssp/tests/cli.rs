@@ -209,6 +209,60 @@ fn check_prints_warnings_and_rejects_invalid_files() {
 }
 
 #[test]
+fn format_prints_or_rewrites_in_place() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("format");
+    let file = dir.join("config.toml");
+    let link = dir.join("link.toml");
+    let path = file.to_str().unwrap();
+    let messy = "  listen=[\"[::]:8388\"]   # all\n[log]\nlevel = \"info\"\n";
+    let tidy = "listen = [\"[::]:8388\"] # all\n\n[log]\nlevel = \"info\"\n";
+    fs::write(&file, messy).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    // As root, give the file away to check the owner and group are kept.
+    let owner = if fs::metadata(&file).unwrap().uid() == 0 {
+        std::os::unix::fs::chown(&file, Some(65_534), Some(65_534)).unwrap();
+        65_534
+    } else {
+        fs::metadata(&file).unwrap().uid()
+    };
+
+    assert_eq!(stdout(&ssp(&["format", "-c", path])), tidy);
+    assert_eq!(read(&file), messy, "printing leaves the file alone");
+
+    // Through the symlink: the target is replaced, the link stays.
+    let out = ssp(&["format", "-w", "-c", link.to_str().unwrap()]);
+    assert_eq!(stdout(&out), format!("{}\n", link.display()));
+    assert_eq!(read(&file), tidy);
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    let metadata = fs::metadata(&file).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+    assert_eq!(metadata.uid(), owner);
+    if owner == 65_534 {
+        assert_eq!(metadata.gid(), 65_534);
+    }
+    let names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 2, "temporary file left behind: {names:?}");
+
+    // Already formatted: not written, nothing printed.
+    let out = ssp(&["format", "-w", "-c", path]);
+    assert_eq!(stdout(&out), "");
+    assert_eq!(fs::metadata(&file).unwrap().ino(), metadata.ino());
+
+    // A change of value is refused and the file kept.
+    let multiline = "a = \"\"\"x  \ny\"\"\"\n";
+    fs::write(&file, multiline).unwrap();
+    fails(&["format", "-w", "-c", path], "change a value");
+    assert_eq!(read(&file), multiline);
+    fails(&["format"], "usage");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn run_serves_reloads_and_stops_on_sigterm() {
     let dir = scratch("run");
     let port = free_port();

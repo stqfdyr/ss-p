@@ -150,23 +150,56 @@ fn format(parser: &mut lexopt::Parser) -> Result<(), String> {
     if formatted == text {
         return Ok(());
     }
-    // Replace the file a symlink points to, keeping its permissions; the
-    // rename makes the change atomic for a server reloading it.
+    // Replace the file a symlink points to.
     let target = std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let permissions = std::fs::metadata(&target)
-        .map_err(|e| format!("{}: {e}", target.display()))?
-        .permissions();
-    let mut temporary = target.clone().into_os_string();
-    temporary.push(".ssp-format");
-    let temporary = PathBuf::from(temporary);
-    let result = std::fs::write(&temporary, &formatted)
-        .and_then(|()| std::fs::set_permissions(&temporary, permissions))
-        .and_then(|()| std::fs::rename(&temporary, &target));
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(format!("{}: {e}", target.display()));
-    }
+    replace_file(&target, formatted.as_bytes())
+        .map_err(|e| format!("{}: {e}", target.display()))?;
     println!("{}", path.display());
+    Ok(())
+}
+
+/// Replaces `target` with `contents` through a temporary file beside it,
+/// keeping its permissions; the rename makes the change atomic for a server
+/// reloading it.
+fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::{
+        io::Write as _,
+        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    };
+    let metadata = std::fs::metadata(target)?;
+    let permissions = metadata.permissions();
+    let mut temporary = target.as_os_str().to_owned();
+    temporary.push(format!(".ssp-format.{}", std::process::id()));
+    let temporary = PathBuf::from(temporary);
+    // Created with the target's mode (the umask can only narrow it), so the
+    // content, a PSK perhaps, is never readable by more users than before.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(permissions.mode())
+        .open(&temporary)?;
+    // The owner and group too, so the group that could read it still can and
+    // no other group can. Only root may give a file to another user; anyone
+    // else keeps it as their own, as with any other edit, but must keep the
+    // group. Before the chmod, which a chown may clear bits of.
+    let result = std::os::unix::fs::fchown(&file, Some(metadata.uid()), Some(metadata.gid()))
+        .or_else(|_| std::os::unix::fs::fchown(&file, None, Some(metadata.gid())))
+        .map_err(|e| {
+            std::io::Error::new(e.kind(), format!("keeping group {}: {e}", metadata.gid()))
+        })
+        .and_then(|()| file.set_permissions(permissions))
+        .and_then(|()| file.write_all(contents))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temporary, target));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return result;
+    }
+    // The rename survives a crash only once the directory is on disk. Best
+    // effort: the file has been replaced either way.
+    if let Some(dir) = target.parent() {
+        let _ = std::fs::File::open(dir).and_then(|dir| dir.sync_all());
+    }
     Ok(())
 }
 
