@@ -9,7 +9,8 @@ updates:
     cooldown:
       default-days: 0
     groups:
-      # Lockfile-only bumps, one pull request per directory.
+      # Semver-compatible bumps, one pull request per directory. Dependabot
+      # counts 0.x -> 0.y as major (base64 0.22 -> 0.23 came outside this group).
       cargo:
         patterns: ["*"]
         update-types: [minor, patch]
