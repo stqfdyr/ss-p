@@ -19,7 +19,10 @@ use ss2022::{
 use ssp::{
     Listeners, Reloader,
     config::{Config, DnsServer},
-    control::{Closed, Conns, Request, Status, Transport},
+    control::{
+        Closed, Conns, Request, RuleSetKind, RuleSetUpdates, RuleSets, Status, Transport,
+        UpdateResult,
+    },
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -1844,6 +1847,73 @@ fn remote_rule_set_saved_while_loading_is_read_at_start() {
         let server = start_config(config);
         assert!(rejected_soon(server.tcp, echo, 10..60).await);
         assert_eq!(upstream.full.get(), 0, "read from disk, not downloaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn rule_set_update_downloads_now_and_reports_each_check() {
+    run(async || {
+        let dir = scratch_dir("remote-update");
+        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
+        let socket = dir.join("control.sock");
+        let route = format!(
+            "{}[control]\nsocket = \"{}\"\n",
+            loopback_route(&dir, upstream.addr, "1h"),
+            socket.display()
+        );
+        let _server = start_config(config_with(
+            &["127.0.0.1:0"],
+            NO_DNS.parse().unwrap(),
+            &route,
+        ));
+        // No copy yet: downloaded at once.
+        let mut set = None;
+        for _ in 0..100 {
+            let sets: RuleSets = control(&socket, Request::RuleSets).await.unwrap();
+            if sets.rule_sets[0].last_result.is_some() {
+                set = Some(sets.rule_sets[0].clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let set = set.expect("never checked");
+        assert_eq!(set.kind, RuleSetKind::Remote);
+        assert_eq!(set.last_result, Some(UpdateResult::Updated), "{set:?}");
+        assert_eq!(
+            set.source,
+            Some(format!("http://{}/loopback.json", upstream.addr))
+        );
+        assert_eq!(set.rules, 1);
+        let next = set.next_check_at.unwrap() - set.checked_at.unwrap();
+        assert!((3_599..=3_601).contains(&next), "{set:?}");
+
+        // Forced: revalidated with the stored ETag, long before the hour is up.
+        let updates: RuleSetUpdates = control(&socket, Request::UpdateRuleSets { tags: vec![] })
+            .await
+            .unwrap();
+        assert_eq!(updates.results.len(), 1);
+        assert_eq!(updates.results[0].result, UpdateResult::Unchanged);
+        assert_eq!((upstream.full.get(), upstream.revalidated.get()), (1, 1));
+        let updates: RuleSetUpdates = control(
+            &socket,
+            Request::UpdateRuleSets {
+                tags: vec!["loopback".into()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updates.results[0].result, UpdateResult::Unchanged);
+        assert_eq!(upstream.revalidated.get(), 2);
+        let err = control::<RuleSetUpdates>(
+            &socket,
+            Request::UpdateRuleSets {
+                tags: vec!["nope".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no rule-set"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

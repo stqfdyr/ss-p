@@ -198,7 +198,10 @@ fn usage_errors_exit_with_two() {
     let bare = ssp(&[]);
     assert_eq!(bare.status.code(), Some(2));
     assert!(stderr(&bare).contains("Usage: ssp"));
-    let version = format!("ssp {}\n", env!("CARGO_PKG_VERSION"));
+    let version = match option_env!("SSP_COMMIT") {
+        Some(commit) => format!("ssp {} ({commit})\n", env!("CARGO_PKG_VERSION")),
+        None => format!("ssp {}\n", env!("CARGO_PKG_VERSION")),
+    };
     assert_eq!(stdout(&ssp(&["version"])), version);
     assert_eq!(stdout(&ssp(&["--version"])), version);
     misused(&["bogus"], "unrecognized subcommand 'bogus'");
@@ -208,6 +211,21 @@ fn usage_errors_exit_with_two() {
         "unexpected argument 'extra'",
     );
     misused(&["conns", "close", "-s", "/nonexistent"], "<IDS>");
+    for filter in [
+        &["--tcp"][..],
+        &["--udp"],
+        &["--peer", "192.0.2.1"],
+        &["--target", "x"],
+        &["--sort", "age"],
+        &["--sort", "id"],
+        &["--limit", "1"],
+    ] {
+        let mut args = vec!["conns"];
+        args.extend(filter);
+        args.extend(["close", "--peer", "192.0.2.1", "-s", "/nonexistent"]);
+        misused(&args, "the listing filters do not apply");
+    }
+
     misused(
         &["conns", "close", "x", "-s", "/nonexistent"],
         "invalid value 'x'",
@@ -390,6 +408,7 @@ fn conns_close_names_what_earlier_batches_did() {
     let message = error["message"].as_str().unwrap();
     assert!(message.contains("earlier batches closed 1 2 3"), "{error}");
     assert!(message.contains("not sent: 129 130"), "{error}");
+    assert!(!message.contains("found no connection"), "{error}");
     server.join().unwrap();
 
     // A single batch sent and not answered: all of it may have been done.
@@ -421,6 +440,8 @@ fn conns_close_names_what_earlier_batches_did() {
     assert_eq!(error["pending"], serde_json::json!([]), "{error}");
     let message = error["message"].as_str().unwrap();
     assert!(message.ends_with("; unconfirmed: 5 6"), "{error}");
+    assert!(!message.contains("earlier batches"), "{error}");
+    assert!(!message.contains("not sent"), "{error}");
 
     // The second batch was sent and not answered: it may have been done.
     let (out, server) = run(Some(""));
@@ -664,6 +685,245 @@ fn format_prints_or_rewrites_in_place() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Opens a UDP session with client session ID `session` to 127.0.0.1:9;
+/// the socket keeps its address.
+fn open_udp_session(port: u16, session: u64) -> UdpSocket {
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
+    let target = SocketAddr::from(([127, 0, 0, 1], 9));
+    let packet = seal_client_packet(
+        &HeaderKey::new(&psk),
+        &SessionKey::new(&psk, session),
+        SeparateHeader {
+            session_id: session,
+            packet_id: 0,
+        },
+        &Address::Ip(target),
+        0,
+        b"x",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    );
+    client.send_to(&packet, ("127.0.0.1", port)).unwrap();
+    client
+}
+
+// One server walked through every runtime command: starting one per
+// command would cost more than the length.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn runtime_commands_ask_the_running_server() {
+    let dir = scratch("runtime");
+    let port = free_port();
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    fs::write(
+        dir.join("local.json"),
+        r#"{"version":3,"rules":[{"ip_cidr":"192.0.2.0/24"}]}"#,
+    )
+    .unwrap();
+    let sets = "[[route.rules]]\nrule_set = \"local\"\naction = \"reject\"\n\
+                [[route.rule_set]]\ntag = \"local\"\ntype = \"local\"\npath = \"local.json\"\n\
+                [[route.rule_set]]\ntag = \"inl\"\ntype = \"inline\"\nrules = [{ domain = [\"a.test\"] }]\n";
+    fs::write(&file, config(port, "info", sets)).unwrap();
+    let (log, _) = log_file(&dir);
+    let server = Server::start(&file, &log, None);
+    wait_for("the control socket", || dir.join("control.sock").exists());
+    let run = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["-c", cfg]);
+        ssp(&all)
+    };
+
+    let status = json(&run(&["status", "--json"]));
+    assert_eq!(status["pid"], server.0.id());
+    assert_eq!(status["config"], cfg);
+    assert_eq!(status["log_level"], "info");
+    assert_eq!(status["reloads"]["count"], 0);
+    assert_eq!(status["limits"]["max_connections"], 4096);
+    assert!(status["rss_bytes"].as_u64().unwrap() > 0, "{status}");
+
+    // Rule-sets: what each is, and a forced reread.
+    let sets = json(&run(&["rule-set", "status", "--json"]));
+    assert_eq!(sets["rule_sets"][0]["kind"], "local");
+    assert_eq!(sets["rule_sets"][0]["rules"], 1);
+    assert_eq!(sets["rule_sets"][1]["kind"], "inline");
+    assert!(sets["rule_sets"][0]["loaded_at"].is_u64(), "{sets}");
+    // A request refused for one tag starts no check of the others.
+    fails(
+        &["rule-set", "update", "local", "inl", "-c", cfg],
+        "inline: nothing to update",
+    );
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(25));
+        let sets = json(&run(&["rule-set", "status", "--json"]));
+        assert!(sets["rule_sets"][0]["checked_at"].is_null(), "{sets}");
+    }
+    assert_eq!(
+        stdout(&run(&["rule-set", "update"])),
+        "local updated rules=1\n"
+    );
+    let sets = json(&run(&["rule-set", "status", "--json"]));
+    assert_eq!(sets["rule_sets"][0]["last_result"], "updated");
+    // A failed check is printed, and fails the command.
+    let good = fs::read(dir.join("local.json")).unwrap();
+    fs::write(dir.join("local.json"), "{").unwrap();
+    let out = run(&["rule-set", "update", "local"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).starts_with("local failed rules=1: "),
+        "{}",
+        stdout(&out)
+    );
+    fs::write(dir.join("local.json"), &good).unwrap();
+
+    // A forced update answers with a check begun after it, not with one
+    // already running: the poll is held reading a FIFO swapped in for the
+    // file, and the update arrives meanwhile.
+    let path = dir.join("local.json");
+    let fifo = dir.join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::rename(&fifo, &path).unwrap();
+    // Opening the write end waits for the poll to open the read end; on a
+    // thread, so that a poll that never comes fails the test, not hangs it.
+    let (opened, writer) = std::sync::mpsc::channel();
+    let fifo_path = path.clone();
+    std::thread::spawn(move || {
+        let _ = opened.send(fs::File::options().write(true).open(&fifo_path));
+    });
+    let mut writer = writer
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the poll opens the FIFO")
+        .unwrap();
+    fs::write(dir.join("next.json"), &good).unwrap();
+    fs::rename(dir.join("next.json"), &path).unwrap();
+    // Requests are taken in the order they come: once a later one is
+    // answered, the update has kicked.
+    let mut update = std::os::unix::net::UnixStream::connect(dir.join("control.sock")).unwrap();
+    std::io::Write::write_all(
+        &mut update,
+        b"{\"v\":1,\"op\":\"update-rule-sets\",\"tags\":[\"local\"]}\n",
+    )
+    .unwrap();
+    assert!(run(&["rule-set", "status"]).status.success());
+    std::io::Write::write_all(&mut writer, b"{").unwrap();
+    drop(writer);
+    let mut reply = String::new();
+    std::io::Read::read_to_string(&mut update, &mut reply).unwrap();
+    assert!(reply.contains(r#""result":"updated""#), "{reply}");
+    fails(
+        &["rule-set", "update", "inl", "-c", cfg],
+        "inline: nothing to update",
+    );
+    fails(
+        &["rule-set", "update", "nope", "-c", cfg],
+        "no rule-set \"nope\"",
+    );
+
+    // DNS through the server: a literal answers itself; port 9 refuses.
+    let answer = json(&run(&["dns", "lookup", "-4", "192.0.2.7", "--json"]));
+    assert_eq!(answer["answers"][0]["addrs"][0], "192.0.2.7");
+    assert_eq!(answer["answers"][0]["cache"], "miss");
+    assert_eq!(answer["answers"].as_array().unwrap().len(), 1, "{answer}");
+    let answer = json(&run(&["dns", "lookup", "-6", "192.0.2.7", "--json"]));
+    assert_eq!(answer["answers"].as_array().unwrap().len(), 1, "{answer}");
+    assert_eq!(answer["answers"][0]["family"], "ipv6", "{answer}");
+    let out = run(&["dns", "lookup", "name.test"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out).lines().count(), 2, "{}", stdout(&out));
+    assert!(
+        stdout(&out).starts_with("A    dns failed (cache: miss)"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&run(&["dns", "flush"])).starts_with("flushed "));
+
+    // A log level until the next reload.
+    assert_eq!(
+        stdout(&run(&["log", "level", "debug"])),
+        "debug (configured info, until the next reload)\n"
+    );
+    assert_eq!(json(&run(&["status", "--json"]))["log_level"], "debug");
+    misused(&["log", "level", "loud", "-c", cfg], "invalid value 'loud'");
+    // Going quieter is logged too, before it takes effect.
+    run(&["log", "level", "error"]);
+    assert_eq!(
+        read(&log).matches("log level changed").count(),
+        2,
+        "{}",
+        read(&log)
+    );
+    assert_eq!(stdout(&run(&["reload"])), "reloaded\n");
+    assert_eq!(stdout(&run(&["log", "level"])), "info\n");
+    // Setting the level in force changes nothing, and logs nothing.
+    run(&["log", "level", "info"]);
+    assert_eq!(read(&log).matches("log level changed").count(), 2);
+    let status = json(&run(&["status", "--json"]));
+    assert_eq!(status["reloads"]["count"], 1);
+    assert!(status["reloads"]["last_error"].is_null(), "{status}");
+
+    // Tracing inside the server, with the rules in force.
+    let traced = json(&run(&[
+        "route",
+        "trace",
+        "--live",
+        "--json",
+        "192.0.2.1:80",
+    ]));
+    assert_eq!(traced["outcome"], "reject");
+    assert_eq!(traced["steps"][0], "rules[0] reject default");
+    misused(
+        &["route", "trace", "-s", "x.sock", "192.0.2.1:80"],
+        "add --live",
+    );
+
+    // Listing filters and closing by client.
+    let _client = open_udp_session(port, 7);
+    wait_for("the UDP session", || !stdout(&run(&["conns"])).is_empty());
+    let count = |args: &[&str]| {
+        let mut all = vec!["conns", "--json"];
+        all.extend(args);
+        json(&run(&all))["conns"].as_array().unwrap().len()
+    };
+    assert_eq!(count(&[]), 1);
+    assert_eq!(count(&["--tcp"]), 0);
+    assert_eq!(
+        count(&["--udp", "--peer", "127.0.0.1", "--sort", "traffic"]),
+        1
+    );
+    assert_eq!(count(&["--peer", "::ffff:127.0.0.1"]), 1);
+    assert_eq!(count(&["--peer", "127.0.0.2"]), 0);
+    assert_eq!(count(&["--target", "127.0.0.1:9"]), 1);
+    assert_eq!(count(&["--limit", "0"]), 0);
+    misused(
+        &["conns", "--tcp", "--udp", "-c", cfg],
+        "cannot be used with",
+    );
+    let id = json(&run(&["conns", "--json"]))["conns"][0]["id"].clone();
+    assert_eq!(
+        stdout(&run(&["conns", "close", "--peer", "127.0.0.1"])),
+        format!("closed {id}\n")
+    );
+    fails(
+        &["conns", "close", "--peer", "127.0.0.1", "-c", cfg],
+        "no connection from 127.0.0.1",
+    );
+    misused(
+        &["conns", "close", "1", "--peer", "127.0.0.1", "-c", cfg],
+        "cannot be used with",
+    );
+    server.terminate();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn run_serves_reloads_and_stops_on_sigterm() {
     let dir = scratch("run");
@@ -697,25 +957,7 @@ fn run_serves_reloads_and_stops_on_sigterm() {
     assert!(!read(&log).contains("serving"), "info line at warn level");
 
     // A UDP session to list and close.
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
-    let target = SocketAddr::from(([127, 0, 0, 1], 9));
-    let packet = seal_client_packet(
-        &HeaderKey::new(&psk),
-        &SessionKey::new(&psk, 5),
-        SeparateHeader {
-            session_id: 5,
-            packet_id: 0,
-        },
-        &Address::Ip(target),
-        0,
-        b"x",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    );
-    client.send_to(&packet, ("127.0.0.1", port)).unwrap();
+    let _client = open_udp_session(port, 5);
     let mut listing = String::new();
     wait_for("the UDP session", || {
         listing = stdout(&ssp(&["conns", "-s", socket]));
@@ -776,9 +1018,18 @@ fn under_journald_lines_carry_their_priority() {
     let (log, stream) = log_file(&dir);
     let server = Server::start(&file, &log, Some(&stream));
     wait_for("the serving line", || read(&log).contains("serving"));
+    let socket = dir.join("control.sock");
+    // No copy and no download: nothing was ever loaded.
+    let sets = json(&ssp(&[
+        "rule-set",
+        "status",
+        "--json",
+        "-s",
+        socket.to_str().unwrap(),
+    ]));
+    assert!(sets["rule_sets"][0]["loaded_at"].is_null(), "{sets}");
     // A syntax error spans several lines; each is a journal entry.
     fs::write(&file, "listen = [").unwrap();
-    let socket = dir.join("control.sock");
     assert_eq!(
         ssp(&["reload", "-s", socket.to_str().unwrap()])
             .status

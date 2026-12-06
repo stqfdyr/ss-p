@@ -25,7 +25,7 @@ use tokio::{
 };
 use tracing::debug;
 
-use crate::config::DnsConfig;
+use crate::{config::DnsConfig, control::CacheState};
 
 /// Distinct names being queried at once; lookups beyond this fail fast
 /// instead of piling up tasks and sockets.
@@ -96,6 +96,33 @@ impl Resolver {
 
     pub(crate) fn servers(&self) -> &[SocketAddr] {
         &self.servers
+    }
+
+    /// What the cache holds for `name` in `family`, without querying.
+    pub(crate) fn cached(&self, name: &str, family: Family) -> CacheState {
+        let mut buf = [0u8; 255];
+        let Some(name) = normalize(name, &mut buf) else {
+            return CacheState::Miss;
+        };
+        match self
+            .cache
+            .borrow()
+            .lookup(name, family, std::time::Instant::now())
+        {
+            Lookup::Fresh(_) => CacheState::Fresh,
+            Lookup::Stale(_) => CacheState::Stale,
+            Lookup::Miss => CacheState::Miss,
+        }
+    }
+
+    /// Forgets every cached answer; returns how many entries there were,
+    /// expired ones not yet evicted included. Queries in flight still store
+    /// theirs.
+    pub(crate) fn flush(&self) -> usize {
+        let mut cache = self.cache.borrow_mut();
+        let entries = cache.len();
+        cache.clear();
+        entries
     }
 
     /// Addresses of `name` in `family`; never empty on success.

@@ -92,17 +92,26 @@ ssp check                     校验配置，列出警告
 ssp format [-w]               统一配置的排版，保留注释；-w 写回文件
 ssp reload                    让运行中的服务重载：全换或全不换
 ssp status                    运行中服务的计数与生效的配置
-ssp conns                     当前连接与 UDP 会话
-ssp conns close <id>...       按 ID 关闭
-ssp route trace [--udp] [--source ip:port]
+ssp conns [--tcp|--udp] [--peer ip] [--target 文本]
+      [--sort id|age|traffic] [--limit n]
+                              当前连接与 UDP 会话
+ssp conns close <id>... | --peer ip
+                              按 ID 关闭，或关掉一个客户端的全部
+ssp route trace [--live] [--udp] [--source ip:port]
       [--sniff tls|http|quic[:domain]] <ip:port|domain:port>
                               一个目的地址依次经过的规则，以及 TCP 的拨号
-                              地址或 UDP 的发送地址（不经运行中的服务端：规则集
-                              用磁盘上的文件，远程规则集用上次下载的缓存；DNS
-                              照样查配置里的服务器）
+                              地址或 UDP 的发送地址。默认不经运行中的服务端：
+                              规则集用磁盘上的文件，远程规则集用上次下载的缓存，
+                              DNS 照样查配置里的服务器；--live 在运行中的服务端
+                              里走，用的是生效中的规则、规则集与 DNS 缓存
+ssp rule-set status           运行中的规则集：来源、条数、上次与下次检查
+ssp rule-set update [tag]...  立即下载远程规则集、重读本地规则集，等结果
 ssp rule-set compile [-o out.srs] <source.json>
 ssp rule-set decompile [-o out.json] <binary.srs>
 ssp rule-set match [-f source|binary] <rule-set> <domain|ip>
+ssp dns lookup [-4|-6] <name> 经运行中服务端的解析器与缓存查一个名字
+ssp dns flush                 清空运行中服务端的 DNS 缓存
+ssp log level [level]         查看日志级别，或临时改到下次重载
 ssp generate psk [METHOD]     生成随机 PSK
 ssp version
 ssp commands                  列出全部命令与参数

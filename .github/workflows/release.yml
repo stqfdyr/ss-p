@@ -14,6 +14,8 @@ defaults:
 env:
   CARGO_TERM_COLOR: always
   TARGET: x86_64-unknown-linux-musl
+  # `ssp version` and `ssp status` name the commit.
+  SSP_COMMIT: ${{ github.sha }}
 
 jobs:
   # Before CI, which takes far longer: a mistyped tag fails at once.

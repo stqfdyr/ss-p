@@ -1,9 +1,12 @@
 //! `ssp route trace`: the rules one destination goes through, step by
 //! step, as the server would apply them. Nothing is sniffed from real
-//! traffic: the protocol and domain a sniff would find are given. The
-//! running server is not asked: rule sets are those on disk (remote ones as
-//! last downloaded), lookups go to the configured DNS servers, and whether
-//! UDP can reach IPv6 is probed in this process.
+//! traffic: the protocol and domain a sniff would find are given.
+//!
+//! Offline ([`trace`]), rule sets are those on disk (remote ones as last
+//! downloaded), lookups go to the configured DNS servers, and whether UDP
+//! can reach IPv6 is probed in this process. Inside the running server
+//! ([`trace_live`]), the rules, rule-sets and resolver in force are used;
+//! lookups fill its cache, and the flood guard is consulted but not counted.
 
 use std::{
     convert::Infallible,
@@ -12,7 +15,7 @@ use std::{
     rc::Rc,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use ssp_dns::Family;
 use ssp_route::{MAX_DOMAIN_LEN, Network, Protocol, RejectMethod, lowercase};
@@ -40,13 +43,23 @@ pub struct TraceArgs {
     pub target: String,
 }
 
+/// Where a destination ends up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Direct,
+    Block,
+    Reject,
+    /// A `resolve` rule found no address.
+    Unreachable,
+}
+
 /// One destination's way through the rules.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trace {
     /// Each rule visited and what it did, in order.
     pub steps: Vec<String>,
-    /// `direct`, `block`, `reject` or `unreachable`.
-    pub outcome: &'static str,
+    pub outcome: Outcome,
     /// The outcome with its detail: `direct to 192.0.2.1:443`, `reject (reset)`.
     pub verdict: String,
     /// Direct only: what was looked up or passed over, then the addresses
@@ -74,14 +87,28 @@ impl fmt::Display for Trace {
 /// # Errors
 /// The arguments are malformed or no DNS server is known.
 pub async fn trace(config: Config, args: &TraceArgs) -> Result<Trace, String> {
+    let servers = dns_servers(&config).map_err(|e| e.to_string())?;
+    let resolver = Rc::new(Resolver::new(&config.dns, servers));
+    let live = Live::new(config, resolver);
+    // Only UDP reads it; the probe binds a socket.
+    let dual_stack = args.network == Network::Udp && udp::host_is_dual_stack();
+    trace_live(&live, args, dual_stack).await
+}
+
+/// Runs the rules of a configuration generation for one destination.
+///
+/// # Errors
+/// The arguments are malformed.
+pub(crate) async fn trace_live(
+    live: &Live,
+    args: &TraceArgs,
+    dual_stack: bool,
+) -> Result<Trace, String> {
     let target = parse_target(&args.target)?;
     let sniffed = args.sniff.as_deref().map(parse_sniff).transpose()?;
     let source = args
         .source
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-    let servers = dns_servers(&config).map_err(|e| e.to_string())?;
-    let resolver = Rc::new(Resolver::new(&config.dns, servers));
-    let live = Live::new(config, resolver);
     let mut steps = Vec::new();
     let sniff = async |rule: &ssp_route::Sniff| {
         Ok::<_, Infallible>(sniffed.clone().filter(|(protocol, _)| {
@@ -90,20 +117,13 @@ pub async fn trace(config: Config, args: &TraceArgs) -> Result<Trace, String> {
                 && route::sniffs(&rule.sniffers, *protocol)
         }))
     };
-    let Ok(verdict) = route::decide(
-        &live,
-        args.network,
-        source,
-        &target,
-        sniff,
-        Some(&mut steps),
-    )
-    .await;
+    let Ok(verdict) =
+        route::decide(live, args.network, source, &target, sniff, Some(&mut steps)).await;
     let mut lines = Vec::new();
     let (outcome, verdict) = match verdict {
-        Verdict::Block => ("block", "block".to_owned()),
+        Verdict::Block => (Outcome::Block, "block".to_owned()),
         Verdict::Reject(method) => (
-            "reject",
+            Outcome::Reject,
             format!(
                 "reject ({})",
                 match method {
@@ -113,12 +133,12 @@ pub async fn trace(config: Config, args: &TraceArgs) -> Result<Trace, String> {
             ),
         ),
         Verdict::Unresolved(e) => (
-            "unreachable",
+            Outcome::Unreachable,
             format!("unreachable: resolve failed ({e:?})"),
         ),
         Verdict::Direct(plan) => {
-            describe_plan(&live, &plan, args.network, &mut lines).await;
-            ("direct", format!("direct to {}", plan.target))
+            describe_plan(live, &plan, args.network, dual_stack, &mut lines).await;
+            (Outcome::Direct, format!("direct to {}", plan.target))
         }
     };
     Ok(Trace {
@@ -129,10 +149,17 @@ pub async fn trace(config: Config, args: &TraceArgs) -> Result<Trace, String> {
     })
 }
 
-/// The dial plan of a TCP connection, or where a UDP datagram goes.
-async fn describe_plan(live: &Live, plan: &Plan, network: Network, out: &mut Vec<String>) {
+/// The dial plan of a TCP connection, or where a UDP datagram goes; UDP
+/// sends as the server does, by `dual_stack`.
+async fn describe_plan(
+    live: &Live,
+    plan: &Plan,
+    network: Network,
+    dual_stack: bool,
+    out: &mut Vec<String>,
+) {
     if network == Network::Udp {
-        describe_send(live, plan, udp::host_is_dual_stack(), out).await;
+        describe_send(live, plan, dual_stack, out).await;
         return;
     }
     let block_private = live.config.route.block_private;

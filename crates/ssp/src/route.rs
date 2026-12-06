@@ -58,6 +58,18 @@ pub(crate) struct Plan {
 pub(crate) struct FloodGuard(RefCell<Vec<(usize, VecDeque<Instant>)>>);
 
 impl FloodGuard {
+    /// Whether one more rejection by `rule` now would be a flood, without
+    /// counting it: a trace must not change what the server does.
+    fn would_flood(&self, rule: usize, now: Instant) -> bool {
+        let all = self.0.borrow();
+        let Some((_, times)) = all.iter().find(|(r, _)| *r == rule) else {
+            return false;
+        };
+        // After recording `now`, the oldest kept would be this one.
+        times.len() >= FLOOD_LIMIT
+            && now.duration_since(times[times.len() - FLOOD_LIMIT]) <= FLOOD_WINDOW
+    }
+
     fn flooded(&self, rule: usize, now: Instant) -> bool {
         let mut all = self.0.borrow_mut();
         let i = if let Some(i) = all.iter().position(|(r, _)| *r == rule) {
@@ -216,7 +228,13 @@ fn reject_method(
     r: ssp_route::Reject,
     trace: &mut Option<&mut Vec<String>>,
 ) -> RejectMethod {
-    let method = degrade(r, || live.flood.flooded(index, Instant::now()));
+    let method = degrade(r, || {
+        if trace.is_some() {
+            live.flood.would_flood(index, Instant::now())
+        } else {
+            live.flood.flooded(index, Instant::now())
+        }
+    });
     if method != r.method {
         note(trace, || "  flood guard: drop instead".to_owned());
     }
@@ -463,6 +481,29 @@ mod tests {
         assert!(guard.flooded(3, t0));
         assert!(!guard.flooded(4, t0));
         assert!(!guard.flooded(3, t0 + FLOOD_WINDOW + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_peek_predicts_the_next_count_and_counts_nothing() {
+        let limit = u32::try_from(FLOOD_LIMIT).unwrap();
+        let t0 = Instant::now();
+        // Dense, at exactly the flood rate (the window's end included), and sparse.
+        for step in [
+            Duration::ZERO,
+            FLOOD_WINDOW / limit,
+            FLOOD_WINDOW / limit * 2,
+        ] {
+            let guard = FloodGuard::default();
+            let mut floods = 0;
+            for i in 0..3 * limit {
+                let at = t0 + step * i;
+                let predicted = guard.would_flood(2, at);
+                assert_eq!(guard.would_flood(2, at), predicted);
+                assert_eq!(guard.flooded(2, at), predicted, "{step:?} {i}");
+                floods += u32::from(predicted);
+            }
+            assert_eq!(floods > 0, step < FLOOD_WINDOW / limit * 2, "{step:?}");
+        }
     }
 
     #[test]

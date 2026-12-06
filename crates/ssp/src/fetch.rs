@@ -29,7 +29,7 @@ const MAX_HEAD: usize = 64 << 10;
 const MAX_READ: usize = MAX_HEAD + 2 * MAX_BODY;
 const MAX_REDIRECTS: usize = 3;
 /// Whole fetch, redirects included.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// An `http` or `https` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]

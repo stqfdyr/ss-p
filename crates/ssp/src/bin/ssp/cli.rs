@@ -1,6 +1,6 @@
 //! The command line: every command, argument and help text.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::OnceLock};
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 
@@ -52,9 +52,17 @@ pub(crate) enum Command {
     Conns {
         #[command(flatten)]
         control: ControlArgs,
+        #[command(flatten)]
+        filter: ConnFilter,
         #[command(subcommand)]
         action: Option<ConnsAction>,
     },
+    /// The running server's resolver and cache
+    #[command(subcommand)]
+    Dns(DnsCommand),
+    /// The running server's log
+    #[command(subcommand)]
+    Log(LogCommand),
     /// Routing rules
     #[command(subcommand)]
     Route(RouteCommand),
@@ -74,7 +82,16 @@ pub(crate) enum Command {
 /// leaves it, counts as unset; clap would take it for an empty `-c`, and
 /// an empty `-c` given on the command line stays a usage error.
 pub(crate) fn command() -> clap::Command {
-    let command = Cli::command();
+    let mut command = Cli::command();
+    // `--version` says what `ssp version` says.
+    if let Some(commit) = option_env!("SSP_COMMIT") {
+        static VERSION: OnceLock<String> = OnceLock::new();
+        command = command.version(
+            VERSION
+                .get_or_init(|| format!("{} ({commit})", env!("CARGO_PKG_VERSION")))
+                .as_str(),
+        );
+    }
     if std::env::var_os("SSP_CONFIG").is_some_and(|v| v.is_empty()) {
         without_config_env(command)
     } else {
@@ -120,7 +137,7 @@ fn sniff(text: &str) -> Result<String, String> {
 /// How to reach the running server.
 #[derive(Debug, Args)]
 pub(crate) struct ControlArgs {
-    /// Configuration file naming the control socket
+    /// Configuration file; for a running server, the one naming its control socket
     #[arg(
         short,
         long,
@@ -134,22 +151,101 @@ pub(crate) struct ControlArgs {
     pub(crate) socket: Option<PathBuf>,
 }
 
+/// Which connections `ssp conns` lists, and in what order.
+#[derive(Debug, Args)]
+pub(crate) struct ConnFilter {
+    /// Only TCP connections
+    #[arg(long, conflicts_with = "udp")]
+    pub(crate) tcp: bool,
+    /// Only UDP sessions
+    #[arg(long)]
+    pub(crate) udp: bool,
+    /// Only those from this client address
+    #[arg(long, value_name = "IP")]
+    pub(crate) peer: Option<std::net::IpAddr>,
+    /// Only those whose destination contains this text
+    #[arg(long, value_name = "TEXT")]
+    pub(crate) target: Option<String>,
+    /// Order: by ID (oldest first, the default), age (longest open first) or traffic (most first)
+    #[arg(long, value_enum)]
+    pub(crate) sort: Option<ConnOrder>,
+    /// At most this many
+    #[arg(long, value_name = "N")]
+    pub(crate) limit: Option<usize>,
+}
+
+impl ConnFilter {
+    /// Whether any filter or order was given.
+    pub(crate) fn is_set(&self) -> bool {
+        self.tcp
+            || self.udp
+            || self.peer.is_some()
+            || self.target.is_some()
+            || self.sort.is_some()
+            || self.limit.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ConnOrder {
+    Id,
+    Age,
+    Traffic,
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConnsAction {
-    /// Close connections or sessions by ID; fails if any ID has none
+    /// Close connections or sessions by ID, or all from one client; fails if any ID has none
     Close {
         /// IDs from `ssp conns`
-        #[arg(required = true)]
+        #[arg(required_unless_present = "peer", conflicts_with = "peer")]
         ids: Vec<u64>,
+        /// Every connection and session from this client address
+        #[arg(long, value_name = "IP")]
+        peer: Option<std::net::IpAddr>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DnsCommand {
+    /// Look a name up through the running server's resolver and cache
+    Lookup {
+        #[command(flatten)]
+        control: ControlArgs,
+        /// Only A records
+        #[arg(short = '4', long, conflicts_with = "ipv6")]
+        ipv4: bool,
+        /// Only AAAA records
+        #[arg(short = '6', long)]
+        ipv6: bool,
+        /// Domain name to look up
+        name: String,
+    },
+    /// Empty the running server's DNS cache
+    Flush(ControlArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum LogCommand {
+    /// Show the running server's log level, or set it until the next reload
+    Level {
+        #[command(flatten)]
+        control: ControlArgs,
+        /// New level; none shows the current one
+        #[arg(value_parser = ["error", "warn", "info", "debug", "trace"])]
+        level: Option<String>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum RouteCommand {
-    /// The rules a destination goes through, offline, with the rule-sets on disk
+    /// The rules a destination goes through: offline with the rule-sets on disk, or --live
     Trace {
         #[command(flatten)]
-        config: ConfigArg,
+        control: ControlArgs,
+        /// Ask the running server: the rules, rule-sets and DNS cache in force
+        #[arg(long)]
+        live: bool,
         /// Trace a UDP datagram instead of a TCP connection
         #[arg(long)]
         udp: bool,
@@ -192,6 +288,15 @@ pub(crate) enum RuleSetCommand {
         rule_set: PathBuf,
         /// Domain or IP address
         target: String,
+    },
+    /// Rule-sets of the running server: source, rules, last and next check
+    Status(ControlArgs),
+    /// Download remote rule-sets and reread local ones now; waits for each
+    Update {
+        #[command(flatten)]
+        control: ControlArgs,
+        /// Tags; default: every remote and local set
+        tags: Vec<String>,
     },
 }
 
