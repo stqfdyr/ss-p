@@ -264,6 +264,7 @@ async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Resul
             ));
         }
         Request::Status => serde_json::to_value(status(server)),
+        Request::Config => serde_json::to_value(&server.live().config.effective),
         Request::Conns => serde_json::to_value(Conns {
             conns: server.conns.list(),
         }),

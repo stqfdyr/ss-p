@@ -685,6 +685,200 @@ fn format_prints_or_rewrites_in_place() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn config_reads_and_edits_the_file() {
+    let dir = scratch("config");
+    let port = free_port();
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let text = format!(
+        "# kept\n{}",
+        config(port, "info", "[tcp]\nidle_timeout = \"5m\" # clients\n")
+    );
+    fs::write(&file, &text).unwrap();
+    let run = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["-c", cfg]);
+        ssp(&all)
+    };
+
+    // The file: values with defaults, the PSK masked unless asked.
+    let shown = stdout(&run(&["config", "show"]));
+    assert!(shown.contains("\nidle_timeout = \"5m\"\n"), "{shown}");
+    assert!(
+        shown.contains("\nconnect_timeout = \"5s\" # default\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("psk = \"<hidden sha256:"), "{shown}");
+    assert!(!shown.contains(PSK), "{shown}");
+    assert!(stdout(&run(&["config", "show", "--reveal"])).contains(PSK));
+    let values = json(&run(&["config", "show", "--json"]));
+    assert_eq!(values["config"]["tcp"]["keepalive"], "1m");
+    assert!(
+        values["defaults"]
+            .as_array()
+            .unwrap()
+            .contains(&"tcp.keepalive".into())
+    );
+    assert_eq!(stdout(&run(&["config", "get", "tcp.idle_timeout"])), "5m\n");
+    assert_eq!(
+        json(&run(&["config", "get", "udp.enabled", "--json"])),
+        serde_json::json!({"key": "udp.enabled", "value": true, "default": true})
+    );
+    exits(
+        &["config", "get", "tcp.nope", "-c", cfg],
+        1,
+        "tcp has no key \"nope\"; it has",
+    );
+    misused(
+        &["config", "get", "tcp..x", "-c", cfg],
+        "each part is a bare key",
+    );
+    misused(&["config", "get", "-s", "x.sock", "tcp"], "add --live");
+    misused(
+        &["config", "show", "--live", "--reveal", "-c", cfg],
+        "--reveal",
+    );
+
+    // Edits keep comments, and an invalid result is refused unwritten.
+    let edited = stdout(&run(&["config", "set", "tcp.idle_timeout", "10m"]));
+    assert_eq!(edited, "tcp.idle_timeout = \"10m\"\n");
+    assert_eq!(read(&file), text.replace("\"5m\"", "\"10m\""));
+    let inode = fs::metadata(&file).unwrap().ino();
+    let same = json(&run(&[
+        "config",
+        "set",
+        "tcp.idle_timeout",
+        "10m",
+        "--json",
+    ]));
+    assert_eq!(same["changed"], false);
+    assert_eq!(same["reload"], serde_json::Value::Null);
+    assert_eq!(
+        fs::metadata(&file).unwrap().ino(),
+        inode,
+        "unchanged: not rewritten"
+    );
+    let before = read(&file);
+    fails(
+        &["config", "set", "tcp.idle_timeout", "300", "-c", cfg],
+        "expected a string",
+    );
+    fails(
+        &["config", "set", "route.final", "proxy", "-c", cfg],
+        "use direct or block",
+    );
+    fails(
+        &["config", "set", "listen.x", "1", "-c", cfg],
+        "listen is an array",
+    );
+    assert_eq!(read(&file), before);
+    let names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 1, "temporary file left behind: {names:?}");
+    let psk = json(&run(&["config", "set", "psk", PSK, "--json"]));
+    assert!(
+        psk["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("<hidden sha256:"),
+        "{psk}"
+    );
+    assert_eq!(
+        stdout(&run(&["config", "unset", "dns.timeout"])),
+        "dns.timeout is not in the file\n"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What a reload would change, and edits that reload.
+#[test]
+fn config_compares_with_and_reloads_the_running_server() {
+    let dir = scratch("config-live");
+    let port = free_port();
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let text = format!(
+        "# kept\n{}",
+        config(port, "info", "[tcp]\nidle_timeout = \"5m\" # clients\n")
+    );
+    fs::write(&file, &text).unwrap();
+    let run = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["-c", cfg]);
+        ssp(&all)
+    };
+
+    let (log, _) = log_file(&dir);
+    let server = Server::start(&file, &log, None);
+    wait_for("the control socket", || dir.join("control.sock").exists());
+    assert_eq!(stdout(&run(&["config", "diff"])), "no changes\n");
+    run(&["config", "set", "log.level", "debug"]);
+    run(&["config", "unset", "tcp.idle_timeout"]);
+    let diff = json(&run(&["config", "diff", "--json"]));
+    assert_eq!(
+        diff["changes"],
+        serde_json::json!([
+            {"key": "log.level", "from": "info", "to": "debug"},
+            {"key": "tcp.idle_timeout", "from": "5m", "to": "0s"},
+        ])
+    );
+    assert_eq!(diff["check"]["ok"], true);
+    assert_eq!(
+        stdout(&run(&["config", "get", "--live", "log.level"])),
+        "info\n"
+    );
+    let reloaded = json(&run(&[
+        "config",
+        "set",
+        "--reload",
+        "route.final",
+        "block",
+        "--json",
+    ]));
+    assert_eq!(
+        reloaded["reload"],
+        serde_json::json!({"ok": true, "error": null})
+    );
+    assert_eq!(
+        stdout(&run(&["config", "get", "--live", "log.level"])),
+        "debug\n"
+    );
+    assert_eq!(
+        stdout(&run(&["config", "get", "--live", "route.final"])),
+        "block\n"
+    );
+    assert_eq!(stdout(&run(&["config", "diff"])), "no changes\n");
+    let live = json(&run(&["config", "show", "--live", "--json"]));
+    assert_eq!(live["config"]["route"]["final"], "block");
+    assert!(!live.to_string().contains(PSK));
+    // A file that would not load: the diff says so and fails.
+    fs::write(&file, read(&file).replace(AES_128, AES_256)).unwrap();
+    let out = run(&["config", "diff"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "method: \"{AES_128}\" -> \"{AES_256}\"\na reload would fail: psk: {AES_256} needs a 32-byte PSK, got 16 bytes\n"
+        )
+    );
+    server.terminate();
+    // A reload with no server: written, then reported, exit 1.
+    fs::write(&file, &text).unwrap();
+    let out = run(&["config", "set", "--reload", "log.level", "warn"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).starts_with("log.level = \"warn\"\nreload failed: "),
+        "{}",
+        stdout(&out)
+    );
+    assert!(read(&file).contains("level = \"warn\""));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Opens a UDP session with client session ID `session` to 127.0.0.1:9;
 /// the socket keeps its address.
 fn open_udp_session(port: u16, session: u64) -> UdpSocket {

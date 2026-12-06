@@ -56,7 +56,7 @@ pub(crate) fn format(out: Out, path: &Path, write: bool) -> Result<(), Failure> 
 /// Replaces `target` with `contents` through a temporary file beside it,
 /// keeping its permissions; the rename makes the change atomic for a server
 /// reloading it.
-fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::{
         io::Write as _,
         os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
@@ -64,7 +64,7 @@ fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
     let metadata = std::fs::metadata(target)?;
     let permissions = metadata.permissions();
     let mut temporary = target.as_os_str().to_owned();
-    temporary.push(format!(".ssp-format.{}", std::process::id()));
+    temporary.push(format!(".ssp-new.{}", std::process::id()));
     let temporary = PathBuf::from(temporary);
     // Created with the target's mode (the umask can only narrow it), so the
     // content, a PSK perhaps, is never readable by more users than before.
