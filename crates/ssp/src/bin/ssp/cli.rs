@@ -223,5 +223,7 @@ mod tests {
     #[test]
     fn definitions_are_consistent() {
         Cli::command().debug_assert();
+        // As parsed when SSP_CONFIG is empty.
+        super::without_config_env(Cli::command()).debug_assert();
     }
 }

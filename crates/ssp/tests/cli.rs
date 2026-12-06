@@ -243,15 +243,15 @@ fn errors_name_their_kind() {
         assert!(err.contains(missing) && err.contains("SSP_CONFIG"), "{err}");
     }
     // An empty SSP_CONFIG is unset; an empty -c is a usage error.
-    if !Path::new("/etc/ssp/config.toml").exists() {
-        for args in [&["check"][..], &["status"]] {
-            let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
-                .args(args)
-                .env("SSP_CONFIG", "")
-                .output()
-                .unwrap();
-            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-            let err = stderr(&out);
+    for args in [&["check"][..], &["status"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+            .args(args)
+            .env("SSP_CONFIG", "")
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        assert_ne!(out.status.code(), Some(2), "{err}");
+        if !Path::new("/etc/ssp/config.toml").exists() {
             assert!(err.starts_with("ssp: read /etc/ssp/config.toml:"), "{err}");
         }
     }

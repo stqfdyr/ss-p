@@ -266,7 +266,9 @@ pub enum Error {
     /// The request could not be sent: too long, say. Nothing was sent.
     #[error("{0}")]
     Unsent(String),
-    /// The server answered with an error and did not carry the request out.
+    /// The server answered with an error. Its requests fail before they
+    /// act; only a reply it could not encode would come after, and the
+    /// reply types always encode.
     #[error("{0}")]
     Refused(String),
     /// Failed once the request was sent: no reply, or nonsense. The server
@@ -286,7 +288,10 @@ impl Error {
 /// Sends one request to a running server and decodes its answer.
 ///
 /// # Errors
-/// The server cannot be reached, or it answered with an error.
+/// [`Error::Unreachable`] and [`Error::Unsent`]: nothing was sent.
+/// [`Error::Refused`]: the server answered with an error. [`Error::Failed`]:
+/// no usable reply came, and the request may have been carried out, so
+/// retrying one that is not idempotent needs care ([`Error::may_have_run`]).
 pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<T, Error> {
     let mut line = serde_json::to_string(&Envelope {
         v: PROTOCOL,
