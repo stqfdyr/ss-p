@@ -26,19 +26,30 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         revealed: bool,
     }
     let config = crate::load(&options.config.config)?;
-    // A wildcard, loopback or link-local address (IPv4-mapped ones bind as
-    // IPv4) is not one to hand to clients. A given --host may name any of
-    // the listeners: the port is then the first one's.
-    let reachable = config.listen.iter().find(|a| match a.ip().to_canonical() {
-        IpAddr::V4(ip) => !(ip.is_unspecified() || ip.is_loopback() || ip.is_link_local()),
-        IpAddr::V6(ip) => !(ip.is_unspecified() || ip.is_loopback() || ip.is_unicast_link_local()),
-    });
+    // Loopback and link-local listeners are out of clients' reach. A
+    // wildcard is not an address to hand them, but a given --host may name
+    // the machine behind it, so its port is the one to use.
+    let local = |ip: IpAddr| match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local(),
+    };
+    let reachable = config
+        .listen
+        .iter()
+        .find(|a| !local(a.ip()) && !a.ip().to_canonical().is_unspecified());
     let first = config
         .listen
         .first()
         .ok_or_else(|| Failure::Failed("no listen address".to_owned()))?;
     let (host, listen) = match (options.host, reachable) {
-        (Some(host), _) => (host, *first),
+        (Some(host), _) => (
+            host,
+            *config
+                .listen
+                .iter()
+                .find(|a| !local(a.ip()))
+                .unwrap_or(first),
+        ),
         (None, Some(listen)) => (listen.ip().to_canonical().to_string(), *listen),
         (None, None) => {
             return Err(Failure::Usage(

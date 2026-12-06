@@ -1325,9 +1325,9 @@ fn share_prints_a_sip002_link() {
         let listened = stdout(&ssp(&["share", "-c", cfg]));
         assert!(listened.contains(link), "{listened}");
     }
-    // A given host takes the first listener's port.
+    // A given host takes the port of the first listener clients may reach.
     let listened = stdout(&ssp(&["share", "-c", cfg, "--host", "vpn.example"]));
-    assert!(listened.contains("@vpn.example:1"), "{listened}");
+    assert!(listened.contains("@vpn.example:8391"), "{listened}");
     fs::write(
         &file,
         config(8388, "info", "").replace("127.0.0.1", "[::ffff:0.0.0.0]"),

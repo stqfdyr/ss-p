@@ -211,10 +211,15 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
                 Status::Warn,
                 format!("{e}: run as root, or check it as the service user"),
             ),
-            Err(e) if file.starts_with("/run/credentials") => (
-                Status::Skip,
-                format!("{e}: systemd provides it only while the unit runs"),
-            ),
+            Err(e)
+                if file.starts_with("/run/credentials")
+                    && file.parent().is_some_and(|dir| !dir.exists()) =>
+            {
+                (
+                    Status::Skip,
+                    format!("{e}: systemd provides it only while the unit runs"),
+                )
+            }
             Err(e) => (Status::Fail, e.to_string()),
             Ok(_) => (
                 Status::Fail,
