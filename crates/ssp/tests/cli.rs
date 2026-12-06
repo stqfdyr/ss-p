@@ -761,6 +761,17 @@ fn runtime_commands_ask_the_running_server() {
     );
     let sets = json(&run(&["rule-set", "status", "--json"]));
     assert_eq!(sets["rule_sets"][0]["last_result"], "updated");
+    // A failed check is printed, and fails the command.
+    let good = fs::read(dir.join("local.json")).unwrap();
+    fs::write(dir.join("local.json"), "{").unwrap();
+    let out = run(&["rule-set", "update", "local"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).starts_with("local failed rules=1: "),
+        "{}",
+        stdout(&out)
+    );
+    fs::write(dir.join("local.json"), good).unwrap();
     fails(
         &["rule-set", "update", "inl", "-c", cfg],
         "inline: nothing to update",
