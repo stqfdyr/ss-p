@@ -68,9 +68,9 @@ pub enum ResponseError {
     /// The server failed (SERVFAIL, REFUSED, ...).
     #[error("server returned rcode {0}")]
     Rcode(u16),
-    /// A referral (RFC 2308 2.2: NS and no SOA in the authority section)
-    /// from a server that does not recurse. Another server may answer.
-    #[error("referral from a server that does not recurse")]
+    /// A referral instead of an answer (RFC 2308 2.2: no addresses, and NS
+    /// without SOA in the authority section). Another server may answer.
+    #[error("referral instead of an answer")]
     Referral,
     #[error("malformed response")]
     Malformed,
