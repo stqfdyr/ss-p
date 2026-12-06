@@ -115,8 +115,9 @@ impl Resolver {
         }
     }
 
-    /// Forgets every cached answer; returns how many there were. Queries in
-    /// flight still store theirs.
+    /// Forgets every cached answer; returns how many entries there were,
+    /// expired ones not yet evicted included. Queries in flight still store
+    /// theirs.
     pub(crate) fn flush(&self) -> usize {
         let mut cache = self.cache.borrow_mut();
         let entries = cache.len();

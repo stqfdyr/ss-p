@@ -137,7 +137,7 @@ fn sniff(text: &str) -> Result<String, String> {
 /// How to reach the running server.
 #[derive(Debug, Args)]
 pub(crate) struct ControlArgs {
-    /// Configuration file naming the control socket
+    /// Configuration file; for a running server, the one naming its control socket
     #[arg(
         short,
         long,

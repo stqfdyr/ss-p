@@ -6,7 +6,6 @@
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
 };
 
 use crate::config::LogLevel;
@@ -17,7 +16,8 @@ use serde::{
     ser::SerializeMap as _,
 };
 
-/// Bumped on any change a client of another version would misread.
+/// Bumped on any change a client of another version would misread, from
+/// the first release on; until then every change stays version 1.
 pub const PROTOCOL: u32 = 1;
 
 /// IDs per [`Request::Close`]: this many of the longest still fit in a
@@ -76,8 +76,9 @@ pub struct Status {
     pub uptime_secs: u64,
     /// Resident memory, from /proc.
     pub rss_bytes: Option<u64>,
-    /// The file the configuration in force was read from.
-    pub config: Option<PathBuf>,
+    /// The file the configuration in force was read from; lossy, so that
+    /// a path not in UTF-8 still encodes.
+    pub config: Option<String>,
     pub reloads: ReloadStatus,
     /// In force: the configured one, or one set by `ssp log level` since.
     pub log_level: LogLevel,
@@ -366,7 +367,8 @@ impl fmt::Display for CacheState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsFlushed {
-    /// Answers forgotten, both families together.
+    /// Entries dropped, both families together, expired ones not yet
+    /// evicted included.
     pub entries: usize,
 }
 

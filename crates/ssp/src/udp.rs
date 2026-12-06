@@ -104,7 +104,7 @@ pub(crate) struct Relay {
     /// Bytes held by routes that wait, against `MAX_QUEUED_TOTAL`.
     queued: Rc<Cell<usize>>,
     /// Outbound sockets are dual-stack unless the host has no IPv6; probed once.
-    dual_stack: bool,
+    pub(crate) dual_stack: bool,
 }
 
 struct Closed {

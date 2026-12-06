@@ -68,7 +68,7 @@ fn status_text(s: &Status) -> String {
     }
     text.push('\n');
     if let Some(config) = &s.config {
-        let _ = writeln!(text, "config {}", config.display());
+        let _ = writeln!(text, "config {config}");
     }
     let r = &s.reloads;
     let _ = match (r.last_at, &r.last_error) {
@@ -339,7 +339,9 @@ pub(crate) fn dns_lookup(
 
 pub(crate) fn dns_flush(out: Out, args: &ControlArgs) -> Result<(), Failure> {
     let flushed: DnsFlushed = ask(args, &Request::DnsFlush)?;
-    out.emit(&flushed, |f| format!("flushed {} answers\n", f.entries))
+    out.emit(&flushed, |f| {
+        format!("flushed {} cache entries\n", f.entries)
+    })
 }
 
 pub(crate) fn log_level(out: Out, args: &ControlArgs, level: Option<&str>) -> Result<(), Failure> {

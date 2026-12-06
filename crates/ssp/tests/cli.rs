@@ -856,13 +856,16 @@ fn runtime_commands_ask_the_running_server() {
     // Going quieter is logged too, before it takes effect.
     run(&["log", "level", "error"]);
     assert_eq!(
-        read(&log).matches("log level set").count(),
+        read(&log).matches("log level changed").count(),
         2,
         "{}",
         read(&log)
     );
     assert_eq!(stdout(&run(&["reload"])), "reloaded\n");
     assert_eq!(stdout(&run(&["log", "level"])), "info\n");
+    // Setting the level in force changes nothing, and logs nothing.
+    run(&["log", "level", "info"]);
+    assert_eq!(read(&log).matches("log level changed").count(), 2);
     let status = json(&run(&["status", "--json"]));
     assert_eq!(status["reloads"]["count"], 1);
     assert!(status["reloads"]["last_error"].is_null(), "{status}");

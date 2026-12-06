@@ -89,14 +89,19 @@ impl fmt::Display for Trace {
 pub async fn trace(config: Config, args: &TraceArgs) -> Result<Trace, String> {
     let servers = dns_servers(&config).map_err(|e| e.to_string())?;
     let resolver = Rc::new(Resolver::new(&config.dns, servers));
-    trace_live(&Live::new(config, resolver), args).await
+    let live = Live::new(config, resolver);
+    trace_live(&live, args, udp::host_is_dual_stack()).await
 }
 
 /// Runs the rules of a configuration generation for one destination.
 ///
 /// # Errors
 /// The arguments are malformed.
-pub(crate) async fn trace_live(live: &Live, args: &TraceArgs) -> Result<Trace, String> {
+pub(crate) async fn trace_live(
+    live: &Live,
+    args: &TraceArgs,
+    dual_stack: bool,
+) -> Result<Trace, String> {
     let target = parse_target(&args.target)?;
     let sniffed = args.sniff.as_deref().map(parse_sniff).transpose()?;
     let source = args
@@ -130,7 +135,7 @@ pub(crate) async fn trace_live(live: &Live, args: &TraceArgs) -> Result<Trace, S
             format!("unreachable: resolve failed ({e:?})"),
         ),
         Verdict::Direct(plan) => {
-            describe_plan(live, &plan, args.network, &mut lines).await;
+            describe_plan(live, &plan, args.network, dual_stack, &mut lines).await;
             (Outcome::Direct, format!("direct to {}", plan.target))
         }
     };
@@ -142,10 +147,17 @@ pub(crate) async fn trace_live(live: &Live, args: &TraceArgs) -> Result<Trace, S
     })
 }
 
-/// The dial plan of a TCP connection, or where a UDP datagram goes.
-async fn describe_plan(live: &Live, plan: &Plan, network: Network, out: &mut Vec<String>) {
+/// The dial plan of a TCP connection, or where a UDP datagram goes; UDP
+/// sends as the server does, by `dual_stack`.
+async fn describe_plan(
+    live: &Live,
+    plan: &Plan,
+    network: Network,
+    dual_stack: bool,
+    out: &mut Vec<String>,
+) {
     if network == Network::Udp {
-        describe_send(live, plan, udp::host_is_dual_stack(), out).await;
+        describe_send(live, plan, dual_stack, out).await;
         return;
     }
     let block_private = live.config.route.block_private;

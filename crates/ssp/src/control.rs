@@ -28,7 +28,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     time::{Instant, sleep, timeout_at},
 };
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::{
     logging,
@@ -41,11 +41,14 @@ const MAX_REQUEST: usize = 4096;
 /// Bytes read and dropped after an overlong request.
 const MAX_DISCARD: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// Client side: a reload reads every rule-set and may take a while.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
-/// Server side: how long a forced rule-set update waits for its downloads,
-/// within the client's patience.
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(100);
+/// Server side: how long a forced rule-set update waits for its downloads:
+/// one already running when it came, then its own.
+const UPDATE_TIMEOUT: Duration = crate::fetch::FETCH_TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(Duration::from_secs(10));
+/// Client side: past a forced update's wait; a reload reads every rule-set
+/// and may take a while too.
+const REPLY_TIMEOUT: Duration = UPDATE_TIMEOUT.saturating_add(Duration::from_secs(20));
 
 /// Binds the control socket, replacing the file a previous run left behind.
 ///
@@ -219,25 +222,22 @@ async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Resul
             entries: server.live().resolver.flush(),
         }),
         Request::LogLevel { level } => {
-            if let Some(level) = level {
-                // Leaving the configured level is a warning, returning to it
-                // is not; logged under the more verbose of the two levels, so
-                // that going quieter is recorded too.
+            let current = server.log_level.get();
+            if let Some(level) = level
+                && level != current
+            {
+                // Logged under the more verbose of the two levels, so that
+                // going quieter is recorded too.
                 let configured = server.live().config.log.level;
                 let said = || {
-                    if level == configured {
-                        info!(%level, "log level back to the configured one");
-                    } else {
-                        warn!(%level, "log level set until the next reload");
-                    }
+                    warn!(%level, %configured, "log level changed; a reload restores the configured one");
                 };
-                let quieter = level < server.log_level.get();
-                if quieter {
+                if level < current {
                     said();
                 }
                 logging::set_level(level);
                 server.log_level.set(level);
-                if !quieter {
+                if level > current {
                     said();
                 }
             }
@@ -259,7 +259,9 @@ async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Resul
                 target,
             };
             let live = server.live();
-            return encode(serde_json::to_value(trace_live(&live, &args).await?));
+            return encode(serde_json::to_value(
+                trace_live(&live, &args, server.udp.dual_stack).await?,
+            ));
         }
         Request::Status => serde_json::to_value(status(server)),
         Request::Conns => serde_json::to_value(Conns {
@@ -420,7 +422,7 @@ fn status(server: &Server) -> Status {
         started_at: now().saturating_sub(uptime_secs),
         uptime_secs,
         rss_bytes: rss_bytes(),
-        config: live.config.source.clone(),
+        config: live.config.source.as_ref().map(|p| p.display().to_string()),
         reloads: server.reloads.borrow().clone(),
         log_level: server.log_level.get(),
         limits: LimitsStatus {
