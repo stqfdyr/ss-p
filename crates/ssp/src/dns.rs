@@ -305,10 +305,13 @@ mod tests {
     /// A server on UDP and TCP at one port; counts the queries on each.
     async fn server(mode: Mode) -> (SocketAddr, Rc<Cell<u32>>, Rc<Cell<u32>>) {
         // The TCP port may be taken; pick UDP ports until it is not.
+        let mut tries = 0;
         let (udp, tcp) = loop {
             let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            if let Ok(tcp) = TcpListener::bind(udp.local_addr().unwrap()).await {
-                break (udp, tcp);
+            match TcpListener::bind(udp.local_addr().unwrap()).await {
+                Ok(tcp) => break (udp, tcp),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries < 100 => tries += 1,
+                Err(e) => panic!("{e}"),
             }
         };
         let addr = udp.local_addr().unwrap();

@@ -54,12 +54,8 @@ mod tests {
 
     #[test]
     fn a_scope_on_ipv4_is_invalid_too() {
-        let text = "nameserver 192.0.2.9%eth0
-nameserver 192.0.2.1
-nameserver 192.0.2.2
-nameserver 192.0.2.3
-";
-        assert_eq!(nameservers(text).len(), 3);
+        let text = "nameserver 192.0.2.9%eth0\nnameserver 192.0.2.1\n";
+        assert_eq!(nameservers(text), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
     }
 
     #[test]
