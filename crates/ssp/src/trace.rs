@@ -3,7 +3,12 @@
 //! traffic: the protocol and domain a sniff would find are given. The rule
 //! sets are those on disk: remote ones as last downloaded.
 
-use std::{convert::Infallible, fmt::Write as _, net::SocketAddr, rc::Rc};
+use std::{
+    convert::Infallible,
+    fmt::Write as _,
+    net::{IpAddr, SocketAddr},
+    rc::Rc,
+};
 
 use ssp_dns::Family;
 use ssp_route::{MAX_DOMAIN_LEN, Network, Protocol, RejectMethod, lowercase};
@@ -90,44 +95,11 @@ pub async fn trace(config: Config, args: &TraceArgs) -> Result<String, String> {
 async fn describe_plan(live: &Live, plan: &Plan, network: Network, out: &mut String) {
     let _ = writeln!(out, "=> direct to {}", plan.target);
     if network == Network::Udp {
-        let dual_stack = udp::host_is_dual_stack();
-        let _ = match udp::route_plan(live, plan, dual_stack).await {
-            Some(route) => writeln!(
-                out,
-                "   send to {} (session timeout {:?})",
-                route.addr, route.timeout
-            ),
-            None => writeln!(
-                out,
-                "   nothing to send to (no usable address{})",
-                if dual_stack {
-                    ""
-                } else {
-                    "; without IPv6 only IPv4 is usable"
-                }
-            ),
-        };
+        describe_send(live, plan, udp::host_is_dual_stack(), out).await;
         return;
     }
     let block_private = live.config.route.block_private;
-    let addrs: Vec<std::net::IpAddr> = match (&plan.target, &plan.resolved) {
-        (Target::Ip(addr), _) => vec![addr.ip()],
-        (Target::Domain(..), Some(addrs)) => addrs.to_vec(),
-        (Target::Domain(host, _), None) => {
-            let (first, second) = families(plan.strategy);
-            let mut found = Vec::new();
-            for family in [Some(first), second].into_iter().flatten() {
-                match live.resolver.lookup(host, family).await {
-                    Ok(a) => found.extend(a.iter().copied()),
-                    Err(e) => {
-                        let name = if family == Family::V4 { "A" } else { "AAAA" };
-                        let _ = writeln!(out, "   {name}: {e:?}");
-                    }
-                }
-            }
-            found
-        }
-    };
+    let addrs = candidates(live, plan, Some(families(plan.strategy)), out).await;
     let refused: Vec<_> = addrs
         .iter()
         .filter(|ip| block_private && is_forbidden(**ip))
@@ -145,6 +117,70 @@ async fn describe_plan(live: &Live, plan: &Plan, network: Network, out: &mut Str
         ),
         Err(e) => writeln!(out, "   nothing to dial ({e:?})"),
     };
+}
+
+/// Where a UDP datagram goes, as the server picks it; when nothing is
+/// usable, why each candidate address was passed over.
+async fn describe_send(live: &Live, plan: &Plan, dual_stack: bool, out: &mut String) {
+    if let Some(route) = udp::route_plan(live, plan, dual_stack).await {
+        let _ = writeln!(
+            out,
+            "   send to {} (session timeout {:?})",
+            route.addr, route.timeout
+        );
+        return;
+    }
+    let block_private = live.config.route.block_private;
+    let udp_families = udp::udp_families(plan.strategy, dual_stack);
+    let addrs = candidates(live, plan, udp_families, out).await;
+    let refused: Vec<_> = addrs
+        .iter()
+        .filter(|ip| block_private && is_forbidden(**ip))
+        .collect();
+    let v6: Vec<_> = addrs
+        .iter()
+        .filter(|ip| !dual_stack && ip.is_ipv6() && !refused.contains(ip))
+        .collect();
+    if !refused.is_empty() {
+        let _ = writeln!(out, "   block_private refuses {refused:?}");
+    }
+    if !v6.is_empty() {
+        let _ = writeln!(out, "   no IPv6 on this host for {v6:?}");
+    }
+    let _ = writeln!(out, "   nothing to send to (no usable address)");
+}
+
+/// The addresses a plan may use: the target's own, those a `resolve` rule
+/// found, or those looked up now in `families` order (none: no family is
+/// usable), noting each failed lookup.
+async fn candidates(
+    live: &Live,
+    plan: &Plan,
+    families: Option<(Family, Option<Family>)>,
+    out: &mut String,
+) -> Vec<IpAddr> {
+    match (&plan.target, &plan.resolved) {
+        (Target::Ip(addr), _) => vec![addr.ip()],
+        (Target::Domain(..), Some(addrs)) => addrs.to_vec(),
+        (Target::Domain(host, _), None) => {
+            let mut found = Vec::new();
+            let Some((first, second)) = families else {
+                let strategy = route::strategy_name(plan.strategy);
+                let _ = writeln!(out, "   {strategy}: nothing to look up without IPv6");
+                return found;
+            };
+            for family in [Some(first), second].into_iter().flatten() {
+                match live.resolver.lookup(host, family).await {
+                    Ok(a) => found.extend(a.iter().copied()),
+                    Err(e) => {
+                        let name = if family == Family::V4 { "A" } else { "AAAA" };
+                        let _ = writeln!(out, "   {name}: {e:?}");
+                    }
+                }
+            }
+            found
+        }
+    }
 }
 
 fn parse_target(text: &str) -> Result<Target, String> {
@@ -182,6 +218,7 @@ fn parse_sniff(text: &str) -> Result<Sniffed, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ssp_route::Strategy;
 
     fn traced(network: Network, target: &str, rules: &str) -> String {
         let config = Config::parse(
@@ -215,12 +252,9 @@ mod tests {
             traced(Network::Udp, "192.0.2.1:4000", rules),
             "rules[0] route-options udp_timeout=60s\nfinal: direct\n=> direct to 192.0.2.1:4000\n   send to 192.0.2.1:4000 (session timeout 60s)\n"
         );
-        let out = traced(Network::Udp, "10.0.0.1:4000", "");
-        assert!(
-            out.ends_with("   nothing to send to (no usable address)\n")
-                || out.ends_with("without IPv6 only IPv4 is usable)\n"),
-            "{out}"
-        );
+        assert!(traced(Network::Udp, "10.0.0.1:4000", "").ends_with(
+            "   block_private refuses [10.0.0.1]\n   nothing to send to (no usable address)\n"
+        ));
         // TCP shows the dial plan, and what block_private refuses.
         assert!(
             traced(
@@ -246,6 +280,77 @@ mod tests {
         );
         assert!(
             traced(Network::Tcp, "192.0.2.1:4000", "").ends_with("   dial [192.0.2.1] (as_is)\n")
+        );
+    }
+
+    fn sent(target: Target, found: &[&str], strategy: Strategy, dual_stack: bool) -> String {
+        let config = Config::parse(
+            "listen = [\"127.0.0.1:0\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
+             psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"\n[dns]\nservers = [\"127.0.0.1:9\"]\n",
+            std::path::Path::new("."),
+        )
+        .unwrap();
+        let servers = dns_servers(&config).unwrap();
+        let resolver = Rc::new(Resolver::new(&config.dns, servers));
+        let live = Live::new(config, resolver);
+        let plan = Plan {
+            target,
+            resolved: (!found.is_empty())
+                .then(|| found.iter().map(|a| a.parse().unwrap()).collect()),
+            strategy,
+            fallback_delay: None,
+            udp_timeout: None,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut out = String::new();
+        tokio::task::LocalSet::new()
+            .block_on(&runtime, describe_send(&live, &plan, dual_stack, &mut out));
+        out
+    }
+
+    #[test]
+    fn udp_says_why_nothing_is_sent() {
+        let ip = |s: &str| Target::Ip(s.parse().unwrap());
+        let domain = || Target::Domain("a.test".into(), 53);
+        let none = "   nothing to send to (no usable address)\n";
+        assert_eq!(
+            sent(ip("10.0.0.1:53"), &[], Strategy::AsIs, true),
+            format!("   block_private refuses [10.0.0.1]\n{none}")
+        );
+        assert_eq!(
+            sent(ip("[2001:db8::1]:53"), &[], Strategy::AsIs, false),
+            format!("   no IPv6 on this host for [2001:db8::1]\n{none}")
+        );
+        assert_eq!(
+            sent(ip("[fd00::1]:53"), &[], Strategy::AsIs, false),
+            format!("   block_private refuses [fd00::1]\n{none}")
+        );
+        assert_eq!(
+            sent(
+                domain(),
+                &["2001:db8::1", "10.0.0.1"],
+                Strategy::AsIs,
+                false
+            ),
+            format!(
+                "   block_private refuses [10.0.0.1]\n   no IPv6 on this host for [2001:db8::1]\n{none}"
+            )
+        );
+        assert_eq!(
+            sent(domain(), &[], Strategy::Ipv6Only, false),
+            format!("   ipv6_only: nothing to look up without IPv6\n{none}")
+        );
+        // Port 9 refuses the lookups at once; without IPv6 only A is asked.
+        assert_eq!(
+            sent(domain(), &[], Strategy::AsIs, false),
+            format!("   A: Failed\n{none}")
+        );
+        assert!(
+            sent(domain(), &["10.0.0.1", "192.0.2.1"], Strategy::AsIs, false)
+                .starts_with("   send to 192.0.2.1:53 (session timeout ")
         );
     }
 
