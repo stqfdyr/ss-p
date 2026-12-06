@@ -222,8 +222,8 @@ fn remove_dot_segments(path: &str) -> String {
 }
 
 /// Percent-encodes the bytes RFC 3986 section 2 does not allow in a path or
-/// query, except `[` and `]`, which Go's net/url and browsers also leave
-/// in paths; keeps existing escapes.
+/// query, except `[` and `]`, which browsers also send as they are, and
+/// keeps existing escapes. Callers drop the fragment first, so no `#` comes.
 fn encode_target(target: &str) -> Result<String, &'static str> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let bytes = target.as_bytes();
