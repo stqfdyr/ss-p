@@ -816,6 +816,25 @@ fn config_compares_with_and_reloads_the_running_server() {
     let server = Server::start(&file, &log, None);
     wait_for("the control socket", || dir.join("control.sock").exists());
     assert_eq!(stdout(&run(&["config", "diff"])), "no changes\n");
+    // A level set by `ssp log level` is in force until the next reload.
+    run(&["log", "level", "warn"]);
+    assert_eq!(
+        stdout(&run(&["config", "get", "--live", "log.level"])),
+        "warn\n"
+    );
+    assert_eq!(
+        stdout(&run(&["config", "diff"])),
+        "log.level: \"warn\" -> \"info\"\n"
+    );
+    let defaults = json(&run(&["config", "show", "--live", "--json"]))["defaults"].clone();
+    assert!(
+        defaults
+            .as_array()
+            .unwrap()
+            .contains(&"tcp.connect_timeout".into()),
+        "{defaults}"
+    );
+    run(&["log", "level", "info"]);
     run(&["config", "set", "log.level", "debug"]);
     run(&["config", "unset", "tcp.idle_timeout"]);
     let diff = json(&run(&["config", "diff", "--json"]));

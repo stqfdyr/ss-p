@@ -262,7 +262,7 @@ pub(crate) enum ConfigCommand {
         #[arg(help = KEY_HELP)]
         key: String,
     },
-    /// What a reload would change: the running server's configuration against the file
+    /// What a reload would change: the running server's values against the file's, as written; the contents of the PSK file and of local rule-set files are not compared
     Diff(ControlArgs),
 }
 

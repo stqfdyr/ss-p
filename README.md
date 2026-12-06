@@ -96,7 +96,8 @@ ssp config set [--reload] <键> <值>
 ssp config unset [--reload] <键>
                               改配置文件，保留注释；改完整份校验通过才写回，
                               --reload 顺带让运行中的服务重载
-ssp config diff               运行中的配置与文件的差异，即重载会改什么
+ssp config diff               运行中的配置与文件的差异，即重载会改什么；按写法
+                              逐键比较，不比较 psk_file 与本地规则集文件的内容
 ssp reload                    让运行中的服务重载：全换或全不换
 ssp status                    运行中服务的计数与生效的配置
 ssp conns [--tcp|--udp] [--peer ip] [--target 文本]

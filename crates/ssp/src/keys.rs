@@ -96,7 +96,8 @@ const NO_DEFAULT: [&str; 6] = [
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Effective {
     pub config: toml::Table,
-    /// Keys whose value is a default.
+    /// Keys whose value is a default, sections the file leaves out
+    /// included.
     pub defaults: Vec<String>,
 }
 
@@ -136,10 +137,10 @@ fn fill(table: &mut toml::Table, defaults: toml::Table, prefix: &str, filled: &m
             format!("{prefix}.{key}")
         };
         let here = table.entry(key).or_insert_with(|| {
+            filled.push(path.clone());
             if default.is_table() {
                 toml::Value::Table(toml::Table::new())
             } else {
-                filled.push(path.clone());
                 default.clone()
             }
         });
@@ -248,6 +249,19 @@ pub fn diff(from: &toml::Table, to: &toml::Table) -> Vec<Change> {
                 to: Some((*value).clone()),
             }),
     );
+    // An empty array of tables against elements on the other side: the
+    // elements' keys tell it.
+    let expanded = |side: &[(String, &toml::Value)], key: &str| {
+        side.iter().any(|(k, _)| {
+            k.strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with('['))
+        })
+    };
+    changes.retain(|c| match (&c.from, &c.to) {
+        (Some(toml::Value::Array(a)), None) if a.is_empty() => !expanded(&new, &c.key),
+        (None, Some(toml::Value::Array(a))) if a.is_empty() => !expanded(&old, &c.key),
+        _ => true,
+    });
     changes
 }
 
@@ -297,11 +311,12 @@ pub fn render(effective: &Effective) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
-/// A value given on the command line: TOML when it reads as a value, else
-/// the text as a string. A date is a string too: no key takes a date.
+/// A value given on the command line, trimmed: TOML when it reads as a
+/// value, else the text as a string. A date is a string too: no key takes a date.
 #[must_use]
 pub fn parse_value(text: &str) -> Value {
-    match text.trim().parse::<Value>() {
+    let text = text.trim();
+    match text.parse::<Value>() {
         Ok(Value::Datetime(_)) | Err(_) => Value::from(text),
         Ok(mut value) => {
             value.decor_mut().clear();
@@ -351,6 +366,9 @@ fn descend<'a>(
                     if !create {
                         return Ok(None);
                     }
+                    if let Some(Segment::Index(_)) = path.get(depth + 1) {
+                        return Err(no_element(&at(depth + 1), 0));
+                    }
                     let fresh = if inline {
                         Item::Value(Value::InlineTable(InlineTable::new()))
                     } else {
@@ -372,7 +390,7 @@ fn descend<'a>(
                     Some(v) => value_node(v).ok_or_else(|| {
                         format!("{} is a value: nothing is under it", at(depth + 1))
                     })?,
-                    None if create => return Err(out_of_range(&at(depth), len)),
+                    None if create => return Err(no_element(&at(depth), len)),
                     None => return Ok(None),
                 }
             }
@@ -380,7 +398,7 @@ fn descend<'a>(
                 let len = a.len();
                 match a.get_mut(*i) {
                     Some(t) => Node::Table(t, false),
-                    None if create => return Err(out_of_range(&at(depth), len)),
+                    None if create => return Err(no_element(&at(depth), len)),
                     None => return Ok(None),
                 }
             }
@@ -398,8 +416,19 @@ fn descend<'a>(
     Ok(Some(node))
 }
 
+/// The last index of a path, past the end of the array.
 fn out_of_range(at: &str, len: usize) -> String {
-    format!("{at} has {len} element(s): give an index below {len}, or {len} to append")
+    if len == 0 {
+        format!("{at} is empty: give index 0 to append")
+    } else {
+        format!("{at} has {len} element(s): give an index below {len}, or {len} to append")
+    }
+}
+
+/// An index inside a path, past the end of the array: only a whole element
+/// can be appended.
+fn no_element(at: &str, len: usize) -> String {
+    format!("{at} has {len} element(s); to add one, set {at}[{len}] whole")
 }
 
 /// `text` with `key` set to `value`, and the value as it reads back. Comments
@@ -415,8 +444,33 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
     let mut doc: DocumentMut = text
         .parse()
         .map_err(|e: toml_edit::TomlError| e.to_string())?;
+    place(doc.as_table_mut(), key, value)?;
+    let text = doc.to_string();
+    // The edit must read back where it was meant to land.
+    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let landed = get(&table, key)
+        .map_err(|e| format!("the edit did not land ({e}); the file is left as it is"))?
+        .clone();
+    Ok((text, landed))
+}
+
+/// `value` at `key` in `root`, as `set` describes.
+fn place(root: &mut Table, key: &KeyPath, value: Value) -> Result<(), String> {
     let (last, parent) = key.0.split_last().ok_or("empty key")?;
-    let node = descend(doc.as_table_mut(), parent, true)?
+    // An array the file leaves out, such as `route.rules` before the first
+    // rule, is empty: index 0 makes it.
+    let absent_array = matches!(last, Segment::Index(_))
+        && matches!(parent.last(), Some(Segment::Key(_)))
+        && descend(root, parent, false)?.is_none();
+    if absent_array {
+        if *last != Segment::Index(0) {
+            return Err(out_of_range(&key.prefix(parent.len()), 0));
+        }
+        let mut array = Array::new();
+        array.push(value);
+        return place(root, &KeyPath(parent.to_vec()), Value::Array(array));
+    }
+    let node = descend(root, parent, true)?
         .ok_or_else(|| format!("{} cannot be made", key.prefix(parent.len())))?;
     let at = key.prefix(parent.len());
     match (node, last) {
@@ -466,13 +520,7 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
             return Err(format!("{at} is an array: give an index"));
         }
     }
-    let text = doc.to_string();
-    // The edit must read back where it was meant to land.
-    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
-    let landed = get(&table, key)
-        .map_err(|e| format!("the edit did not land ({e}); the file is left as it is"))?
-        .clone();
-    Ok((text, landed))
+    Ok(())
 }
 
 /// `value` in place of `old`, in `old`'s form: sections stay sections.
@@ -647,6 +695,8 @@ mod tests {
         assert!(values.defaults.contains(&"route.final".to_owned()));
         assert!(!values.defaults.contains(&"tcp.idle_timeout".to_owned()));
         assert!(!values.defaults.iter().any(|k| k == "tcp" || k == "listen"));
+        // A section the file leaves out is a default as a whole.
+        assert!(values.defaults.contains(&"dns".to_owned()));
         let revealed = effective(MINIMAL, true).unwrap();
         assert_eq!(
             revealed.config["psk"].as_str(),
@@ -705,6 +755,7 @@ mod tests {
         );
         assert_eq!(value("2024-01-01"), "\"2024-01-01\"", "no key takes a date");
         assert_eq!(value(""), "\"\"");
+        assert_eq!(value(" debug "), "\"debug\"", "trimmed as values are");
         assert_eq!(value(" [ 1, 2 ] "), "[ 1, 2 ]");
         assert!(parse_value("{ a = 1 }").is_inline_table());
     }
@@ -795,6 +846,56 @@ mod tests {
     }
 
     #[test]
+    fn set_makes_an_array_the_file_leaves_out() {
+        let set_ = |text: &str, k: &str, v: &str| set(text, &key(k), parse_value(v));
+        let rule = "{ action = \"reject\", port = 25 }";
+        let (out, landed) = set_("method = \"m\"\n", "route.rules[0]", rule).unwrap();
+        assert_eq!(
+            out,
+            "method = \"m\"\n\n[[route.rules]]\naction = \"reject\"\nport = 25\n"
+        );
+        assert_eq!(landed["action"].as_str(), Some("reject"));
+        let (out, _) = set_("[route]\nfinal = \"block\"\n", "route.rules[0]", rule).unwrap();
+        assert_eq!(
+            out,
+            "[route]\nfinal = \"block\"\n\n[[route.rules]]\naction = \"reject\"\nport = 25\n"
+        );
+        let (out, _) = set_("method = \"m\"\n", "listen[0]", "127.0.0.1:1").unwrap();
+        assert_eq!(out, "method = \"m\"\nlisten = [\"127.0.0.1:1\"]\n");
+        let (out, _) = set_("route = { final = \"block\" }\n", "route.rules[0]", rule).unwrap();
+        assert_eq!(
+            out,
+            "route = { final = \"block\", rules = [{ action = \"reject\", port = 25 }] }\n"
+        );
+        let (out, _) = set_("[route]\nrules = []\n", "route.rules[0]", rule).unwrap();
+        assert_eq!(
+            out,
+            "[route]\nrules = [{ action = \"reject\", port = 25 }]\n"
+        );
+        assert_eq!(
+            set_("", "route.rules[1]", rule).unwrap_err(),
+            "route.rules is empty: give index 0 to append"
+        );
+        assert_eq!(
+            set_("", "route.rules[0].action", "reject").unwrap_err(),
+            "route.rules has 0 element(s); to add one, set route.rules[0] whole"
+        );
+        assert_eq!(
+            set_(
+                "[[route.rules]]\naction = \"sniff\"\n",
+                "route.rules[1].action",
+                "reject"
+            )
+            .unwrap_err(),
+            "route.rules has 1 element(s); to add one, set route.rules[1] whole"
+        );
+        assert_eq!(
+            set_("listen = [\"a\"]\n", "listen[1].x", "1").unwrap_err(),
+            "listen has 1 element(s); to add one, set listen[1] whole"
+        );
+    }
+
+    #[test]
     fn unset_removes_keys_and_elements() {
         let text = "listen = [\"a\", \"b\"]\n[tcp]\n# idle\nidle_timeout = \"5m\"\nkeepalive = 0\n\
                     [[route.rules]]\naction = \"sniff\"\n[[route.rules]]\naction = \"reject\"\n";
@@ -822,6 +923,7 @@ mod tests {
             "listen[2]",
             "route.rules[2]",
             "route.rules[5].action",
+            "listen[2].x",
         ] {
             assert_eq!(unset_(absent).unwrap(), None, "{absent}");
         }
@@ -854,6 +956,26 @@ mod tests {
             ]
         );
         assert_eq!(diff(&from, &from), []);
+        // The first rule against none: its keys, not the empty array.
+        let none = table("[route]\nrules = []\n");
+        let one = table("[[route.rules]]\naction = \"sniff\"\n");
+        let keys = |changes: Vec<Change>| changes.into_iter().map(|c| c.key).collect::<Vec<_>>();
+        assert_eq!(keys(diff(&none, &one)), ["route.rules[0].action"]);
+        assert_eq!(keys(diff(&one, &none)), ["route.rules[0].action"]);
+        assert_eq!(
+            keys(diff(&none, &table("[route]\nrules = [1]\n"))),
+            ["route.rules"]
+        );
+        // Only an empty array gives way to the elements.
+        let plain = table("[route]\nrules = [1]\n");
+        assert_eq!(
+            keys(diff(&plain, &one)),
+            ["route.rules", "route.rules[0].action"]
+        );
+        assert_eq!(
+            keys(diff(&one, &plain)),
+            ["route.rules[0].action", "route.rules"]
+        );
     }
 
     #[test]
