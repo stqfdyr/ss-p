@@ -51,6 +51,16 @@ pub(crate) enum Command {
     Reload(ControlArgs),
     /// Counters and the configuration in force of the running server
     Status(ControlArgs),
+    /// Send a DNS query through the local server with its PSK, as a client would, over TCP and UDP
+    Probe(ProbeArgs),
+    /// Check the configuration, the PSK file, the running server, rule-sets, DNS, and probe
+    Doctor {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Leave out the probe, which sends a DNS query out through the server
+        #[arg(long)]
+        no_probe: bool,
+    },
     /// Open TCP connections and UDP sessions of the running server
     Conns {
         #[command(flatten)]
@@ -72,6 +82,8 @@ pub(crate) enum Command {
     /// sing-box rule-set files
     #[command(subcommand)]
     RuleSet(RuleSetCommand),
+    /// The ss:// link (SIP002) clients import; the PSK hidden unless --reveal
+    Share(ShareArgs),
     /// Keys
     #[command(subcommand)]
     Generate(GenerateCommand),
@@ -135,6 +147,50 @@ fn target(text: &str) -> Result<String, String> {
 
 fn sniff(text: &str) -> Result<String, String> {
     ssp::trace::check_sniff(text).map(|()| text.to_owned())
+}
+
+/// `ssp share`.
+#[derive(Debug, Args)]
+pub(crate) struct ShareArgs {
+    #[command(flatten)]
+    pub(crate) config: ConfigArg,
+    /// Address clients connect to: an IP address or a DNS name
+    #[arg(long)]
+    pub(crate) host: String,
+    /// Port clients connect to; default: the first listen address's port
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    pub(crate) port: Option<u16>,
+    /// Name clients show for the server
+    #[arg(long)]
+    pub(crate) tag: Option<String>,
+    /// Put the real PSK in the link
+    #[arg(long)]
+    pub(crate) reveal: bool,
+}
+
+/// `ssp probe`.
+#[derive(Debug, Args)]
+pub(crate) struct ProbeArgs {
+    #[command(flatten)]
+    pub(crate) config: ConfigArg,
+    /// Only TCP
+    #[arg(long, conflicts_with = "udp")]
+    pub(crate) tcp: bool,
+    /// Only UDP
+    #[arg(long)]
+    pub(crate) udp: bool,
+    /// Server to probe; default: the first listen address, loopback for a wildcard
+    #[arg(long, value_name = "IP:PORT")]
+    pub(crate) server: Option<std::net::SocketAddr>,
+    /// DNS server the query goes to; default: the first in dns.servers the server may reach, else 1.1.1.1:53
+    #[arg(long, value_name = "IP:PORT")]
+    pub(crate) target: Option<std::net::SocketAddr>,
+    /// Name to look up
+    #[arg(long, default_value = "example.com")]
+    pub(crate) name: String,
+    /// Seconds to wait for each answer
+    #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
+    pub(crate) timeout: u64,
 }
 
 /// How to reach the running server.

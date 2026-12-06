@@ -991,6 +991,373 @@ fn config_compares_with_and_reloads_the_running_server() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A DNS server on 127.0.0.1, TCP and UDP on one port, answering every
+/// A query with 192.0.2.1.
+fn dns_responder() -> SocketAddr {
+    fn answer(query: &[u8]) -> Vec<u8> {
+        // The question ends after the name's zero byte, type and class.
+        let end = 12 + query[12..].iter().position(|&b| b == 0).unwrap() + 1 + 4;
+        let mut reply = query[..end].to_vec();
+        reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        reply.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+        reply
+    }
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = udp.local_addr().unwrap();
+    let tcp = std::net::TcpListener::bind(addr).unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = udp.recv_from(&mut buf) {
+            let _ = udp.send_to(&answer(&buf[..n]), from);
+        }
+    });
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for mut stream in tcp.incoming().flatten() {
+            let mut len = [0u8; 2];
+            let mut query = vec![0u8; 512];
+            if stream.read_exact(&mut len).is_ok() {
+                let query = &mut query[..usize::from(u16::from_be_bytes(len))];
+                if stream.read_exact(query).is_ok() {
+                    let reply = answer(query);
+                    let mut framed = u16::try_from(reply.len()).unwrap().to_be_bytes().to_vec();
+                    framed.extend_from_slice(&reply);
+                    let _ = stream.write_all(&framed);
+                }
+            }
+        }
+    });
+    addr
+}
+
+/// The status of doctor's check `name`, if it ran.
+fn check_status(report: &serde_json::Value, name: &str) -> Option<String> {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .map(|c| c["status"].as_str().unwrap().to_owned())
+}
+
+/// Doctor against a running server on `file`, whose level is info.
+fn doctor_follows_the_running_server(dir: &Path, file: &Path) {
+    let cfg = file.to_str().unwrap();
+    // Doctor: the server, the file it runs, the PSK's file mode.
+    let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+    let status = |name: &str| check_status(&report, name);
+    assert_eq!(status("config").as_deref(), Some("pass"), "{report}");
+    assert_eq!(status("psk").as_deref(), Some("pass"), "{report}");
+    assert_eq!(status("server").as_deref(), Some("pass"), "{report}");
+    assert_eq!(
+        status("config in force").as_deref(),
+        Some("pass"),
+        "{report}"
+    );
+    assert_eq!(status("dns").as_deref(), Some("pass"), "{report}");
+    assert_eq!(status("probe tcp"), None, "--no-probe");
+    assert_eq!(status("log level"), None, "{report}");
+    assert_eq!(report["fail"], 0);
+    // A temporary log level is not a file the server lags behind.
+    ssp(&["log", "level", "debug", "-c", cfg]);
+    let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+    let status = |name: &str| check_status(&report, name);
+    assert_eq!(status("log level").as_deref(), Some("warn"), "{report}");
+    assert_eq!(
+        status("config in force").as_deref(),
+        Some("pass"),
+        "{report}"
+    );
+    // Another file naming the same socket is not the one the server reloads.
+    let other = dir.join("other.toml");
+    fs::copy(file, &other).unwrap();
+    let report = json(&ssp(&[
+        "doctor",
+        "-c",
+        other.to_str().unwrap(),
+        "--no-probe",
+        "--json",
+    ]));
+    assert_eq!(
+        check_status(&report, "config in force").as_deref(),
+        Some("warn"),
+        "{report}"
+    );
+    assert!(
+        report
+            .to_string()
+            .contains("a reload re-reads its own file"),
+        "{report}"
+    );
+    assert_eq!(check_status(&report, "log level").as_deref(), Some("warn"));
+    ssp(&["log", "level", "info", "-c", cfg]);
+    fs::write(
+        file,
+        read(file).replace("level = \"info\"", "level = \"debug\""),
+    )
+    .unwrap();
+    let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+    assert!(
+        report
+            .to_string()
+            .contains("1 key(s) differ from the file (log.level)"),
+        "{report}"
+    );
+}
+
+#[test]
+fn probe_and_doctor_go_through_the_running_server() {
+    let dir = scratch("probe");
+    let port = free_port();
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let dns = dns_responder().to_string();
+    fs::write(&file, config(port, "info", "").replace("127.0.0.1:9", &dns)).unwrap();
+    fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let (log, _) = log_file(&dir);
+    let server = Server::start(&file, &log, None);
+    wait_for("the control socket", || dir.join("control.sock").exists());
+
+    let probed = json(&ssp(&["probe", "-c", cfg, "--target", &dns, "--json"]));
+    for transport in ["tcp", "udp"] {
+        assert_eq!(probed[transport]["ok"], true, "{probed}");
+        assert_eq!(probed[transport]["addrs"], serde_json::json!(["192.0.2.1"]));
+    }
+    assert_eq!(probed["server"], format!("127.0.0.1:{port}"));
+    let out = ssp(&["probe", "-c", cfg, "--target", &dns, "--udp"]);
+    assert_eq!(
+        stdout(&out)
+            .lines()
+            .skip(1)
+            .map(|l| l.split(':').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["tcp not probed", "udp ok"]
+    );
+
+    // A key the server does not know gets no answer at all.
+    let wrong = dir.join("wrong.toml");
+    fs::write(&wrong, read(&file).replace(PSK, "AAAAAAAAAAAAAAAAAAAAAA==")).unwrap();
+    let out = ssp(&[
+        "probe",
+        "-c",
+        wrong.to_str().unwrap(),
+        "--target",
+        &dns,
+        "--timeout",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let failed = json(&out);
+    assert_eq!(failed["tcp"]["ok"], false);
+    assert!(
+        failed["udp"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("PSK that does not match"),
+        "{failed}"
+    );
+
+    doctor_follows_the_running_server(&dir, &file);
+
+    server.terminate();
+    let out = ssp(&["doctor", "-c", cfg, "--no-probe"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("FAIL  server"), "{}", stdout(&out));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn doctor_checks_who_can_open_the_psk() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("doctor-psk");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let psk = |mode| {
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+        check_status(&report, "psk").unwrap()
+    };
+    fs::write(&file, config(free_port(), "info", "")).unwrap();
+    assert_eq!(psk(0o600), "pass");
+    assert_eq!(psk(0o640), "warn");
+    assert_eq!(psk(0o620), "warn");
+    let key = dir.join("psk");
+    fs::write(
+        &file,
+        config(free_port(), "info", "").replace(&format!("psk = \"{PSK}\""), "psk_file = \"psk\""),
+    )
+    .unwrap();
+    fs::write(&key, PSK).unwrap();
+    for (mode, status) in [
+        (0o600, "pass"),
+        (0o400, "pass"),
+        (0o640, "warn"),
+        (0o604, "warn"),
+    ] {
+        fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(psk(0o644), status, "{mode:o}");
+    }
+    // A missing key file stops the server too, whoever runs doctor.
+    fs::remove_file(&key).unwrap();
+    let out = ssp(&["doctor", "-c", cfg, "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let report = json(&out);
+    assert_eq!(
+        check_status(&report, "psk").as_deref(),
+        Some("fail"),
+        "{report}"
+    );
+    assert_eq!(
+        check_status(&report, "probe").as_deref(),
+        Some("skip"),
+        "{report}"
+    );
+    let credential = "/run/credentials/ssp-test-none.service/psk";
+    fs::write(
+        &file,
+        read(&file).replace(
+            "psk_file = \"psk\"",
+            &format!("psk_file = \"{credential}\""),
+        ),
+    )
+    .unwrap();
+    let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+    assert!(
+        report.to_string().contains("only while the unit runs"),
+        "{report}"
+    );
+    assert_eq!(check_status(&report, "psk").as_deref(), Some("skip"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn probe_explains_a_silent_or_closing_server() {
+    let dir = scratch("probe-fail");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    fs::write(&file, config(free_port(), "info", "")).unwrap();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closing_at = closing.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in closing.incoming() {
+            drop(stream);
+        }
+    });
+    let error = |server: &str| {
+        let out = ssp(&[
+            "probe",
+            "-c",
+            cfg,
+            "--tcp",
+            "--server",
+            server,
+            "--timeout",
+            "1",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(1));
+        json(&out)["tcp"]["error"].as_str().unwrap().to_owned()
+    };
+    let said = error(&silent.local_addr().unwrap().to_string());
+    assert!(said.starts_with("no reply within 1s"), "{said}");
+    let text = stdout(&ssp(&[
+        "probe",
+        "-c",
+        cfg,
+        "--tcp",
+        "--server",
+        &closing_at,
+        "--timeout",
+        "1",
+    ]));
+    assert!(text.contains("\ntcp failed: "), "{text}");
+    // A wildcard listen address is probed on loopback.
+    for (listen, server) in [
+        ("0.0.0.0:7", "127.0.0.1:7"),
+        ("[::]:7", "127.0.0.1:7"),
+        ("[::ffff:0.0.0.0]:7", "127.0.0.1:7"),
+        ("192.0.2.7:7", "192.0.2.7:7"),
+    ] {
+        let listened = dir.join("listen.toml");
+        fs::write(
+            &listened,
+            config(7, "info", "").replace("127.0.0.1:7", listen),
+        )
+        .unwrap();
+        let listened = listened.to_str().unwrap();
+        let out = ssp(&["probe", "-c", listened, "--tcp", "--timeout", "1", "--json"]);
+        assert_eq!(json(&out)["server"], server, "{listen}");
+    }
+    let said = error(&closing_at);
+    assert!(
+        said.starts_with("the server closed the connection without a reply"),
+        "{said}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn share_prints_a_sip002_link() {
+    let dir = scratch("share");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    fs::write(&file, config(8388, "info", "")).unwrap();
+    misused(&["share", "-c", cfg], "--host");
+    // The port defaults to the first listener's, whatever its address.
+    fs::write(
+        &file,
+        config(8388, "info", "").replace("\"127.0.0.1:8388\"", "\"[::]:8389\", \"192.0.2.7:8390\""),
+    )
+    .unwrap();
+    let listened = stdout(&ssp(&["share", "-c", cfg, "--host", "vpn.example"]));
+    assert!(listened.contains("@vpn.example:8389"), "{listened}");
+    fs::write(&file, config(0, "info", "")).unwrap();
+    misused(
+        &["share", "-c", cfg, "--host", "vpn.example"],
+        "give --port",
+    );
+    fs::write(&file, config(8388, "info", "")).unwrap();
+    misused(
+        &["share", "-c", cfg, "--host", "fe80::1%eth0"],
+        "neither an IP address nor a DNS name",
+    );
+    misused(
+        &["share", "-c", cfg, "--host", "h.example", "--port", "0"],
+        "--port",
+    );
+    misused(&["probe", "-c", cfg, "--name", "a b"], "not a host name");
+    let hidden = stdout(&ssp(&["share", "-c", cfg, "--host", "203.0.113.5"]));
+    assert!(
+        hidden.starts_with(&format!("ss://{AES_128}:<hidden sha256:")),
+        "{hidden}"
+    );
+    assert!(
+        !hidden.contains(PSK) && !hidden.contains("MDEy"),
+        "{hidden}"
+    );
+    let shared = json(&ssp(&[
+        "share",
+        "-c",
+        cfg,
+        "--host",
+        "2001:db8::1",
+        "--port",
+        "443",
+        "--tag",
+        "a b",
+        "--reveal",
+        "--json",
+    ]));
+    assert_eq!(
+        shared["url"],
+        format!("ss://{AES_128}:MDEyMzQ1Njc4OWFiY2RlZg%3D%3D@[2001:db8::1]:443#a%20b")
+    );
+    assert_eq!(shared["revealed"], true);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Opens a UDP session with client session ID `session` to 127.0.0.1:9;
 /// the socket keeps its address.
 fn open_udp_session(port: u16, session: u64) -> UdpSocket {

@@ -869,6 +869,18 @@ struct ControlOnly {
     control: RawControl,
 }
 
+/// Valid configuration text, as [`Config::check`] found it.
+#[derive(Debug)]
+pub struct Checked {
+    /// Holds a stand-in key when `key_checked` is false: not for serving.
+    pub config: Config,
+    /// The PSK file's, then the configuration's.
+    pub warnings: Vec<String>,
+    /// The key was read and checked against `method`: false when
+    /// `psk_file` could not be read, and then neither were checked.
+    pub key_checked: bool,
+}
+
 /// Every key that has a default, with its default: the sections and the
 /// scalar keys of `route`. Keys without one (`listen`, `method`, `psk`,
 /// `psk_file`, `control.socket`, `route.cache_dir`) are absent.
@@ -912,15 +924,6 @@ impl fmt::Debug for Text {
     }
 }
 
-/// Valid configuration text, as [`Config::check`] found it.
-#[derive(Debug)]
-pub struct Checked {
-    pub warnings: Vec<String>,
-    /// The key was read and checked against `method`: false when
-    /// `psk_file` could not be read, and then neither were checked.
-    pub key_checked: bool,
-}
-
 impl Config {
     /// Reads and validates a configuration file.
     ///
@@ -962,9 +965,13 @@ impl Config {
     /// The content is invalid.
     pub fn check(text: &str, path: &Path) -> Result<Checked, ConfigError> {
         let (config, unread) = Self::build(text, base_of(path), true)?;
+        let key_checked = unread.is_none();
+        let mut warnings = Vec::from_iter(unread);
+        warnings.extend(config.route.warnings.iter().cloned());
         Ok(Checked {
-            key_checked: unread.is_none(),
-            warnings: unread.into_iter().chain(config.route.warnings).collect(),
+            config,
+            warnings,
+            key_checked,
         })
     }
 
