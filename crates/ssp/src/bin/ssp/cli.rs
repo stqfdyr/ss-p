@@ -212,7 +212,7 @@ pub(crate) enum ConnsAction {
 const KEY_HELP: &str = "Key path: tcp.idle_timeout, route.rules[0].action";
 const VALUE_HELP: &str = "A TOML value (5, true, [\"a\", \"b\"], { action = \"reject\" }); \
                           other text is a string (10s). At an index one past the end of an \
-                          array, appended. - reads it from stdin, keeping a PSK off the \
+                          array, appended. - reads it from a pipe, keeping a PSK off the \
                           command line";
 
 #[derive(Debug, Subcommand)]

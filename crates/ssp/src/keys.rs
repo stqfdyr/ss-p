@@ -379,17 +379,30 @@ fn bracketed_address(text: &str) -> bool {
             .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
 }
 
+/// How a table is written. A multi-line inline table (TOML 1.1) is edited
+/// without relaying it out: its comments sit in the decor that would be
+/// reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// `[name]`, or the document itself.
+    Section,
+    /// `{ ... }` on one line.
+    Line,
+    /// `{ ... }` over several lines.
+    Lines,
+}
+
 /// A table, array or array of tables inside a document.
 enum Node<'a> {
-    /// A table and whether it is inline.
-    Table(&'a mut dyn TableLike, bool),
+    /// A table and how it is written.
+    Table(&'a mut dyn TableLike, Form),
     Array(&'a mut Array),
     Tables(&'a mut ArrayOfTables),
 }
 
 fn item_node(item: &mut Item) -> Option<Node<'_>> {
     match item {
-        Item::Table(t) => Some(Node::Table(t, false)),
+        Item::Table(t) => Some(Node::Table(t, Form::Section)),
         Item::ArrayOfTables(a) => Some(Node::Tables(a)),
         Item::Value(v) => value_node(v),
         Item::None => None,
@@ -398,7 +411,14 @@ fn item_node(item: &mut Item) -> Option<Node<'_>> {
 
 fn value_node(value: &mut Value) -> Option<Node<'_>> {
     match value {
-        Value::InlineTable(t) => Some(Node::Table(t, true)),
+        Value::InlineTable(t) => {
+            let form = if t.to_string().contains('\n') {
+                Form::Lines
+            } else {
+                Form::Line
+            };
+            Some(Node::Table(t, form))
+        }
         Value::Array(a) => Some(Node::Array(a)),
         _ => None,
     }
@@ -412,10 +432,10 @@ fn descend<'a>(
     create: bool,
 ) -> Result<Option<Node<'a>>, String> {
     let at = |depth: usize| KeyPath(path[..depth].to_vec()).to_string();
-    let mut node = Node::Table(root, false);
+    let mut node = Node::Table(root, Form::Section);
     for (depth, segment) in path.iter().enumerate() {
         node = match (node, segment) {
-            (Node::Table(t, inline), Segment::Key(k)) => {
+            (Node::Table(t, form), Segment::Key(k)) => {
                 if !t.contains_key(k) {
                     if !create {
                         return Ok(None);
@@ -423,12 +443,12 @@ fn descend<'a>(
                     if let Some(Segment::Index(_)) = path.get(depth + 1) {
                         return Err(no_element(&at(depth + 1), 0));
                     }
-                    let fresh = if inline {
-                        Item::Value(Value::InlineTable(InlineTable::new()))
-                    } else {
+                    let fresh = if form == Form::Section {
                         let mut table = Table::new();
                         table.set_implicit(true);
                         Item::Table(table)
+                    } else {
+                        Item::Value(Value::InlineTable(InlineTable::new()))
                     };
                     t.insert(k, fresh);
                 }
@@ -451,7 +471,7 @@ fn descend<'a>(
             (Node::Tables(a), Segment::Index(i)) => {
                 let len = a.len();
                 match a.get_mut(*i) {
-                    Some(t) => Node::Table(t, false),
+                    Some(t) => Node::Table(t, Form::Section),
                     None if create => return Err(no_element(&at(depth), len)),
                     None => return Ok(None),
                 }
@@ -535,25 +555,16 @@ fn place(root: &mut Table, key: &KeyPath, value: Value) -> Result<(), String> {
         .ok_or_else(|| format!("{} cannot be made", key.prefix(parent.len())))?;
     let at = key.prefix(parent.len());
     match (node, last) {
-        (Node::Table(t, inline), Segment::Key(k)) => {
+        (Node::Table(t, form), Segment::Key(k)) => {
             if let Some(old) = t.get_mut(k) {
                 replace(old, value);
-            } else if inline {
-                // The space before `}` moves to the new last value; the
-                // rest of the table, comments included, stays as it is.
-                let end = last_value_decor(t).and_then(|decor| {
-                    let end = decor.suffix().cloned();
-                    if end.is_some() {
-                        decor.set_suffix("");
-                    }
-                    end
-                });
-                t.insert(k, Item::Value(value));
-                if let (Some(end), Some(Item::Value(new))) = (end, t.get_mut(k)) {
-                    new.decor_mut().set_suffix(end);
-                }
             } else {
-                t.insert(k, fresh(value, false));
+                t.insert(k, fresh(value, form != Form::Section));
+                if form == Form::Line {
+                    // One line holds no comments: laid out afresh, the
+                    // space before `}` stays at the end.
+                    t.fmt();
+                }
             }
         }
         (Node::Array(a), Segment::Index(i)) => {
@@ -592,16 +603,6 @@ fn place(root: &mut Table, key: &KeyPath, value: Value) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// The decor of the last value of an inline table, whose suffix is the
-/// space before `}`.
-fn last_value_decor(table: &mut dyn TableLike) -> Option<&mut toml_edit::Decor> {
-    table
-        .iter_mut()
-        .last()
-        .and_then(|(_, item)| item.as_value_mut())
-        .map(Value::decor_mut)
 }
 
 /// `value` in place of `old`, in `old`'s form: sections stay sections.
@@ -665,20 +666,12 @@ pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, String> {
     };
     let at = key.prefix(parent.len());
     let removed = match (node, last) {
-        (Node::Table(t, inline), Segment::Key(k)) => {
-            let last = inline && t.iter().last().is_some_and(|(key, _)| key == k.as_str());
-            let removed = t.remove(k);
-            // The space before `}` goes to the new last value.
-            if last
-                && let Some(end) = removed
-                    .as_ref()
-                    .and_then(Item::as_value)
-                    .and_then(|value| value.decor().suffix().cloned())
-                && let Some(decor) = last_value_decor(t)
-            {
-                decor.set_suffix(end);
+        (Node::Table(t, form), Segment::Key(k)) => {
+            let removed = t.remove(k).is_some();
+            if removed && form == Form::Line {
+                t.fmt();
             }
-            removed.is_some()
+            removed
         }
         (Node::Array(a), Segment::Index(i)) => {
             let present = *i < a.len();
@@ -1079,7 +1072,41 @@ mod tests {
         let (out, _) = set(multi, &key("tcp.fast_open"), parse_value("5").unwrap()).unwrap();
         assert_eq!(
             out,
-            "tcp = { # timeouts\n  idle_timeout = \"5m\", # clients\n  keepalive = 0, fast_open = 5,\n}\n"
+            "tcp = { # timeouts\n  idle_timeout = \"5m\", # clients\n  keepalive = 0, fast_open = 5 ,\n}\n"
+        );
+        // A comment stays with its own pair.
+        let (out, _) = set(
+            "tcp = {\n  a = 1 # one\n}\n",
+            &key("tcp.b"),
+            parse_value("2").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out, "tcp = {\n  a = 1 # one\n, b = 2 }\n");
+        assert_eq!(
+            unset("tcp = {\n  a = 1,\n  z = 2 # two\n}\n", &key("tcp.z"))
+                .unwrap()
+                .unwrap(),
+            "tcp = {\n  a = 1}\n"
+        );
+        // One line is laid out afresh. The space toml_edit keeps in a dotted
+        // key's table or an empty table stays: odd, but the values are
+        // right.
+        let one = |text: &str, k: &str, v: Option<&str>| match v {
+            Some(v) => set(text, &key(k), parse_value(v).unwrap()).unwrap().0,
+            None => unset(text, &key(k)).unwrap().unwrap(),
+        };
+        assert_eq!(
+            one("tcp = { x.y = 1 }\n", "tcp.z", Some("2")),
+            "tcp = { x.y = 1 , z = 2 }\n"
+        );
+        assert_eq!(one("tcp = { }\n", "tcp.z", Some("2")), "tcp = { z = 2  }\n");
+        assert_eq!(
+            one("tcp = { x.y = 1, z = 2 }\n", "tcp.z", None),
+            "tcp = { x.y = 1}\n"
+        );
+        assert_eq!(
+            one("tcp = { a = 1, b.c = 2 } # kept\n", "tcp.b", None),
+            "tcp = { a = 1 } # kept\n"
         );
         // A section keeps the layout of what is left.
         assert_eq!(

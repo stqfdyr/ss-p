@@ -835,8 +835,12 @@ fn config_edits_guard_the_file() {
     )
     .unwrap();
     fails(
-        &["config", "set", "method", "bogus", "-c", cfg],
+        &["config", "set", "log.level", "debug", "-c", cfg],
         "already invalid, so left as it is: tcp.keepalive must be whole seconds",
+    );
+    fails(
+        &["config", "set", "method", "bogus", "-c", cfg],
+        "already invalid (tcp.keepalive must be whole seconds from 1s to 32767s), and with the edit, left as it is: ",
     );
 
     // An unreadable psk_file: other keys can be edited, the key and the

@@ -188,12 +188,16 @@ fn edit(
     failure.map_or(Ok(()), Err)
 }
 
-/// The value given on the command line; `-` reads it from stdin.
+/// The value given on the command line; `-` reads it from stdin, which
+/// must not be a terminal.
 fn given(value: &str) -> Result<toml_edit::Value, Failure> {
     let value = if value == "-" {
         use std::io::IsTerminal as _;
+        // Typed at a terminal, a PSK would show on the screen.
         if std::io::stdin().is_terminal() {
-            eprintln!("reading the value from stdin; end it with Ctrl-D");
+            return Err(Failure::Usage(
+                "- reads the value from a pipe, and stdin is a terminal".to_owned(),
+            ));
         }
         std::io::read_to_string(std::io::stdin())
             .map_err(|e| Failure::Failed(format!("reading the value from stdin: {e}")))?
@@ -207,7 +211,13 @@ fn given(value: &str) -> Result<toml_edit::Value, Failure> {
 /// returns the warnings.
 fn validate(path: &Path, old: &str, new: &str, key: &KeyPath) -> Result<Vec<String>, Failure> {
     let checked = Config::check(new, path).map_err(|e| match Config::check(old, path) {
-        Err(old) => at(path, format!("already invalid, so left as it is: {old}")),
+        Err(old) if old.to_string() == e.to_string() => {
+            at(path, format!("already invalid, so left as it is: {e}"))
+        }
+        Err(old) => at(
+            path,
+            format!("already invalid ({old}), and with the edit, left as it is: {e}"),
+        ),
         Ok(_) => at(
             path,
             format!("left as it is, the edit would make it invalid: {e}"),
