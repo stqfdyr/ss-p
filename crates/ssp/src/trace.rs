@@ -230,6 +230,15 @@ mod tests {
             )
             .ends_with("   block_private refuses [10.0.0.1]\n   nothing to dial (Forbidden)\n")
         );
+        let off = traced(
+            Network::Tcp,
+            "10.0.0.1:80",
+            "[route]\nblock_private = false\n",
+        );
+        assert!(
+            off.ends_with("=> direct to 10.0.0.1:80\n   dial [10.0.0.1] (as_is)\n"),
+            "{off}"
+        );
         // Nothing resolved: port 9 refuses at once.
         assert!(
             traced(Network::Tcp, "a.test:80", "")
