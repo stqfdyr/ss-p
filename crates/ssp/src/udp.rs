@@ -801,10 +801,7 @@ fn usable(ip: IpAddr, dual_stack: bool, block_private: bool) -> bool {
 
 /// Families to try for a UDP domain destination, in order. A socket that is
 /// not dual-stack can only reach IPv4.
-pub(crate) fn udp_families(
-    strategy: Strategy,
-    dual_stack: bool,
-) -> Option<(Family, Option<Family>)> {
+fn udp_families(strategy: Strategy, dual_stack: bool) -> Option<(Family, Option<Family>)> {
     let (first, second) = crate::dial::families(strategy);
     if dual_stack {
         Some((first, second))

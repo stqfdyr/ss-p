@@ -521,4 +521,17 @@ mod tests {
         assert!(!guard.flooded(0, later));
         assert!(guard.0.borrow()[0].1.len() <= FLOOD_LIMIT + 1);
     }
+
+    #[test]
+    fn flood_guard_outlasts_a_burst_leaving_the_window() {
+        // A burst trips the guard; a steady flood after it keeps it tripped
+        // when the burst leaves the window together.
+        let guard = FloodGuard::default();
+        let t0 = Instant::now();
+        let burst: Vec<bool> = (0..=FLOOD_LIMIT).map(|_| guard.flooded(0, t0)).collect();
+        assert_eq!(burst.iter().filter(|&&f| f).count(), 1);
+        let at = |i: u32| t0 + Duration::from_millis(250) * i;
+        let let_through: Vec<u32> = (1..400).filter(|&i| !guard.flooded(0, at(i))).collect();
+        assert_eq!(let_through, Vec::<u32>::new());
+    }
 }

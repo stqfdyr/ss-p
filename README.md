@@ -101,8 +101,9 @@ ssp rule-set match [-f source|binary] <rule-set> <domain|ip>
 ssp route trace -c <config.toml> [--udp] [--source ip:port]
       [--sniff tls|http|quic[:domain]] <ip:port|domain:port>
                               一个目的地址依次经过的规则，以及 TCP 的拨号
-                              地址或 UDP 的发送地址（离线运行：规则集用磁盘上
-                              的文件，远程规则集用上次下载的缓存）
+                              地址或 UDP 的发送地址（不经运行中的服务端：规则集
+                              用磁盘上的文件，远程规则集用上次下载的缓存；DNS
+                              照样查配置里的服务器）
 ssp generate psk [METHOD]     生成随机 PSK
 ssp version
 ```

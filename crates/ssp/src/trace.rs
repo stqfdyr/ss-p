@@ -1,7 +1,9 @@
 //! `ssp route trace`: the rules one destination goes through, step by
 //! step, as the server would apply them. Nothing is sniffed from real
-//! traffic: the protocol and domain a sniff would find are given. The rule
-//! sets are those on disk: remote ones as last downloaded.
+//! traffic: the protocol and domain a sniff would find are given. The
+//! running server is not asked: rule sets are those on disk (remote ones as
+//! last downloaded), lookups go to the configured DNS servers, and whether
+//! UDP can reach IPv6 is probed in this process.
 
 use std::{
     convert::Infallible,
@@ -136,32 +138,27 @@ async fn describe_plan(live: &Live, plan: &Plan, network: Network, out: &mut Str
 }
 
 /// Where a UDP datagram goes, as the server picks it, after what was
-/// passed over on the way.
+/// passed over on the way, in order.
 async fn describe_send(live: &Live, plan: &Plan, dual_stack: bool, out: &mut String) {
     let mut skipped = Vec::new();
     let route = udp::route_plan(live, plan, dual_stack, |s| skipped.push(s)).await;
     if !dual_stack && plan.resolved.is_none() && matches!(plan.target, Target::Domain(..)) {
+        // Families a dual-stack socket would try: AAAA counts as skipped
+        // only where it would have been asked before an answer was found.
         let (first, second) = families(plan.strategy);
-        if first == Family::V6 || second == Some(Family::V6) {
+        if first == Family::V6 || (second == Some(Family::V6) && route.is_none()) {
             let _ = writeln!(out, "   no IPv6 on this host: AAAA not looked up");
         }
     }
     let block_private = live.config.route.block_private;
-    let (mut refused, mut v6) = (Vec::new(), Vec::new());
     for s in skipped {
-        match s {
-            Skipped::Lookup(family, e) => {
-                let _ = writeln!(out, "   {}: {e:?}", record(family));
+        let _ = match s {
+            Skipped::Lookup(family, e) => writeln!(out, "   {}: {e:?}", record(family)),
+            Skipped::Unusable(ip) if block_private && is_forbidden(ip) => {
+                writeln!(out, "   block_private refuses {ip}")
             }
-            Skipped::Unusable(ip) if block_private && is_forbidden(ip) => refused.push(ip),
-            Skipped::Unusable(ip) => v6.push(ip),
-        }
-    }
-    if !refused.is_empty() {
-        let _ = writeln!(out, "   block_private refuses {refused:?}");
-    }
-    if !v6.is_empty() {
-        let _ = writeln!(out, "   no IPv6 on this host for {v6:?}");
+            Skipped::Unusable(ip) => writeln!(out, "   no IPv6 on this host for {ip}"),
+        };
     }
     let _ = match route {
         Some(route) => writeln!(
@@ -247,7 +244,7 @@ mod tests {
             "rules[0] route-options udp_timeout=60s\nfinal: direct\n=> direct to 192.0.2.1:4000\n   send to 192.0.2.1:4000 (session timeout 60s)\n"
         );
         assert!(traced(Network::Udp, "10.0.0.1:4000", "").ends_with(
-            "   block_private refuses [10.0.0.1]\n   nothing to send to (no usable address)\n"
+            "   block_private refuses 10.0.0.1\n   nothing to send to (no usable address)\n"
         ));
         // TCP shows the dial plan, and what block_private refuses.
         assert!(
@@ -314,16 +311,17 @@ mod tests {
         let cases = [
             (
                 sent(ip("10.0.0.1:53"), &[], Strategy::AsIs, true),
-                format!("   block_private refuses [10.0.0.1]\n{none}"),
+                format!("   block_private refuses 10.0.0.1\n{none}"),
             ),
             (
                 sent(ip("[2001:db8::1]:53"), &[], Strategy::AsIs, false),
-                format!("   no IPv6 on this host for [2001:db8::1]\n{none}"),
+                format!("   no IPv6 on this host for 2001:db8::1\n{none}"),
             ),
             (
                 sent(ip("[fd00::1]:53"), &[], Strategy::AsIs, false),
-                format!("   block_private refuses [fd00::1]\n{none}"),
+                format!("   block_private refuses fd00::1\n{none}"),
             ),
+            // In the order passed over.
             (
                 sent(
                     domain(),
@@ -332,12 +330,17 @@ mod tests {
                     false,
                 ),
                 format!(
-                    "   block_private refuses [10.0.0.1]\n   no IPv6 on this host for [2001:db8::1]\n{none}"
+                    "   no IPv6 on this host for 2001:db8::1\n   block_private refuses 10.0.0.1\n{none}"
                 ),
             ),
             (
                 sent(domain(), &[], Strategy::Ipv6Only, false),
                 format!("{no_aaaa}{none}"),
+            ),
+            // prefer_ipv4 asks AAAA only when A finds nothing usable.
+            (
+                sent(domain(), &[], Strategy::PreferIpv4, false),
+                format!("{no_aaaa}   A: Failed\n{none}"),
             ),
             (
                 sent(domain(), &[], Strategy::Ipv4Only, false),
@@ -359,7 +362,7 @@ mod tests {
         let out = sent(domain(), &["10.0.0.1", "192.0.2.1"], Strategy::AsIs, false);
         assert!(
             out.starts_with(
-                "   block_private refuses [10.0.0.1]\n   send to 192.0.2.1:53 (session timeout "
+                "   block_private refuses 10.0.0.1\n   send to 192.0.2.1:53 (session timeout "
             ),
             "{out}"
         );
