@@ -20,6 +20,16 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// [`quoted`] for a JSON value; arrays and objects are named, not printed.
+pub(crate) fn quoted_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => quoted(s),
+        serde_json::Value::Array(_) => "an array".to_owned(),
+        serde_json::Value::Object(_) => "an object".to_owned(),
+        other => other.to_string(),
+    }
+}
+
 /// `text` for an error message: escaped, and cut to its first 16
 /// characters. Entries can come from a remote rule-set, and a message must
 /// neither forge log lines nor carry megabytes into them.

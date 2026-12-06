@@ -282,7 +282,9 @@ impl HeadlessRuleOptions {
             + interfaces.len()
             + interfaces.iter().map(|(_, p)| p.len()).sum::<usize>();
         // Only the string lists: the binary format stores the other fields
-        // as fixed-size codes and addresses, and charges them no bytes.
+        // as fixed-size codes and addresses, and charges them no bytes. Their
+        // JSON text is bounded all the same: the strings of a JSON set never
+        // exceed its 16 MiB body, the entry-byte budget.
         let strings = [
             &self.process_name,
             &self.process_path,

@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::{
     Error, HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, Result, RuleSet,
-    error::quoted,
+    error::quoted_value,
     ip::{IpSetBuilder, parse_prefix},
     rule::logical_mode,
     ruleset::MAX_VERSION,
@@ -329,7 +329,7 @@ fn interface_type(v: &Value) -> Result<u8> {
     v.as_str()
         .and_then(|name| INTERFACE_TYPES.iter().position(|t| *t == name))
         .map(|i| i as u8)
-        .ok_or_else(|| Error::new(format!("unknown interface type {}", quoted(&v.to_string()))))
+        .ok_or_else(|| Error::new(format!("unknown interface type {}", quoted_value(v))))
 }
 
 /// DNS query type names (miekg/dns `TypeToString`) sing-box reads and writes.
@@ -428,12 +428,12 @@ pub(crate) const QUERY_TYPES: &[(&str, u16)] = &[
 fn query_type(v: &Value) -> Result<u16> {
     if let Some(n) = v.as_u64() {
         return u16::try_from(n)
-            .map_err(|_| Error::new(format!("unknown DNS query type {}", quoted(&v.to_string()))));
+            .map_err(|_| Error::new(format!("unknown DNS query type {}", quoted_value(v))));
     }
     v.as_str()
         .and_then(|name| QUERY_TYPES.iter().find(|(n, _)| *n == name))
         .map(|(_, t)| *t)
-        .ok_or_else(|| Error::new(format!("unknown DNS query type {}", quoted(&v.to_string()))))
+        .ok_or_else(|| Error::new(format!("unknown DNS query type {}", quoted_value(v))))
 }
 
 /// sing `NewMatcher`: the trie keys for domains and suffixes, reversed and

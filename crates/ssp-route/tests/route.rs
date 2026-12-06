@@ -961,11 +961,35 @@ fn errors_quote_remote_text_short() {
             r#""domain_regex":["a","(\nLONG"]"#,
             r#"domain_regex[1] "(\naaaaaaaaaaaaaa"...: unclosed group"#,
         ),
+        (
+            r#""type":"logical","mode":"or","rules":[{"domain":"a"},{"domain_regex":["\\w{2000}","(LONG"]}]"#,
+            r#"rules[0]: rules[1]: domain_regex[1] "(aaaaaaaaaaaaaaa"...: unclosed group"#,
+        ),
     ] {
         let rule = rule.replace("LONG", &"a".repeat(1000));
         let json = format!(r#"{{"version":3,"rules":[{{{rule}}}]}}"#);
         let err = RuleSet::from_json(json.as_bytes()).unwrap_err().to_string();
         assert!(err.contains(quoted) && err.len() < 100, "{err}");
+    }
+    // Compiling names a bad JSON value once, quoted, and an array by kind.
+    for (rule, expected) in [
+        (
+            r#"{"network_interface_address":{"wifiX":"10.0.0.0/8"}}"#,
+            r#"unknown interface type "wifiX""#,
+        ),
+        (
+            r#"{"query_type":["BOGUS"]}"#,
+            r#"unknown DNS query type "BOGUS""#,
+        ),
+        (
+            r#"{"query_type":[["A"]]}"#,
+            "unknown DNS query type an array",
+        ),
+    ] {
+        let json = format!(r#"{{"version":4,"rules":[{rule}]}}"#);
+        let plain = PlainRuleSet::from_json(json.as_bytes()).unwrap();
+        let err = plain.to_binary().unwrap_err().to_string();
+        assert!(err.contains(expected), "{err}");
     }
 }
 

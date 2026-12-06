@@ -145,11 +145,13 @@ fn regex_error(patterns: &[impl AsRef<str>], e: &regex::Error) -> Error {
         .unwrap_or_default()
         .trim()
         .trim_start_matches("error: ");
+    // A zero size limit stops each pattern right after parsing (which the
+    // failed set build already paid for), so only a syntax error remains.
     let culprit = patterns.iter().enumerate().find(|(_, p)| {
-        regex::RegexBuilder::new(p.as_ref())
-            .size_limit(REGEX_SIZE_LIMIT)
-            .build()
-            .is_err()
+        matches!(
+            regex::RegexBuilder::new(p.as_ref()).size_limit(0).build(),
+            Err(regex::Error::Syntax(_))
+        )
     });
     match culprit {
         Some((i, p)) => Error::new(format!("domain_regex[{i}] {}: {why}", quoted(p.as_ref()))),
