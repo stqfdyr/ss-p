@@ -101,6 +101,27 @@ pub struct Effective {
     pub defaults: Vec<String>,
 }
 
+impl Effective {
+    /// `value` in force at the table key `path` instead of the
+    /// configuration's: neither it nor a section holding it is a default
+    /// any more. Nothing happens where a section is not a table.
+    pub fn overlay(&mut self, path: &[&str], value: toml::Value) {
+        let Some((last, sections)) = path.split_last() else {
+            return;
+        };
+        let mut table = &mut self.config;
+        for section in sections {
+            let Some(toml::Value::Table(inner)) = table.get_mut(*section) else {
+                return;
+            };
+            table = inner;
+        }
+        table.insert((*last).to_owned(), value);
+        self.defaults
+            .retain(|key| !(1..=path.len()).any(|n| *key == path[..n].join(".")));
+    }
+}
+
 /// The values of configuration text; `psk` masked unless `reveal`.
 ///
 /// # Errors
@@ -265,6 +286,15 @@ pub fn diff(from: &toml::Table, to: &toml::Table) -> Vec<Change> {
     changes
 }
 
+/// The leaves under a value; an empty table is a leaf itself, so that it
+/// still shows.
+fn branch<'a>(value: &'a toml::Value, path: String, out: &mut Vec<(String, &'a toml::Value)>) {
+    match value {
+        toml::Value::Table(t) if !t.is_empty() => leaves(t, &path, out),
+        _ => out.push((path, value)),
+    }
+}
+
 fn leaves<'a>(table: &'a toml::Table, prefix: &str, out: &mut Vec<(String, &'a toml::Value)>) {
     for (key, value) in table {
         let path = if prefix.is_empty() {
@@ -273,15 +303,12 @@ fn leaves<'a>(table: &'a toml::Table, prefix: &str, out: &mut Vec<(String, &'a t
             format!("{prefix}.{key}")
         };
         match value {
-            toml::Value::Table(t) => leaves(t, &path, out),
             toml::Value::Array(a) if !a.is_empty() && a.iter().all(toml::Value::is_table) => {
                 for (i, element) in a.iter().enumerate() {
-                    if let toml::Value::Table(t) = element {
-                        leaves(t, &format!("{path}[{i}]"), out);
-                    }
+                    branch(element, format!("{path}[{i}]"), out);
                 }
             }
-            _ => out.push((path, value)),
+            _ => branch(value, path, out),
         }
     }
 }
@@ -434,7 +461,9 @@ fn no_element(at: &str, len: usize) -> String {
 /// `text` with `key` set to `value`, and the value as it reads back. Comments
 /// and layout are kept, and a replaced value keeps its own trailing
 /// comment. Missing tables are made; an index one past the end of an array
-/// appends. A table given inline is written as a section where the file has
+/// appends, and an array the file leaves out counts as empty, so index 0
+/// makes it. An index inside the path must name an element that exists:
+/// only a whole element is appended. A table given inline is written as a section where the file has
 /// sections, `[[route.rules]]` included.
 ///
 /// # Errors
@@ -464,6 +493,11 @@ fn place(root: &mut Table, key: &KeyPath, value: Value) -> Result<(), String> {
         && descend(root, parent, false)?.is_none();
     if absent_array {
         if *last != Segment::Index(0) {
+            // An element missing further up is the one to name; the
+            // tables this makes go with the failed edit.
+            if let Some((_, above)) = parent.split_last() {
+                descend(root, above, true)?;
+            }
             return Err(out_of_range(&key.prefix(parent.len()), 0));
         }
         let mut array = Array::new();
@@ -697,6 +731,19 @@ mod tests {
         assert!(!values.defaults.iter().any(|k| k == "tcp" || k == "listen"));
         // A section the file leaves out is a default as a whole.
         assert!(values.defaults.contains(&"dns".to_owned()));
+        // A value put in force over it: neither it nor its section is.
+        let mut overlaid = values.clone();
+        overlaid.overlay(&["log", "level"], "warn".into());
+        assert_eq!(overlaid.config["log"]["level"].as_str(), Some("warn"));
+        assert_eq!(
+            Vec::from_iter(values.defaults.iter().filter(|k| k.starts_with("log"))),
+            ["log", "log.level"]
+        );
+        assert!(!overlaid.defaults.iter().any(|k| k.starts_with("log")));
+        assert_eq!(overlaid.defaults.len(), values.defaults.len() - 2);
+        overlaid.overlay(&["psk", "x"], 1.into());
+        overlaid.overlay(&[], 1.into());
+        assert_eq!(overlaid.config["psk"], values.config["psk"]);
         let revealed = effective(MINIMAL, true).unwrap();
         assert_eq!(
             revealed.config["psk"].as_str(),
@@ -890,6 +937,19 @@ mod tests {
             "route.rules has 1 element(s); to add one, set route.rules[1] whole"
         );
         assert_eq!(
+            set_(
+                "[[route.rules]]\naction = \"sniff\"\n",
+                "route.rules[2].domain[1]",
+                "x"
+            )
+            .unwrap_err(),
+            "route.rules has 1 element(s); to add one, set route.rules[1] whole"
+        );
+        assert_eq!(
+            set_("[[route.rules]]\n", "route.rules[0].domain[1]", "x").unwrap_err(),
+            "route.rules[0].domain is empty: give index 0 to append"
+        );
+        assert_eq!(
             set_("listen = [\"a\"]\n", "listen[1].x", "1").unwrap_err(),
             "listen has 1 element(s); to add one, set listen[1] whole"
         );
@@ -966,6 +1026,11 @@ mod tests {
             keys(diff(&none, &table("[route]\nrules = [1]\n"))),
             ["route.rules"]
         );
+        // Elements with no keys still show.
+        let blank = table("[[route.rules]]\n");
+        assert_eq!(keys(diff(&none, &blank)), ["route.rules[0]"]);
+        assert_eq!(keys(diff(&blank, &none)), ["route.rules[0]"]);
+        assert_eq!(keys(diff(&table("[t]\n"), &table(""))), ["t"]);
         // Only an empty array gives way to the elements.
         let plain = table("[route]\nrules = [1]\n");
         assert_eq!(

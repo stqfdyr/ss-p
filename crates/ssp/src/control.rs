@@ -205,17 +205,14 @@ fn parse(line: &[u8]) -> Result<Request, String> {
     Request::deserialize(value).map_err(|e| format!("bad request: {e}"))
 }
 
-/// The loaded configuration's values, with the log level `ssp log-level`
+/// The loaded configuration's values, with the log level `ssp log level`
 /// set in place of the file's until the next reload.
 fn config_in_force(server: &Server) -> Effective {
     let live = server.live();
     let mut effective = live.config.effective.clone();
     let level = server.log_level.get();
-    if level != live.config.log.level
-        && let Some(toml::Value::Table(log)) = effective.config.get_mut("log")
-    {
-        log.insert("level".to_owned(), level.name().into());
-        effective.defaults.retain(|key| key != "log.level");
+    if level != live.config.log.level {
+        effective.overlay(&["log", "level"], level.name().into());
     }
     effective
 }
