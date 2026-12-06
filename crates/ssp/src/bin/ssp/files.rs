@@ -21,11 +21,12 @@ pub(crate) fn format(out: Out, path: &Path, write: bool) -> Result<(), Failure> 
         formatted: &'a str,
     }
     #[derive(Serialize)]
-    struct Written<'a> {
-        path: &'a Path,
+    struct Written {
+        path: String,
         changed: bool,
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("{}: {e}{}", path.display(), crate::config_hint(&e)))?;
     let formatted = ssp::format::format(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     if !write {
         return out.emit(
@@ -42,9 +43,10 @@ pub(crate) fn format(out: Out, path: &Path, write: bool) -> Result<(), Failure> 
         replace_file(&target, formatted.as_bytes())
             .map_err(|e| format!("{}: {e}", target.display()))?;
     }
+    let path = path.to_string_lossy().into_owned();
     out.emit(&Written { path, changed }, |w| {
         if w.changed {
-            format!("{}\n", w.path.display())
+            format!("{}\n", w.path)
         } else {
             String::new()
         }
@@ -96,9 +98,10 @@ fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Paths as text: JSON has no other form, and the file is written by then.
 #[derive(Serialize)]
 struct Saved {
-    output: PathBuf,
+    output: String,
 }
 
 /// `ssp rule-set compile`.
@@ -107,6 +110,7 @@ pub(crate) fn compile(out: Out, source: &Path, output: Option<PathBuf>) -> Resul
     let binary = plain.to_binary().map_err(|e| at(source, e))?;
     let output = output.unwrap_or_else(|| other_extension(source, "json", "srs"));
     std::fs::write(&output, binary).map_err(|e| at(&output, e))?;
+    let output = output.to_string_lossy().into_owned();
     out.emit(&Saved { output }, |_| String::new())
 }
 
@@ -115,6 +119,7 @@ pub(crate) fn decompile(out: Out, binary: &Path, output: Option<PathBuf>) -> Res
     let plain = PlainRuleSet::from_binary(&read(binary)?).map_err(|e| at(binary, e))?;
     let output = output.unwrap_or_else(|| other_extension(binary, "srs", "json"));
     std::fs::write(&output, plain.to_json()).map_err(|e| at(&output, e))?;
+    let output = output.to_string_lossy().into_owned();
     out.emit(&Saved { output }, |_| String::new())
 }
 

@@ -2266,6 +2266,16 @@ async fn refuses_other_requests(socket: &Path) {
         assert_eq!(reply["v"], 1, "{reply}");
         assert!(reply["error"].is_string(), "{line}: {reply}");
     }
+    let reply = control_line(socket, "{\"v\":1.0,\"op\":\"status\"}\n".to_owned()).await;
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.starts_with("control protocol 1.0;"), "{reply}");
+    // A repeated ID counts once; what follows the newline is ignored.
+    let reply = control_line(
+        socket,
+        "{\"v\":1,\"op\":\"close\",\"ids\":[7,7]}\nrest".to_owned(),
+    )
+    .await;
+    assert_eq!(reply["ok"]["unknown"], serde_json::json!([7]), "{reply}");
     // A request may end at EOF instead of a newline, and may fill the
     // buffer exactly.
     let status = control_line(socket, "{\"v\":1,\"op\":\"status\"}".to_owned()).await;
@@ -2287,6 +2297,8 @@ async fn refuses_other_requests(socket: &Path) {
     let reply = control_line(socket, padded(4097)).await;
     assert_eq!(reply["error"], "request longer than 4096 bytes", "{reply}");
     let reply = control_line(socket, padded(40_000)).await;
+    assert_eq!(reply["error"], "request longer than 4096 bytes", "{reply}");
+    let reply = control_line(socket, "x".repeat(5000)).await;
     assert_eq!(reply["error"], "request longer than 4096 bytes", "{reply}");
     // A client that keeps sending past the limit still hears why, once the
     // read deadline passes.

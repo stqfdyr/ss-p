@@ -242,6 +242,18 @@ fn errors_name_their_kind() {
         let err = stderr(&out);
         assert!(err.contains(missing) && err.contains("SSP_CONFIG"), "{err}");
     }
+    // An empty SSP_CONFIG is the default, not a usage error.
+    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .arg("check")
+        .env("SSP_CONFIG", "")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("/etc/ssp/config.toml"),
+        "{}",
+        stderr(&out)
+    );
     // -s overrides the configuration, given or from the environment.
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
         .args(["status", "-c", missing, "-s", "/nonexistent/control.sock"])
@@ -298,52 +310,89 @@ fn commands_lists_every_command() {
             stdout(&out).contains(command["about"].as_str().unwrap()),
             "{name}"
         );
+        for arg in command["args"].as_array().unwrap() {
+            assert_ne!(arg["help"], "", "{name}: {arg}");
+        }
     }
 }
 
-/// A control socket that closes the IDs of one request, then goes away.
-fn one_shot_control(socket: &Path) -> std::thread::JoinHandle<()> {
+/// A control socket that closes the IDs of one request. Then it goes away,
+/// or, if `then_silent`, takes one more request and drops it unanswered.
+fn fake_control(socket: &Path, then_silent: bool) -> std::thread::JoinHandle<()> {
     use std::io::{BufRead as _, Write as _};
     let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
     let path = socket.to_owned();
     std::thread::spawn(move || {
+        let request = |stream: &std::os::unix::net::UnixStream| {
+            let mut line = String::new();
+            std::io::BufReader::new(stream)
+                .read_line(&mut line)
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
         let (stream, _) = listener.accept().unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(&stream)
-            .read_line(&mut line)
-            .unwrap();
-        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-        // Gone before the reply, so the next request cannot reach it.
-        drop(listener);
-        fs::remove_file(&path).unwrap();
-        let reply = serde_json::json!({"v": 1, "ok": {"closed": request["ids"], "unknown": []}});
-        (&stream)
-            .write_all(format!("{reply}\n").as_bytes())
-            .unwrap();
+        let ids = request(&stream)["ids"].clone();
+        let reply = serde_json::json!({"v": 1, "ok": {"closed": ids, "unknown": []}});
+        let reply = format!("{reply}\n");
+        if then_silent {
+            (&stream).write_all(reply.as_bytes()).unwrap();
+            drop(stream);
+            let (second, _) = listener.accept().unwrap();
+            request(&second);
+        } else {
+            // Gone before the reply, so the next request cannot reach it.
+            drop(listener);
+            fs::remove_file(&path).unwrap();
+            (&stream).write_all(reply.as_bytes()).unwrap();
+        }
     })
 }
 
 #[test]
-fn conns_close_names_what_earlier_batches_closed() {
+fn conns_close_names_what_earlier_batches_did() {
     let dir = scratch("close-batches");
     let socket = dir.join("control.sock");
-    let server = one_shot_control(&socket);
     let ids: Vec<String> = (1..=200).map(|id: u32| id.to_string()).collect();
     let mut args = vec!["--json", "conns", "close", "-s", socket.to_str().unwrap()];
     args.extend(ids.iter().map(String::as_str));
-    let out = ssp(&args);
-    server.join().unwrap();
+    let run = |then_silent| {
+        let server = fake_control(&socket, then_silent);
+        let out = ssp(&args);
+        // Unblocks the fake if ssp never came, so the test fails, not hangs.
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
+        let _ = fs::remove_file(&socket);
+        (out, server)
+    };
+
     // The server is gone: still exit 3, with what was done before.
-    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
+    let (out, server) = run(false);
     let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(3), "{error}");
     assert_eq!(error["kind"], "unreachable", "{error}");
     assert_eq!(error["closed"].as_array().unwrap().len(), 128, "{error}");
     assert_eq!(error["unknown"], serde_json::json!([]), "{error}");
+    assert_eq!(error["unconfirmed"], serde_json::json!([]), "{error}");
     assert_eq!(error["pending"].as_array().unwrap().len(), 72, "{error}");
     assert_eq!(error["pending"][0], 129, "{error}");
     let message = error["message"].as_str().unwrap();
     assert!(message.contains("earlier batches closed 1 2 3"), "{error}");
     assert!(message.contains("not sent: 129 130"), "{error}");
+    server.join().unwrap();
+
+    // The second batch was sent and not answered: it may have been done.
+    let (out, server) = run(true);
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert_eq!(error["closed"].as_array().unwrap().len(), 128, "{error}");
+    assert_eq!(
+        error["unconfirmed"].as_array().unwrap().len(),
+        72,
+        "{error}"
+    );
+    assert_eq!(error["pending"], serde_json::json!([]), "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("unconfirmed: 129 130"), "{error}");
+    server.join().unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -367,7 +416,19 @@ fn route_trace_arguments() {
         &["route", "trace", "-c", cfg, "--source", "x", "192.0.2.1:80"],
         "invalid value 'x'",
     );
-    fails(&["route", "trace", "-c", cfg, "192.0.2.1"], "use ip:port");
+    misused(&["route", "trace", "-c", cfg, "192.0.2.1"], "use ip:port");
+    misused(
+        &[
+            "route",
+            "trace",
+            "-c",
+            cfg,
+            "--sniff",
+            "ftp",
+            "192.0.2.1:80",
+        ],
+        "use tls, http or quic",
+    );
     let out = ssp(&["route", "trace", "-c", cfg, "--udp", "192.0.2.1:80"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(

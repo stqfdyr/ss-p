@@ -74,8 +74,33 @@ pub(crate) enum Command {
 #[derive(Debug, Args)]
 pub(crate) struct ConfigArg {
     /// Configuration file
-    #[arg(short, long, env = "SSP_CONFIG", default_value = DEFAULT_CONFIG)]
+    #[arg(
+        short,
+        long,
+        env = "SSP_CONFIG",
+        default_value = DEFAULT_CONFIG,
+        value_parser = config_path
+    )]
     pub(crate) config: PathBuf,
+}
+
+/// A configuration path; empty, as an `SSP_CONFIG=` left blank gives it,
+/// means the default.
+#[expect(clippy::unnecessary_wraps, reason = "clap's value parser signature")]
+fn config_path(text: &str) -> Result<PathBuf, std::convert::Infallible> {
+    Ok(PathBuf::from(if text.is_empty() {
+        DEFAULT_CONFIG
+    } else {
+        text
+    }))
+}
+
+fn target(text: &str) -> Result<String, String> {
+    ssp::trace::check_target(text).map(|()| text.to_owned())
+}
+
+fn sniff(text: &str) -> Result<String, String> {
+    ssp::trace::check_sniff(text).map(|()| text.to_owned())
 }
 
 /// How to reach the running server.
@@ -87,6 +112,7 @@ pub(crate) struct ControlArgs {
         long,
         env = "SSP_CONFIG",
         default_value = DEFAULT_CONFIG,
+        value_parser = config_path,
         global = true
     )]
     pub(crate) config: PathBuf,
@@ -118,9 +144,10 @@ pub(crate) enum RouteCommand {
         #[arg(long, value_name = "IP:PORT")]
         source: Option<std::net::SocketAddr>,
         /// What a sniff would find: tls, http or quic, optionally with :domain
-        #[arg(long, value_name = "PROTOCOL[:DOMAIN]")]
+        #[arg(long, value_name = "PROTOCOL[:DOMAIN]", value_parser = sniff)]
         sniff: Option<String>,
         /// Destination: ip:port, [ipv6]:port or domain:port
+        #[arg(value_parser = target)]
         target: String,
     },
 }
@@ -132,6 +159,7 @@ pub(crate) enum RuleSetCommand {
         /// Output file; default: the source with .srs for .json
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Source rule-set (JSON)
         source: PathBuf,
     },
     /// Decompile a binary (.srs) rule-set to source (JSON)
@@ -139,6 +167,7 @@ pub(crate) enum RuleSetCommand {
         /// Output file; default: the binary with .json for .srs
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Binary rule-set (.srs)
         binary: PathBuf,
     },
     /// Which top-level rules of a rule-set match a domain or an address
@@ -146,6 +175,7 @@ pub(crate) enum RuleSetCommand {
         /// Format of the file; default: binary for .srs, else source
         #[arg(short, long)]
         format: Option<RuleSetFormat>,
+        /// Rule-set file, source or binary
         rule_set: PathBuf,
         /// Domain or IP address
         target: String,
@@ -162,6 +192,7 @@ pub(crate) enum RuleSetFormat {
 pub(crate) enum GenerateCommand {
     /// Print a random PSK in base64
     Psk {
+        /// Method the key is for; its length follows
         #[arg(
             default_value = "2022-blake3-aes-128-gcm",
             value_parser = ["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm"]

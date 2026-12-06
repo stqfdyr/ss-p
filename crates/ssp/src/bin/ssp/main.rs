@@ -130,15 +130,22 @@ fn load(path: &Path) -> Result<Config, Failure> {
     Config::load(path).map_err(|e| config_error(&e))
 }
 
-/// A missing file gets a hint: the default path is often not the one meant.
 fn config_error(e: &ConfigError) -> Failure {
     let hint = match &e {
-        ConfigError::Read { source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
-            "; give -c <config.toml> or set SSP_CONFIG"
-        }
+        ConfigError::Read { source, .. } => config_hint(source),
         _ => "",
     };
     Failure::Failed(format!("{e}{hint}"))
+}
+
+/// A hint for a configuration file that cannot be read: the default path is
+/// often not the one meant.
+pub(crate) fn config_hint(e: &std::io::Error) -> &'static str {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        " (the configuration file is -c, else $SSP_CONFIG, else /etc/ssp/config.toml)"
+    } else {
+        ""
+    }
 }
 
 /// `ssp check`: runs as `ExecStartPre`, whose output goes to the journal.
@@ -248,12 +255,20 @@ fn conns(out: Out, control: &ControlArgs, action: Option<ConnsAction>) -> Result
                 closed.closed.extend(reply.closed);
                 closed.unknown.extend(reply.unknown);
             }
-            // Earlier batches have done their part: say what it was.
+            // Earlier batches have done their part: say what it was. A
+            // batch that failed after connecting may have been carried out.
             Err(e) if i > 0 => {
-                let pending = &ids[i * control::MAX_CLOSE_IDS..];
+                let next = (i + 1) * control::MAX_CLOSE_IDS;
+                let (unconfirmed, pending) = match e {
+                    control::Error::Unreachable(_) => (&[][..], &ids[i * control::MAX_CLOSE_IDS..]),
+                    control::Error::Failed(_) => (batch, ids.get(next..).unwrap_or_default()),
+                };
                 let mut done = format!("earlier batches closed {}", list(&closed.closed));
                 if !closed.unknown.is_empty() {
                     let _ = write!(done, " and found no connection {}", list(&closed.unknown));
+                }
+                if !unconfirmed.is_empty() {
+                    let _ = write!(done, "; unconfirmed: {}", list(unconfirmed));
                 }
                 let _ = write!(done, "; not sent: {}", list(pending));
                 let failure = match e {
@@ -261,6 +276,7 @@ fn conns(out: Out, control: &ControlArgs, action: Option<ConnsAction>) -> Result
                     control::Error::Failed(m) => Failure::Failed(format!("{m}; {done}")),
                 };
                 let mut fields = detail(&closed);
+                fields.insert("unconfirmed".to_owned(), serde_json::json!(unconfirmed));
                 fields.insert("pending".to_owned(), serde_json::json!(pending));
                 return Err(failure.with(fields));
             }

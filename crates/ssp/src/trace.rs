@@ -212,6 +212,22 @@ fn record(family: Family) -> &'static str {
     if family == Family::V4 { "A" } else { "AAAA" }
 }
 
+/// Checks a target as [`trace`] parses it, for the command line.
+///
+/// # Errors
+/// The text is not `ip:port`, `[ipv6]:port` or `domain:port`.
+pub fn check_target(text: &str) -> Result<(), String> {
+    parse_target(text).map(|_| ())
+}
+
+/// Checks a sniff result as [`trace`] parses it, for the command line.
+///
+/// # Errors
+/// Not `tls`, `http` or `quic`, or the domain is too long.
+pub fn check_sniff(text: &str) -> Result<(), String> {
+    parse_sniff(text).map(|_| ())
+}
+
 fn parse_target(text: &str) -> Result<Target, String> {
     if let Ok(addr) = text.parse::<SocketAddr>() {
         return Ok(Target::Ip(unmap(addr)));

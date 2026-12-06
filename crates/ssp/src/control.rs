@@ -149,8 +149,12 @@ async fn read_request(
             .await
             .ok()?
             .ok()?;
-        if n == 0 || buf[len..len + n].contains(&b'\n') {
-            return Some(Read::Request(len + n));
+        if n == 0 {
+            return Some(Read::Request(len));
+        }
+        // The request ends at its newline; anything after it is ignored.
+        if let Some(i) = buf[len..len + n].iter().position(|&b| b == b'\n') {
+            return Some(Read::Request(len + i));
         }
         len += n;
     }
@@ -174,12 +178,12 @@ fn parse(line: &[u8]) -> Result<Request, String> {
             "not a control protocol {PROTOCOL} request; use the ssp binary of the running server"
         )
     })?;
-    match value.get("v").and_then(Value::as_u64) {
-        Some(v) if v == u64::from(PROTOCOL) => {}
+    match value.get("v") {
+        Some(v) if v.as_u64() == Some(u64::from(PROTOCOL)) => {}
         v => {
             return Err(format!(
                 "control protocol {}; this server speaks {PROTOCOL}: use the ssp binary of the running server",
-                v.map_or_else(|| "missing".to_owned(), |v| v.to_string())
+                v.map_or_else(|| "missing".to_owned(), Value::to_string)
             ));
         }
     }
@@ -192,7 +196,11 @@ async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Resul
         Request::Conns => serde_json::to_value(Conns {
             conns: server.conns.list(),
         }),
-        Request::Close { ids } => {
+        Request::Close { mut ids } => {
+            // A TCP connection stays listed until its task ends, so a
+            // repeated ID would be counted closed twice.
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|id| seen.insert(*id));
             let (closed, unknown) = ids.into_iter().partition(|&id| server.conns.close(id));
             serde_json::to_value(Closed { closed, unknown })
         }
