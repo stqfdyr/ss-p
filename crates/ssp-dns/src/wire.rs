@@ -132,7 +132,7 @@ pub fn parse_response(
         return Err(ResponseError::Mismatch);
     }
     let count = |i: usize| u16::from_be_bytes([header[i], header[i + 1]]);
-    let (qd, an, ns) = (count(4), count(6), count(8));
+    let (qd, an, ns, ar) = (count(4), count(6), count(8), count(10));
     if qd != 1 {
         return Err(ResponseError::Mismatch);
     }
@@ -153,7 +153,10 @@ pub fn parse_response(
     if rcode != 0 && rcode != 3 {
         return Err(ResponseError::Rcode(rcode));
     }
-    if rcode == 0 && an == 0 && flags & (FLAG_AA | FLAG_RA) == 0 {
+    // Lame only with an empty additional section, as glibc and Go judge it:
+    // an EDNS-capable server always adds OPT, so this catches the plain
+    // referral and nothing a forwarder that leaves RA clear may send.
+    if rcode == 0 && an == 0 && ar == 0 && flags & (FLAG_AA | FLAG_RA) == 0 {
         return Err(ResponseError::Lame);
     }
 
@@ -653,6 +656,15 @@ mod tests {
                 "{flags:#x}"
             );
         }
+        // As in glibc and Go, any additional record (an EDNS OPT included)
+        // makes it an answer.
+        let mut opt = response(1, "a.test", Family::V4, 0x8000, &[], &[]);
+        opt[10..12].copy_from_slice(&1u16.to_be_bytes());
+        opt.extend_from_slice(&[0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            parse_response(&opt, 1, "a.test", Family::V4),
+            Ok(Answer::Negative { ttl: None })
+        );
         // NXDOMAIN is an answer either way.
         let nx = response(1, "a.test", Family::V4, 0x8003, &[], &[]);
         assert_eq!(
