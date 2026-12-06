@@ -19,11 +19,19 @@ pub enum StreamProgress {
     Done(Protocol, Option<Box<str>>),
 }
 
+/// How much of a stream is sniffed: the largest hello in one record. A
+/// hello spread over more records, or a request head, that has not ended
+/// within it is left unsniffed, as when the deadline passes.
+pub const MAX_STREAM_SNIFF: usize = RECORD_HEADER + MAX_HELLO;
+
 /// Sniffs the start of a client's stream with `sniffers` (every stream
 /// sniffer when empty). On `NeedMore` the caller appends what the client
-/// sends next and asks again, up to [`MAX_HELLO`] bytes or its deadline.
+/// sends next and asks again, until its deadline. Only the first
+/// [`MAX_STREAM_SNIFF`] bytes count, and once there are that many the
+/// answer is never `NeedMore`.
 #[must_use]
 pub fn sniff_stream(payload: &[u8], sniffers: &[Sniffer]) -> StreamProgress {
+    let payload = &payload[..payload.len().min(MAX_STREAM_SNIFF)];
     let mut need_more = false;
     for (sniffer, protocol, sniff) in STREAM_SNIFFERS {
         if !sniffers.is_empty() && !sniffers.contains(&sniffer) {
@@ -35,7 +43,7 @@ pub fn sniff_stream(payload: &[u8], sniffers: &[Sniffer]) -> StreamProgress {
             Found::Yes(host) => return StreamProgress::Done(protocol, host),
         }
     }
-    if need_more {
+    if need_more && payload.len() < MAX_STREAM_SNIFF {
         StreamProgress::NeedMore
     } else {
         StreamProgress::Unknown
@@ -136,6 +144,8 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// TLS record header: content type, version, length.
+const RECORD_HEADER: usize = 5;
 /// TLS record content type of handshake messages.
 const HANDSHAKE: u8 = 22;
 /// Handshake message type of `ClientHello`.
@@ -167,7 +177,7 @@ fn tls(payload: &[u8]) -> Found {
                     .map_or(Found::No, |seen| Found::Yes(seen.host().map(host_name)));
             }
         }
-        let Some((header, body)) = records.split_first_chunk::<5>() else {
+        let Some((header, body)) = records.split_first_chunk::<RECORD_HEADER>() else {
             // A record header cut short must still read as a handshake record.
             let fits = records.first().is_none_or(|&b| b == HANDSHAKE)
                 && records.get(1).is_none_or(|&b| b == 3);
@@ -458,12 +468,26 @@ mod tests {
         let base = padded_hello(Some("cap.test"), Some(0)).len();
         let sized = |len: usize| padded_hello(Some("cap.test"), Some(len - base));
         // A whole 16 KiB hello fits one record of the largest fragment.
-        let full = records(&sized(MAX_HELLO), MAX_FRAGMENT);
-        assert_eq!(full.len(), 5 + MAX_HELLO);
+        let mut full = records(&sized(MAX_HELLO), MAX_FRAGMENT);
+        assert_eq!(full.len(), MAX_STREAM_SNIFF);
+        full.extend_from_slice(&[23, 3, 3, 0, 1, 0]);
         assert_eq!(
             sniff_stream(&full, &[]),
             done(Protocol::Tls, Some("cap.test"))
         );
+        // In two records it ends past the bytes sniffed: settled there.
+        let split = records(&sized(MAX_HELLO), MAX_FRAGMENT / 2);
+        assert_eq!(
+            sniff_stream(&split[..MAX_STREAM_SNIFF - 1], &[]),
+            StreamProgress::NeedMore
+        );
+        for end in [MAX_STREAM_SNIFF, split.len()] {
+            assert_eq!(
+                sniff_stream(&split[..end], &[]),
+                StreamProgress::Unknown,
+                "{end}"
+            );
+        }
         let over = records(&sized(MAX_HELLO + 1), MAX_FRAGMENT);
         assert_eq!(sniff_stream(&over, &[]), done(Protocol::Tls, None));
         // The length's top byte counts: a hello past 64 KiB is not cut short.
@@ -473,6 +497,20 @@ mod tests {
             sniff_stream(&records(&huge, MAX_FRAGMENT), &[]),
             done(Protocol::Tls, None)
         );
+    }
+
+    #[test]
+    fn http_head_past_the_sniffed_bytes() {
+        let mut head = b"GET / HTTP/1.1\r\n".to_vec();
+        while head.len() < MAX_STREAM_SNIFF {
+            head.extend_from_slice(b"X-Pad: 0123456789\r\n");
+        }
+        head.extend_from_slice(b"Host: late.test\r\n\r\n");
+        assert_eq!(
+            sniff_stream(&head[..MAX_STREAM_SNIFF - 1], &[]),
+            StreamProgress::NeedMore
+        );
+        assert_eq!(sniff_stream(&head, &[]), StreamProgress::Unknown);
     }
 
     #[test]

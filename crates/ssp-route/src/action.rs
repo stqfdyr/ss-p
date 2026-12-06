@@ -291,7 +291,8 @@ fn sniffer(name: &str) -> Result<Sniffer> {
 
 /// An IP address, or a host name the resolver can look up: labels of 1 to
 /// 63 letters, digits, `-` or `_`, at most 253 bytes, an optional final
-/// dot (RFC 1035 2.3.4; `_` as in service names).
+/// dot (RFC 1035 2.3.4; `_` as in service names). The name is kept
+/// lowercase and without the final dot, as later rules match it.
 fn parse_host(text: &str) -> Result<Host> {
     if let Ok(ip) = text.parse::<IpAddr>() {
         return Ok(Host::Ip(ip));
@@ -314,7 +315,7 @@ fn parse_host(text: &str) -> Result<Host> {
     if !valid {
         return Err(bad("not an IP address or host name"));
     }
-    Ok(Host::Domain(text.to_ascii_lowercase().into()))
+    Ok(Host::Domain(name.to_ascii_lowercase().into()))
 }
 
 #[cfg(test)]

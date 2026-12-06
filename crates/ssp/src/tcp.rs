@@ -29,7 +29,7 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
-use ssp_route::{MAX_HELLO, Network, RejectMethod, Sniff, StreamProgress, sniff_stream};
+use ssp_route::{Network, RejectMethod, Sniff, StreamProgress, sniff_stream};
 
 use crate::{
     config::TcpConfig,
@@ -383,14 +383,10 @@ async fn relay(
         initial: initial_payload.clone(),
         peeked: None,
         exhausted: false,
-        failed: None,
     };
     let sniff = async |s: &Sniff| sniffing.sniff(s).await;
-    let verdict = route::decide(&live, Network::Tcp, peer, &target, sniff, None).await;
-    let Peek { peeked, failed, .. } = sniffing;
-    if let Some(e) = failed {
-        return Err(e);
-    }
+    let verdict = route::decide(&live, Network::Tcp, peer, &target, sniff, None).await?;
+    let peeked = sniffing.peeked;
     let plan = match verdict {
         Verdict::Direct(plan) => plan,
         Verdict::Block => return Ok(()),
@@ -563,11 +559,11 @@ struct Peek<'a> {
     /// Nothing more came in time or the client closed: later sniff rules
     /// use what is here without waiting again.
     exhausted: bool,
-    failed: Option<io::Error>,
 }
 
 impl Peek<'_> {
-    async fn sniff(&mut self, rule: &Sniff) -> Option<route::Sniffed> {
+    /// A read error ends the routing decision: the connection is broken.
+    async fn sniff(&mut self, rule: &Sniff) -> io::Result<Option<route::Sniffed>> {
         let deadline = Instant::now() + rule.timeout.unwrap_or(route::SNIFF_TIMEOUT);
         loop {
             let data = self
@@ -575,28 +571,18 @@ impl Peek<'_> {
                 .as_deref()
                 .unwrap_or(&self.upstream.buf[self.initial.clone()]);
             match sniff_stream(data, &rule.sniffers) {
-                StreamProgress::Done(protocol, host) => return Some((protocol, host)),
-                StreamProgress::Unknown => return None,
-                StreamProgress::NeedMore if self.exhausted || data.len() >= MAX_HELLO => {
-                    return None;
-                }
+                StreamProgress::Done(protocol, host) => return Ok(Some((protocol, host))),
+                StreamProgress::Unknown => return Ok(None),
+                StreamProgress::NeedMore if self.exhausted => return Ok(None),
                 StreamProgress::NeedMore => {}
             }
             // Copied out before reading on: a read may move the buffer.
             let peeked = self
                 .peeked
                 .get_or_insert_with(|| self.upstream.buf[self.initial.clone()].to_vec());
-            match next_payload(self.upstream, self.reader, self.client, deadline, peeked).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.exhausted = true;
-                    return None;
-                }
-                Err(e) => {
-                    self.exhausted = true;
-                    self.failed = Some(e);
-                    return None;
-                }
+            if !next_payload(self.upstream, self.reader, self.client, deadline, peeked).await? {
+                self.exhausted = true;
+                return Ok(None);
             }
         }
     }

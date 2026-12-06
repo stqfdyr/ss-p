@@ -565,7 +565,7 @@ fn route_options_values() {
     };
     for (written, host) in [
         ("Example.COM", Host::Domain("example.com".into())),
-        ("_svc.example.", Host::Domain("_svc.example.".into())),
+        ("_svc.Example.", Host::Domain("_svc.example".into())),
         ("192.0.2.1", Host::Ip("192.0.2.1".parse().unwrap())),
         ("2001:db8::1", Host::Ip("2001:db8::1".parse().unwrap())),
     ] {

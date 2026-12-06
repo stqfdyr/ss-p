@@ -1,24 +1,28 @@
 //! The first bytes of a client's stream are sniffed before any rule decides:
 //! no input may panic, a sniffed host is always a short lowercase ASCII
-//! name, and once the bytes are recognized or ruled out, more bytes do not
-//! bring back `NeedMore`.
+//! name, and once the bytes are recognized or ruled out, or there are
+//! `MAX_STREAM_SNIFF` of them, more bytes do not change the answer.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use ssp_route::{MAX_DOMAIN_LEN, StreamProgress, sniff_stream};
+use ssp_route::{MAX_DOMAIN_LEN, MAX_STREAM_SNIFF, StreamProgress, sniff_stream};
 
 fuzz_target!(|data: &[u8]| {
-    let mut settled = false;
+    let mut settled: Option<StreamProgress> = None;
     // Every prefix, as the bytes would arrive over several reads.
     for end in (0..=data.len())
         .step_by(data.len() / 64 + 1)
         .chain([data.len()])
     {
-        match sniff_stream(&data[..end], &[]) {
-            StreamProgress::NeedMore => assert!(!settled, "NeedMore after a verdict at {end}"),
-            StreamProgress::Unknown | StreamProgress::Done(_, None) => settled = true,
+        let progress = sniff_stream(&data[..end], &[]);
+        match &progress {
+            StreamProgress::NeedMore => {
+                assert!(settled.is_none(), "NeedMore after a verdict at {end}");
+                assert!(end < MAX_STREAM_SNIFF, "NeedMore at {end} bytes");
+                continue;
+            }
+            StreamProgress::Unknown | StreamProgress::Done(_, None) => {}
             StreamProgress::Done(_, Some(host)) => {
-                settled = true;
                 assert!(!host.is_empty() && host.len() <= MAX_DOMAIN_LEN);
                 assert!(
                     host.bytes()
@@ -26,5 +30,9 @@ fuzz_target!(|data: &[u8]| {
                 );
             }
         }
+        if let Some(first) = &settled {
+            assert_eq!(first, &progress, "verdict changed at {end}");
+        }
+        settled.get_or_insert(progress);
     }
 });

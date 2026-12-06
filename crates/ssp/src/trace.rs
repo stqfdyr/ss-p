@@ -2,7 +2,7 @@
 //! step, as the server would apply them. Nothing is sniffed from real
 //! traffic: the protocol and domain a sniff would find are given.
 
-use std::{fmt::Write as _, net::SocketAddr, rc::Rc};
+use std::{convert::Infallible, fmt::Write as _, net::SocketAddr, rc::Rc};
 
 use ssp_dns::Family;
 use ssp_route::{MAX_DOMAIN_LEN, Network, Protocol, RejectMethod, lowercase};
@@ -46,13 +46,13 @@ pub async fn trace(config: Config, args: &TraceArgs) -> Result<String, String> {
     let live = Live::new(config, resolver);
     let mut steps = Vec::new();
     let sniff = async |rule: &ssp_route::Sniff| {
-        sniffed.clone().filter(|(protocol, _)| {
+        Ok::<_, Infallible>(sniffed.clone().filter(|(protocol, _)| {
             // QUIC is only found in datagrams, TLS and HTTP only in streams.
             (*protocol == Protocol::Quic) == (args.network == Network::Udp)
                 && route::sniffs(&rule.sniffers, *protocol)
-        })
+        }))
     };
-    let verdict = route::decide(
+    let Ok(verdict) = route::decide(
         &live,
         args.network,
         source,

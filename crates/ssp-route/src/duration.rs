@@ -5,13 +5,17 @@ use std::time::Duration;
 use crate::{Error, Result};
 
 /// Parses `300ms`, `1.5s`, `1h30m` and the like; `0` alone is zero.
-/// Units: ns, us (or µs, μs), ms, s, m, h. Negative durations are rejected.
+/// Units: ns, us (or µs, μs), ms, s, m, h. A negative duration is rejected;
+/// `-0` is zero, as in Go.
 ///
 /// # Errors
 /// Malformed text, an unknown unit, or a value beyond `u64` nanoseconds.
 pub fn parse_duration(text: &str) -> Result<Duration> {
     let bad = || Error::new(format!("invalid duration {text:?}"));
-    let mut rest = text.strip_prefix('+').unwrap_or(text);
+    let (negative, mut rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
     if rest == "0" {
         return Ok(Duration::ZERO);
     }
@@ -66,6 +70,9 @@ pub fn parse_duration(text: &str) -> Result<Duration> {
         total = total.checked_add(value).ok_or_else(bad)?;
         rest = after;
     }
+    if negative && total != 0 {
+        return Err(Error::new(format!("invalid duration {text:?}: negative")));
+    }
     let nanos = u64::try_from(total).map_err(|_| bad())?;
     Ok(Duration::from_nanos(nanos))
 }
@@ -80,6 +87,9 @@ mod tests {
         assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
         assert_eq!(parse_duration("+0").unwrap(), Duration::ZERO);
         assert_eq!(parse_duration("+2s").unwrap(), ms(2000));
+        for zero in ["-0", "-0s", "-0.0h"] {
+            assert_eq!(parse_duration(zero).unwrap(), Duration::ZERO, "{zero}");
+        }
         assert_eq!(parse_duration("300ms").unwrap(), ms(300));
         assert_eq!(parse_duration("1.5s").unwrap(), ms(1500));
         assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_mins(90));
@@ -99,7 +109,9 @@ mod tests {
             "s",
             "1d",
             "-1s",
-            "-0",
+            "-",
+            "-+1s",
+            "+-0",
             "1.s.",
             "99999999999999h",
         ] {

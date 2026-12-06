@@ -22,6 +22,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    convert::Infallible,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     rc::{Rc, Weak},
@@ -708,8 +709,8 @@ impl Drop for Pending {
 async fn route_destination(server: &Server, session: &Session, pending: &Pending) -> Option<Route> {
     let live = server.live();
     let dual_stack = server.udp.dual_stack;
-    let sniff = async |rule: &Sniff| pending.sniff(rule).await;
-    let Verdict::Direct(plan) = route::decide(
+    let sniff = async |rule: &Sniff| Ok::<_, Infallible>(pending.sniff(rule).await);
+    let Ok(Verdict::Direct(plan)) = route::decide(
         &live,
         Network::Udp,
         session.client.get(),
