@@ -346,4 +346,39 @@ mod tests {
         }
         assert!(present(&small, "h9", t0));
     }
+
+    #[test]
+    fn eviction_boundaries() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_secs(10);
+        let negative = |ttl| Answer::Negative { ttl: Some(ttl) };
+        // Unexpired negatives are usable; one expiring right now is not.
+        let mut cache = Cache::new(exact());
+        for i in 0..8 {
+            cache.insert(&format!("neg{i}"), Family::V4, &negative(30), t0);
+            cache.insert(&format!("gone{i}"), Family::V4, &addrs(1), t0);
+        }
+        cache.insert("gone0", Family::V4, &negative(10), t0);
+        cache.insert("new", Family::V4, &addrs(100), now);
+        assert_eq!(cache.len(), 9);
+        assert!(!present(&cache, "gone0", t0));
+        // Exactly `keep` usable entries left: nothing more goes.
+        let mut cache = Cache::new(exact());
+        for i in 0..14 {
+            cache.insert(&format!("h{i}"), Family::V4, &addrs(100), t0);
+        }
+        cache.insert("gone0", Family::V4, &addrs(1), t0);
+        cache.insert("gone1", Family::V4, &addrs(1), t0);
+        cache.insert("new", Family::V4, &addrs(100), now);
+        assert_eq!(cache.len(), 15);
+        // One entry before a tie: it goes, and one of the tie.
+        let mut cache = Cache::new(exact());
+        cache.insert("soon", Family::V4, &addrs(1), t0);
+        for i in 0..15 {
+            cache.insert(&format!("h{i}"), Family::V4, &addrs(60), t0);
+        }
+        cache.insert("new", Family::V4, &addrs(60), t0);
+        assert_eq!(cache.len(), 15);
+        assert!(!present(&cache, "soon", t0));
+    }
 }

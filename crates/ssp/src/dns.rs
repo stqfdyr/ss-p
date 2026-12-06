@@ -236,10 +236,9 @@ async fn exchange(
     }
     let mut stream = TcpStream::connect(server).await?;
     let len = u16::try_from(query.len()).map_err(io::Error::other)?;
-    let mut framed = [0u8; MAX_QUERY_LEN + 2];
-    framed[..2].copy_from_slice(&len.to_be_bytes());
-    framed[2..2 + query.len()].copy_from_slice(query);
-    stream.write_all(&framed[..2 + query.len()]).await?;
+    stream
+        .write_all(&[&len.to_be_bytes()[..], query].concat())
+        .await?;
     let mut len = [0u8; 2];
     stream.read_exact(&mut len).await?;
     let len = usize::from(u16::from_be_bytes(len));
