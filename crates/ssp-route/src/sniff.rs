@@ -361,7 +361,18 @@ mod tests {
 
     /// A minimal `ClientHello` carrying `sni`, as one handshake message.
     fn hello_message(sni: Option<&str>) -> Vec<u8> {
+        padded_hello(sni, None)
+    }
+
+    /// A `ClientHello` carrying `sni`, with a padding extension when `pad`
+    /// is given.
+    fn padded_hello(sni: Option<&str>, pad: Option<usize>) -> Vec<u8> {
         let mut ext = Vec::new();
+        if let Some(pad) = pad {
+            ext.extend_from_slice(&[0, 21]);
+            ext.extend_from_slice(&u16::try_from(pad).unwrap().to_be_bytes());
+            ext.resize(ext.len() + pad, 0);
+        }
         ext.extend_from_slice(&[0x00, 0x0b, 0, 2, 1, 0]); // ec_point_formats, before SNI
         if let Some(name) = sni {
             let n = u16::try_from(name.len()).unwrap();
@@ -442,6 +453,29 @@ mod tests {
     }
 
     #[test]
+    fn tls_hello_size_limits() {
+        // Padding extension header: 4 bytes.
+        let base = padded_hello(Some("cap.test"), Some(0)).len();
+        let sized = |len: usize| padded_hello(Some("cap.test"), Some(len - base));
+        // A whole 16 KiB hello fits one record of the largest fragment.
+        let full = records(&sized(MAX_HELLO), MAX_FRAGMENT);
+        assert_eq!(full.len(), 5 + MAX_HELLO);
+        assert_eq!(
+            sniff_stream(&full, &[]),
+            done(Protocol::Tls, Some("cap.test"))
+        );
+        let over = records(&sized(MAX_HELLO + 1), MAX_FRAGMENT);
+        assert_eq!(sniff_stream(&over, &[]), done(Protocol::Tls, None));
+        // The length's top byte counts: a hello past 64 KiB is not cut short.
+        let mut huge = hello_message(Some("x.test"));
+        huge[1] = 1;
+        assert_eq!(
+            sniff_stream(&records(&huge, MAX_FRAGMENT), &[]),
+            done(Protocol::Tls, None)
+        );
+    }
+
+    #[test]
     fn tls_rejects() {
         let message = hello_message(Some("a.example"));
         let good = records(&message, MAX_FRAGMENT);
@@ -495,6 +529,7 @@ mod tests {
             ),
             (b"GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n", None),
             (b"GET / HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n", None),
+            (b"GET / HTTP/1.1\r\nHost: h.test:http\r\n\r\n", None),
             (
                 b"GET / HTTP/1.1\nHost: bare-lf.test\n\n",
                 Some("bare-lf.test"),

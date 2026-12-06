@@ -397,6 +397,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interface_addresses_must_be_a_map() {
+        let err =
+            serde_json::from_str::<HeadlessRuleOptions>(r#"{"network_interface_address": 1}"#)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("a map of interface types to prefixes"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn client_only_budget() {
         let rule: HeadlessRuleOptions = serde_json::from_str(
             r#"{

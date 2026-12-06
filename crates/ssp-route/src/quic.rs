@@ -621,6 +621,15 @@ mod tests {
     }
 
     #[test]
+    fn hello_length_top_byte_counts() {
+        let mut message = hello_of_len("x.test", 100);
+        message[1] = 1;
+        let mut hello = empty_hello();
+        hello.write(0, &message);
+        assert_eq!(hello.outcome(), QuicProgress::Done(None));
+    }
+
+    #[test]
     fn hello_up_to_the_cap() {
         let mut hello = empty_hello();
         hello.write(0, &hello_of_len("cap.test", MAX_HELLO));
