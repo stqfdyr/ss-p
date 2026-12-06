@@ -237,6 +237,8 @@ async fn exchange(
     }
     let mut stream = TcpStream::connect(server).await?;
     let len = u16::try_from(query.len()).map_err(io::Error::other)?;
+    // One write, so the prefix and the query share a segment; this path
+    // already allocates for the answer.
     stream
         .write_all(&[&len.to_be_bytes()[..], query].concat())
         .await?;
@@ -302,9 +304,14 @@ mod tests {
 
     /// A server on UDP and TCP at one port; counts the queries on each.
     async fn server(mode: Mode) -> (SocketAddr, Rc<Cell<u32>>, Rc<Cell<u32>>) {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // The TCP port may be taken; pick UDP ports until it is not.
+        let (udp, tcp) = loop {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(tcp) = TcpListener::bind(udp.local_addr().unwrap()).await {
+                break (udp, tcp);
+            }
+        };
         let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).await.unwrap();
         let (udp_count, tcp_count) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
         let count = Rc::clone(&udp_count);
         tokio::task::spawn_local(async move {

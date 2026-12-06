@@ -1,14 +1,16 @@
 //! The `nameserver` lines of resolv.conf(5).
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 
 /// The C library uses the first three name servers listed (resolv.conf(5)).
 const MAXNS: usize = 3;
 
 /// Name servers listed in resolv.conf text, in order, without duplicates:
-/// of the first [`MAXNS`] valid `nameserver` lines, as the C library reads
-/// them. Link-local scopes (`fe80::1%eth0`) are dropped with their address:
-/// a scope needs an interface index this parser cannot resolve.
+/// those of the first [`MAXNS`] valid `nameserver` lines, duplicates
+/// counting, as in the C library. A scoped address (`fe80::1%eth0`) needs an
+/// interface index this parser cannot resolve, so its line is skipped and
+/// takes no slot: the C library would use that server, and the next line
+/// stands in for it. Leading whitespace is allowed, as in Go.
 #[must_use]
 pub fn nameservers(text: &str) -> Vec<IpAddr> {
     let mut out = Vec::new();
@@ -17,15 +19,11 @@ pub fn nameservers(text: &str) -> Vec<IpAddr> {
         .filter_map(|line| {
             let mut words = line.split_ascii_whitespace();
             let value = (words.next() == Some("nameserver")).then(|| words.next())??;
-            // Only an IPv6 address takes a scope, as in glibc and musl.
-            Some(match value.split_once('%') {
-                Some((addr, _)) => (IpAddr::V6(addr.parse::<Ipv6Addr>().ok()?), true),
-                None => (value.parse::<IpAddr>().ok()?, false),
-            })
+            value.parse::<IpAddr>().ok()
         })
         .take(MAXNS);
-    for (ip, scoped) in listed {
-        if !scoped && !out.contains(&ip) {
+    for ip in listed {
+        if !out.contains(&ip) {
             out.push(ip);
         }
     }
@@ -38,12 +36,24 @@ mod tests {
 
     #[test]
     fn only_the_first_three_count() {
-        let text = "nameserver fe80::1%eth0\nnameserver 192.0.2.1\nnameserver bogus\nnameserver 192.0.2.1\nnameserver 192.0.2.2\n";
+        let text = "nameserver 192.0.2.1\nnameserver bogus\nnameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver 192.0.2.3\n";
+        assert_eq!(
+            nameservers(text),
+            [
+                "192.0.2.1".parse::<IpAddr>().unwrap(),
+                "192.0.2.2".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn scoped_servers_leave_room_for_usable_ones() {
+        let text = "nameserver fe80::1%eth0\nnameserver fe80::2%eth0\nnameserver fe80::3%eth0\nnameserver 192.0.2.1\n";
         assert_eq!(nameservers(text), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
     }
 
     #[test]
-    fn only_ipv6_takes_a_scope() {
+    fn a_scope_on_ipv4_is_invalid_too() {
         let text = "nameserver 192.0.2.9%eth0
 nameserver 192.0.2.1
 nameserver 192.0.2.2
