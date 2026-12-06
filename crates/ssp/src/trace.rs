@@ -142,23 +142,31 @@ async fn describe_plan(live: &Live, plan: &Plan, network: Network, out: &mut Str
 async fn describe_send(live: &Live, plan: &Plan, dual_stack: bool, out: &mut String) {
     let mut skipped = Vec::new();
     let route = udp::route_plan(live, plan, dual_stack, |s| skipped.push(s)).await;
-    if !dual_stack && plan.resolved.is_none() && matches!(plan.target, Target::Domain(..)) {
-        // Families a dual-stack socket would try: AAAA counts as skipped
-        // only where it would have been asked before an answer was found.
-        let (first, second) = families(plan.strategy);
-        if first == Family::V6 || (second == Some(Family::V6) && route.is_none()) {
-            let _ = writeln!(out, "   no IPv6 on this host: AAAA not looked up");
-        }
+    // Where a dual-stack socket would have asked AAAA: first, or after A
+    // found nothing usable.
+    let (first, second) = families(plan.strategy);
+    let unasked =
+        !dual_stack && plan.resolved.is_none() && matches!(plan.target, Target::Domain(..));
+    let no_aaaa = "   no IPv6 on this host: AAAA not looked up";
+    if unasked && first == Family::V6 {
+        let _ = writeln!(out, "{no_aaaa}");
     }
     let block_private = live.config.route.block_private;
     for s in skipped {
         let _ = match s {
             Skipped::Lookup(family, e) => writeln!(out, "   {}: {e:?}", record(family)),
-            Skipped::Unusable(ip) if block_private && is_forbidden(ip) => {
-                writeln!(out, "   block_private refuses {ip}")
-            }
-            Skipped::Unusable(ip) => writeln!(out, "   no IPv6 on this host for {ip}"),
+            Skipped::Unusable(ip) => match (block_private && is_forbidden(ip), ip.is_ipv6()) {
+                (true, true) if !dual_stack => writeln!(
+                    out,
+                    "   block_private refuses {ip}; no IPv6 on this host either"
+                ),
+                (true, _) => writeln!(out, "   block_private refuses {ip}"),
+                (false, _) => writeln!(out, "   no IPv6 on this host for {ip}"),
+            },
         };
+    }
+    if unasked && second == Some(Family::V6) && route.is_none() {
+        let _ = writeln!(out, "{no_aaaa}");
     }
     let _ = match route {
         Some(route) => writeln!(
@@ -306,6 +314,8 @@ mod tests {
     fn udp_says_what_it_passed_over() {
         let ip = |s: &str| Target::Ip(s.parse().unwrap());
         let domain = || Target::Domain("a.test".into(), 53);
+        // An IP literal in the domain field: its own family's lookup finds it.
+        let literal = || Target::Domain("192.0.2.1".into(), 53);
         let none = "   nothing to send to (no usable address)\n";
         let no_aaaa = "   no IPv6 on this host: AAAA not looked up\n";
         let cases = [
@@ -319,7 +329,7 @@ mod tests {
             ),
             (
                 sent(ip("[fd00::1]:53"), &[], Strategy::AsIs, false),
-                format!("   block_private refuses fd00::1\n{none}"),
+                format!("   block_private refuses fd00::1; no IPv6 on this host either\n{none}"),
             ),
             // In the order passed over.
             (
@@ -337,10 +347,18 @@ mod tests {
                 sent(domain(), &[], Strategy::Ipv6Only, false),
                 format!("{no_aaaa}{none}"),
             ),
-            // prefer_ipv4 asks AAAA only when A finds nothing usable.
+            // prefer_ipv4 asks AAAA only after A finds nothing usable.
             (
                 sent(domain(), &[], Strategy::PreferIpv4, false),
-                format!("{no_aaaa}   A: Failed\n{none}"),
+                format!("   A: Failed\n{no_aaaa}{none}"),
+            ),
+            (
+                sent(literal(), &[], Strategy::PreferIpv4, false),
+                "   send to 192.0.2.1:53 (session timeout 10s)\n".into(),
+            ),
+            (
+                sent(literal(), &[], Strategy::AsIs, false),
+                format!("{no_aaaa}   send to 192.0.2.1:53 (session timeout 10s)\n"),
             ),
             (
                 sent(domain(), &[], Strategy::Ipv4Only, false),
