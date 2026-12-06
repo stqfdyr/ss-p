@@ -226,35 +226,44 @@ fn conns(out: Out, control: &ControlArgs, action: Option<ConnsAction>) -> Result
     let mut ids = ids;
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
+    let list = |ids: &[u64]| {
+        if ids.is_empty() {
+            return "none".to_owned();
+        }
+        ids.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let mut closed = Closed {
         closed: Vec::new(),
         unknown: Vec::new(),
     };
-    for batch in ids.chunks(control::MAX_CLOSE_IDS) {
+    for (i, batch) in ids.chunks(control::MAX_CLOSE_IDS).enumerate() {
         let request = Request::Close {
             ids: batch.to_vec(),
         };
-        let reply: Closed = control::request(&socket, &request)?;
-        closed.closed.extend(reply.closed);
-        closed.unknown.extend(reply.unknown);
+        match control::request::<Closed>(&socket, &request) {
+            Ok(reply) => {
+                closed.closed.extend(reply.closed);
+                closed.unknown.extend(reply.unknown);
+            }
+            // Earlier batches have done their part: say what it was.
+            Err(e) if i > 0 => {
+                let message = format!("{e}; earlier batches closed {}", list(&closed.closed));
+                return Err(Failure::FailedWith(message, detail(&closed)));
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     if !closed.unknown.is_empty() {
-        let list = |ids: &[u64]| {
-            ids.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
         let mut message = format!("no connection {}", list(&closed.unknown));
         if !closed.closed.is_empty() {
             let _ = write!(message, "; closed {}", list(&closed.closed));
         }
         return Err(Failure::FailedWith(message, detail(&closed)));
     }
-    out.emit(&closed, |c| {
-        let ids: Vec<String> = c.closed.iter().map(ToString::to_string).collect();
-        format!("closed {}\n", ids.join(" "))
-    })
+    out.emit(&closed, |c| format!("closed {}\n", list(&c.closed)))
 }
 
 /// `ssp route trace`: offline, with the rule-sets on disk.

@@ -2278,6 +2278,10 @@ async fn refuses_other_requests(socket: &Path) {
     assert_eq!(full.len(), 4096);
     let status = control_line(socket, full).await;
     assert!(status["ok"]["tcp"].is_object(), "{status}");
+    let mut at_eof = padded(4097);
+    at_eof.pop();
+    let status = control_line(socket, at_eof).await;
+    assert!(status["ok"]["tcp"].is_object(), "{status}");
     // One byte more is reported as too long, not as another protocol,
     // however many reads the rest takes.
     let reply = control_line(socket, padded(4097)).await;

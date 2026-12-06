@@ -301,6 +301,48 @@ fn commands_lists_every_command() {
     }
 }
 
+/// A control socket that closes the IDs of one request, then goes away.
+fn one_shot_control(socket: &Path) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead as _, Write as _};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let reply = serde_json::json!({"v": 1, "ok": {"closed": request["ids"], "unknown": []}});
+        (&stream)
+            .write_all(format!("{reply}\n").as_bytes())
+            .unwrap();
+    })
+}
+
+#[test]
+fn conns_close_names_what_earlier_batches_closed() {
+    let dir = scratch("close-batches");
+    let socket = dir.join("control.sock");
+    let server = one_shot_control(&socket);
+    let ids: Vec<String> = (1..=200).map(|id: u32| id.to_string()).collect();
+    let mut args = vec!["--json", "conns", "close", "-s", socket.to_str().unwrap()];
+    args.extend(ids.iter().map(String::as_str));
+    let out = ssp(&args);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let error = &json(&out)["error"];
+    assert_eq!(error["kind"], "failed", "{error}");
+    assert_eq!(error["closed"].as_array().unwrap().len(), 128, "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("earlier batches closed 1 2 3"),
+        "{error}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn route_trace_arguments() {
     let dir = scratch("route-trace");

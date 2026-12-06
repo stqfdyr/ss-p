@@ -30,8 +30,8 @@ use crate::server::{AbortOnDrop, Reloader, Server};
 
 /// Longest request accepted, newline included.
 const MAX_REQUEST: usize = 4096;
-/// Reads of up to `MAX_REQUEST` spent discarding the rest of an overlong request.
-const DRAIN_READS: usize = 16;
+/// Bytes read and dropped after an overlong request.
+const MAX_DISCARD: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Client side: a reload reads every rule-set and may take a while.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -107,38 +107,13 @@ async fn accept_loop(server: Rc<Server>, listener: UnixListener, reloader: Reloa
 
 async fn handle(server: Rc<Server>, mut stream: UnixStream, reloader: Reloader) {
     let mut buf = [0u8; MAX_REQUEST];
-    let mut len = 0;
-    let read = timeout(REQUEST_TIMEOUT, async {
-        while len < buf.len() && !buf[..len].contains(&b'\n') {
-            let n = stream.read(&mut buf[len..]).await?;
-            if n == 0 {
-                break;
-            }
-            len += n;
-        }
-        io::Result::Ok(())
-    })
-    .await;
-    if !matches!(read, Ok(Ok(()))) {
+    let Ok(Ok(request)) = timeout(REQUEST_TIMEOUT, read_request(&mut stream, &mut buf)).await
+    else {
         return;
-    }
-    let complete = len < buf.len() || buf[..len].contains(&b'\n');
-    let parsed = if complete {
-        parse(&buf[..len])
-    } else {
-        // Closing with unread input makes the client's read fail with
-        // ECONNRESET before it sees the reply; read the rest, within bounds.
-        let _ = timeout(REQUEST_TIMEOUT, async {
-            for _ in 0..DRAIN_READS {
-                let n = stream.read(&mut buf).await?;
-                if n == 0 || buf[..n].contains(&b'\n') {
-                    break;
-                }
-            }
-            io::Result::Ok(())
-        })
-        .await;
-        Err(format!("request longer than {MAX_REQUEST} bytes"))
+    };
+    let parsed = match request {
+        Some(len) => parse(&buf[..len]),
+        None => Err(format!("request longer than {MAX_REQUEST} bytes")),
     };
     let answer = match parsed {
         Ok(request) => answer(&server, &reloader, request).await,
@@ -150,6 +125,37 @@ async fn handle(server: Rc<Server>, mut stream: UnixStream, reloader: Reloader) 
     };
     let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
     let _ = stream.shutdown().await;
+}
+
+/// Reads one request into `buf`, up to a newline or EOF, and gives its
+/// length; `None` when it does not fit. The rest of one that does not fit
+/// is read and dropped, up to `MAX_DISCARD` bytes: closing with unread
+/// input makes the client's read fail with ECONNRESET before it sees the
+/// reply.
+async fn read_request(
+    stream: &mut UnixStream,
+    buf: &mut [u8; MAX_REQUEST],
+) -> io::Result<Option<usize>> {
+    let mut len = 0;
+    while len < buf.len() {
+        let n = stream.read(&mut buf[len..]).await?;
+        if n == 0 || buf[len..len + n].contains(&b'\n') {
+            return Ok(Some(len + n));
+        }
+        len += n;
+    }
+    let mut rest = [0u8; 1024];
+    let mut discarded = 0;
+    loop {
+        let n = stream.read(&mut rest).await?;
+        if n == 0 && discarded == 0 {
+            return Ok(Some(len));
+        }
+        discarded += n;
+        if n == 0 || rest[..n].contains(&b'\n') || discarded >= MAX_DISCARD {
+            return Ok(None);
+        }
+    }
 }
 
 /// A request line, checked for this protocol version.
