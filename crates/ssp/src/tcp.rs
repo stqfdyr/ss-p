@@ -29,7 +29,7 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
-use ssp_route::{Network, RejectMethod, Sniff, StreamProgress, sniff_stream};
+use ssp_route::{MAX_STREAM_SNIFF, Network, RejectMethod, Sniff, StreamProgress, sniff_stream};
 
 use crate::{
     config::TcpConfig,
@@ -383,6 +383,7 @@ async fn relay(
         initial: initial_payload.clone(),
         peeked: None,
         exhausted: false,
+        scanned: 0,
     };
     let sniff = async |s: &Sniff| sniffing.sniff(s).await;
     let verdict = route::decide(&live, Network::Tcp, peer, &target, sniff, None).await?;
@@ -556,10 +557,19 @@ struct Peek<'a> {
     initial: Range<usize>,
     /// Everything sniffed, once more than the header's payload was needed.
     peeked: Option<Vec<u8>>,
-    /// Nothing more came in time or the client closed: later sniff rules
-    /// use what is here without waiting again.
+    /// Nothing more came in time, the client closed, or the sniffers used up
+    /// `MAX_SNIFF_SCAN`: later sniff rules use what is here without waiting
+    /// again.
     exhausted: bool,
+    /// Bytes the sniffers have gone over, counting each re-run.
+    scanned: usize,
 }
+
+/// Bytes the sniffers go over at most, counting each re-run. Every chunk
+/// read re-runs them over everything so far, so tiny chunks would make the
+/// work quadratic in `MAX_STREAM_SNIFF`. 64 full passes: a 16 KiB hello in
+/// chunks of 256 bytes fits, a 2 KiB one in chunks of 4.
+const MAX_SNIFF_SCAN: usize = 64 * MAX_STREAM_SNIFF;
 
 impl Peek<'_> {
     /// A read error ends the routing decision: the connection is broken.
@@ -570,11 +580,16 @@ impl Peek<'_> {
                 .peeked
                 .as_deref()
                 .unwrap_or(&self.upstream.buf[self.initial.clone()]);
-            match sniff_stream(data, &rule.sniffers) {
+            // A protocol already recognized stands if nothing more comes.
+            let settled = match sniff_stream(data, &rule.sniffers) {
                 StreamProgress::Done(protocol, host) => return Ok(Some((protocol, host))),
                 StreamProgress::Unknown => return Ok(None),
-                StreamProgress::NeedMore if self.exhausted => return Ok(None),
-                StreamProgress::NeedMore => {}
+                StreamProgress::NeedMore(seen) => seen.map(|protocol| (protocol, None)),
+            };
+            self.scanned += data.len();
+            if self.exhausted || self.scanned >= MAX_SNIFF_SCAN {
+                self.exhausted = true;
+                return Ok(settled);
             }
             // Copied out before reading on: a read may move the buffer.
             let peeked = self
@@ -582,7 +597,7 @@ impl Peek<'_> {
                 .get_or_insert_with(|| self.upstream.buf[self.initial.clone()].to_vec());
             if !next_payload(self.upstream, self.reader, self.client, deadline, peeked).await? {
                 self.exhausted = true;
-                return Ok(None);
+                return Ok(settled);
             }
         }
     }

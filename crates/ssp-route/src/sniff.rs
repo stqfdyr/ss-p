@@ -13,8 +13,9 @@ use crate::{MAX_DOMAIN_LEN, MAX_HELLO, Protocol, Sniffer};
 pub enum StreamProgress {
     /// No sniffer recognizes these bytes, and more would not change that.
     Unknown,
-    /// Nothing yet, or the start of a message a sniffer recognizes.
-    NeedMore,
+    /// More bytes could settle it. The protocol whose message has begun, if
+    /// any, is the answer should no more arrive (without a name).
+    NeedMore(Option<Protocol>),
     /// A protocol, with the lowercase host it names if that is a usable name.
     Done(Protocol, Option<Box<str>>),
 }
@@ -35,20 +36,26 @@ pub const MAX_STREAM_SNIFF: usize = RECORD_HEADER + MAX_HELLO;
 pub fn sniff_stream(payload: &[u8], sniffers: &[Sniffer]) -> StreamProgress {
     let payload = &payload[..payload.len().min(MAX_STREAM_SNIFF)];
     let mut need_more = false;
+    let mut seen = None;
     for (sniffer, protocol, sniff) in STREAM_SNIFFERS {
         if !sniffers.is_empty() && !sniffers.contains(&sniffer) {
             continue;
         }
         match sniff(payload) {
             Found::No => {}
-            Found::More => need_more = true,
+            Found::More { begun } => {
+                need_more = true;
+                if begun {
+                    seen = seen.or(Some(protocol));
+                }
+            }
             Found::Yes(host) => return StreamProgress::Done(protocol, host),
         }
     }
-    if need_more && payload.len() < MAX_STREAM_SNIFF {
-        StreamProgress::NeedMore
-    } else {
-        StreamProgress::Unknown
+    match seen {
+        _ if need_more && payload.len() < MAX_STREAM_SNIFF => StreamProgress::NeedMore(seen),
+        Some(protocol) => StreamProgress::Done(protocol, None),
+        None => StreamProgress::Unknown,
     }
 }
 
@@ -74,7 +81,11 @@ pub const fn server_speaks_first(port: u16) -> bool {
 /// What one sniffer makes of the bytes so far.
 enum Found {
     No,
-    More,
+    /// Not settled yet; `begun` once the bytes are this protocol's message
+    /// (a `ClientHello`, a request line) rather than a prefix of one.
+    More {
+        begun: bool,
+    },
     /// Recognized; the lowercase host, if usable.
     Yes(Option<Box<str>>),
 }
@@ -183,8 +194,12 @@ fn tls(payload: &[u8]) -> Found {
             // A record header cut short must still read as a handshake record.
             let fits = records.first().is_none_or(|&b| b == HANDSHAKE)
                 && records.get(1).is_none_or(|&b| b == 3);
+            // Begun once the hello's header and legacy_version (3.x) are in:
+            // a lone type byte is too little to call a stream TLS.
             return if fits {
-                more_unless_full(payload, Found::Yes(None))
+                Found::More {
+                    begun: message.get(4) == Some(&3),
+                }
             } else {
                 Found::No
             };
@@ -250,7 +265,7 @@ fn http(payload: &[u8]) -> Found {
     let mut lines = Lines(payload);
     let Some(line) = lines.next() else {
         return if could_be_request_line(payload) {
-            Found::More
+            Found::More { begun: false }
         } else {
             Found::No
         };
@@ -272,16 +287,7 @@ fn http(payload: &[u8]) -> Found {
             return Found::Yes(host_of(line[colon + 1..].trim_ascii()));
         }
     }
-    more_unless_full(payload, Found::Yes(None))
-}
-
-/// `More`, or `full` once the sniffed bytes are all there.
-fn more_unless_full(payload: &[u8], full: Found) -> Found {
-    if payload.len() < MAX_STREAM_SNIFF {
-        Found::More
-    } else {
-        full
-    }
+    Found::More { begun: true }
 }
 
 /// Complete lines, without their LF or CRLF (RFC 9112 2.2 lets a recipient
@@ -466,11 +472,15 @@ mod tests {
         for fragment in [1, 7, 40, MAX_FRAGMENT] {
             let stream = records(&message, fragment);
             assert_eq!(sniff_stream(&stream, &[]), expect, "fragment {fragment}");
-            // Every cut short of the end asks for more.
+            // Every cut short of the end asks for more; TLS once the hello's
+            // header and version are in.
+            let at =
+                |k: usize| k / fragment * (fragment + RECORD_HEADER) + RECORD_HEADER + k % fragment;
             for cut in 0..stream.len() {
+                let seen = (cut > at(4)).then_some(Protocol::Tls);
                 assert_eq!(
                     sniff_stream(&stream[..cut], &[]),
-                    StreamProgress::NeedMore,
+                    StreamProgress::NeedMore(seen),
                     "fragment {fragment}, cut {cut}"
                 );
             }
@@ -494,7 +504,7 @@ mod tests {
         let split = records(&sized(MAX_HELLO), MAX_FRAGMENT / 2);
         assert_eq!(
             sniff_stream(&split[..MAX_STREAM_SNIFF - 1], &[]),
-            StreamProgress::NeedMore
+            StreamProgress::NeedMore(Some(Protocol::Tls))
         );
         for end in [MAX_STREAM_SNIFF, split.len()] {
             assert_eq!(
@@ -523,7 +533,7 @@ mod tests {
         head.extend_from_slice(b"Host: late.test\r\n\r\n");
         assert_eq!(
             sniff_stream(&head[..MAX_STREAM_SNIFF - 1], &[]),
-            StreamProgress::NeedMore
+            StreamProgress::NeedMore(Some(Protocol::Http))
         );
         assert_eq!(sniff_stream(&head, &[]), done(Protocol::Http, None));
         // A first line that never ends is not a request line.
@@ -623,10 +633,12 @@ mod tests {
     fn http_head_over_several_reads() {
         let req = b"GET /index.html HTTP/1.1\r\nAccept: */*\r\nHost: slow.test\r\n\r\n";
         let host_end = req.len() - 2;
+        let line_end = req.iter().position(|&b| b == b'\n').unwrap() + 1;
         for cut in 0..host_end {
+            let seen = (cut >= line_end).then_some(Protocol::Http);
             assert_eq!(
                 sniff_stream(&req[..cut], &[]),
-                StreamProgress::NeedMore,
+                StreamProgress::NeedMore(seen),
                 "cut {cut}"
             );
         }
@@ -671,7 +683,7 @@ mod tests {
         ] {
             assert_eq!(
                 sniff_stream(partial, &[Sniffer::Http]),
-                StreamProgress::NeedMore
+                StreamProgress::NeedMore(None)
             );
         }
     }
@@ -688,7 +700,10 @@ mod tests {
             done(Protocol::Tls, Some("a.example"))
         );
         // Only the TLS sniffer still waits on a partial record header.
-        assert_eq!(sniff_stream(&[HANDSHAKE], &[]), StreamProgress::NeedMore);
+        assert_eq!(
+            sniff_stream(&[HANDSHAKE], &[]),
+            StreamProgress::NeedMore(None)
+        );
         assert_eq!(
             sniff_stream(&[HANDSHAKE], &[Sniffer::Http]),
             StreamProgress::Unknown

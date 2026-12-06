@@ -1,10 +1,7 @@
 //! Rule actions (sing-box `option/rule_action.go`), restricted to what a
 //! server with direct outbounds needs.
 
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    time::Duration,
-};
+use std::{net::IpAddr, time::Duration};
 
 use crate::{Error, Result, RuleOptions, duration::parse_duration};
 
@@ -294,21 +291,32 @@ fn sniffer(name: &str) -> Result<Sniffer> {
 
 /// An IP address, or a host name the resolver can look up: labels of 1 to
 /// 63 letters, digits, `-` or `_`, at most 253 bytes, an optional final
-/// dot (RFC 1035 2.3.4; `_` as in service names). The name is kept
-/// lowercase and without the final dot, as later rules match it.
+/// dot (RFC 1035 2.3.4; `_` as in service names), and a last label that is
+/// not all digits (RFC 3696 2: such names read as IPv4 addresses). The name
+/// is kept lowercase and without the final dot, as later rules match it.
 fn parse_host(text: &str) -> Result<Host> {
     if let Ok(ip) = text.parse::<IpAddr>() {
         return Ok(Host::Ip(ip));
     }
     let bad = |why: &str| Error::new(format!("override_address {text:?}: {why}"));
-    if text.contains(':') {
+    let with_port = text.starts_with('[')
+        || text
+            .split_once(':')
+            .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    if with_port {
         return Err(bad(
             "write the address alone, without brackets or a port (override_port sets the port)",
         ));
     }
     let name = text.strip_suffix('.').unwrap_or(text);
-    if name.parse::<Ipv4Addr>().is_ok() {
-        return Err(bad("write an IP address without a final dot"));
+    if name
+        .rsplit('.')
+        .next()
+        .is_some_and(|last| !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(bad(
+            "a host name cannot end in an all-digit label; write an IPv4 address as a.b.c.d, without a final dot",
+        ));
     }
     let valid = !name.is_empty()
         && name.len() <= 253

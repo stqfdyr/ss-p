@@ -1423,6 +1423,63 @@ fn tcp_sniff_reads_on_while_the_head_is_incomplete() {
 }
 
 #[test]
+fn tcp_sniff_keeps_a_recognized_protocol_when_the_rest_is_late() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let route = format!(
+            "{OPEN_ROUTE}\
+             [[route.rules]]\naction = \"sniff\"\ntimeout = \"100ms\"\n\
+             [[route.rules]]\nprotocol = \"http\"\naction = \"reject\"\n"
+        );
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        // A request line, and neither Host nor the end of the head in time.
+        let wire = padded_request(echo, 44, &[b"GET / HTTP/1.1\r\nUser-Agent: x\r\n"]);
+        assert_eq!(
+            wire_outcome(server.tcp, &wire, 44, 0).await,
+            Err(std::io::ErrorKind::ConnectionReset)
+        );
+    });
+}
+
+#[test]
+fn tcp_sniff_work_is_bounded() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let route = format!(
+            "{OPEN_ROUTE}\
+             [[route.rules]]\naction = \"sniff\"\ntimeout = \"2s\"\n\
+             [[route.rules]]\ndomain = \"split.test\"\naction = \"reject\"\n"
+        );
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        let head = |pad: usize| {
+            format!(
+                "GET / HTTP/1.1\r\nX-Pad: {}\r\nHost: split.test\r\n\r\n",
+                "x".repeat(pad)
+            )
+        };
+        // 8 bytes a chunk, about 80 chunks: sniffed.
+        let small = head(600);
+        let parts: Vec<&[u8]> = small.as_bytes().chunks(8).collect();
+        let wire = padded_request(echo, 45, &parts);
+        assert_eq!(
+            wire_outcome(server.tcp, &wire, 45, 0).await,
+            Err(std::io::ErrorKind::ConnectionReset)
+        );
+        // A byte a chunk: the sniffers' budget runs out about 1.4 KiB in,
+        // before the Host header, and the head is relayed as it came.
+        let tiny = head(2000);
+        let parts: Vec<&[u8]> = tiny.as_bytes().chunks(1).collect();
+        let wire = padded_request(echo, 46, &parts);
+        assert_eq!(
+            wire_outcome(server.tcp, &wire, 46, tiny.len())
+                .await
+                .unwrap(),
+            tiny.as_bytes()
+        );
+    });
+}
+
+#[test]
 fn tcp_waits_for_data_only_when_a_sniff_rule_is_reached() {
     run(async || {
         let greeter = tcp_greeter().await;
