@@ -4,19 +4,21 @@
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
-    fmt::Write as _,
     net::SocketAddr,
     rc::{Rc, Weak},
 };
 
 use tokio::{task::AbortHandle, time::Instant};
 
-use crate::target::Target;
+use crate::{
+    control::{ConnInfo, Transport},
+    target::Target,
+};
 
 /// Something `ssp conns` lists and can close.
 pub(crate) trait Conn {
-    /// One line without the ID: kind, peer, destination, age, traffic.
-    fn describe(&self, now: Instant) -> String;
+    /// How `ssp conns` shows it, listed under `id`.
+    fn info(&self, id: u64, now: Instant) -> ConnInfo;
     fn close(&self);
 }
 
@@ -34,8 +36,8 @@ impl Registry {
         }
     }
 
-    /// One line per connection, oldest first.
-    pub(crate) fn list(&self) -> String {
+    /// Every connection, oldest first.
+    pub(crate) fn list(&self) -> Vec<ConnInfo> {
         let now = Instant::now();
         let conns: Vec<(u64, Rc<dyn Conn>)> = self
             .0
@@ -43,11 +45,10 @@ impl Registry {
             .iter()
             .filter_map(|(id, c)| c.upgrade().map(|c| (*id, c)))
             .collect();
-        let mut out = String::new();
-        for (id, conn) in conns {
-            let _ = writeln!(out, "{id} {}", conn.describe(now));
-        }
-        out
+        conns
+            .into_iter()
+            .map(|(id, conn)| conn.info(id, now))
+            .collect()
     }
 
     /// Closes the connection with this ID; false when there is none.
@@ -99,18 +100,18 @@ impl TcpConn {
 }
 
 impl Conn for TcpConn {
-    fn describe(&self, now: Instant) -> String {
-        let target = self
-            .target
-            .get()
-            .map_or_else(|| "-".to_owned(), ToString::to_string);
-        format!(
-            "tcp {} -> {target} age={}s up={} down={}",
-            self.peer,
-            now.duration_since(self.started).as_secs(),
-            self.up.get(),
-            self.down.get()
-        )
+    fn info(&self, id: u64, now: Instant) -> ConnInfo {
+        ConnInfo {
+            id,
+            transport: Transport::Tcp,
+            peer: self.peer,
+            target: self.target.get().map(ToString::to_string),
+            age_secs: now.duration_since(self.started).as_secs(),
+            idle_secs: None,
+            up: self.up.get(),
+            down: self.down.get(),
+            session: None,
+        }
     }
 
     fn close(&self) {
@@ -127,8 +128,18 @@ mod tests {
     struct Fake;
 
     impl Conn for Fake {
-        fn describe(&self, _: Instant) -> String {
-            "fake".to_owned()
+        fn info(&self, id: u64, _: Instant) -> ConnInfo {
+            ConnInfo {
+                id,
+                transport: Transport::Tcp,
+                peer: SocketAddr::from(([192, 0, 2, 1], 1)),
+                target: None,
+                age_secs: 0,
+                idle_secs: None,
+                up: 0,
+                down: 0,
+                session: None,
+            }
         }
         fn close(&self) {}
     }
@@ -138,11 +149,12 @@ mod tests {
         let registry = Rc::new(Registry::default());
         let conn: Rc<dyn Conn> = Rc::new(Fake);
         let registration = registry.add(7, Rc::downgrade(&conn));
-        assert_eq!(registry.list(), "7 fake\n");
+        let ids: Vec<u64> = registry.list().iter().map(|c| c.id).collect();
+        assert_eq!(ids, [7]);
         assert!(registry.close(7));
         assert!(!registry.close(8));
         drop(registration);
         assert!(registry.0.borrow().is_empty());
-        assert_eq!(registry.list(), "");
+        assert_eq!(registry.list(), Vec::<ConnInfo>::new());
     }
 }

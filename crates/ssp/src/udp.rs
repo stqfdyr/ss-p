@@ -49,6 +49,7 @@ use tracing::debug;
 
 use crate::{
     conns::{Conn, Registration},
+    control::{ConnInfo, Transport},
     dns::LookupError,
     route::{self, Plan, Sniffed, Verdict},
     server::{AbortOnDrop, Live, Server, now as unix_time},
@@ -275,21 +276,18 @@ impl Session {
 }
 
 impl Conn for Session {
-    fn describe(&self, now: Instant) -> String {
-        let target = self
-            .memo
-            .borrow()
-            .as_ref()
-            .map_or_else(|| "-".to_owned(), |m| m.target.to_string());
-        format!(
-            "udp {} -> {target} age={}s idle={}s up={} down={} session={:016x}",
-            self.client.get(),
-            now.duration_since(self.created).as_secs(),
-            now.duration_since(self.last_seen.get()).as_secs(),
-            self.up.get(),
-            self.down.get(),
-            self.client_id
-        )
+    fn info(&self, id: u64, now: Instant) -> ConnInfo {
+        ConnInfo {
+            id,
+            transport: Transport::Udp,
+            peer: self.client.get(),
+            target: self.memo.borrow().as_ref().map(|m| m.target.to_string()),
+            age_secs: now.duration_since(self.created).as_secs(),
+            idle_secs: Some(now.duration_since(self.last_seen.get()).as_secs()),
+            up: self.up.get(),
+            down: self.down.get(),
+            session: Some(format!("{:016x}", self.client_id)),
+        }
     }
 
     fn close(&self) {

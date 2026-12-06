@@ -19,6 +19,7 @@ use ss2022::{
 use ssp::{
     Listeners, Reloader,
     config::{Config, DnsServer},
+    control::{Closed, Conns, Request, Status, Transport},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -1090,17 +1091,11 @@ fn udp_session_limit_evicts_only_silent_clients() {
         .unwrap();
         let server = start_config(config);
         let status = async || {
-            let control = control.clone();
-            let status =
-                tokio::task::spawn_blocking(move || ssp::control::request(&control, "status"))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            status
-                .lines()
-                .find(|l| l.starts_with("udp "))
-                .unwrap()
-                .to_owned()
+            let status: Status = self::control(&control, Request::Status).await.unwrap();
+            format!(
+                "udp sessions={} rejected: {}",
+                status.udp.sessions, status.udp.rejected
+            )
         };
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut buf = vec![0u8; 2048];
@@ -2230,6 +2225,34 @@ fn local_rule_set_files_reload_when_changed() {
     });
 }
 
+/// One control request, made off the runtime thread.
+async fn control<T: serde::de::DeserializeOwned + Send + 'static>(
+    socket: &Path,
+    request: Request,
+) -> Result<T, String> {
+    let socket = socket.to_owned();
+    tokio::task::spawn_blocking(move || {
+        ssp::control::request(&socket, &request).map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap()
+}
+
+/// The server's reply to one raw request line.
+async fn control_line(socket: &Path, line: &'static str) -> serde_json::Value {
+    let socket = socket.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read as _, Write as _};
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        stream.write_all(line.as_bytes()).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        serde_json::from_str(&reply).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
 #[test]
 fn control_socket_reports_status_and_reloads_from_disk() {
     run(async || {
@@ -2259,10 +2282,7 @@ fn control_socket_reports_status_and_reloads_from_disk() {
                 .await
                 .unwrap();
         });
-        let ask = |command: &'static str| {
-            let socket = socket.clone();
-            tokio::task::spawn_blocking(move || ssp::control::request(&socket, command))
-        };
+        let ask = |request| control::<serde_json::Value>(&socket, request);
         assert_eq!(
             tcp_outcome(tcp, &Address::Ip(echo), 71, b"x")
                 .await
@@ -2272,13 +2292,14 @@ fn control_socket_reports_status_and_reloads_from_disk() {
         // The server ends the relay after the client has its echo.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let status = loop {
-            let status = ask("status").await.unwrap().unwrap();
-            if status.contains("tcp open=0") || tokio::time::Instant::now() > deadline {
+            let status = ask(Request::Status).await.unwrap();
+            if status["tcp"]["open"] == 0 || tokio::time::Instant::now() > deadline {
                 break status;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        assert!(status.contains("tcp open=0 accepted=1"), "{status}");
+        assert_eq!(status["tcp"]["open"], 0, "{status}");
+        assert_eq!(status["tcp"]["accepted"], 1, "{status}");
 
         std::fs::write(
             &file,
@@ -2288,16 +2309,24 @@ fn control_socket_reports_status_and_reloads_from_disk() {
             )),
         )
         .unwrap();
-        ask("reload").await.unwrap().unwrap();
+        ask(Request::Reload).await.unwrap();
         assert_eq!(
             tcp_outcome(tcp, &Address::Ip(echo), 72, b"y").await,
             Err(std::io::ErrorKind::ConnectionReset)
         );
         std::fs::write(&file, "listen = [").unwrap();
-        let err = ask("reload").await.unwrap().unwrap_err();
+        let err = ask(Request::Reload).await.unwrap_err();
         assert!(err.contains("parse"), "{err}");
-        let err = ask("restart").await.unwrap().unwrap_err();
-        assert!(err.contains("unknown command"), "{err}");
+        // A request of another protocol version, or none at all, is refused.
+        for line in [
+            "status\n",
+            "{\"v\":2,\"op\":\"status\"}\n",
+            "{\"v\":1,\"op\":\"restart\"}\n",
+        ] {
+            let reply = control_line(&socket, line).await;
+            assert_eq!(reply["v"], 1, "{reply}");
+            assert!(reply["error"].is_string(), "{line}: {reply}");
+        }
 
         // The socket moves, then goes.
         let moved = dir.join("control2.sock");
@@ -2306,19 +2335,15 @@ fn control_socket_reports_status_and_reloads_from_disk() {
             text(OPEN_ROUTE).replace("control.sock", "control2.sock"),
         )
         .unwrap();
-        ask("reload").await.unwrap().unwrap();
+        ask(Request::Reload).await.unwrap();
         assert!(!socket.exists());
-        let at = |path: &Path, command: &'static str| {
-            let path = path.to_owned();
-            tokio::task::spawn_blocking(move || ssp::control::request(&path, command))
-        };
-        at(&moved, "status").await.unwrap().unwrap();
+        control::<Status>(&moved, Request::Status).await.unwrap();
         std::fs::write(
             &file,
             text(OPEN_ROUTE).replace("[control]\nsocket = \"control.sock\"\n", ""),
         )
         .unwrap();
-        at(&moved, "reload").await.unwrap().unwrap();
+        control::<()>(&moved, Request::Reload).await.unwrap();
         assert!(!moved.exists());
 
         drop(stop);
@@ -2358,9 +2383,16 @@ fn conns_lists_and_closes_connections_and_sessions() {
                 })
                 .await;
         });
-        let ask = |command: String| {
-            let socket = socket.clone();
-            tokio::task::spawn_blocking(move || ssp::control::request(&socket, &command))
+        let conns = async || {
+            control::<Conns>(&socket, Request::Conns)
+                .await
+                .unwrap()
+                .conns
+        };
+        let close = async |id| {
+            control::<Closed>(&socket, Request::Close { ids: vec![id] })
+                .await
+                .unwrap()
         };
 
         let mut stream = TcpStream::connect(tcp).await.unwrap();
@@ -2380,30 +2412,26 @@ fn conns_lists_and_closes_connections_and_sessions() {
             .unwrap()
             .unwrap();
 
-        let list = ask("conns".into()).await.unwrap().unwrap();
-        let tcp_line = list.lines().find(|l| l.contains(" tcp ")).unwrap();
-        assert!(tcp_line.contains(&format!("-> {echo}")), "{list}");
-        assert!(tcp_line.contains("up=4 down=4"), "{list}");
-        let udp_line = list.lines().find(|l| l.contains(" udp ")).unwrap();
-        assert!(udp_line.contains(&format!("-> {udp_target}")), "{list}");
-        assert!(udp_line.contains("session=000000000000001f"), "{list}");
+        let list = conns().await;
+        let tcp_conn = list.iter().find(|c| c.transport == Transport::Tcp).unwrap();
+        assert_eq!(tcp_conn.target, Some(echo.to_string()), "{list:?}");
+        assert_eq!((tcp_conn.up, tcp_conn.down), (4, 4), "{list:?}");
+        assert_eq!(tcp_conn.idle_secs, None, "{list:?}");
+        let udp_conn = list.iter().find(|c| c.transport == Transport::Udp).unwrap();
+        assert_eq!(udp_conn.target, Some(udp_target.to_string()), "{list:?}");
+        assert_eq!(udp_conn.session.as_deref(), Some("000000000000001f"));
+        assert!(udp_conn.idle_secs.is_some(), "{list:?}");
 
-        let id = |line: &str| line.split(' ').next().unwrap().to_owned();
-        ask(format!("close {}", id(tcp_line)))
-            .await
-            .unwrap()
-            .unwrap();
+        let closed = close(tcp_conn.id).await;
+        assert_eq!((closed.closed, closed.unknown), (vec![tcp_conn.id], vec![]));
         let mut rest = Vec::new();
         timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
             .await
             .expect("closed connection still open")
             .unwrap();
-        ask(format!("close {}", id(udp_line)))
-            .await
-            .unwrap()
-            .unwrap();
-        let list = ask("conns".into()).await.unwrap().unwrap();
-        assert_eq!(list, "", "{list}");
+        close(udp_conn.id).await;
+        let list = conns().await;
+        assert!(list.is_empty(), "{list:?}");
         // The closed session's replay window stays: a replay opens nothing,
         // a fresh packet reopens the session.
         client
@@ -2423,8 +2451,8 @@ fn conns_lists_and_closes_connections_and_sessions() {
             .await
             .expect("a new packet ID reopens the session")
             .unwrap();
-        let err = ask("close 999999".into()).await.unwrap().unwrap_err();
-        assert!(err.contains("no connection"), "{err}");
+        let closed = close(999_999).await;
+        assert_eq!((closed.closed, closed.unknown), (vec![], vec![999_999]));
         std::fs::remove_dir_all(&dir).unwrap();
     });
 }
@@ -2439,8 +2467,12 @@ fn route_trace_shows_each_step() {
              [[route.rules]]\ndomain = \"echo.test\"\naction = \"resolve\"\nstrategy = \"ipv4_only\"\n\
              [[route.rules]]\nip_cidr = \"127.0.0.0/8\"\noutbound = \"block\"\n";
         let config = || config_with(&["127.0.0.1:0"], dns, route);
-        let trace =
-            async |args: ssp::trace::TraceArgs| ssp::trace::trace(config(), &args).await.unwrap();
+        let trace = async |args: ssp::trace::TraceArgs| {
+            ssp::trace::trace(config(), &args)
+                .await
+                .unwrap()
+                .to_string()
+        };
         let args = |network, sniff: Option<&str>, target: &str| ssp::trace::TraceArgs {
             network,
             source: None,
@@ -2499,6 +2531,7 @@ fn route_options_apply_as_soon_as_matched() {
             ssp::trace::trace(config_with(&["127.0.0.1:0"], dns, route), &args)
                 .await
                 .unwrap()
+                .to_string()
         };
         let out = trace("ip.test:80").await;
         assert!(out.ends_with("rules[1] route block\n=> block\n"), "{out}");

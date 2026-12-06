@@ -87,26 +87,31 @@ systemctl daemon-reload && systemctl enable --now ssp
 ## 命令
 
 ```
-ssp run -c <config.toml>      运行；SIGHUP 重载配置
-ssp check -c <config.toml>    校验配置
-ssp reload -c <config.toml>   让运行中的服务重载（或 -s <socket>）
-ssp status -c <config.toml>   运行中服务的计数（或 -s <socket>）
-ssp conns -c <config.toml>    当前连接与 UDP 会话（或 -s <socket>）
-ssp conns close <id> -c <config.toml>
-ssp format -c <config.toml> [-w]
-                              统一配置的排版，保留注释；-w 写回文件
-ssp rule-set compile [-o out.srs] <source.json>
-ssp rule-set decompile [-o out.json] <binary.srs>
-ssp rule-set match [-f source|binary] <rule-set> <domain|ip>
-ssp route trace -c <config.toml> [--udp] [--source ip:port]
+ssp run                       运行；SIGHUP 或 ssp reload 重载配置
+ssp check                     校验配置，列出警告
+ssp format [-w]               统一配置的排版，保留注释；-w 写回文件
+ssp reload                    让运行中的服务重载：全换或全不换
+ssp status                    运行中服务的计数与生效的配置
+ssp conns                     当前连接与 UDP 会话
+ssp conns close <id>...       按 ID 关闭
+ssp route trace [--udp] [--source ip:port]
       [--sniff tls|http|quic[:domain]] <ip:port|domain:port>
                               一个目的地址依次经过的规则，以及 TCP 的拨号
                               地址或 UDP 的发送地址（不经运行中的服务端：规则集
                               用磁盘上的文件，远程规则集用上次下载的缓存；DNS
                               照样查配置里的服务器）
+ssp rule-set compile [-o out.srs] <source.json>
+ssp rule-set decompile [-o out.json] <binary.srs>
+ssp rule-set match [-f source|binary] <rule-set> <domain|ip>
 ssp generate psk [METHOD]     生成随机 PSK
 ssp version
+ssp commands                  列出全部命令与参数
 ```
+
+- 配置文件用 `-c` 指定，默认取环境变量 `SSP_CONFIG`，再默认 `/etc/ssp/config.toml`。`reload`、`status`、`conns` 也可以用 `-s <socket>` 直接指定控制 socket。
+- `ssp help <命令>` 看单个命令的说明；`ssp commands --json` 给出全部命令、参数、默认值与可选值，供脚本使用。
+- 加 `--json` 时结果是 stdout 上的一个 JSON 对象，出错时也是：`{"error":{"kind":"…","message":"…"}}`。
+- 退出码：0 成功，1 失败，2 用法错误，3 连不上运行中的服务。
 
 `status`、`reload`、`conns` 需要在配置里开启控制 socket：
 

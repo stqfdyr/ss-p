@@ -13,7 +13,8 @@
 #
 # `systemctl reload ssp` re-reads the configuration without dropping
 # connections and fails, with the reason in the journal, if it is invalid.
-# `ssp status -c /etc/ssp/config.toml` prints counters.
+# `ssp status` prints counters (the configuration defaults to
+# /etc/ssp/config.toml).
 
 [Unit]
 Description=ssp Shadowsocks 2022 server

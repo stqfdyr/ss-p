@@ -1,9 +1,15 @@
-//! Local control socket: one text command per connection (`status`,
-//! `reload`, `conns`, `close <id>`); the reply starts with `ok` or `error: `. Access is limited
-//! by the socket's mode (0600) and its directory.
+//! Local control socket: one request per connection in the protocol of
+//! [`proto`]. Access is limited by the socket's mode (0600) and its
+//! directory.
+
+mod proto;
+
+pub use proto::{
+    Closed, ConnInfo, Conns, Counts, PROTOCOL, Request, RuleSetStatus, Status, TcpStatus, Traffic,
+    Transport, UdpStatus,
+};
 
 use std::{
-    fmt::Write as _,
     io::{self, Read as _, Write as _},
     os::unix::fs::{FileTypeExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
@@ -11,6 +17,8 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize as _, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{UnixListener, UnixStream},
@@ -20,8 +28,8 @@ use tracing::warn;
 
 use crate::server::{AbortOnDrop, Reloader, Server};
 
-/// Longest command line accepted.
-const MAX_REQUEST: usize = 64;
+/// Longest request accepted, newline included.
+const MAX_REQUEST: usize = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Client side: a reload reads every rule-set and may take a while.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -112,97 +120,162 @@ async fn handle(server: Rc<Server>, mut stream: UnixStream, reloader: Reloader) 
     if !matches!(read, Ok(Ok(()))) {
         return;
     }
-    let command = std::str::from_utf8(&buf[..len]).unwrap_or_default().trim();
-    let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
-    let reply = match (verb, arg.trim()) {
-        ("status", "") => format!("ok\n{}", status(&server)),
-        ("conns", "") => format!("ok\n{}", server.conns.list()),
-        ("close", id) => match id.parse() {
-            Ok(id) if server.conns.close(id) => "ok\n".to_owned(),
-            _ => format!("error: no connection {id:?}\n"),
-        },
-        ("reload", "") => match reloader.reload_from_disk().await {
-            Ok(()) => "ok\n".to_owned(),
-            Err(e) => format!("error: {e}\n"),
-        },
-        _ => {
-            format!("error: unknown command {command:?}; use status, reload, conns or close <id>\n")
-        }
+    let answer = match parse(&buf[..len]) {
+        Ok(request) => answer(&server, &reloader, request).await,
+        Err(e) => Err(e),
     };
-    let _ = stream.write_all(reply.as_bytes()).await;
+    let reply = match answer {
+        Ok(value) => json!({ "v": PROTOCOL, "ok": value }),
+        Err(e) => json!({ "v": PROTOCOL, "error": e }),
+    };
+    let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
     let _ = stream.shutdown().await;
 }
 
-/// Counters since start and the configuration in force, one item per line.
-fn status(server: &Server) -> String {
-    let live = server.live();
-    let stats = &server.stats;
-    let mut out = String::new();
-    let _ = writeln!(out, "version {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(out, "uptime {}s", server.started.elapsed().as_secs());
-    let listen: Vec<String> = live.config.listen.iter().map(ToString::to_string).collect();
-    let _ = writeln!(out, "listen {}", listen.join(" "));
-    let _ = writeln!(
-        out,
-        "tcp open={} accepted={} rejected: {}",
-        stats.tcp_open.get(),
-        stats.tcp_accepted.get(),
-        stats.tcp_rejected.totals()
-    );
-    let _ = writeln!(
-        out,
-        "udp sessions={} rejected: {}",
-        stats.udp_sessions.get(),
-        stats.udp_rejected.totals()
-    );
-    let _ = writeln!(
-        out,
-        "bytes up={} down={}",
-        stats.bytes_up.get(),
-        stats.bytes_down.get()
-    );
-    let _ = writeln!(out, "salts {}", server.salts.borrow().len());
-    let dns: Vec<String> = live
-        .resolver
-        .servers()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    let _ = writeln!(out, "dns {}", dns.join(" "));
-    let router = live.router();
-    for (tag, set) in live.config.route.tags.iter().zip(router.rule_sets()) {
-        let _ = writeln!(out, "rule-set {tag} rules={}", set.len());
+/// A request line, checked for this protocol version.
+fn parse(line: &[u8]) -> Result<Request, String> {
+    let value: Value = serde_json::from_slice(line.trim_ascii()).map_err(|_| {
+        format!(
+            "not a control protocol {PROTOCOL} request; use the ssp binary of the running server"
+        )
+    })?;
+    match value.get("v").and_then(Value::as_u64) {
+        Some(v) if v == u64::from(PROTOCOL) => {}
+        v => {
+            return Err(format!(
+                "control protocol {}; this server speaks {PROTOCOL}: use the ssp binary of the running server",
+                v.map_or_else(|| "missing".to_owned(), |v| v.to_string())
+            ));
+        }
     }
-    out
+    Request::deserialize(value).map_err(|e| format!("bad request: {e}"))
 }
 
-/// Sends one command to a running server; returns the reply after `ok`.
+async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Result<Value, String> {
+    let value = match request {
+        Request::Status => serde_json::to_value(status(server)),
+        Request::Conns => serde_json::to_value(Conns {
+            conns: server.conns.list(),
+        }),
+        Request::Close { ids } => {
+            let (closed, unknown) = ids.into_iter().partition(|&id| server.conns.close(id));
+            serde_json::to_value(Closed { closed, unknown })
+        }
+        Request::Reload => return reloader.reload_from_disk().await.map(|()| Value::Null),
+    };
+    value.map_err(|e| format!("encoding the reply: {e}"))
+}
+
+/// Counters since start and the configuration in force.
+fn status(server: &Server) -> Status {
+    let live = server.live();
+    let stats = &server.stats;
+    let router = live.router();
+    Status {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        uptime_secs: server.started.elapsed().as_secs(),
+        listen: live.config.listen.clone(),
+        tcp: TcpStatus {
+            open: stats.tcp_open.get(),
+            accepted: stats.tcp_accepted.get(),
+            rejected: stats.tcp_rejected.totals(),
+        },
+        udp: UdpStatus {
+            sessions: stats.udp_sessions.get(),
+            rejected: stats.udp_rejected.totals(),
+        },
+        bytes: Traffic {
+            up: stats.bytes_up.get(),
+            down: stats.bytes_down.get(),
+        },
+        salts: server.salts.borrow().len(),
+        dns: live.resolver.servers().to_vec(),
+        rule_sets: live
+            .config
+            .route
+            .tags
+            .iter()
+            .zip(router.rule_sets())
+            .map(|(tag, set)| RuleSetStatus {
+                tag: tag.clone(),
+                rules: set.len(),
+            })
+            .collect(),
+    }
+}
+
+/// A request as sent: the protocol version beside the request's fields.
+#[derive(Serialize)]
+struct Envelope<'a> {
+    v: u32,
+    #[serde(flatten)]
+    request: &'a Request,
+}
+
+/// Why a request to a running server failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The socket could not be connected to: no server, or no access.
+    #[error("{0}")]
+    Unreachable(String),
+    /// The server refused the request, failed it, or answered nonsense.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// Sends one request to a running server and decodes its answer.
 ///
 /// # Errors
 /// The server cannot be reached, or it answered with an error.
-pub fn request(socket: &Path, command: &str) -> Result<String, String> {
-    let failed = |e: io::Error| format!("{}: {e}", socket.display());
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(failed)?;
+pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<T, Error> {
+    let failed = |e: io::Error| Error::Failed(format!("{}: {e}", socket.display()));
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| {
+        let hint = match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                " (is ssp running with this control socket?)"
+            }
+            _ => "",
+        };
+        Error::Unreachable(format!("{}: {e}{hint}", socket.display()))
+    })?;
     stream
         .set_read_timeout(Some(REPLY_TIMEOUT))
         .map_err(failed)?;
     stream
         .set_write_timeout(Some(REQUEST_TIMEOUT))
         .map_err(failed)?;
+    let line = serde_json::to_string(&Envelope {
+        v: PROTOCOL,
+        request,
+    })
+    .map_err(|e| Error::Failed(format!("encoding the request: {e}")))?;
     stream
-        .write_all(format!("{command}\n").as_bytes())
+        .write_all(format!("{line}\n").as_bytes())
         .map_err(failed)?;
     let mut reply = String::new();
     stream.read_to_string(&mut reply).map_err(failed)?;
-    match reply.strip_prefix("ok\n") {
-        Some(body) => Ok(body.to_owned()),
-        None if reply.is_empty() => Err("no reply from the server".to_owned()),
-        None => Err(reply
-            .strip_prefix("error: ")
-            .unwrap_or(&reply)
-            .trim_end()
-            .to_owned()),
+    if reply.is_empty() {
+        return Err(Error::Failed("no reply from the server".to_owned()));
     }
+    let foreign = || {
+        Error::Failed(format!(
+            "the server does not speak control protocol {PROTOCOL} (it answered {:?}); use the ssp binary of the running server",
+            reply.lines().next().unwrap_or_default()
+        ))
+    };
+    let mut reply: Value = serde_json::from_str(&reply).map_err(|_| foreign())?;
+    if reply.get("v").and_then(Value::as_u64) != Some(u64::from(PROTOCOL)) {
+        return Err(foreign());
+    }
+    if let Some(error) = reply.get("error") {
+        return Err(Error::Failed(
+            error
+                .as_str()
+                .map_or_else(|| error.to_string(), str::to_owned),
+        ));
+    }
+    let ok = reply.get_mut("ok").ok_or_else(foreign)?.take();
+    serde_json::from_value(ok).map_err(|e| Error::Failed(format!("decoding the reply: {e}")))
 }
 
 #[cfg(test)]
@@ -255,9 +328,10 @@ mod tests {
             let mut line = String::new();
             std::io::BufRead::read_line(&mut std::io::BufReader::new(stream), &mut line).unwrap();
         });
-        assert_eq!(
-            request(&path, "status"),
-            Err("no reply from the server".to_owned())
+        let err = request::<Status>(&path, &Request::Status).unwrap_err();
+        assert!(
+            matches!(&err, Error::Failed(e) if e == "no reply from the server"),
+            "{err:?}"
         );
         server.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

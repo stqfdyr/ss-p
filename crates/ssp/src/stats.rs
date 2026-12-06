@@ -7,6 +7,8 @@ use std::{cell::Cell, rc::Rc};
 
 use ss2022::ProtocolError;
 
+use crate::control::Counts;
+
 /// Declares [`Reject`] from one list, so `ALL` (whose order the counter
 /// arrays index by) and the names cannot drift from the variants.
 macro_rules! reasons {
@@ -88,10 +90,14 @@ impl Counter {
         (!out.is_empty()).then_some(out)
     }
 
-    /// `name=count` for each non-zero reason since start, or `none`.
-    pub(crate) fn totals(&self) -> String {
-        let out = format_counts(&self.total);
-        if out.is_empty() { "none".into() } else { out }
+    /// Every reason with its count since start.
+    pub(crate) fn totals(&self) -> Counts {
+        Counts(
+            Reject::ALL
+                .into_iter()
+                .map(|r| (r.name().to_owned(), self.total[r as usize].get()))
+                .collect(),
+        )
     }
 }
 
@@ -178,7 +184,7 @@ mod tests {
     fn summaries_count_since_the_last_and_totals_since_start() {
         let counter = Counter::default();
         assert_eq!(counter.take_summary(), None);
-        assert_eq!(counter.totals(), "none");
+        assert_eq!(counter.totals().to_string(), "none");
         counter.add(Reject::Limit);
         counter.add(Reject::Auth);
         counter.add(Reject::Auth);
@@ -186,7 +192,9 @@ mod tests {
         assert_eq!(counter.take_summary(), None);
         counter.add(Reject::Malformed);
         assert_eq!(counter.take_summary().as_deref(), Some("malformed=1"));
-        assert_eq!(counter.totals(), "malformed=1 auth=2 limit=1");
+        assert_eq!(counter.totals().to_string(), "malformed=1 auth=2 limit=1");
+        assert_eq!(counter.totals().get("auth"), 2);
+        assert_eq!(counter.totals().0.len(), Reject::ALL.len());
     }
 
     #[test]
