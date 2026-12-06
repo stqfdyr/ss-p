@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use tokio::time::sleep;
+use tokio::{sync::Semaphore, time::sleep};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
@@ -23,6 +23,24 @@ use crate::{
 const RETRY_AFTER: Duration = Duration::from_mins(5);
 /// How often local rule-set files are checked for changes.
 pub(crate) const LOCAL_POLL: Duration = Duration::from_secs(2);
+
+/// Rule-sets are parsed one at a time: a parse near the size limit holds the
+/// source and its compiled form, and runs to its end on the blocking pool
+/// even after a reload aborts the task that started it.
+static PARSING: Semaphore = Semaphore::const_new(1);
+
+/// Runs a rule-set parse on the blocking pool once no other parse runs.
+async fn parse_off_thread<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let permit = PARSING.acquire().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
+}
 
 /// The TLS client for remote rule-sets, when any is fetched over HTTPS.
 ///
@@ -54,12 +72,11 @@ pub(crate) fn start(live: &Rc<Live>, tls: Option<&TlsConnector>) -> Vec<AbortOnD
 /// Reads a rule-set file off the runtime thread and installs it.
 async fn load_file(live: &Live, index: usize, tag: &str, path: &Path, binary: bool) {
     let owned: PathBuf = path.to_owned();
-    let parsed = tokio::task::spawn_blocking(move || {
+    let parsed = parse_off_thread(move || {
         let bytes = std::fs::read(&owned).map_err(|e| e.to_string())?;
         parse_set(&bytes, binary)
     })
-    .await
-    .unwrap_or_else(|e| Err(e.to_string()));
+    .await;
     match parsed {
         Ok(set) => {
             if let Some(warning) = client_only_warning(tag, &set) {
@@ -102,9 +119,7 @@ async fn keep_updated(live: Rc<Live>, mut remote: Remote, tls: Option<TlsConnect
         // finished then is on disk but not in the router.
         let mut copy = remote.clone();
         let loaded =
-            tokio::task::spawn_blocking(move || copy.load_cache().map(|set| (set, copy.loaded)))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+            parse_off_thread(move || copy.load_cache().map(|set| (set, copy.loaded))).await;
         remote.loaded = match loaded {
             Ok((set, stamp)) => {
                 if let Some(warning) = client_only_warning(&remote.tag, &set) {
@@ -161,11 +176,8 @@ async fn keep_updated(live: Rc<Live>, mut remote: Remote, tls: Option<TlsConnect
                 // generation aborted by a reload then never writes the copy
                 // while the next generation does.
                 let binary = remote.binary;
-                let parsed = tokio::task::spawn_blocking(move || {
-                    parse_set(&body, binary).map(|set| (set, body))
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+                let parsed =
+                    parse_off_thread(move || parse_set(&body, binary).map(|set| (set, body))).await;
                 match parsed {
                     Ok((set, body)) => {
                         let rules = set.len();
@@ -227,6 +239,25 @@ fn store(remote: &Remote, body: &[u8], etag: Option<&str>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_parse_keeps_others_out_until_it_ends_even_once_aborted() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = tokio::spawn(parse_off_thread(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        }));
+        started_rx.await.unwrap();
+        // A reload aborts the task; the blocking parse cannot be stopped.
+        first.abort();
+        let second = tokio::spawn(parse_off_thread(|| Ok(())));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!second.is_finished());
+        release_tx.send(()).unwrap();
+        second.await.unwrap().unwrap();
+    }
 
     fn config(url: &str) -> Config {
         Config::parse(

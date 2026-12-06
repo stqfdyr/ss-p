@@ -23,6 +23,9 @@ pub const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 /// framing and header around a binary one at that size.
 pub const MAX_BODY: usize = ssp_route::MAX_BODY + (64 << 10);
 const MAX_HEAD: usize = 64 << 10;
+/// Most bytes read for one response: the head, the body, and chunk framing
+/// as large as the body again, which small chunks can reach.
+const MAX_READ: usize = MAX_HEAD + 2 * MAX_BODY;
 const MAX_REDIRECTS: usize = 3;
 /// Whole fetch, redirects included.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -109,18 +112,30 @@ impl Url {
 
     /// Resolves a `Location` value, a URI reference (RFC 9110 section
     /// 10.2.2), against this URL as RFC 3986 section 5.2 does. The fragment
-    /// is dropped and the result encoded as in [`Url::parse`].
+    /// is dropped and the result checked and encoded as in [`Url::parse`].
     ///
     /// # Errors
     /// The reference names another scheme or is malformed.
     pub fn join(&self, location: &str) -> Result<Self, String> {
-        let reference = location.split('#').next().unwrap_or_default();
-        if has_scheme(reference) {
-            return Self::parse(reference);
+        let bad = |why: &str| format!("redirect {location:?}: {why}");
+        if location.contains(char::is_control) {
+            return Err(bad("control characters are not allowed"));
         }
-        if reference.starts_with("//") {
+        let reference = location.split('#').next().unwrap_or_default();
+        let absolute = if has_scheme(reference) {
+            Some(Cow::Borrowed(reference))
+        } else if reference.starts_with("//") {
             let scheme = if self.https { "https:" } else { "http:" };
-            return Self::parse(&format!("{scheme}{reference}"));
+            Some(Cow::Owned(format!("{scheme}{reference}")))
+        } else {
+            None
+        };
+        if let Some(absolute) = absolute {
+            // Section 5.2.2 removes dot segments from these paths as well.
+            let mut url = Self::parse(&absolute)?;
+            let (path, query) = split_query(&url.path);
+            url.path = with_query(remove_dot_segments(path), query).into();
+            return Ok(url);
         }
         let (base_path, base_query) = split_query(&self.path);
         let (path, query) = split_query(reference);
@@ -132,11 +147,7 @@ impl Url {
             let dir = base_path.rfind('/').map_or("/", |i| &base_path[..=i]);
             (remove_dot_segments(&format!("{dir}{path}")), query)
         };
-        let target = match query {
-            Some(query) => format!("{path}?{query}"),
-            None => path,
-        };
-        let path = encode_target(&target).map_err(|why| format!("redirect {location:?}: {why}"))?;
+        let path = encode_target(&with_query(path, query)).map_err(bad)?;
         Ok(Self {
             path: path.into(),
             ..self.clone()
@@ -169,6 +180,13 @@ fn split_query(target: &str) -> (&str, Option<&str>) {
     target
         .split_once('?')
         .map_or((target, None), |(path, query)| (path, Some(query)))
+}
+
+fn with_query(path: String, query: Option<&str>) -> String {
+    match query {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    }
 }
 
 /// Whether a URI reference starts with a scheme (RFC 3986 section 3.1).
@@ -554,6 +572,11 @@ fn step(
             if url.https && !next.https {
                 return Err("refusing a redirect from https to http".into());
             }
+            if next == *url {
+                // An empty or fragment-only Location: following it repeats
+                // the same request until the redirect limit.
+                return Err(format!("redirect {location:?} leads back to the same url"));
+            }
             Ok(Step::Follow(next))
         }
         status => Err(format!("http status {status}")),
@@ -614,7 +637,7 @@ async fn read_all(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<(Vec<u8>,
         match stream.read(&mut buf).await {
             Ok(0) => return Ok((out, true)),
             Ok(n) => {
-                if out.len() + n > MAX_BODY + MAX_HEAD {
+                if out.len() + n > MAX_READ {
                     return Err(io::Error::other("response too large"));
                 }
                 out.extend_from_slice(&buf[..n]);
@@ -748,6 +771,11 @@ mod tests {
             ("1g:h", "http://a/b/c/1g:h"),
             ("https://x/y", "https://x/y"),
             ("HTTP://x", "http://x/"),
+            // Section 5.2.2: absolute and network-path references lose
+            // their dot segments too.
+            ("http://x/a/../b", "http://x/b"),
+            ("HTTP://x/./a?b/../c", "http://x/a?b/../c"),
+            ("//g/./h/..", "http://g/"),
         ] {
             assert_eq!(
                 base.join(reference).unwrap().to_string(),
@@ -755,7 +783,7 @@ mod tests {
                 "{reference}"
             );
         }
-        for bad in ["g:h", "http:g", "ftp://x/", "/a%zz"] {
+        for bad in ["g:h", "http:g", "ftp://x/", "/a%zz", "a\tb", "/a\u{7f}"] {
             assert!(base.join(bad).is_err(), "{bad}");
         }
         let tls = url("https://h:8443/d/a.srs?v=1");
@@ -935,6 +963,11 @@ mod tests {
             let e = step(&tls, true, response, true).unwrap_err();
             assert!(e.contains(why), "{e}");
         }
+        // Empty, fragment-only or self references would repeat the request.
+        for location in ["", "#top", "a.srs", "/d/a.srs", "https://h/d/./a.srs"] {
+            let e = step(&tls, false, reply(302, Some(location), false), true).unwrap_err();
+            assert!(e.contains("same url"), "{location}: {e}");
+        }
         let plain = url("http://h/a.srs");
         assert_eq!(
             step(
@@ -987,7 +1020,7 @@ mod tests {
 
     #[tokio::test]
     async fn reads_stop_at_the_size_cap() {
-        let cap = (MAX_BODY + MAX_HEAD) as u64;
+        let cap = MAX_READ as u64;
         let (raw, _) = read_all(&mut tokio::io::repeat(b'a').take(cap))
             .await
             .unwrap();
@@ -996,6 +1029,22 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("too large"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_body_at_the_limit_in_small_chunks_is_read_whole() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for chunk in vec![b'a'; MAX_BODY].chunks(64) {
+            raw.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            raw.extend_from_slice(chunk);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let (read, _) = read_all(&mut raw.as_slice()).await.unwrap();
+        assert_eq!(
+            parse_response(&read, MAX_BODY).unwrap().body.len(),
+            MAX_BODY
+        );
     }
 
     #[test]
