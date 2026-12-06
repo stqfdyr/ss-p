@@ -16,7 +16,7 @@ fuzz_target!(|data: &[u8]| {
     {
         let progress = sniff_stream(&data[..end], &[]);
         match &progress {
-            StreamProgress::NeedMore => {
+            StreamProgress::NeedMore(_) => {
                 assert!(settled.is_none(), "NeedMore after a verdict at {end}");
                 assert!(end < MAX_STREAM_SNIFF, "NeedMore at {end} bytes");
                 continue;

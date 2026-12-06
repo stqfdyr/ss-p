@@ -158,19 +158,19 @@ pub(crate) async fn decide<E>(
                 }
             }
             Action::Sniff(s) => {
-                if network == Network::Tcp && server_speaks_first(target.port()) {
+                if sniffed.is_some() {
+                    note(&mut trace, || "  already sniffed".to_owned());
+                } else if network == Network::Tcp && server_speaks_first(target.port()) {
                     note(&mut trace, || {
                         "  not sniffed: the server speaks first on this port".to_owned()
                     });
-                } else if sniffed.is_none() {
+                } else {
                     sniffed = sniff(s).await?;
                     note(&mut trace, || match &sniffed {
                         Some((p, Some(d))) => format!("  sniffed: {} {d}", p.name()),
                         Some((p, None)) => format!("  sniffed: {}, no domain", p.name()),
                         None => "  sniffed: nothing".to_owned(),
                     });
-                } else {
-                    note(&mut trace, || "  already sniffed".to_owned());
                 }
             }
         }

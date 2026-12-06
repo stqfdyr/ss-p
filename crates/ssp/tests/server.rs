@@ -1423,6 +1423,52 @@ fn tcp_sniff_reads_on_while_the_head_is_incomplete() {
 }
 
 #[test]
+fn tcp_sniff_keeps_a_recognized_protocol_when_the_rest_is_late() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let route = format!(
+            "{OPEN_ROUTE}\
+             [[route.rules]]\naction = \"sniff\"\ntimeout = \"100ms\"\n\
+             [[route.rules]]\nprotocol = \"http\"\naction = \"reject\"\n"
+        );
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        // A request line, and neither Host nor the end of the head in time.
+        let wire = padded_request(echo, 44, &[b"GET / HTTP/1.1\r\nUser-Agent: x\r\n"]);
+        assert_eq!(
+            wire_outcome(server.tcp, &wire, 44, 0).await,
+            Err(std::io::ErrorKind::ConnectionReset)
+        );
+    });
+}
+
+#[test]
+fn tcp_sniff_reads_a_bounded_number_of_chunks() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let route = format!(
+            "{OPEN_ROUTE}\
+             [[route.rules]]\naction = \"sniff\"\ntimeout = \"2s\"\n\
+             [[route.rules]]\ndomain = \"split.test\"\naction = \"reject\"\n"
+        );
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        // A byte per chunk: the Host header lies past the chunks sniffed, so
+        // the head is relayed as it came.
+        let head = format!(
+            "GET / HTTP/1.1\r\nX-Pad: {}\r\nHost: split.test\r\n\r\n",
+            "x".repeat(64)
+        );
+        let parts: Vec<&[u8]> = head.as_bytes().chunks(1).collect();
+        let wire = padded_request(echo, 45, &parts);
+        assert_eq!(
+            wire_outcome(server.tcp, &wire, 45, head.len())
+                .await
+                .unwrap(),
+            head.as_bytes()
+        );
+    });
+}
+
+#[test]
 fn tcp_waits_for_data_only_when_a_sniff_rule_is_reached() {
     run(async || {
         let greeter = tcp_greeter().await;

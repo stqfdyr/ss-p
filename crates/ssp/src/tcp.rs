@@ -383,6 +383,7 @@ async fn relay(
         initial: initial_payload.clone(),
         peeked: None,
         exhausted: false,
+        chunks: 0,
     };
     let sniff = async |s: &Sniff| sniffing.sniff(s).await;
     let verdict = route::decide(&live, Network::Tcp, peer, &target, sniff, None).await?;
@@ -556,10 +557,18 @@ struct Peek<'a> {
     initial: Range<usize>,
     /// Everything sniffed, once more than the header's payload was needed.
     peeked: Option<Vec<u8>>,
-    /// Nothing more came in time or the client closed: later sniff rules
-    /// use what is here without waiting again.
+    /// Nothing more came in time, the client closed, or `MAX_SNIFF_CHUNKS`
+    /// were read: later sniff rules use what is here without waiting again.
     exhausted: bool,
+    /// Payload chunks read so far.
+    chunks: usize,
 }
+
+/// Chunks read for sniffing at most. Each one re-runs the sniffers over
+/// everything so far, so this keeps a client sending tiny chunks from
+/// making that quadratic in `MAX_STREAM_SNIFF`; real clients send a hello
+/// in a few chunks.
+const MAX_SNIFF_CHUNKS: usize = 64;
 
 impl Peek<'_> {
     /// A read error ends the routing decision: the connection is broken.
@@ -570,11 +579,15 @@ impl Peek<'_> {
                 .peeked
                 .as_deref()
                 .unwrap_or(&self.upstream.buf[self.initial.clone()]);
-            match sniff_stream(data, &rule.sniffers) {
+            // A protocol already recognized stands if nothing more comes.
+            let settled = match sniff_stream(data, &rule.sniffers) {
                 StreamProgress::Done(protocol, host) => return Ok(Some((protocol, host))),
                 StreamProgress::Unknown => return Ok(None),
-                StreamProgress::NeedMore if self.exhausted => return Ok(None),
-                StreamProgress::NeedMore => {}
+                StreamProgress::NeedMore(seen) => seen.map(|protocol| (protocol, None)),
+            };
+            if self.exhausted || self.chunks == MAX_SNIFF_CHUNKS {
+                self.exhausted = true;
+                return Ok(settled);
             }
             // Copied out before reading on: a read may move the buffer.
             let peeked = self
@@ -582,8 +595,9 @@ impl Peek<'_> {
                 .get_or_insert_with(|| self.upstream.buf[self.initial.clone()].to_vec());
             if !next_payload(self.upstream, self.reader, self.client, deadline, peeked).await? {
                 self.exhausted = true;
-                return Ok(None);
+                return Ok(settled);
             }
+            self.chunks += 1;
         }
     }
 }
