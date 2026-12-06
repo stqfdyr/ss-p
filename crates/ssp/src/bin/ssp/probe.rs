@@ -29,20 +29,20 @@ use crate::{
 const FALLBACK_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
 
 /// Where a client on this host reaches the server: the first listen
-/// address, loopback for a wildcard.
+/// address, loopback for a wildcard (an IPv4-mapped one binds as IPv4).
 fn local_server(config: &Config) -> Result<SocketAddr, String> {
-    let listen = *config.listen.first().ok_or("no listen address")?;
+    let mut listen = *config.listen.first().ok_or("no listen address")?;
     if listen.port() == 0 {
         return Err(format!(
             "listen {listen} has no fixed port: ssp probe --server names the address"
         ));
     }
-    let ip = match listen.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
-    Ok(SocketAddr::new(ip, listen.port()))
+    match listen.ip().to_canonical() {
+        IpAddr::V4(ip) if ip.is_unspecified() => listen.set_ip(Ipv4Addr::LOCALHOST.into()),
+        IpAddr::V6(ip) if ip.is_unspecified() => listen.set_ip(Ipv6Addr::LOCALHOST.into()),
+        _ => {}
+    }
+    Ok(listen)
 }
 
 /// What to probe and how.
@@ -112,7 +112,8 @@ pub(crate) struct Leg {
     /// From connecting (TCP) or sending (UDP) to the answer.
     pub(crate) ms: Option<u64>,
     pub(crate) addrs: Vec<IpAddr>,
-    /// What the answer said when it held no address.
+    /// Why the reply held no address: a negative answer, or a reply that
+    /// was not a usable answer.
     pub(crate) note: Option<String>,
     /// Why no answer came back.
     pub(crate) error: Option<String>,
@@ -144,6 +145,12 @@ pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
         options.udp = args.udp;
     }
     options.target = args.target.unwrap_or(options.target);
+    if encode_query(0, &args.name, Family::V4, &mut [0u8; MAX_QUERY_LEN]).is_none() {
+        return Err(Failure::Usage(format!(
+            "--name {:?} is not a host name",
+            args.name
+        )));
+    }
     options.name = args.name;
     options.timeout = Duration::from_secs(args.timeout);
     let probed = probe(&config.psk, &options);
@@ -243,11 +250,11 @@ fn no_reply(options: &Options, udp: bool) -> String {
 fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
     let (id, query) = query(rng, &options.name)?;
     let start = Instant::now();
+    let deadline = start + options.timeout;
     let mut stream = TcpStream::connect_timeout(&options.server, options.timeout)
         .map_err(|e| format!("connect {}: {e}", options.server))?;
     stream
-        .set_read_timeout(Some(options.timeout))
-        .and_then(|()| stream.set_write_timeout(Some(options.timeout)))
+        .set_write_timeout(Some(options.timeout))
         .map_err(|e| e.to_string())?;
     let method = psk.method();
     let mut salt = [0u8; 32];
@@ -266,8 +273,17 @@ fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
 
     // Before the reply's head the key is unproven; after it, only the way
     // out can be at fault.
+    // One deadline for the whole leg, as for UDP.
     let read = |stream: &mut TcpStream, buf: &mut [u8], replied: bool| {
-        stream.read_exact(buf).map_err(|e| match e.kind() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let read = if left.is_zero() {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            stream
+                .set_read_timeout(Some(left))
+                .and_then(|()| stream.read_exact(buf))
+        };
+        read.map_err(|e: io::Error| match e.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut if replied => format!(
                 "the reply stopped partway: {} did not finish answering within {}s",
                 options.target,

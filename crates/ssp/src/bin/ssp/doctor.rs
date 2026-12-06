@@ -95,7 +95,12 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) => {
-            report.add("config", Status::Fail, format!("{}: {e}", path.display()));
+            let hint = crate::config_hint(&e);
+            report.add(
+                "config",
+                Status::Fail,
+                format!("{}: {e}{hint}", path.display()),
+            );
             return;
         }
     };
@@ -123,17 +128,13 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
             Status::Warn,
             "control.socket is not set: status, reload and the runtime commands are unavailable",
         ),
-        Some(socket) => server(report, socket, &text),
+        Some(socket) => server(report, socket, path, &text),
     }
     if !probe {
         return;
     }
     if !checked.key_checked {
-        report.add(
-            "probe",
-            Status::Skip,
-            "the PSK file is not readable here: run as root",
-        );
+        report.add("probe", Status::Skip, "the PSK file could not be read");
         return;
     }
     let options = match probe::Options::from_config(config, None) {
@@ -202,14 +203,24 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
     };
     let file = path.parent().unwrap_or_else(|| Path::new(".")).join(file);
     if !checked.key_checked {
-        report.add(
-            "psk",
-            Status::Warn,
-            format!(
-                "{} is not readable here: run as root, or check it as the service user",
-                file.display()
+        // Only a lack of permission may be this process's alone; anything
+        // else stops the server from loading the file too.
+        let (status, hint) = match std::fs::File::open(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
+                Status::Warn,
+                format!("{e}: run as root, or check it as the service user"),
             ),
-        );
+            Err(e) if file.starts_with("/run/credentials") => (
+                Status::Fail,
+                format!("{e}: systemd provides it only while the unit runs"),
+            ),
+            Err(e) => (Status::Fail, e.to_string()),
+            Ok(_) => (
+                Status::Fail,
+                "unreadable when the configuration was checked".to_owned(),
+            ),
+        };
+        report.add("psk", status, format!("{}: {hint}", file.display()));
         return;
     }
     match std::fs::metadata(&file) {
@@ -247,7 +258,7 @@ fn tls(report: &mut Report, config: &Config) {
 }
 
 /// The running server: alive, on this file, rule-sets current, DNS working.
-fn server(report: &mut Report, socket: &Path, text: &str) {
+fn server(report: &mut Report, socket: &Path, path: &Path, text: &str) {
     let status: ServerStatus = match control::request(socket, &Request::Status) {
         Ok(status) => status,
         Err(e) => {
@@ -270,7 +281,23 @@ fn server(report: &mut Report, socket: &Path, text: &str) {
             format!("the last reload failed: {error}"),
         );
     }
-    config_in_force(report, socket, text);
+    let same_file = server_file(&status).is_none_or(|running| {
+        std::fs::canonicalize(path)
+            .is_ok_and(|path| std::fs::canonicalize(&running).is_ok_and(|running| running == path))
+    });
+    if same_file {
+        config_in_force(report, socket, text);
+    } else {
+        report.add(
+            "config in force",
+            Status::Warn,
+            format!(
+                "the server runs {}, not {}: a reload re-reads its own file",
+                status.config.as_deref().unwrap_or_default(),
+                path.display()
+            ),
+        );
+    }
     match control::request::<RuleSets>(socket, &Request::RuleSets) {
         Ok(sets) => rule_sets(report, &sets),
         Err(e) => report.add("rule-sets", Status::Fail, e.to_string()),
@@ -306,6 +333,17 @@ fn server(report: &mut Report, socket: &Path, text: &str) {
     }
 }
 
+/// The file the server reads on reload; a relative path is the server's,
+/// resolved against its working directory. `None` when that is unknown.
+fn server_file(status: &ServerStatus) -> Option<std::path::PathBuf> {
+    let file = Path::new(status.config.as_deref()?);
+    if file.is_absolute() {
+        return Some(file.to_owned());
+    }
+    let cwd = std::fs::read_link(format!("/proc/{}/cwd", status.pid)).ok()?;
+    Some(cwd.join(file))
+}
+
 /// Whether the server runs the file as it stands. A temporary log level
 /// is reported on its own: a reload, which applies the file, also drops it.
 fn config_in_force(report: &mut Report, socket: &Path, text: &str) {
@@ -338,14 +376,23 @@ fn config_in_force(report: &mut Report, socket: &Path, text: &str) {
             );
         }
         Ok(_) => {}
-        Err(e) => report.add("log level", Status::Fail, e.to_string()),
+        Err(e) => {
+            report.add("log level", Status::Fail, e.to_string());
+            report.add(
+                "config in force",
+                Status::Skip,
+                "the log level in force is unknown",
+            );
+            return;
+        }
     }
     let changes = keys::diff(&running.config, &file.config);
     if changes.is_empty() {
         report.add(
             "config in force",
             Status::Pass,
-            "the server runs this file as it is",
+            "the server runs this file as it is (the contents of psk_file and of local \
+             rule-set files are not compared)",
         );
     } else {
         let keys: Vec<&str> = changes.iter().map(|c| c.key.as_str()).collect();

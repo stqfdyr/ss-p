@@ -26,18 +26,23 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         revealed: bool,
     }
     let config = crate::load(&options.config.config)?;
-    let listen = *config
-        .listen
-        .first()
+    // A wildcard or loopback address (IPv4-mapped ones bind as IPv4) is
+    // not one to hand to clients.
+    let reachable = config.listen.iter().find(|a| {
+        let ip = a.ip().to_canonical();
+        !ip.is_unspecified() && !ip.is_loopback()
+    });
+    let listen = *reachable
+        .or(config.listen.first())
         .ok_or_else(|| Failure::Failed("no listen address".to_owned()))?;
-    let host = match options.host {
-        Some(host) => host,
-        None if listen.ip().is_unspecified() || listen.ip().is_loopback() => {
-            return Err(Failure::Usage(format!(
-                "listen {listen} is not an address clients reach: give --host"
-            )));
+    let host = match (options.host, reachable) {
+        (Some(host), _) => host,
+        (None, Some(listen)) => listen.ip().to_canonical().to_string(),
+        (None, None) => {
+            return Err(Failure::Usage(
+                "no listen address is one clients reach: give --host".to_owned(),
+            ));
         }
-        None => listen.ip().to_string(),
     };
     let port = options.port.unwrap_or(listen.port());
     if port == 0 {
@@ -90,6 +95,17 @@ fn url_host(text: &str) -> Result<(String, String), String> {
         return Ok((ip.to_string(), format!("[{ip}]")));
     }
     let name = text.strip_suffix('.').unwrap_or(text);
+    // A numeric last label makes the whole an IPv4 address to a URL parser.
+    if name
+        .rsplit('.')
+        .next()
+        .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return text
+            .parse::<std::net::Ipv4Addr>()
+            .map(|ip| (ip.to_string(), ip.to_string()))
+            .map_err(|_| format!("--host {text:?} is not a valid IPv4 address"));
+    }
     let label = |l: &str| {
         (1..=63).contains(&l.len())
             && !l.starts_with('-')
@@ -141,6 +157,7 @@ mod tests {
     fn hosts_are_addresses_or_dns_names() {
         let host = |text| url_host(text).map(|(_, in_url)| in_url);
         assert_eq!(host("203.0.113.5").unwrap(), "203.0.113.5");
+        assert_eq!(host("a1.example.123a").unwrap(), "a1.example.123a");
         assert_eq!(host("2001:db8::1").unwrap(), "[2001:db8::1]");
         assert_eq!(host("[2001:db8::1]").unwrap(), "[2001:db8::1]");
         assert_eq!(url_host("[2001:db8::1]").unwrap().0, "2001:db8::1");
@@ -157,6 +174,10 @@ mod tests {
             "a..b",
             "-a.com",
             "[::1",
+            "256.1.1.1",
+            "203.0.113",
+            "01.2.3.4",
+            "203.0.113.5.",
             &"a".repeat(64),
         ] {
             assert!(host(bad).is_err(), "{bad:?}");
