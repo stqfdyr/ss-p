@@ -31,7 +31,7 @@ pub use options::{HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, RuleOpt
 pub use quic::{MAX_HELLO, QuicProgress, QuicSniffer};
 pub use router::Router;
 pub use ruleset::RuleSet;
-pub use sniff::sniff;
+pub use sniff::{MAX_STREAM_SNIFF, StreamProgress, server_speaks_first, sniff_stream};
 
 use std::net::{IpAddr, SocketAddr};
 

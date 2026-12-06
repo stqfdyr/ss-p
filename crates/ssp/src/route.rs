@@ -10,7 +10,7 @@ use std::{
 
 use ssp_route::{
     Action, Destination, Host, MAX_DOMAIN_LEN, Metadata, Network, Protocol, RejectMethod, Resolve,
-    RouteOptions, Sniff, Sniffer, Strategy, lowercase,
+    RouteOptions, Sniff, Sniffer, Strategy, lowercase, server_speaks_first,
 };
 use tokio::time::{Instant, timeout};
 
@@ -84,30 +84,33 @@ pub(crate) type Sniffed = (Protocol, Option<Box<str>>);
 
 /// Runs the rules for one destination. `sniff` carries out a `sniff` rule on
 /// the client's first data; it runs only when such a rule is reached, and
-/// only until it finds something.
-pub(crate) async fn decide(
+/// only until it finds something; its error ends the decision. Route
+/// options apply as soon as their rule matches, as in sing-box: later rules
+/// see the overridden destination.
+pub(crate) async fn decide<E>(
     live: &Live,
     network: Network,
     source: SocketAddr,
     target: &Target,
-    mut sniff: impl AsyncFnMut(&Sniff) -> Option<Sniffed>,
+    mut sniff: impl AsyncFnMut(&Sniff) -> Result<Option<Sniffed>, E>,
     mut trace: Option<&mut Vec<String>>,
-) -> Verdict {
+) -> Result<Verdict, E> {
     let route = &live.config.route;
     let router = live.router();
     let mut buf = [0u8; MAX_DOMAIN_LEN];
-    let destination = match target {
-        Target::Ip(addr) => Destination::Ip(*addr),
-        Target::Domain(host, port) => {
-            Destination::Domain(lowercase(host, &mut buf).unwrap_or(host), *port)
-        }
-    };
+    let mut target = target.clone();
     let mut options = RouteOptions::default();
     let mut resolved: Option<Addrs> = None;
     let mut strategy = live.config.dns.strategy.0;
     let mut sniffed: Option<Sniffed> = None;
     let mut from = 0;
     let outbound = loop {
+        let destination = match &target {
+            Target::Ip(addr) => Destination::Ip(*addr),
+            Target::Domain(host, port) => {
+                Destination::Domain(lowercase(host, &mut buf).unwrap_or(host), *port)
+            }
+        };
         let md = Metadata {
             network,
             source: unmap(source),
@@ -131,12 +134,12 @@ pub(crate) async fn decide(
                 outbound,
                 options: o,
             } => {
-                options.merge(o);
+                apply(o, &mut target, &mut resolved, &mut options);
                 break *outbound;
             }
-            Action::RouteOptions(o) => options.merge(o),
+            Action::RouteOptions(o) => apply(o, &mut target, &mut resolved, &mut options),
             Action::Reject(r) => {
-                return Verdict::Reject(reject_method(live, index, *r, &mut trace));
+                return Ok(Verdict::Reject(reject_method(live, index, *r, &mut trace)));
             }
             Action::Resolve(r) => {
                 if let Destination::Domain(name, _) = destination {
@@ -146,7 +149,7 @@ pub(crate) async fn decide(
                             note(&mut trace, || format!("  resolved: {addrs:?}"));
                             resolved = Some(addrs);
                         }
-                        Err(e) => return Verdict::Unresolved(e),
+                        Err(e) => return Ok(Verdict::Unresolved(e)),
                     }
                 } else {
                     note(&mut trace, || {
@@ -155,8 +158,12 @@ pub(crate) async fn decide(
                 }
             }
             Action::Sniff(s) => {
-                if sniffed.is_none() {
-                    sniffed = sniff(s).await;
+                if network == Network::Tcp && server_speaks_first(target.port()) {
+                    note(&mut trace, || {
+                        "  not sniffed: the server speaks first on this port".to_owned()
+                    });
+                } else if sniffed.is_none() {
+                    sniffed = sniff(s).await?;
                     note(&mut trace, || match &sniffed {
                         Some((p, Some(d))) => format!("  sniffed: {} {d}", p.name()),
                         Some((p, None)) => format!("  sniffed: {}, no domain", p.name()),
@@ -169,27 +176,38 @@ pub(crate) async fn decide(
         }
     };
     if outbound == OUTBOUND_BLOCK {
-        return Verdict::Block;
+        return Ok(Verdict::Block);
     }
-    let mut target = target.clone();
-    if let Some(host) = &options.override_address {
-        let port = target.port();
-        target = match host {
-            Host::Ip(ip) => Target::Ip(SocketAddr::new(*ip, port)),
-            Host::Domain(d) => Target::Domain(d.clone(), port),
-        };
-        resolved = None;
-    }
-    if let Some(port) = options.override_port {
-        target.set_port(port);
-    }
-    Verdict::Direct(Plan {
+    Ok(Verdict::Direct(Plan {
         target,
         resolved,
         strategy,
         fallback_delay: options.fallback_delay,
         udp_timeout: options.udp_timeout,
-    })
+    }))
+}
+
+/// Applies a matched rule's route options: the overrides to the target at
+/// once (a new address drops what a `resolve` found for the old one), the
+/// rest kept for the dial, later rules overriding earlier ones.
+fn apply(
+    o: &RouteOptions,
+    target: &mut Target,
+    resolved: &mut Option<Addrs>,
+    options: &mut RouteOptions,
+) {
+    if let Some(host) = &o.override_address {
+        let port = target.port();
+        *target = match host {
+            Host::Ip(ip) => Target::Ip(SocketAddr::new(*ip, port)),
+            Host::Domain(d) => Target::Domain(d.clone(), port),
+        };
+        *resolved = None;
+    }
+    if let Some(port) = o.override_port {
+        target.set_port(port);
+    }
+    options.merge(o);
 }
 
 /// A default rejection becomes a drop while the rule is flooded, unless

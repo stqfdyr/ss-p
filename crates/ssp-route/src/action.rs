@@ -1,13 +1,16 @@
 //! Rule actions (sing-box `option/rule_action.go`), restricted to what a
 //! server with direct outbounds needs.
 
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use crate::{Error, Result, RuleOptions, duration::parse_duration};
 
-/// What a matched rule does. [`Action::is_final`] ones end matching; the
-/// others are carried out by the caller, which then asks for the next match
-/// after this rule.
+/// What a matched rule does. `Route` and `Reject` end matching; the others
+/// are carried out by the caller, which then asks for the next match after
+/// this rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Connect through an outbound, given as its index in the tag list the
@@ -22,13 +25,6 @@ pub enum Action {
     /// and dial those addresses without resolving again.
     Resolve(Resolve),
     Sniff(Sniff),
-}
-
-impl Action {
-    #[must_use]
-    pub const fn is_final(&self) -> bool {
-        matches!(self, Self::Route { .. } | Self::Reject(_))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,9 +147,9 @@ fn present_fields(o: &RuleOptions) -> [bool; FIELDS.len()] {
         o.fallback_delay.is_some(),
         o.udp_timeout.is_some(),
         o.method.is_some(),
-        o.no_drop,
+        o.no_drop.is_some(),
         o.strategy.is_some(),
-        o.disable_cache,
+        o.disable_cache.is_some(),
         o.timeout.is_some(),
         !o.sniffer.is_empty(),
     ]
@@ -192,6 +188,9 @@ pub(crate) fn compile(o: &RuleOptions, outbounds: &[&str]) -> Result<Action> {
             )));
         }
     }
+    // sing-box reads 0 in these fields as unset; here 0 would mean "never
+    // wait" or "port 0", so it is an error. fallback_delay 0 is meaningful:
+    // start every attempt at once, as `tcp.fallback_delay = "0"` does.
     let duration = |field: &str, value: &Option<String>| -> Result<Option<Duration>> {
         value
             .as_deref()
@@ -199,12 +198,23 @@ pub(crate) fn compile(o: &RuleOptions, outbounds: &[&str]) -> Result<Action> {
             .transpose()
             .map_err(|e| e.at(field))
     };
+    let positive = |field: &str, value: &Option<String>| -> Result<Option<Duration>> {
+        match duration(field, value)? {
+            Some(Duration::ZERO) => Err(Error::new(format!(
+                "{field} must be positive; leave it out for the default"
+            ))),
+            other => Ok(other),
+        }
+    };
     let options = || -> Result<RouteOptions> {
+        if o.override_port == Some(0) {
+            return Err(Error::new("override_port must not be 0"));
+        }
         Ok(RouteOptions {
             override_address: o.override_address.as_deref().map(parse_host).transpose()?,
             override_port: o.override_port,
             fallback_delay: duration("fallback_delay", &o.fallback_delay)?,
-            udp_timeout: duration("udp_timeout", &o.udp_timeout)?,
+            udp_timeout: positive("udp_timeout", &o.udp_timeout)?,
         })
     };
     Ok(match name {
@@ -235,8 +245,8 @@ pub(crate) fn compile(o: &RuleOptions, outbounds: &[&str]) -> Result<Action> {
             Action::Resolve(Resolve {
                 strategy: Strategy::from_name(strategy)
                     .ok_or_else(|| Error::new(format!("unknown strategy {strategy:?}")))?,
-                timeout: duration("timeout", &o.timeout)?,
-                disable_cache: o.disable_cache,
+                timeout: positive("timeout", &o.timeout)?,
+                disable_cache: o.disable_cache.unwrap_or(false),
             })
         }
         _ => {
@@ -247,7 +257,7 @@ pub(crate) fn compile(o: &RuleOptions, outbounds: &[&str]) -> Result<Action> {
                 .collect::<Result<_>>()?;
             Action::Sniff(Sniff {
                 sniffers,
-                timeout: duration("timeout", &o.timeout)?,
+                timeout: positive("timeout", &o.timeout)?,
             })
         }
     })
@@ -264,13 +274,11 @@ fn reject(o: &RuleOptions) -> Result<Reject> {
         }
         Some(other) => return Err(Error::new(format!("unknown reject method {other:?}"))),
     };
-    if method == RejectMethod::Drop && o.no_drop {
+    let no_drop = o.no_drop.unwrap_or(false);
+    if method == RejectMethod::Drop && no_drop {
         return Err(Error::new("no_drop does not apply to method \"drop\""));
     }
-    Ok(Reject {
-        method,
-        no_drop: o.no_drop,
-    })
+    Ok(Reject { method, no_drop })
 }
 
 fn sniffer(name: &str) -> Result<Sniffer> {
@@ -284,15 +292,124 @@ fn sniffer(name: &str) -> Result<Sniffer> {
     }
 }
 
+/// An IP address, or a host name the resolver can look up: labels of 1 to
+/// 63 letters, digits, `-` or `_`, at most 253 bytes, an optional final
+/// dot (RFC 1035 2.3.4; `_` as in service names). The name is kept
+/// lowercase and without the final dot, as later rules match it.
 fn parse_host(text: &str) -> Result<Host> {
     if let Ok(ip) = text.parse::<IpAddr>() {
         return Ok(Host::Ip(ip));
     }
-    if text.is_empty() || text.len() > 253 || text.contains(|c: char| c.is_whitespace() || c == '/')
-    {
-        return Err(Error::new(format!(
-            "override_address {text:?}: not an IP address or domain"
-        )));
+    let bad = |why: &str| Error::new(format!("override_address {text:?}: {why}"));
+    if text.contains(':') {
+        return Err(bad(
+            "write the address alone, without brackets or a port (override_port sets the port)",
+        ));
     }
-    Ok(Host::Domain(text.to_ascii_lowercase().into()))
+    let name = text.strip_suffix('.').unwrap_or(text);
+    if name.parse::<Ipv4Addr>().is_ok() {
+        return Err(bad("write an IP address without a final dot"));
+    }
+    let valid = !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    if !valid {
+        return Err(bad("not an IP address or host name"));
+    }
+    Ok(Host::Domain(name.to_ascii_lowercase().into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(toml: &str) -> RuleOptions {
+        toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn later_route_options_override_field_by_field() {
+        let ms = Duration::from_millis;
+        let mut options = RouteOptions {
+            override_address: Some(Host::Domain("a.test".into())),
+            override_port: Some(1),
+            fallback_delay: Some(ms(1)),
+            udp_timeout: Some(ms(2)),
+        };
+        options.merge(&RouteOptions {
+            override_port: Some(2),
+            udp_timeout: Some(ms(3)),
+            ..RouteOptions::default()
+        });
+        assert_eq!(
+            options,
+            RouteOptions {
+                override_address: Some(Host::Domain("a.test".into())),
+                override_port: Some(2),
+                fallback_delay: Some(ms(1)),
+                udp_timeout: Some(ms(3)),
+            }
+        );
+        options.merge(&RouteOptions {
+            override_address: Some(Host::Ip([192, 0, 2, 1].into())),
+            fallback_delay: Some(ms(4)),
+            ..RouteOptions::default()
+        });
+        assert_eq!(
+            options.override_address,
+            Some(Host::Ip([192, 0, 2, 1].into()))
+        );
+        assert_eq!(options.fallback_delay, Some(ms(4)));
+    }
+
+    #[test]
+    fn resolve_and_strategies() {
+        for (name, strategy) in [
+            ("", Strategy::AsIs),
+            ("as_is", Strategy::AsIs),
+            ("prefer_ipv4", Strategy::PreferIpv4),
+            ("prefer_ipv6", Strategy::PreferIpv6),
+            ("ipv4_only", Strategy::Ipv4Only),
+            ("ipv6_only", Strategy::Ipv6Only),
+        ] {
+            assert_eq!(Strategy::from_name(name), Some(strategy), "{name}");
+        }
+        assert_eq!(Strategy::from_name("ipv4"), None);
+        let o = rule(
+            "action = \"resolve\"\nstrategy = \"ipv6_only\"\ntimeout = \"2s\"\ndisable_cache = true\n",
+        );
+        assert_eq!(
+            compile(&o, &[]).unwrap(),
+            Action::Resolve(Resolve {
+                strategy: Strategy::Ipv6Only,
+                timeout: Some(Duration::from_secs(2)),
+                disable_cache: true,
+            })
+        );
+    }
+
+    #[test]
+    fn reject_no_drop_only_with_the_default_method() {
+        let o = rule("action = \"reject\"\nno_drop = true\n");
+        assert_eq!(
+            compile(&o, &[]).unwrap(),
+            Action::Reject(Reject {
+                method: RejectMethod::Default,
+                no_drop: true,
+            })
+        );
+        let o = rule("action = \"reject\"\nmethod = \"drop\"\nno_drop = false\n");
+        assert_eq!(
+            compile(&o, &[]).unwrap(),
+            Action::Reject(Reject {
+                method: RejectMethod::Drop,
+                no_drop: false,
+            })
+        );
+    }
 }

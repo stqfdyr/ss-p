@@ -16,7 +16,6 @@ use crate::sniff::{Seen, client_hello, host_name};
 pub const MAX_HELLO: usize = 16 * 1024;
 const MAX_CID: usize = 20;
 const SAMPLE_LEN: usize = 16;
-const TAG_LEN: usize = 16;
 
 /// Outcome of feeding one more datagram to a [`QuicSniffer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +107,7 @@ impl QuicSniffer {
             self.conn = Some(Conn {
                 version: initial.version,
                 dcid,
-                dcid_len: initial.dcid.len() as u8,
+                dcid_len: initial.dcid.len(),
                 keys: derived,
             });
         }
@@ -168,13 +167,13 @@ impl Version {
 struct Conn {
     version: Version,
     dcid: [u8; MAX_CID],
-    dcid_len: u8,
+    dcid_len: usize,
     keys: Keys,
 }
 
 impl Conn {
     fn dcid(&self) -> &[u8] {
-        &self.dcid[..usize::from(self.dcid_len)]
+        &self.dcid[..self.dcid_len]
     }
 }
 
@@ -296,10 +295,8 @@ fn open<'s>(
     for (n, p) in nonce[4..].iter_mut().zip(pn.to_be_bytes()) {
         *n ^= p;
     }
+    // A body shorter than the tag fails to open.
     let (header, body) = scratch.split_at_mut(pn_offset + pn_len);
-    if body.len() < TAG_LEN {
-        return None;
-    }
     let plain = keys
         .packet
         .open_in_place(
@@ -450,7 +447,7 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Network, Protocol, sniff};
+    use crate::{StreamProgress, sniff_stream};
 
     struct Case {
         name: String,
@@ -508,10 +505,17 @@ mod tests {
             // Out of order: the CRYPTO stream is reassembled by offset.
             run(&case, (0..n).rev());
             run(&case, (0..n).cycle().skip(1).take(n));
-            let one_shot = sniff(Network::Udp, &case.datagrams[0], &[]);
-            let expect = (used == 1).then(|| case.host.clone().into_boxed_str());
-            assert_eq!(one_shot, Some((Protocol::Quic, expect)), "{}", case.name);
-            assert_eq!(sniff(Network::Tcp, &case.datagrams[0], &[]), None);
+            let one_shot = QuicSniffer::new().push(&case.datagrams[0]);
+            let expect = if used == 1 {
+                QuicProgress::Done(Some(case.host.clone().into()))
+            } else {
+                QuicProgress::NeedMore
+            };
+            assert_eq!(one_shot, expect, "{}", case.name);
+            assert_eq!(
+                sniff_stream(&case.datagrams[0], &[]),
+                StreamProgress::Unknown
+            );
         }
     }
 
@@ -579,5 +583,136 @@ mod tests {
         assert_eq!(hello.outcome(), QuicProgress::Done(None));
         hello.write(0, &[2]);
         assert_eq!(hello.outcome(), QuicProgress::Done(None));
+    }
+
+    fn empty_hello() -> Hello {
+        Hello {
+            stream: Vec::new(),
+            filled: Vec::new(),
+            prefix: 0,
+        }
+    }
+
+    /// A `ClientHello` naming `sni`, padded to exactly `len` bytes.
+    fn hello_of_len(sni: &str, len: usize) -> Vec<u8> {
+        let mut body = vec![3, 3];
+        body.extend_from_slice(&[7; 32]);
+        body.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0]);
+        let n = u16::try_from(sni.len()).unwrap();
+        let mut sni_ext = vec![0, 0];
+        sni_ext.extend_from_slice(&(n + 5).to_be_bytes());
+        sni_ext.extend_from_slice(&(n + 3).to_be_bytes());
+        sni_ext.push(0);
+        sni_ext.extend_from_slice(&n.to_be_bytes());
+        sni_ext.extend_from_slice(sni.as_bytes());
+        // Header 4, extensions length 2, padding extension header 4.
+        let pad = len - 4 - body.len() - 2 - 4 - sni_ext.len();
+        let mut ext = vec![0, 21];
+        ext.extend_from_slice(&u16::try_from(pad).unwrap().to_be_bytes());
+        ext.resize(ext.len() + pad, 0);
+        ext.extend_from_slice(&sni_ext);
+        body.extend_from_slice(&u16::try_from(ext.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(&ext);
+        let mut message = vec![1];
+        message.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
+        message.extend_from_slice(&body);
+        assert_eq!(message.len(), len);
+        message
+    }
+
+    #[test]
+    fn hello_length_top_byte_counts() {
+        let mut message = hello_of_len("x.test", 100);
+        message[1] = 1;
+        let mut hello = empty_hello();
+        hello.write(0, &message);
+        assert_eq!(hello.outcome(), QuicProgress::Done(None));
+    }
+
+    #[test]
+    fn hello_up_to_the_cap() {
+        let mut hello = empty_hello();
+        hello.write(0, &hello_of_len("cap.test", MAX_HELLO));
+        assert_eq!(hello.outcome(), QuicProgress::Done(Some("cap.test".into())));
+        let mut hello = empty_hello();
+        hello.write(0, &hello_of_len("cap.test", MAX_HELLO + 1));
+        assert_eq!(hello.outcome(), QuicProgress::Done(None));
+        // A contiguous prefix ending on a bitmap word boundary.
+        let mut hello = empty_hello();
+        hello.write(0, &[1; 64]);
+        assert_eq!(hello.prefix, 64);
+        hello.write(64, &[1; 64]);
+        assert_eq!(hello.prefix, 128);
+    }
+
+    #[test]
+    fn frames_allowed_in_initial_packets() {
+        let crypto = [0x06, 0x00, 0x03, b'a', b'b', b'c'];
+        let collected = |frames: &[u8]| {
+            let mut hello = empty_hello();
+            let mut payload = frames.to_vec();
+            payload.extend_from_slice(&crypto);
+            crypto_frames(&payload, &mut hello);
+            hello.stream[..hello.prefix].to_vec()
+        };
+        // PADDING, PING; ACK with one extra range; ACK with ECN counts;
+        // CONNECTION_CLOSE with a two-byte reason.
+        let ack = [0x02, 0x05, 0x00, 0x01, 0x00, 0x01, 0x01];
+        let ack_ecn = [0x03, 0x05, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03];
+        let close = [0x1c, 0x0a, 0x00, 0x02, b'x', b'y'];
+        for frames in [&[0x00, 0x01][..], &ack, &ack_ecn, &close] {
+            assert_eq!(collected(frames), b"abc", "{frames:?}");
+        }
+        // A frame not allowed in Initial packets ends the walk.
+        assert_eq!(collected(&[0x08]), b"");
+        // A forged range count ends with the data.
+        assert_eq!(
+            collected(&[0x02, 0x05, 0x00, 0xbf, 0xff, 0xff, 0xff, 0x00]),
+            b""
+        );
+    }
+
+    #[test]
+    fn long_headers() {
+        let header = |first: u8, version: u32, dcid: usize, scid: usize| {
+            let mut d = vec![first];
+            d.extend_from_slice(&version.to_be_bytes());
+            d.push(u8::try_from(dcid).unwrap());
+            d.resize(d.len() + dcid, 0xaa);
+            d.push(u8::try_from(scid).unwrap());
+            d.resize(d.len() + scid, 0xbb);
+            if first & 0x30 == 0 || version == 0x6b33_43cf && first & 0x30 == 0x10 {
+                d.push(0); // token length
+            }
+            d.extend_from_slice(&[0x40, 30]); // length
+            let pn_offset = d.len();
+            d.resize(pn_offset + 30, 0);
+            (d, pn_offset)
+        };
+        for version in [0xff00_001d, 0x0000_0001] {
+            let (d, pn_offset) = header(0xc0, version, 8, 0);
+            let (len, initial) = long_header(&d).unwrap();
+            let initial = initial.unwrap();
+            assert_eq!(
+                (len, initial.pn_offset, initial.dcid),
+                (d.len(), pn_offset, &[0xaa; 8][..])
+            );
+        }
+        // QUIC v2 renumbered the types: 0x10 is Initial, 0x00 Retry.
+        let (d, _) = header(0xd0, 0x6b33_43cf, 8, 0);
+        assert!(long_header(&d).unwrap().1.is_some());
+        assert!(long_header(&header(0xc0, 0x6b33_43cf, 8, 0).0).is_none());
+        // A v1 Handshake packet: its length is known, it is not an Initial.
+        let (d, _) = header(0xe0, 1, 8, 8);
+        assert_eq!(
+            long_header(&d).map(|(len, i)| (len, i.is_some())),
+            Some((d.len(), false))
+        );
+        // Connection IDs are at most 20 bytes; the fixed bit must be set.
+        assert!(long_header(&header(0xc0, 1, 20, 20).0).is_some());
+        assert!(long_header(&header(0xc0, 1, 21, 0).0).is_none());
+        assert!(long_header(&header(0xc0, 1, 0, 21).0).is_none());
+        assert!(long_header(&header(0x80, 1, 8, 0).0).is_none());
+        assert!(long_header(&header(0xc0, 2, 8, 0).0).is_none());
     }
 }
