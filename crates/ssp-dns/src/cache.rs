@@ -113,9 +113,21 @@ impl Cache {
         entry
     }
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
+    /// Cached names, both families together.
+    #[must_use]
+    pub fn len(&self) -> usize {
         self.v4.len() + self.v6.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Forgets every answer.
+    pub fn clear(&mut self) {
+        self.v4.clear();
+        self.v6.clear();
     }
 
     fn map(&self, family: Family) -> &HashMap<Box<str>, Entry> {

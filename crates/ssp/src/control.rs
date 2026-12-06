@@ -5,8 +5,10 @@
 mod proto;
 
 pub use proto::{
-    Closed, ConnInfo, Conns, Counts, MAX_CLOSE_IDS, PROTOCOL, Request, RuleSetStatus, Status,
-    TcpStatus, Traffic, Transport, UdpStatus,
+    CacheState, Closed, ConnInfo, Conns, Counts, DnsAnswer, DnsFlushed, FamilyAnswer, IpFamily,
+    LimitsStatus, LogLevels, MAX_CLOSE_IDS, PROTOCOL, ReloadStatus, Request, RuleSetInfo,
+    RuleSetKind, RuleSetStatus, RuleSetUpdate, RuleSetUpdates, RuleSets, Status, TcpStatus,
+    Traffic, Transport, UdpStatus, UpdateResult,
 };
 
 use std::{
@@ -19,14 +21,20 @@ use std::{
 
 use serde::{Deserialize as _, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use ssp_dns::Family;
+use ssp_route::Network;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{UnixListener, UnixStream},
     time::{Instant, sleep, timeout_at},
 };
-use tracing::warn;
+use tracing::{info, warn};
 
-use crate::server::{AbortOnDrop, Reloader, Server};
+use crate::{
+    logging,
+    server::{AbortOnDrop, Live, Reloader, Server, now},
+    trace::{TraceArgs, trace_live},
+};
 
 /// Longest request accepted, newline included.
 const MAX_REQUEST: usize = 4096;
@@ -35,6 +43,9 @@ const MAX_DISCARD: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Client side: a reload reads every rule-set and may take a while.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Server side: how long a forced rule-set update waits for its downloads,
+/// within the client's patience.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// Binds the control socket, replacing the file a previous run left behind.
 ///
@@ -191,7 +202,48 @@ fn parse(line: &[u8]) -> Result<Request, String> {
 }
 
 async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Result<Value, String> {
+    let encode = |value: Result<Value, serde_json::Error>| {
+        value.map_err(|e| format!("encoding the reply: {e}"))
+    };
     let value = match request {
+        Request::RuleSets => serde_json::to_value(RuleSets {
+            rule_sets: rule_sets(&server.live()),
+        }),
+        Request::UpdateRuleSets { tags } => {
+            return encode(serde_json::to_value(update_rule_sets(server, &tags).await?));
+        }
+        Request::DnsLookup { name, family } => {
+            return encode(serde_json::to_value(dns_lookup(server, name, family).await));
+        }
+        Request::DnsFlush => serde_json::to_value(DnsFlushed {
+            entries: server.live().resolver.flush(),
+        }),
+        Request::LogLevel { level } => {
+            if let Some(level) = level {
+                logging::set_level(level);
+                server.log_level.set(level);
+                info!(%level, "log level set until the next reload");
+            }
+            serde_json::to_value(LogLevels {
+                level: server.log_level.get(),
+                configured: server.live().config.log.level,
+            })
+        }
+        Request::Trace {
+            udp,
+            source,
+            sniff,
+            target,
+        } => {
+            let args = TraceArgs {
+                network: if udp { Network::Udp } else { Network::Tcp },
+                source,
+                sniff,
+                target,
+            };
+            let live = server.live();
+            return encode(serde_json::to_value(trace_live(&live, &args).await?));
+        }
         Request::Status => serde_json::to_value(status(server)),
         Request::Conns => serde_json::to_value(Conns {
             conns: server.conns.list(),
@@ -206,7 +258,137 @@ async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Resul
         }
         Request::Reload => return reloader.reload_from_disk().await.map(|()| Value::Null),
     };
-    value.map_err(|e| format!("encoding the reply: {e}"))
+    encode(value)
+}
+
+/// Every rule-set of the generation in force.
+fn rule_sets(live: &Live) -> Vec<RuleSetInfo> {
+    let route = &live.config.route;
+    let router = live.router();
+    let handles = live.sets.borrow();
+    route
+        .tags
+        .iter()
+        .zip(router.rule_sets())
+        .enumerate()
+        .map(|(index, (tag, set))| {
+            let (kind, source) = if let Some(r) = route.remotes.iter().find(|r| r.index == index) {
+                (RuleSetKind::Remote, Some(r.url.to_string()))
+            } else if let Some(l) = route.locals.iter().find(|l| l.index == index) {
+                (RuleSetKind::Local, Some(l.path.display().to_string()))
+            } else {
+                (RuleSetKind::Inline, None)
+            };
+            let state = handles
+                .get(index)
+                .map_or_default(|h| h.state.borrow().clone());
+            let (last_result, error) = state.last.map_or((None, None), |(r, e)| (Some(r), e));
+            RuleSetInfo {
+                tag: tag.clone(),
+                kind,
+                source,
+                rules: set.len(),
+                loaded_at: state.loaded_at,
+                checked_at: state.checked_at,
+                next_check_at: state.next_check_at,
+                last_result,
+                error,
+            }
+        })
+        .collect()
+}
+
+/// Makes the named sets (every set that can be checked, when none is
+/// named) check now, and waits for each to finish its check.
+async fn update_rule_sets(server: &Server, tags: &[String]) -> Result<RuleSetUpdates, String> {
+    let live = server.live();
+    let route = &live.config.route;
+    let mut waiting = Vec::new();
+    {
+        let handles = live.sets.borrow();
+        for tag in tags {
+            if !route.tags.contains(tag) {
+                return Err(format!("no rule-set {tag:?}"));
+            }
+        }
+        for (index, tag) in route.tags.iter().enumerate() {
+            if !tags.is_empty() && !tags.contains(tag) {
+                continue;
+            }
+            match handles
+                .get(index)
+                .and_then(|h| h.kick.as_ref().map(|k| (h, k)))
+            {
+                Some((handle, kick)) => {
+                    let mut state = handle.state.clone();
+                    let before = state.borrow_and_update().checks;
+                    kick.notify_one();
+                    waiting.push((index, tag.clone(), state, before));
+                }
+                None if tags.is_empty() => {}
+                None => return Err(format!("rule-set {tag:?} is inline: nothing to update")),
+            }
+        }
+    }
+    let deadline = Instant::now() + UPDATE_TIMEOUT;
+    let mut results = Vec::new();
+    for (index, tag, mut state, before) in waiting {
+        let (result, error) =
+            match timeout_at(deadline, state.wait_for(|s| s.checks > before)).await {
+                Ok(Ok(state)) => state
+                    .last
+                    .clone()
+                    .unwrap_or((UpdateResult::Failed, Some("no result".to_owned()))),
+                Ok(Err(_)) => (
+                    UpdateResult::Failed,
+                    Some("the configuration was reloaded meanwhile".to_owned()),
+                ),
+                Err(_) => (
+                    UpdateResult::Failed,
+                    Some(format!("still running after {}s", UPDATE_TIMEOUT.as_secs())),
+                ),
+            };
+        results.push(RuleSetUpdate {
+            tag,
+            result,
+            rules: server
+                .live()
+                .router()
+                .rule_sets()
+                .get(index)
+                .map_or(0, |s| s.len()),
+            error,
+        });
+    }
+    Ok(RuleSetUpdates { results })
+}
+
+/// A lookup through the resolver in force, for each family asked.
+async fn dns_lookup(server: &Server, name: String, family: Option<IpFamily>) -> DnsAnswer {
+    let resolver = Rc::clone(&server.live().resolver);
+    let families = match family {
+        Some(f) => vec![f],
+        None => vec![IpFamily::Ipv4, IpFamily::Ipv6],
+    };
+    let mut answers = Vec::new();
+    for family in families {
+        let f = match family {
+            IpFamily::Ipv4 => Family::V4,
+            IpFamily::Ipv6 => Family::V6,
+        };
+        let cache = resolver.cached(&name, f);
+        let (addrs, error) = match resolver.lookup(&name, f).await {
+            Ok(addrs) => (addrs.to_vec(), None),
+            Err(e) => (Vec::new(), Some(io::Error::from(e).to_string())),
+        };
+        answers.push(FamilyAnswer {
+            family,
+            cache,
+            addrs,
+            error,
+        });
+    }
+    DnsAnswer { name, answers }
 }
 
 /// Counters since start and the configuration in force.
@@ -214,9 +396,23 @@ fn status(server: &Server) -> Status {
     let live = server.live();
     let stats = &server.stats;
     let router = live.router();
+    let uptime_secs = server.started.elapsed().as_secs();
+    let limits = &live.config.limits;
     Status {
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        uptime_secs: server.started.elapsed().as_secs(),
+        commit: option_env!("SSP_COMMIT").map(str::to_owned),
+        pid: std::process::id(),
+        started_at: now().saturating_sub(uptime_secs),
+        uptime_secs,
+        rss_bytes: rss_bytes(),
+        config: live.config.source.clone(),
+        reloads: server.reloads.borrow().clone(),
+        log_level: server.log_level.get(),
+        limits: LimitsStatus {
+            max_connections: limits.max_connections,
+            max_udp_sessions: limits.max_udp_sessions,
+            salt_pool: limits.salt_pool,
+        },
         listen: live.config.listen.clone(),
         tcp: TcpStatus {
             open: stats.tcp_open.get(),
@@ -253,6 +449,20 @@ struct Envelope<'a> {
     v: u32,
     #[serde(flatten)]
     request: &'a Request,
+}
+
+/// This process's resident memory: `VmRSS` in /proc/self/status.
+fn rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    kib.checked_mul(1024)
 }
 
 /// Why a request to a running server failed, and whether it may have been

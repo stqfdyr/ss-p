@@ -26,14 +26,15 @@ use tokio_rustls::TlsConnector;
 use tracing::{error, info, warn};
 
 use crate::{
-    config::{self, Config},
+    config::{self, Config, LogLevel},
     conns::Registry,
-    control::{self, Control},
+    control::{self, Control, ReloadStatus},
     dns::Resolver,
     logging, notify,
     route::FloodGuard,
     stats::Stats,
-    tcp, udp, upkeep,
+    tcp, udp,
+    upkeep::{self, SetHandle},
 };
 
 /// How long shutdown waits for open TCP connections to finish.
@@ -57,6 +58,10 @@ pub(crate) struct Server {
     next_id: Cell<u64>,
     /// TCP connections not yet authenticated, evictable at the connection limit.
     pub(crate) tcp_pending: crate::tcp::Pending,
+    /// The log level in force: the configured one, or one set through the
+    /// control socket since the last reload.
+    pub(crate) log_level: Cell<LogLevel>,
+    pub(crate) reloads: RefCell<ReloadStatus>,
 }
 
 /// Everything a reload replaces at once. Work that starts takes the
@@ -71,6 +76,9 @@ pub(crate) struct Live {
     pub(crate) flood: FloodGuard,
     /// Rules with their rule-sets; replaced whole when a set updates.
     router: RefCell<Rc<Router>>,
+    /// Each rule-set's upkeep state, by index in the router; filled when
+    /// the generation's upkeep starts.
+    pub(crate) sets: RefCell<Vec<SetHandle>>,
 }
 
 impl Live {
@@ -89,6 +97,7 @@ impl Live {
             resolver,
             flood: FloodGuard::default(),
             router: RefCell::new(Rc::new(router)),
+            sets: RefCell::new(Vec::new()),
             config,
         }
     }
@@ -107,6 +116,7 @@ impl Live {
 
 impl Server {
     fn new(live: Rc<Live>) -> Self {
+        let level = live.config.log.level;
         Self {
             salts: RefCell::new(SaltPool::new(live.config.limits.salt_pool, now())),
             stats: Stats::default(),
@@ -117,6 +127,12 @@ impl Server {
             rng: SystemRandom::new(),
             next_id: Cell::new(1),
             tcp_pending: crate::tcp::Pending::default(),
+            log_level: Cell::new(level),
+            reloads: RefCell::new(ReloadStatus {
+                count: 0,
+                last_at: None,
+                last_error: None,
+            }),
         }
     }
 
@@ -360,6 +376,11 @@ impl Listeners {
                     if let Err(e) = &result {
                         error!("reload failed, keeping the running configuration: {e}");
                     }
+                    let mut record = server.reloads.borrow_mut();
+                    record.count += u64::from(result.is_ok());
+                    record.last_at = Some(now());
+                    record.last_error = result.as_ref().err().cloned();
+                    drop(record);
                     notify::ready();
                     let _ = reply.send(result);
                 }
@@ -533,8 +554,10 @@ impl Running {
         if old.config.psk.as_bytes() != config.psk.as_bytes() {
             info!("psk changed: clients still on the old key are refused");
         }
-        if old.config.log.level != config.log.level {
+        // Also undoes a level set through the control socket.
+        if self.server.log_level.get() != config.log.level {
             logging::set_level(config.log.level);
+            self.server.log_level.set(config.log.level);
         }
         drop(old);
         self.server

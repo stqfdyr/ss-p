@@ -664,6 +664,168 @@ fn format_prints_or_rewrites_in_place() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Opens a UDP session with client session ID `session` to 127.0.0.1:9;
+/// the socket keeps its address.
+fn open_udp_session(port: u16, session: u64) -> UdpSocket {
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
+    let target = SocketAddr::from(([127, 0, 0, 1], 9));
+    let packet = seal_client_packet(
+        &HeaderKey::new(&psk),
+        &SessionKey::new(&psk, session),
+        SeparateHeader {
+            session_id: session,
+            packet_id: 0,
+        },
+        &Address::Ip(target),
+        0,
+        b"x",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    );
+    client.send_to(&packet, ("127.0.0.1", port)).unwrap();
+    client
+}
+
+// One server walked through every runtime command: starting one per
+// command would cost more than the length.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn runtime_commands_ask_the_running_server() {
+    let dir = scratch("runtime");
+    let port = free_port();
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    fs::write(
+        dir.join("local.json"),
+        r#"{"version":3,"rules":[{"ip_cidr":"192.0.2.0/24"}]}"#,
+    )
+    .unwrap();
+    let sets = "[[route.rules]]\nrule_set = \"local\"\naction = \"reject\"\n\
+                [[route.rule_set]]\ntag = \"local\"\ntype = \"local\"\npath = \"local.json\"\n\
+                [[route.rule_set]]\ntag = \"inl\"\ntype = \"inline\"\nrules = [{ domain = [\"a.test\"] }]\n";
+    fs::write(&file, config(port, "info", sets)).unwrap();
+    let (log, _) = log_file(&dir);
+    let server = Server::start(&file, &log, None);
+    wait_for("the control socket", || dir.join("control.sock").exists());
+    let run = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["-c", cfg]);
+        ssp(&all)
+    };
+
+    let status = json(&run(&["status", "--json"]));
+    assert_eq!(status["pid"], server.0.id());
+    assert_eq!(status["config"], cfg);
+    assert_eq!(status["log_level"], "info");
+    assert_eq!(status["reloads"]["count"], 0);
+    assert_eq!(status["limits"]["max_connections"], 4096);
+    assert!(status["rss_bytes"].as_u64().unwrap() > 0, "{status}");
+
+    // Rule-sets: what each is, and a forced reread.
+    let sets = json(&run(&["rule-set", "status", "--json"]));
+    assert_eq!(sets["rule_sets"][0]["kind"], "local");
+    assert_eq!(sets["rule_sets"][0]["rules"], 1);
+    assert_eq!(sets["rule_sets"][1]["kind"], "inline");
+    assert!(sets["rule_sets"][0]["loaded_at"].is_u64(), "{sets}");
+    assert_eq!(
+        stdout(&run(&["rule-set", "update"])),
+        "local updated rules=1\n"
+    );
+    let sets = json(&run(&["rule-set", "status", "--json"]));
+    assert_eq!(sets["rule_sets"][0]["last_result"], "updated");
+    fails(
+        &["rule-set", "update", "inl", "-c", cfg],
+        "inline: nothing to update",
+    );
+    fails(
+        &["rule-set", "update", "nope", "-c", cfg],
+        "no rule-set \"nope\"",
+    );
+
+    // DNS through the server: a literal answers itself; port 9 refuses.
+    let answer = json(&run(&["dns", "lookup", "-4", "192.0.2.7", "--json"]));
+    assert_eq!(answer["answers"][0]["addrs"][0], "192.0.2.7");
+    assert_eq!(answer["answers"][0]["cache"], "miss");
+    let out = run(&["dns", "lookup", "name.test"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out).lines().count(), 2, "{}", stdout(&out));
+    assert!(
+        stdout(&out).starts_with("A    dns failed (cache: miss)"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&run(&["dns", "flush"])).starts_with("flushed "));
+
+    // A log level until the next reload.
+    assert_eq!(
+        stdout(&run(&["log", "level", "debug"])),
+        "debug (configured info, until the next reload)\n"
+    );
+    assert_eq!(json(&run(&["status", "--json"]))["log_level"], "debug");
+    misused(&["log", "level", "loud", "-c", cfg], "invalid value 'loud'");
+    assert_eq!(stdout(&run(&["reload"])), "reloaded\n");
+    assert_eq!(stdout(&run(&["log", "level"])), "info\n");
+    let status = json(&run(&["status", "--json"]));
+    assert_eq!(status["reloads"]["count"], 1);
+    assert!(status["reloads"]["last_error"].is_null(), "{status}");
+
+    // Tracing inside the server, with the rules in force.
+    let traced = json(&run(&[
+        "route",
+        "trace",
+        "--live",
+        "--json",
+        "192.0.2.1:80",
+    ]));
+    assert_eq!(traced["outcome"], "reject");
+    assert_eq!(traced["steps"][0], "rules[0] reject default");
+    misused(
+        &["route", "trace", "-s", "x.sock", "192.0.2.1:80"],
+        "add --live",
+    );
+
+    // Listing filters and closing by client.
+    let _client = open_udp_session(port, 7);
+    wait_for("the UDP session", || !stdout(&run(&["conns"])).is_empty());
+    let count = |args: &[&str]| {
+        let mut all = vec!["conns", "--json"];
+        all.extend(args);
+        json(&run(&all))["conns"].as_array().unwrap().len()
+    };
+    assert_eq!(count(&[]), 1);
+    assert_eq!(count(&["--tcp"]), 0);
+    assert_eq!(
+        count(&["--udp", "--peer", "127.0.0.1", "--sort", "traffic"]),
+        1
+    );
+    assert_eq!(count(&["--peer", "::ffff:127.0.0.1"]), 1);
+    assert_eq!(count(&["--peer", "127.0.0.2"]), 0);
+    assert_eq!(count(&["--target", "127.0.0.1:9"]), 1);
+    assert_eq!(count(&["--limit", "0"]), 0);
+    misused(
+        &["conns", "--tcp", "--udp", "-c", cfg],
+        "cannot be used with",
+    );
+    let id = json(&run(&["conns", "--json"]))["conns"][0]["id"].clone();
+    assert_eq!(
+        stdout(&run(&["conns", "close", "--peer", "127.0.0.1"])),
+        format!("closed {id}\n")
+    );
+    fails(
+        &["conns", "close", "--peer", "127.0.0.1", "-c", cfg],
+        "no connection from 127.0.0.1",
+    );
+    misused(
+        &["conns", "close", "1", "--peer", "127.0.0.1", "-c", cfg],
+        "cannot be used with",
+    );
+    server.terminate();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn run_serves_reloads_and_stops_on_sigterm() {
     let dir = scratch("run");
@@ -697,25 +859,7 @@ fn run_serves_reloads_and_stops_on_sigterm() {
     assert!(!read(&log).contains("serving"), "info line at warn level");
 
     // A UDP session to list and close.
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
-    let target = SocketAddr::from(([127, 0, 0, 1], 9));
-    let packet = seal_client_packet(
-        &HeaderKey::new(&psk),
-        &SessionKey::new(&psk, 5),
-        SeparateHeader {
-            session_id: 5,
-            packet_id: 0,
-        },
-        &Address::Ip(target),
-        0,
-        b"x",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    );
-    client.send_to(&packet, ("127.0.0.1", port)).unwrap();
+    let _client = open_udp_session(port, 5);
     let mut listing = String::new();
     wait_for("the UDP session", || {
         listing = stdout(&ssp(&["conns", "-s", socket]));

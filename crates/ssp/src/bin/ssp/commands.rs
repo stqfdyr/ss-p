@@ -132,7 +132,11 @@ mod tests {
             close.usage
         );
         let ids = close.args.iter().find(|a| a.name == "ids").unwrap();
-        assert!(ids.required && ids.multiple && ids.long.is_none());
+        // Required unless --peer is given.
+        assert!(!ids.required && ids.multiple && ids.long.is_none());
+        let trace = commands.iter().find(|c| c.name == "route trace").unwrap();
+        let target = trace.args.iter().find(|a| a.name == "target").unwrap();
+        assert!(target.required && !target.multiple);
         let socket = close.args.iter().find(|a| a.name == "socket").unwrap();
         assert_eq!(socket.short.as_deref(), Some("-s"));
         let config = close.args.iter().find(|a| a.name == "config").unwrap();

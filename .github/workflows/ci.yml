@@ -97,6 +97,9 @@ jobs:
       # Fat LTO runs on one core; pull requests only need to know the static
       # build links. Pushes and releases build what ships.
       PROFILE: ${{ github.event_name == 'pull_request' && 'quick-release' || 'release' }}
+      # `ssp version` and `ssp status` name the commit; on a pull request,
+      # its head rather than the merge commit GitHub builds.
+      SSP_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,7 +117,7 @@ jobs:
         run: |
           bin="target/x86_64-unknown-linux-musl/${PROFILE}/ssp"
           file "$bin" | tee /dev/stderr | grep -q 'static'
-          "$bin" version
+          "$bin" version | tee /dev/stderr | grep -qF "($SSP_COMMIT)"
       - if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

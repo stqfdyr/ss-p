@@ -19,6 +19,8 @@ pub(crate) enum Failure {
     /// A failure with fields a script can read beside the message, such as
     /// what was done before it; JSON output only. Made by [`Failure::with`].
     Detailed(Box<Failure>, Map<String, Value>),
+    /// The result, already printed, says what failed: exit 1, nothing more.
+    Reported,
 }
 
 impl Failure {
@@ -29,7 +31,7 @@ impl Failure {
 
     fn kind(&self) -> &'static str {
         match self {
-            Self::Failed(_) => "failed",
+            Self::Failed(_) | Self::Reported => "failed",
             Self::Usage(_) => "usage",
             Self::Unreachable(_) => "unreachable",
             Self::Detailed(failure, _) => failure.kind(),
@@ -38,7 +40,7 @@ impl Failure {
 
     fn code(&self) -> u8 {
         match self {
-            Self::Failed(_) => 1,
+            Self::Failed(_) | Self::Reported => 1,
             Self::Usage(_) => 2,
             Self::Unreachable(_) => 3,
             Self::Detailed(failure, _) => failure.code(),
@@ -52,6 +54,7 @@ impl Failure {
             Self::Usage(m) => Self::Usage(m + more),
             Self::Unreachable(m) => Self::Unreachable(m + more),
             Self::Detailed(failure, detail) => Self::Detailed(Box::new(failure.and(more)), detail),
+            Self::Reported => Self::Reported,
         }
     }
 
@@ -59,6 +62,7 @@ impl Failure {
         match self {
             Self::Failed(message) | Self::Usage(message) | Self::Unreachable(message) => message,
             Self::Detailed(failure, _) => failure.message(),
+            Self::Reported => "",
         }
     }
 }
@@ -113,6 +117,9 @@ impl Out {
     /// and only here; under journald every line of a multi-line one carries
     /// the error priority.
     pub(crate) fn fail(self, failure: &Failure) -> ExitCode {
+        if matches!(failure, Failure::Reported) {
+            return ExitCode::from(failure.code());
+        }
         let message = failure.message();
         if self.json {
             let mut error = match failure {
