@@ -101,7 +101,8 @@ impl<'a> Address<'a> {
             Self::Domain(domain, port) => {
                 assert!(self.is_encodable(), "domain length must be 1..=255");
                 out[0] = ATYP_DOMAIN;
-                out[1] = u8::try_from(domain.len()).expect("domain length must be 1..=255");
+                // is_encodable bounds the length to one byte.
+                out[1] = domain.len().to_le_bytes()[0];
                 out[2..2 + domain.len()].copy_from_slice(domain.as_bytes());
                 out[2 + domain.len()..].copy_from_slice(&port.to_be_bytes());
             }
