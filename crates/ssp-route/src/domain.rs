@@ -6,7 +6,9 @@ use regex::RegexSet;
 
 use crate::{Error, Result};
 
-/// The three kinds of key sing-box's domain matcher stores.
+/// The three kinds of key sing-box's domain matcher stores. Keys are kept
+/// ASCII-lowercase: names are matched lowercase, so an entry written with
+/// capitals would otherwise never match (sing-box keeps them as written).
 ///
 /// - exact: `domain` entries.
 /// - root suffix: `domain_suffix` without a leading dot; matches the name
@@ -26,7 +28,7 @@ pub(crate) struct DomainSet {
 
 impl DomainSet {
     pub(crate) fn add_domain(&mut self, domain: &str) {
-        self.exact.insert(domain.into());
+        self.exact.insert(key(domain));
     }
 
     /// A `domain_suffix` entry as written in rules.
@@ -34,19 +36,19 @@ impl DomainSet {
         if suffix.starts_with('.') {
             self.add_string_suffix(suffix);
         } else {
-            self.root.insert(suffix.into());
+            self.add_root_suffix(suffix);
         }
     }
 
     pub(crate) fn add_root_suffix(&mut self, suffix: &str) {
-        self.root.insert(suffix.into());
+        self.root.insert(key(suffix));
     }
 
     pub(crate) fn add_string_suffix(&mut self, suffix: &str) {
         if !suffix.starts_with('.') {
             self.suffix_any_start = true;
         }
-        self.suffix.insert(suffix.into());
+        self.suffix.insert(key(suffix));
     }
 
     pub(crate) fn shrink(&mut self) {
@@ -84,6 +86,15 @@ impl DomainSet {
         }
         false
     }
+}
+
+fn key(entry: &str) -> Box<str> {
+    entry.to_ascii_lowercase().into_boxed_str()
+}
+
+/// `domain_keyword` entries, ASCII-lowercased for the same reason as [`DomainSet`] keys.
+pub(crate) fn keywords<'a>(entries: impl IntoIterator<Item = &'a str>) -> Box<[Box<str>]> {
+    entries.into_iter().map(key).collect()
 }
 
 /// The destination-address items of one rule: any of them matching satisfies the group.
@@ -158,6 +169,16 @@ mod tests {
         assert!(s.matches("x.sub.net"));
         assert!(!s.matches("sub.net"));
         assert!(!s.matches("xsub.net"));
+    }
+
+    #[test]
+    fn entries_are_lowercased() {
+        let mut s = set(&["Exact.ORG"], &["Example.COM", ".Sub.Net"]);
+        s.add_string_suffix("AMPLE.io");
+        for name in ["exact.org", "a.example.com", "x.sub.net", "example.io"] {
+            assert!(s.matches(name), "{name}");
+        }
+        assert_eq!(&*keywords(["GooG"])[0], "goog");
     }
 
     #[test]

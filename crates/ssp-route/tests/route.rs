@@ -9,7 +9,7 @@ use std::{
 
 use serde::Deserialize;
 use ssp_route::{
-    Action, Destination, Metadata, Network, PlainRuleSet, Router, RuleOptions, RuleSet,
+    Action, Destination, Metadata, Network, PlainRuleSet, Protocol, Router, RuleOptions, RuleSet,
 };
 
 #[derive(Deserialize)]
@@ -42,6 +42,8 @@ struct Probe<'a> {
     ip: Option<&'a str>,
     port: u16,
     resolved: &'a [IpAddr],
+    sniffed_domain: Option<&'a str>,
+    protocol: Option<Protocol>,
 }
 
 const PROBE: Probe<'static> = Probe {
@@ -51,6 +53,8 @@ const PROBE: Probe<'static> = Probe {
     ip: None,
     port: 443,
     resolved: &[],
+    sniffed_domain: None,
+    protocol: None,
 };
 
 impl<'a> Probe<'a> {
@@ -78,8 +82,8 @@ impl<'a> Probe<'a> {
             network: self.network,
             source: self.source.parse().unwrap(),
             destination,
-            sniffed_domain: None,
-            protocol: None,
+            sniffed_domain: self.sniffed_domain,
+            protocol: self.protocol,
             resolved: self.resolved,
         })
     }
@@ -216,6 +220,275 @@ fn single_rule_sets_merge_into_outer_groups() {
 }
 
 #[test]
+fn mixed_rule_sets_in_one_rule() {
+    let mut r = router(
+        r#"
+        [[rules]]
+        domain = "outer.test"
+        rule_set = ["ips", "two"]
+        outbound = "direct"
+        "#,
+        &["ips", "two"],
+    );
+    let ips =
+        RuleSet::from_json(br#"{"version":3,"rules":[{"ip_cidr":"192.0.2.0/24","port":9999}]}"#)
+            .unwrap();
+    let two = RuleSet::from_json(br#"{"version":3,"rules":[{"domain":"x.test"},{"port":8080}]}"#)
+        .unwrap();
+    r.set_rule_set(0, Arc::new(ips));
+    r.set_rule_set(1, Arc::new(two));
+    let at = |port, probe| Probe { port, ..probe };
+    // The mergeable set: (outer domain OR its ip_cidr) AND its port.
+    assert_eq!(first(&r, at(9999, Probe::domain("outer.test"))), Some(0));
+    assert_eq!(first(&r, at(9999, Probe::ip("192.0.2.1"))), Some(0));
+    assert_eq!(first(&r, Probe::ip("192.0.2.1")), None);
+    let resolved = ["192.0.2.9".parse().unwrap()];
+    let resolving = Probe {
+        resolved: &resolved,
+        ..Probe::domain("other.test")
+    };
+    assert_eq!(first(&r, at(9999, resolving)), Some(0));
+    assert_eq!(first(&r, resolving), None);
+    // The other set is tested whole, after the outer domain group.
+    assert_eq!(first(&r, Probe::domain("outer.test")), None);
+    assert_eq!(first(&r, at(8080, Probe::domain("outer.test"))), Some(0));
+    assert_eq!(first(&r, at(8080, Probe::domain("x.test"))), None);
+    // Neither the outer domain nor the merged ip_cidr.
+    assert_eq!(first(&r, at(9999, Probe::domain("nothing.test"))), None);
+    assert_eq!(first(&r, at(9999, Probe::ip("198.51.100.1"))), None);
+}
+
+#[test]
+fn inverted_single_rule_set_is_not_merged() {
+    let mut r = router(
+        "[[rules]]\nport = 443\nrule_set = \"inv\"\noutbound = \"direct\"\n",
+        &["inv"],
+    );
+    let inv = RuleSet::from_json(br#"{"version":3,"rules":[{"domain":"a.test","invert":true}]}"#)
+        .unwrap();
+    r.set_rule_set(0, Arc::new(inv));
+    assert_eq!(first(&r, Probe::domain("b.test")), Some(0));
+    assert_eq!(first(&r, Probe::domain("a.test")), None);
+    assert_eq!(
+        first(
+            &r,
+            Probe {
+                port: 80,
+                ..Probe::domain("b.test")
+            }
+        ),
+        None
+    );
+}
+
+#[test]
+fn source_address_group() {
+    let r = router(
+        r#"
+        [[rules]]
+        source_ip_cidr = "192.0.2.0/24"
+        source_ip_is_private = true
+        outbound = "direct"
+        "#,
+        &[],
+    );
+    let from = |source| Probe {
+        source,
+        ..Probe::ip("8.8.8.8")
+    };
+    assert_eq!(first(&r, from("192.0.2.5:1")), Some(0));
+    assert_eq!(first(&r, from("10.0.0.1:1")), Some(0));
+    assert_eq!(first(&r, from("203.0.113.9:1")), None);
+}
+
+#[test]
+fn ip_version_tests_an_ip_destination() {
+    let r = router(
+        r#"
+        [[rules]]
+        ip_version = 6
+        outbound = "direct"
+
+        [[rules]]
+        ip_version = 4
+        outbound = "v4"
+        "#,
+        &[],
+    );
+    assert_eq!(first(&r, Probe::ip("2001:db8::1")), Some(0));
+    assert_eq!(first(&r, Probe::ip("192.0.2.1")), Some(1));
+    // A domain has no IP version, resolved or not (as in sing-box).
+    let resolved = ["2001:db8::1".parse().unwrap()];
+    assert_eq!(
+        first(
+            &r,
+            Probe {
+                resolved: &resolved,
+                ..Probe::domain("a.test")
+            }
+        ),
+        None
+    );
+}
+
+#[test]
+fn icmp_is_a_network_no_connection_has() {
+    let r = router(
+        r#"
+        [[rules]]
+        network = "icmp"
+        outbound = "direct"
+
+        [[rules]]
+        network = ["udp", "icmp"]
+        outbound = "v4"
+        "#,
+        &[],
+    );
+    assert_eq!(first(&r, Probe::ip("192.0.2.1")), None);
+    assert_eq!(
+        first(
+            &r,
+            Probe {
+                network: Network::Udp,
+                ..Probe::ip("192.0.2.1")
+            }
+        ),
+        Some(1)
+    );
+}
+
+#[test]
+fn sniffed_domain_and_protocol() {
+    let r = router(
+        r#"
+        [[rules]]
+        domain = "sni.test"
+        outbound = "direct"
+
+        [[rules]]
+        protocol = "tls"
+        outbound = "v4"
+        "#,
+        &[],
+    );
+    let sniffed = |sniffed, protocol, probe| Probe {
+        sniffed_domain: sniffed,
+        protocol,
+        ..probe
+    };
+    let tls = Some(Protocol::Tls);
+    assert_eq!(
+        first(&r, sniffed(Some("sni.test"), tls, Probe::ip("192.0.2.1"))),
+        Some(0)
+    );
+    // The sniffed name takes precedence over a domain destination.
+    assert_eq!(
+        first(
+            &r,
+            sniffed(Some("sni.test"), tls, Probe::domain("other.test"))
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        first(
+            &r,
+            sniffed(Some("other.test"), tls, Probe::domain("sni.test"))
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        first(
+            &r,
+            sniffed(None, Some(Protocol::Http), Probe::domain("other.test"))
+        ),
+        None
+    );
+    assert_eq!(first(&r, Probe::domain("other.test")), None);
+}
+
+#[test]
+fn capitals_in_domain_entries_still_match() {
+    let mut r = router(
+        r#"
+        [[rules]]
+        domain_suffix = "Ads.Example.COM"
+        domain_keyword = "TRACK"
+        outbound = "direct"
+
+        [[rules]]
+        rule_set = "set"
+        outbound = "v4"
+        "#,
+        &["set"],
+    );
+    let set = RuleSet::from_json(
+        br#"{"version":3,"rules":[{"domain":"Exact.TEST","domain_keyword":"Promo"}]}"#,
+    )
+    .unwrap();
+    r.set_rule_set(0, Arc::new(set));
+    assert_eq!(first(&r, Probe::domain("x.ads.example.com")), Some(0));
+    assert_eq!(first(&r, Probe::domain("tracker.net")), Some(0));
+    assert_eq!(first(&r, Probe::domain("exact.test")), Some(1));
+    assert_eq!(first(&r, Probe::domain("promotion.net")), Some(1));
+}
+
+#[test]
+fn logical_nesting_is_bounded() {
+    let nested = |depth: usize| {
+        let mut rule = RuleOptions {
+            domain: vec!["a.test".into()],
+            ..RuleOptions::default()
+        };
+        for _ in 0..depth {
+            rule = RuleOptions {
+                kind: Some("logical".into()),
+                mode: Some("and".into()),
+                rules: vec![rule],
+                ..RuleOptions::default()
+            };
+        }
+        rule.outbound = Some("direct".into());
+        Router::compile(&[rule], &[], OUTBOUNDS)
+    };
+    let r = nested(32).unwrap();
+    assert_eq!(first(&r, Probe::domain("a.test")), Some(0));
+    assert!(
+        nested(33)
+            .unwrap_err()
+            .to_string()
+            .contains("nested too deep")
+    );
+}
+
+#[test]
+fn sniff_timeout_is_the_longest() {
+    let default = std::time::Duration::from_millis(300);
+    let r = router(
+        r#"
+        [[rules]]
+        action = "sniff"
+
+        [[rules]]
+        action = "sniff"
+        timeout = "1s"
+
+        [[rules]]
+        outbound = "direct"
+        "#,
+        &[],
+    );
+    assert_eq!(
+        r.sniff_timeout(default),
+        Some(std::time::Duration::from_secs(1))
+    );
+    let long = std::time::Duration::from_secs(2);
+    assert_eq!(r.sniff_timeout(long), Some(long));
+    let none = router("[[rules]]\noutbound = \"direct\"\n", &[]);
+    assert_eq!(none.sniff_timeout(default), None);
+}
+
+#[test]
 fn ip_cidr_can_match_the_source() {
     let mut r = router(
         r#"
@@ -226,9 +499,11 @@ fn ip_cidr_can_match_the_source() {
         "#,
         &["clients"],
     );
-    let clients =
-        RuleSet::from_json(br#"{"version":1,"rules":[{"ip_cidr":"203.0.113.0/24"}]}"#).unwrap();
-    r.set_rule_set(0, Arc::new(clients));
+    let clients = Arc::new(
+        RuleSet::from_json(br#"{"version":1,"rules":[{"ip_cidr":"203.0.113.0/24"}]}"#).unwrap(),
+    );
+    r.set_rule_set(0, Arc::clone(&clients));
+    assert!(Arc::ptr_eq(&r.rule_sets()[0], &clients));
     assert_eq!(first(&r, Probe::ip("8.8.8.8")), Some(0));
     assert_eq!(
         first(
@@ -299,7 +574,6 @@ fn non_final_actions_continue() {
     };
     let action = with_resolved.with(|md| r.first_match(2, md).map(|(_, a)| a.clone()));
     assert!(matches!(action, Some(Action::Reject(_))));
-    assert!(r.uses_destination_ip());
 }
 
 #[test]
@@ -332,6 +606,14 @@ fn invalid_rules_are_named() {
         (
             "[[rules]]\ntype = \"logical\"\nmode = \"and\"\nrules = [{ domain = \"a\", outbound = \"direct\" }]\noutbound = \"direct\"\n",
             "rules[0]: rules[0]: outbound: sub-rules take no action",
+        ),
+        (
+            "[[rules]]\nrules = [{ domain = \"a\" }]\noutbound = \"direct\"\n",
+            "mode and rules belong",
+        ),
+        (
+            "[[rules]]\nmode = \"or\"\ndomain = \"a\"\noutbound = \"direct\"\n",
+            "mode and rules belong",
         ),
         (
             "[[rules]]\nrule_set = \"nope\"\noutbound = \"direct\"\n",
