@@ -33,7 +33,9 @@ const FALLBACK_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 
 fn local_server(config: &Config) -> Result<SocketAddr, String> {
     let listen = *config.listen.first().ok_or("no listen address")?;
     if listen.port() == 0 {
-        return Err(format!("listen {listen} has no fixed port: give --server"));
+        return Err(format!(
+            "listen {listen} has no fixed port: ssp probe --server names the address"
+        ));
     }
     let ip = match listen.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -104,7 +106,8 @@ impl Probed {
 /// One transport's round trip.
 #[derive(Debug, Serialize)]
 pub(crate) struct Leg {
-    /// A DNS answer came back through the server.
+    /// A DNS reply came back through the server; `note` says when it held
+    /// no address, or was not a usable answer.
     pub(crate) ok: bool,
     /// From connecting (TCP) or sending (UDP) to the answer.
     pub(crate) ms: Option<u64>,
@@ -261,19 +264,33 @@ fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
         .map_err(|e| e.to_string())?;
     stream.write_all(&wire).map_err(|e| format!("send: {e}"))?;
 
-    let read = |stream: &mut TcpStream, buf: &mut [u8]| {
+    // Before the reply's head the key is unproven; after it, only the way
+    // out can be at fault.
+    let read = |stream: &mut TcpStream, buf: &mut [u8], replied: bool| {
         stream.read_exact(buf).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut if replied => format!(
+                "the reply stopped partway: {} did not finish answering within {}s",
+                options.target,
+                options.timeout.as_secs()
+            ),
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => no_reply(options, false),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset if replied => {
+                format!(
+                    "the reply stopped partway: {} closed the connection",
+                    options.target
+                )
+            }
             io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => format!(
-                "the server closed the connection: it could not reach {}, or the rules \
-                 reject it (ssp route trace {})",
+                "the server closed the connection without a reply: it could not reach {}, \
+                 the rules reject it (ssp route trace {}), or, after tcp.reject_hold, \
+                 the PSK does not match",
                 options.target, options.target
             ),
             _ => e.to_string(),
         })
     };
     let mut head = vec![0u8; response_fixed_len(method)];
-    read(&mut stream, &mut head)?;
+    read(&mut stream, &mut head, false)?;
     let mut reader = open_response_head(psk, &mut head, &salt, now())
         .map_err(|e| format!("the reply did not authenticate: {e}"))?;
     let mut message = Vec::new();
@@ -287,7 +304,7 @@ fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
             }
         }
         let chunk = &mut buf[..reader.needed()];
-        read(&mut stream, chunk)?;
+        read(&mut stream, chunk, true)?;
         if let Chunk::Payload(plain) = reader
             .open(chunk)
             .map_err(|e| format!("the reply did not authenticate: {e}"))?

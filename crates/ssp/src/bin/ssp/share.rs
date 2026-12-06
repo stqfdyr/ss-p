@@ -52,15 +52,8 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
     } else {
         keys::mask_psk(&psk)
     };
-    let bracketed = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.clone()
-    };
-    let mut url = format!(
-        "ss://{}:{secret}@{bracketed}:{port}",
-        percent_encode(method)
-    );
+    let (host, in_url) = url_host(&host).map_err(Failure::Usage)?;
+    let mut url = format!("ss://{}:{secret}@{in_url}:{port}", percent_encode(method));
     if let Some(tag) = &options.tag {
         url.push('#');
         url.push_str(&percent_encode(tag));
@@ -83,6 +76,34 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
             )
         }
     })
+}
+
+/// `text` as given, brackets dropped, and as the URL's host: an IP
+/// address (IPv6 in brackets) or a DNS name, nothing a URL would read as
+/// something else.
+fn url_host(text: &str) -> Result<(String, String), String> {
+    let bare = text
+        .strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .unwrap_or(text);
+    if let Ok(ip) = bare.parse::<std::net::Ipv6Addr>() {
+        return Ok((ip.to_string(), format!("[{ip}]")));
+    }
+    let name = text.strip_suffix('.').unwrap_or(text);
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if name.len() <= 253 && name.split('.').all(label) {
+        Ok((text.to_owned(), text.to_owned()))
+    } else {
+        Err(format!(
+            "--host {text:?} is neither an IP address nor a DNS name"
+        ))
+    }
 }
 
 /// RFC 3986: everything but unreserved characters as `%XX`.
@@ -114,5 +135,31 @@ mod tests {
             "2022-blake3-aes-256-gcm"
         );
         assert_eq!(percent_encode("a b~é"), "a%20b~%C3%A9");
+    }
+
+    #[test]
+    fn hosts_are_addresses_or_dns_names() {
+        let host = |text| url_host(text).map(|(_, in_url)| in_url);
+        assert_eq!(host("203.0.113.5").unwrap(), "203.0.113.5");
+        assert_eq!(host("2001:db8::1").unwrap(), "[2001:db8::1]");
+        assert_eq!(host("[2001:db8::1]").unwrap(), "[2001:db8::1]");
+        assert_eq!(url_host("[2001:db8::1]").unwrap().0, "2001:db8::1");
+        assert_eq!(host("ss.example.com.").unwrap(), "ss.example.com.");
+        assert_eq!(host("xn--fsq.example").unwrap(), "xn--fsq.example");
+        for bad in [
+            "",
+            "fe80::1%eth0",
+            "[203.0.113.5]",
+            "a@b",
+            "a/b",
+            "a#b",
+            "a b",
+            "a..b",
+            "-a.com",
+            "[::1",
+            &"a".repeat(64),
+        ] {
+            assert!(host(bad).is_err(), "{bad:?}");
+        }
     }
 }

@@ -158,7 +158,7 @@ pub(crate) struct ShareArgs {
     #[arg(long)]
     pub(crate) host: Option<String>,
     /// Port clients connect to; default: the listen port
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub(crate) port: Option<u16>,
     /// Name clients show for the server
     #[arg(long)]

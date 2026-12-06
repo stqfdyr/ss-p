@@ -124,13 +124,14 @@ ssp rule-set match [-f source|binary] <rule-set> <domain|ip>
 ssp dns lookup [-4|-6] <name> 经运行中服务端的解析器与缓存查一个名字
 ssp dns flush                 清空运行中服务端的 DNS 缓存
 ssp log level [level]         查看日志级别，或临时改到下次重载
-ssp probe [--tcp|--udp] [--target ip:port] [--name 名字]
+ssp probe [--tcp|--udp] [--server ip:port] [--target ip:port] [--name 名字] [--timeout 秒]
                               用配置里的 PSK 像客户端一样连本机服务，经它发一个
                               DNS 查询，报 TCP 与 UDP 各自通不通、耗时多少
 ssp doctor [--no-probe]       逐项检查：配置、PSK 文件权限、运行中的服务、它跑的是不是
                               这份文件、规则集、DNS、探测
-ssp share --host 地址 [--port n] [--tag 名字] [--reveal]
-                              客户端导入用的 ss:// 链接（SIP002）；不加 --reveal 时 PSK 打码
+ssp share [--host 地址] [--port n] [--tag 名字] [--reveal]
+                              客户端导入用的 ss:// 链接（SIP002）；不加 --reveal 时 PSK 打码；
+                              监听在通配或回环地址时要给 --host
 ssp generate psk [METHOD]     生成随机 PSK
 ssp version
 ssp commands                  列出全部命令与参数

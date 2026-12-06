@@ -7,7 +7,8 @@ use serde::Serialize;
 use ssp::{
     config::{Checked, Config},
     control::{
-        self, DnsAnswer, Request, RuleSetKind, RuleSets, Status as ServerStatus, UpdateResult,
+        self, DnsAnswer, LogLevels, Request, RuleSetKind, RuleSets, Status as ServerStatus,
+        UpdateResult,
     },
     fetch,
     keys::{self, Effective},
@@ -147,7 +148,7 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
         match leg {
             Some(leg) => report.add(
                 name,
-                if leg.ok { Status::Pass } else { Status::Fail },
+                leg_status(leg),
                 format!(
                     "{} via {}: {}",
                     probed.server,
@@ -160,7 +161,17 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
     }
 }
 
-/// Who can read the key.
+/// A round trip through the server that brought back no address still
+/// shows the server works; what the DNS server said is worth a look.
+fn leg_status(leg: &probe::Leg) -> Status {
+    match (leg.ok, &leg.note) {
+        (false, _) => Status::Fail,
+        (true, Some(_)) => Status::Warn,
+        (true, None) => Status::Pass,
+    }
+}
+
+/// Who can get at the key: group and others should have no access at all.
 fn psk(report: &mut Report, checked: &Checked, path: &Path) {
     let text: Option<toml::Table> = checked.config.text.as_str().parse().ok();
     let file = text
@@ -170,21 +181,22 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
     let Some(file) = file else {
         // Inline: the configuration file is the key file.
         match std::fs::metadata(path) {
-            Ok(meta) if meta.mode() & 0o044 != 0 => report.add(
+            Ok(meta) if meta.mode() & 0o077 != 0 => report.add(
                 "psk",
                 Status::Warn,
                 format!(
-                    "the PSK is inline and {} is readable by others (mode {:o}): \
+                    "the PSK is inline and {} is open to group or others (mode {:o}): \
                      move it to psk_file, or make the file 0600",
                     path.display(),
                     meta.mode() & 0o777
                 ),
             ),
-            _ => report.add(
+            Ok(_) => report.add(
                 "psk",
                 Status::Pass,
-                "inline, in a file only its owner reads",
+                "inline, in a file only its owner can open",
             ),
+            Err(e) => report.add("psk", Status::Warn, format!("{}: {e}", path.display())),
         }
         return;
     };
@@ -205,16 +217,17 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
             "psk",
             Status::Warn,
             format!(
-                "{} is readable by others (mode {:o}): make it 0600",
+                "{} is open to group or others (mode {:o}): make it 0600",
                 file.display(),
                 meta.mode() & 0o777
             ),
         ),
-        _ => report.add(
+        Ok(_) => report.add(
             "psk",
             Status::Pass,
-            format!("{} is readable only by its owner", file.display()),
+            format!("{} can be opened only by its owner", file.display()),
         ),
+        Err(e) => report.add("psk", Status::Warn, format!("{}: {e}", file.display())),
     }
 }
 
@@ -257,31 +270,7 @@ fn server(report: &mut Report, socket: &Path, text: &str) {
             format!("the last reload failed: {error}"),
         );
     }
-    let running = control::request::<Effective>(socket, &Request::Config);
-    match (running, keys::effective(text, false)) {
-        (Ok(running), Ok(file)) => {
-            let changes = keys::diff(&running.config, &file.config);
-            if changes.is_empty() {
-                report.add(
-                    "config in force",
-                    Status::Pass,
-                    "the server runs this file as it is",
-                );
-            } else {
-                report.add(
-                    "config in force",
-                    Status::Warn,
-                    format!(
-                        "{} key(s) differ from the file: ssp config diff lists them, \
-                         ssp reload applies them",
-                        changes.len()
-                    ),
-                );
-            }
-        }
-        (Err(e), _) => report.add("config in force", Status::Fail, e.to_string()),
-        (_, Err(e)) => report.add("config in force", Status::Fail, e),
-    }
+    config_in_force(report, socket, text);
     match control::request::<RuleSets>(socket, &Request::RuleSets) {
         Ok(sets) => rule_sets(report, &sets),
         Err(e) => report.add("rule-sets", Status::Fail, e.to_string()),
@@ -305,14 +294,71 @@ fn server(report: &mut Report, socket: &Path, text: &str) {
                     .iter()
                     .filter_map(|a| a.error.as_ref().map(|e| format!("{:?}: {e}", a.family)))
                     .collect();
-                report.add(
-                    "dns",
-                    Status::Fail,
-                    format!("example.com: no address; {}", errors.join("; ")),
-                );
+                let why = if errors.is_empty() {
+                    "the name has no address (a negative answer)".to_owned()
+                } else {
+                    errors.join("; ")
+                };
+                report.add("dns", Status::Fail, format!("example.com: {why}"));
             }
         }
         Err(e) => report.add("dns", Status::Fail, e.to_string()),
+    }
+}
+
+/// Whether the server runs the file as it stands. A temporary log level
+/// is reported on its own: a reload, which applies the file, also drops it.
+fn config_in_force(report: &mut Report, socket: &Path, text: &str) {
+    let mut running = match control::request::<Effective>(socket, &Request::Config) {
+        Ok(running) => running,
+        Err(e) => {
+            report.add("config in force", Status::Fail, e.to_string());
+            return;
+        }
+    };
+    let file = match keys::effective(text, false) {
+        Ok(file) => file,
+        Err(e) => {
+            report.add("config in force", Status::Fail, e);
+            return;
+        }
+    };
+    match control::request::<LogLevels>(socket, &Request::LogLevel { level: None }) {
+        Ok(levels) if levels.level != levels.configured => {
+            running.overlay(&["log", "level"], levels.configured.name().into());
+            report.add(
+                "log level",
+                Status::Warn,
+                format!(
+                    "{} for now, {} configured: until the next reload (ssp log level {})",
+                    levels.level.name(),
+                    levels.configured.name(),
+                    levels.configured.name()
+                ),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => report.add("log level", Status::Fail, e.to_string()),
+    }
+    let changes = keys::diff(&running.config, &file.config);
+    if changes.is_empty() {
+        report.add(
+            "config in force",
+            Status::Pass,
+            "the server runs this file as it is",
+        );
+    } else {
+        let keys: Vec<&str> = changes.iter().map(|c| c.key.as_str()).collect();
+        report.add(
+            "config in force",
+            Status::Warn,
+            format!(
+                "{} key(s) differ from the file ({}): ssp config diff shows how, \
+                 ssp reload applies them",
+                keys.len(),
+                keys.join(", ")
+            ),
+        );
     }
 }
 
@@ -348,5 +394,27 @@ fn rule_sets(report: &mut Report, sets: &RuleSets) {
             Status::Pass,
             format!("{fine} of {} in force", sets.rule_sets.len()),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_without_an_address_warns() {
+        let leg = |ok, note: Option<&str>| probe::Leg {
+            ok,
+            ms: ok.then_some(1),
+            addrs: Vec::new(),
+            note: note.map(str::to_owned),
+            error: (!ok).then(|| "no reply".to_owned()),
+        };
+        assert_eq!(leg_status(&leg(true, None)), Status::Pass);
+        assert_eq!(
+            leg_status(&leg(true, Some("the DNS server answered, but rcode 2"))),
+            Status::Warn
+        );
+        assert_eq!(leg_status(&leg(false, None)), Status::Fail);
     }
 }
