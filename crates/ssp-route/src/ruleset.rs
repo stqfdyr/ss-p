@@ -64,7 +64,7 @@ pub(crate) const MAX_VERSION: u8 = 5;
 
 /// Most bytes of rule-set source: JSON text, or the inflated body of a
 /// binary rule-set. Published sets are at most a few hundred KiB.
-pub(crate) const MAX_BODY: usize = 16 << 20;
+pub const MAX_BODY: usize = 16 << 20;
 
 /// What one rule-set may compile to. A rule-set can come from a remote URL,
 /// and its size says little about its compiled size: measured, a 1 KiB

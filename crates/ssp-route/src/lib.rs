@@ -30,7 +30,7 @@ pub use error::{Error, Result};
 pub use options::{HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, RuleOptions};
 pub use quic::{MAX_HELLO, QuicProgress, QuicSniffer};
 pub use router::Router;
-pub use ruleset::RuleSet;
+pub use ruleset::{MAX_BODY, RuleSet};
 pub use sniff::{MAX_STREAM_SNIFF, StreamProgress, server_speaks_first, sniff_stream};
 
 use std::net::{IpAddr, SocketAddr};
