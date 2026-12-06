@@ -203,15 +203,16 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
     };
     let file = path.parent().unwrap_or_else(|| Path::new(".")).join(file);
     if !checked.key_checked {
-        // Only a lack of permission may be this process's alone; anything
-        // else stops the server from loading the file too.
-        let (status, hint) = match std::fs::File::open(&file) {
+        // A lack of permission may be this process's alone, and systemd
+        // credentials exist only while the unit runs; anything else stops
+        // the server from loading the file too.
+        let (status, hint) = match std::fs::read_to_string(&file) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
                 Status::Warn,
                 format!("{e}: run as root, or check it as the service user"),
             ),
             Err(e) if file.starts_with("/run/credentials") => (
-                Status::Fail,
+                Status::Skip,
                 format!("{e}: systemd provides it only while the unit runs"),
             ),
             Err(e) => (Status::Fail, e.to_string()),
@@ -285,8 +286,9 @@ fn server(report: &mut Report, socket: &Path, path: &Path, text: &str) {
         std::fs::canonicalize(path)
             .is_ok_and(|path| std::fs::canonicalize(&running).is_ok_and(|running| running == path))
     });
+    let configured = log_level(report, socket);
     if same_file {
-        config_in_force(report, socket, text);
+        config_in_force(report, socket, text, configured);
     } else {
         report.add(
             "config in force",
@@ -344,9 +346,35 @@ fn server_file(status: &ServerStatus) -> Option<std::path::PathBuf> {
     Some(cwd.join(file))
 }
 
-/// Whether the server runs the file as it stands. A temporary log level
-/// is reported on its own: a reload, which applies the file, also drops it.
-fn config_in_force(report: &mut Report, socket: &Path, text: &str) {
+/// A temporary log level, reported on its own: a reload, which applies the
+/// file, also drops it. `None` when the levels are unknown.
+fn log_level(report: &mut Report, socket: &Path) -> Option<LogLevels> {
+    match control::request::<LogLevels>(socket, &Request::LogLevel { level: None }) {
+        Ok(levels) => {
+            if levels.level != levels.configured {
+                report.add(
+                    "log level",
+                    Status::Warn,
+                    format!(
+                        "{} for now, {} configured: until the next reload (ssp log level {})",
+                        levels.level.name(),
+                        levels.configured.name(),
+                        levels.configured.name()
+                    ),
+                );
+            }
+            Some(levels)
+        }
+        Err(e) => {
+            report.add("log level", Status::Fail, e.to_string());
+            None
+        }
+    }
+}
+
+/// Whether the server runs the file as it stands, a temporary log level
+/// aside.
+fn config_in_force(report: &mut Report, socket: &Path, text: &str, levels: Option<LogLevels>) {
     let mut running = match control::request::<Effective>(socket, &Request::Config) {
         Ok(running) => running,
         Err(e) => {
@@ -361,30 +389,16 @@ fn config_in_force(report: &mut Report, socket: &Path, text: &str) {
             return;
         }
     };
-    match control::request::<LogLevels>(socket, &Request::LogLevel { level: None }) {
-        Ok(levels) if levels.level != levels.configured => {
-            running.overlay(&["log", "level"], levels.configured.name().into());
-            report.add(
-                "log level",
-                Status::Warn,
-                format!(
-                    "{} for now, {} configured: until the next reload (ssp log level {})",
-                    levels.level.name(),
-                    levels.configured.name(),
-                    levels.configured.name()
-                ),
-            );
-        }
-        Ok(_) => {}
-        Err(e) => {
-            report.add("log level", Status::Fail, e.to_string());
-            report.add(
-                "config in force",
-                Status::Skip,
-                "the log level in force is unknown",
-            );
-            return;
-        }
+    let Some(levels) = levels else {
+        report.add(
+            "config in force",
+            Status::Skip,
+            "the log level in force is unknown",
+        );
+        return;
+    };
+    if levels.level != levels.configured {
+        running.overlay(&["log", "level"], levels.configured.name().into());
     }
     let changes = keys::diff(&running.config, &file.config);
     if changes.is_empty() {

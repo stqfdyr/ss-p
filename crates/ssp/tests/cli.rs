@@ -1068,7 +1068,6 @@ fn doctor_follows_the_running_server(dir: &Path, file: &Path) {
         Some("pass"),
         "{report}"
     );
-    ssp(&["log", "level", "info", "-c", cfg]);
     // Another file naming the same socket is not the one the server reloads.
     let other = dir.join("other.toml");
     fs::copy(file, &other).unwrap();
@@ -1090,6 +1089,8 @@ fn doctor_follows_the_running_server(dir: &Path, file: &Path) {
             .contains("a reload re-reads its own file"),
         "{report}"
     );
+    assert_eq!(check_status(&report, "log level").as_deref(), Some("warn"));
+    ssp(&["log", "level", "info", "-c", cfg]);
     fs::write(
         file,
         read(file).replace("level = \"info\"", "level = \"debug\""),
@@ -1226,6 +1227,7 @@ fn doctor_checks_who_can_open_the_psk() {
         report.to_string().contains("only while the unit runs"),
         "{report}"
     );
+    assert_eq!(check_status(&report, "psk").as_deref(), Some("skip"));
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1274,7 +1276,7 @@ fn probe_explains_a_silent_or_closing_server() {
     // A wildcard listen address is probed on loopback.
     for (listen, server) in [
         ("0.0.0.0:7", "127.0.0.1:7"),
-        ("[::]:7", "[::1]:7"),
+        ("[::]:7", "127.0.0.1:7"),
         ("[::ffff:0.0.0.0]:7", "127.0.0.1:7"),
         ("192.0.2.7:7", "192.0.2.7:7"),
     ] {
@@ -1309,6 +1311,11 @@ fn share_prints_a_sip002_link() {
             "\"127.0.0.1:1\", \"[::ffff:192.0.2.7]:8389\"",
             "@192.0.2.7:8389",
         ),
+        ("\"[fe80::1%2]:1\", \"192.0.2.7:8390\"", "@192.0.2.7:8390"),
+        (
+            "\"169.254.0.1:1\", \"[::1]:1\", \"[2001:db8::7]:8391\"",
+            "@[2001:db8::7]:8391",
+        ),
     ] {
         fs::write(
             &file,
@@ -1318,6 +1325,9 @@ fn share_prints_a_sip002_link() {
         let listened = stdout(&ssp(&["share", "-c", cfg]));
         assert!(listened.contains(link), "{listened}");
     }
+    // A given host takes the first listener's port.
+    let listened = stdout(&ssp(&["share", "-c", cfg, "--host", "vpn.example"]));
+    assert!(listened.contains("@vpn.example:1"), "{listened}");
     fs::write(
         &file,
         config(8388, "info", "").replace("127.0.0.1", "[::ffff:0.0.0.0]"),

@@ -131,7 +131,8 @@ ssp doctor [--no-probe]       逐项检查：配置、PSK 文件权限、运行�
                               这份文件、规则集、DNS、探测
 ssp share [--host 地址] [--port n] [--tag 名字] [--reveal]
                               客户端导入用的 ss:// 链接（SIP002）；不加 --reveal 时 PSK 打码；
-                              监听在通配或回环地址时要给 --host
+                              主机默认取第一个非通配、非回环、非链路本地的监听地址，
+                              没有这样的地址时要给 --host
 ssp generate psk [METHOD]     生成随机 PSK
 ssp version
 ssp commands                  列出全部命令与参数

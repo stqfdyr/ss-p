@@ -1,6 +1,6 @@
 //! `ssp share`: the SIP002 link clients import.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, net::IpAddr};
 
 use base64::Engine as _;
 use serde::Serialize;
@@ -26,18 +26,20 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         revealed: bool,
     }
     let config = crate::load(&options.config.config)?;
-    // A wildcard or loopback address (IPv4-mapped ones bind as IPv4) is
-    // not one to hand to clients.
-    let reachable = config.listen.iter().find(|a| {
-        let ip = a.ip().to_canonical();
-        !ip.is_unspecified() && !ip.is_loopback()
+    // A wildcard, loopback or link-local address (IPv4-mapped ones bind as
+    // IPv4) is not one to hand to clients. A given --host may name any of
+    // the listeners: the port is then the first one's.
+    let reachable = config.listen.iter().find(|a| match a.ip().to_canonical() {
+        IpAddr::V4(ip) => !(ip.is_unspecified() || ip.is_loopback() || ip.is_link_local()),
+        IpAddr::V6(ip) => !(ip.is_unspecified() || ip.is_loopback() || ip.is_unicast_link_local()),
     });
-    let listen = *reachable
-        .or(config.listen.first())
+    let first = config
+        .listen
+        .first()
         .ok_or_else(|| Failure::Failed("no listen address".to_owned()))?;
-    let host = match (options.host, reachable) {
-        (Some(host), _) => host,
-        (None, Some(listen)) => listen.ip().to_canonical().to_string(),
+    let (host, listen) = match (options.host, reachable) {
+        (Some(host), _) => (host, *first),
+        (None, Some(listen)) => (listen.ip().to_canonical().to_string(), *listen),
         (None, None) => {
             return Err(Failure::Usage(
                 "no listen address is one clients reach: give --host".to_owned(),
@@ -95,12 +97,16 @@ fn url_host(text: &str) -> Result<(String, String), String> {
         return Ok((ip.to_string(), format!("[{ip}]")));
     }
     let name = text.strip_suffix('.').unwrap_or(text);
-    // A numeric last label makes the whole an IPv4 address to a URL parser.
-    if name
-        .rsplit('.')
-        .next()
-        .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
-    {
+    // A last label that is a number, decimal or 0x hex, makes the whole an
+    // IPv4 address to a WHATWG URL parser.
+    let numeric = |l: &str| {
+        let hex = l.strip_prefix("0x").or_else(|| l.strip_prefix("0X"));
+        match hex {
+            Some(digits) => digits.bytes().all(|b| b.is_ascii_hexdigit()),
+            None => !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()),
+        }
+    };
+    if name.rsplit('.').next().is_some_and(numeric) {
         return text
             .parse::<std::net::Ipv4Addr>()
             .map(|ip| (ip.to_string(), ip.to_string()))
@@ -158,6 +164,7 @@ mod tests {
         let host = |text| url_host(text).map(|(_, in_url)| in_url);
         assert_eq!(host("203.0.113.5").unwrap(), "203.0.113.5");
         assert_eq!(host("a1.example.123a").unwrap(), "a1.example.123a");
+        assert_eq!(host("a.0xg").unwrap(), "a.0xg");
         assert_eq!(host("2001:db8::1").unwrap(), "[2001:db8::1]");
         assert_eq!(host("[2001:db8::1]").unwrap(), "[2001:db8::1]");
         assert_eq!(url_host("[2001:db8::1]").unwrap().0, "2001:db8::1");
@@ -178,6 +185,8 @@ mod tests {
             "203.0.113",
             "01.2.3.4",
             "203.0.113.5.",
+            "node.0x1f",
+            "node.0X",
             &"a".repeat(64),
         ] {
             assert!(host(bad).is_err(), "{bad:?}");

@@ -29,7 +29,8 @@ use crate::{
 const FALLBACK_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
 
 /// Where a client on this host reaches the server: the first listen
-/// address, loopback for a wildcard (an IPv4-mapped one binds as IPv4).
+/// address, 127.0.0.1 for a wildcard. An IPv6 wildcard is bound dual-stack,
+/// and IPv4 loopback is there even where IPv6 is off on `lo`.
 fn local_server(config: &Config) -> Result<SocketAddr, String> {
     let mut listen = *config.listen.first().ok_or("no listen address")?;
     if listen.port() == 0 {
@@ -37,10 +38,8 @@ fn local_server(config: &Config) -> Result<SocketAddr, String> {
             "listen {listen} has no fixed port: ssp probe --server names the address"
         ));
     }
-    match listen.ip().to_canonical() {
-        IpAddr::V4(ip) if ip.is_unspecified() => listen.set_ip(Ipv4Addr::LOCALHOST.into()),
-        IpAddr::V6(ip) if ip.is_unspecified() => listen.set_ip(Ipv6Addr::LOCALHOST.into()),
-        _ => {}
+    if listen.ip().to_canonical().is_unspecified() {
+        listen = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), listen.port());
     }
     Ok(listen)
 }
@@ -253,9 +252,14 @@ fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
     let deadline = start + options.timeout;
     let mut stream = TcpStream::connect_timeout(&options.server, options.timeout)
         .map_err(|e| format!("connect {}: {e}", options.server))?;
-    stream
-        .set_write_timeout(Some(options.timeout))
-        .map_err(|e| e.to_string())?;
+    let left = || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(io::Error::from(io::ErrorKind::TimedOut))
+        } else {
+            Ok(left)
+        }
+    };
     let method = psk.method();
     let mut salt = [0u8; 32];
     let salt = &mut salt[..method.salt_len()];
@@ -269,19 +273,30 @@ fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
     RequestSealer::new(psk, salt)
         .seal_head(&Address::Ip(options.target), 0, &payload, now(), &mut wire)
         .map_err(|e| e.to_string())?;
-    stream.write_all(&wire).map_err(|e| format!("send: {e}"))?;
+    left()
+        .and_then(|left| stream.set_write_timeout(Some(left)))
+        .and_then(|()| stream.write_all(&wire))
+        .map_err(|e| format!("send: {e}"))?;
 
     // Before the reply's head the key is unproven; after it, only the way
     // out can be at fault.
-    // One deadline for the whole leg, as for UDP.
+    // One deadline for the whole leg, as for UDP: each recv gets only the
+    // time left, so a reply trickling in cannot stretch it.
     let read = |stream: &mut TcpStream, buf: &mut [u8], replied: bool| {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let read = if left.is_zero() {
-            Err(io::ErrorKind::TimedOut.into())
-        } else {
-            stream
-                .set_read_timeout(Some(left))
-                .and_then(|()| stream.read_exact(buf))
+        let mut filled = 0;
+        let read = loop {
+            if filled == buf.len() {
+                break Ok(());
+            }
+            match left()
+                .and_then(|left| stream.set_read_timeout(Some(left)))
+                .and_then(|()| stream.read(&mut buf[filled..]))
+            {
+                Ok(0) => break Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
         };
         read.map_err(|e: io::Error| match e.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut if replied => format!(
