@@ -860,14 +860,17 @@ fn compile_refuses_what_would_not_load() {
     };
     assert!(unversioned.to_binary().is_err());
     assert!(PlainRuleSet::from_json(br#"{"version":0,"rules":[]}"#).is_err());
-    // A long entry with a control character names the character, not a
-    // raw prefix that would forge a log line.
+    // A long entry with a control character is quoted escaped and cut
+    // short: remote content must not forge or flood log lines.
     let forged = format!(
         r#"{{"version":3,"rules":[{{"domain":"\nWARN {}"}}]}}"#,
         "a".repeat(300)
     );
     let err = compile(&forged).unwrap_err();
-    assert!(err.contains("control character"), "{err}");
+    assert!(
+        err.contains(r#""\nWARN aaaaaaaaaa"...: control character"#),
+        "{err}"
+    );
     // Entries no name can match, or that would corrupt the binary trie.
     for entry in ["a\rb", "a\nb", &"a".repeat(256)] {
         let json = format!(r#"{{"version":3,"rules":[{{"domain_suffix":{entry:?}}}]}}"#);
@@ -932,6 +935,15 @@ fn rule_set_json_is_counted_before_parsing() {
     let keyword = r#"\"{[,"#.repeat(9000);
     let json = format!(r#"{{"version":3,"rules":[{{"domain_keyword":"{keyword}"}}]}}"#);
     assert!(RuleSet::from_json(json.as_bytes()).is_ok());
+}
+
+#[test]
+fn client_only_entries_are_budgeted() {
+    let ports = vec!["1"; 999_999].join(",");
+    let json =
+        format!(r#"{{"version":3,"rules":[{{"port":[{ports}],"process_name":["a","b"]}}]}}"#);
+    let err = RuleSet::from_json(json.as_bytes()).unwrap_err().to_string();
+    assert!(err.contains("list entries"), "{err}");
 }
 
 #[test]

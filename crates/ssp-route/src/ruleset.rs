@@ -43,7 +43,9 @@ impl PlainRuleSet {
     /// Encodes as a binary rule-set (sing-box `rule-set compile`).
     ///
     /// # Errors
-    /// A rule that does not compile, or an item newer than the version.
+    /// A rule that does not compile, an item newer than the version, or an
+    /// encoding that would not load (version 1 writes each `domain_suffix`
+    /// as two keys, which can pass the budget).
     pub fn to_binary(&self) -> Result<Vec<u8>> {
         srs_write::write(self)
     }
@@ -223,7 +225,8 @@ impl RuleSet {
     /// Parses a source-format (JSON) rule-set.
     ///
     /// # Errors
-    /// Not valid JSON, an unsupported version, or an invalid rule.
+    /// Not valid JSON, an unsupported version, an invalid rule, or more
+    /// than a rule-set may hold (see [`PlainRuleSet::from_json`]).
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
         Self::from_rules(&PlainRuleSet::from_json(bytes)?.rules)
     }
@@ -316,17 +319,23 @@ fn compile(
         .iter()
         .sum(),
     )?;
+    let (client_entries, client_bytes) = o.client_only_entries();
+    budget.entries(client_entries)?;
     budget.entry_bytes(
         [
+            &o.network,
             &o.domain,
             &o.domain_suffix,
             &o.domain_keyword,
             &o.domain_regex,
+            &o.source_port_range,
+            &o.port_range,
         ]
         .into_iter()
         .flatten()
         .map(String::len)
-        .sum(),
+        .sum::<usize>()
+            + client_bytes,
     )?;
     if !o.domain_regex.is_empty() {
         budget.regex(&o.domain_regex)?;

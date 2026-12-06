@@ -260,6 +260,45 @@ pub struct HeadlessRuleOptions {
 
 impl HeadlessRuleOptions {
     /// Names of the client-only fields this rule uses.
+    /// Entries and string bytes of the client-only fields, charged to a
+    /// rule-set's budget as the binary paths charge them.
+    pub(crate) fn client_only_entries(&self) -> (usize, usize) {
+        let values = [
+            &self.query_type,
+            &self.process_name,
+            &self.process_path,
+            &self.process_path_regex,
+            &self.package_name,
+            &self.package_name_regex,
+            &self.network_type,
+            &self.wifi_ssid,
+            &self.wifi_bssid,
+            &self.default_interface_address,
+        ];
+        let interfaces = self
+            .network_interface_address
+            .as_ref()
+            .map_or(&[][..], |m| &m.0[..]);
+        let entries = values.iter().map(|v| v.len()).sum::<usize>()
+            + interfaces.len()
+            + interfaces.iter().map(|(_, p)| p.len()).sum::<usize>();
+        let strings = [
+            &self.process_name,
+            &self.process_path,
+            &self.process_path_regex,
+            &self.package_name,
+            &self.package_name_regex,
+            &self.wifi_ssid,
+            &self.wifi_bssid,
+        ];
+        let bytes = strings
+            .iter()
+            .flat_map(|v| v.iter())
+            .map(|v| v.as_str().map_or(0, str::len))
+            .sum();
+        (entries, bytes)
+    }
+
     pub(crate) fn client_only_fields(&self) -> Vec<&'static str> {
         let lists: [(&'static str, usize); 11] = [
             ("query_type", self.query_type.len()),

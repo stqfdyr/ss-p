@@ -279,17 +279,20 @@ impl<'a> Reader<'a, '_> {
             ITEM_QUERY_TYPE => {
                 let count = self.count(2)?;
                 self.bytes(count * 2)?;
+                self.budget.entries(count)?;
                 (count, "query_type")
             }
             ITEM_NETWORK_TYPE => {
                 let count = self.count(1)?;
                 self.bytes(count)?;
+                self.budget.entries(count)?;
                 (count, "network_type")
             }
             ITEM_NETWORK_IS_EXPENSIVE => (1, "network_is_expensive"),
             ITEM_NETWORK_IS_CONSTRAINED => (1, "network_is_constrained"),
             ITEM_NETWORK_INTERFACE_ADDRESS => {
                 let entries = self.count(2)?;
+                self.budget.entries(entries)?;
                 for _ in 0..entries {
                     self.byte()?;
                     self.skip_prefixes()?;
@@ -340,19 +343,23 @@ impl<'a> Reader<'a, '_> {
             .collect()
     }
 
-    /// Returns the count skipped.
+    /// Returns the count skipped. Charged as if kept, so loading and
+    /// decompiling a set agree on whether it fits.
     fn skip_strings(&mut self) -> Result<usize> {
         let count = self.count(1)?;
+        self.budget.entries(count)?;
         for _ in 0..count {
             let len = self.count(1)?;
+            self.budget.entry_bytes(len)?;
             self.bytes(len)?;
         }
         Ok(count)
     }
 
-    /// Returns the count skipped.
+    /// Returns the count skipped, charged as [`Self::skip_strings`] does.
     fn skip_prefixes(&mut self) -> Result<usize> {
         let count = self.count(6)?;
+        self.budget.entries(count)?;
         for _ in 0..count {
             self.ip_bytes()?;
             self.byte()?; // prefix length
@@ -425,7 +432,7 @@ impl<'a> Reader<'a, '_> {
         let mut set = DomainSet::default();
         let budget = &mut self.budget;
         trie.for_each_key(|key| {
-            budget.entry_bytes(key.len())?;
+            budget.entry_bytes(stored_len(key))?;
             match key.first() {
                 Some(&PREFIX_LABEL) => set.add_string_suffix(utf8(&key[1..])?),
                 Some(&ROOT_LABEL) => set.add_root_suffix(utf8(&key[1..])?),
@@ -480,6 +487,7 @@ impl Reader<'_, '_> {
             match item {
                 ITEM_QUERY_TYPE => {
                     let count = self.count(2)?;
+                    self.budget.entries(count)?;
                     o.query_type = (0..count)
                         .map(|_| {
                             let b = self.bytes(2)?;
@@ -514,6 +522,7 @@ impl Reader<'_, '_> {
                 ITEM_WIFI_BSSID => o.wifi_bssid = self.values()?,
                 ITEM_NETWORK_TYPE => {
                     let count = self.count(1)?;
+                    self.budget.entries(count)?;
                     o.network_type = self
                         .bytes(count)?
                         .iter()
@@ -600,7 +609,7 @@ impl Reader<'_, '_> {
         self.budget.entries(trie.key_count())?;
         let budget = &mut self.budget;
         trie.for_each_key(|key| {
-            budget.entry_bytes(key.len())?;
+            budget.entry_bytes(stored_len(key))?;
             match key.first() {
                 Some(&PREFIX_LABEL) => {
                     prefixed.insert(utf8(&key[1..])?.to_owned());
@@ -674,6 +683,15 @@ fn word(words: &[u8], i: usize) -> u64 {
 fn bit(words: &[u8], i: usize) -> bool {
     let w = i / 64;
     w * 8 < words.len() && word(words, w) >> (i % 64) & 1 == 1
+}
+
+/// Bytes of the name a trie key holds: the key without its suffix marker,
+/// as the source-format entry is charged.
+fn stored_len(key: &[u8]) -> usize {
+    match key.first() {
+        Some(&PREFIX_LABEL | &ROOT_LABEL) => key.len() - 1,
+        _ => key.len(),
+    }
 }
 
 impl Succinct<'_> {
@@ -1188,6 +1206,29 @@ mod tests {
         rule.extend([ITEM_FINAL, 0]);
         let body = rules(1, &rule);
         assert!(read_ok(&zlib(&body)).is_ok());
+        let err = decompile(&zlib(&body)).unwrap_err();
+        assert!(err.to_string().contains("list entries"), "{err}");
+    }
+
+    #[test]
+    fn client_only_entries_are_charged_alike() {
+        // 999 999 ports and two process names: one entry over, whether the
+        // set is loaded or decompiled.
+        let mut rule = vec![0, ITEM_PORT];
+        uvarint(&mut rule, 999_999);
+        rule.extend(std::iter::repeat_n([0, 80], 999_999).flatten());
+        rule.extend([ITEM_PROCESS_NAME, 2, 1, b'a', 1, b'b', ITEM_FINAL, 0]);
+        let body = rules(1, &rule);
+        assert!(error(&body).contains("list entries"));
+        let err = decompile(&zlib(&body)).unwrap_err();
+        assert!(err.to_string().contains("list entries"), "{err}");
+        // A network_type list is one entry per byte on both paths.
+        let mut rule = vec![0, ITEM_NETWORK_TYPE];
+        uvarint(&mut rule, 1_000_001);
+        rule.extend(std::iter::repeat_n(0, 1_000_001));
+        rule.extend([ITEM_FINAL, 0]);
+        let body = rules(1, &rule);
+        assert!(error(&body).contains("list entries"));
         let err = decompile(&zlib(&body)).unwrap_err();
         assert!(err.to_string().contains("list entries"), "{err}");
     }

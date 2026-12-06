@@ -328,13 +328,19 @@ fn check_domain_entry(entry: &str) -> Result<()> {
     if entry.is_empty() {
         return Err(Error::new("empty item is not allowed"));
     }
+    // Entries can come from a remote set: quote at most a short head.
+    let head = || {
+        let head: String = entry.chars().take(16).collect();
+        let more = if head.len() < entry.len() { "..." } else { "" };
+        format!("{head:?}{more}")
+    };
     if entry.bytes().any(|b| b.is_ascii_control()) {
-        return Err(Error::new(format!("{entry:?}: control character")));
+        return Err(Error::new(format!("{}: control character", head())));
     }
     if entry.len() > MAX_DOMAIN_LEN {
-        let head: String = entry.chars().take(16).collect();
         return Err(Error::new(format!(
-            "{head:?}...: longer than {MAX_DOMAIN_LEN} bytes"
+            "{}: longer than {MAX_DOMAIN_LEN} bytes",
+            head()
         )));
     }
     Ok(())
