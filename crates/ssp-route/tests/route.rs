@@ -651,6 +651,7 @@ fn override_address_must_be_a_host() {
     for (address, expected) in [
         ("1.2.3.4:80", "without brackets or a port"),
         ("[::1]", "without brackets or a port"),
+        ("192.0.2.1.", "without a final dot"),
         ("", "not an IP address or host name"),
         ("a..b", "not an IP address or host name"),
         ("a b.test", "not an IP address or host name"),

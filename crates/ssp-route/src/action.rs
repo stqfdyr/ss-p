@@ -1,7 +1,10 @@
 //! Rule actions (sing-box `option/rule_action.go`), restricted to what a
 //! server with direct outbounds needs.
 
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use crate::{Error, Result, RuleOptions, duration::parse_duration};
 
@@ -304,6 +307,9 @@ fn parse_host(text: &str) -> Result<Host> {
         ));
     }
     let name = text.strip_suffix('.').unwrap_or(text);
+    if name.parse::<Ipv4Addr>().is_ok() {
+        return Err(bad("write an IP address without a final dot"));
+    }
     let valid = !name.is_empty()
         && name.len() <= 253
         && name.split('.').all(|label| {

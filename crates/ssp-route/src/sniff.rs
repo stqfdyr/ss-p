@@ -19,9 +19,11 @@ pub enum StreamProgress {
     Done(Protocol, Option<Box<str>>),
 }
 
-/// How much of a stream is sniffed: the largest hello in one record. A
-/// hello spread over more records, or a request head, that has not ended
-/// within it is left unsniffed, as when the deadline passes.
+/// How much of a stream is sniffed: the largest hello in one record. Bytes
+/// past it are not looked at, even when already received, so the answer
+/// does not depend on how the stream was split into reads. A hello or
+/// request line seen but not ended within it is the protocol without a
+/// name; anything else unfinished is `Unknown`.
 pub const MAX_STREAM_SNIFF: usize = RECORD_HEADER + MAX_HELLO;
 
 /// Sniffs the start of a client's stream with `sniffers` (every stream
@@ -181,7 +183,11 @@ fn tls(payload: &[u8]) -> Found {
             // A record header cut short must still read as a handshake record.
             let fits = records.first().is_none_or(|&b| b == HANDSHAKE)
                 && records.get(1).is_none_or(|&b| b == 3);
-            return if fits { Found::More } else { Found::No };
+            return if fits {
+                more_unless_full(payload, Found::Yes(None))
+            } else {
+                Found::No
+            };
         };
         // Any 3.x record version: hellos are sent as 3.1 for compatibility.
         let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
@@ -266,7 +272,16 @@ fn http(payload: &[u8]) -> Found {
             return Found::Yes(host_of(line[colon + 1..].trim_ascii()));
         }
     }
-    Found::More
+    more_unless_full(payload, Found::Yes(None))
+}
+
+/// `More`, or `full` once the sniffed bytes are all there.
+fn more_unless_full(payload: &[u8], full: Found) -> Found {
+    if payload.len() < MAX_STREAM_SNIFF {
+        Found::More
+    } else {
+        full
+    }
 }
 
 /// Complete lines, without their LF or CRLF (RFC 9112 2.2 lets a recipient
@@ -475,7 +490,7 @@ mod tests {
             sniff_stream(&full, &[]),
             done(Protocol::Tls, Some("cap.test"))
         );
-        // In two records it ends past the bytes sniffed: settled there.
+        // In two records it ends past the bytes sniffed: TLS, no name.
         let split = records(&sized(MAX_HELLO), MAX_FRAGMENT / 2);
         assert_eq!(
             sniff_stream(&split[..MAX_STREAM_SNIFF - 1], &[]),
@@ -484,7 +499,7 @@ mod tests {
         for end in [MAX_STREAM_SNIFF, split.len()] {
             assert_eq!(
                 sniff_stream(&split[..end], &[]),
-                StreamProgress::Unknown,
+                done(Protocol::Tls, None),
                 "{end}"
             );
         }
@@ -510,7 +525,10 @@ mod tests {
             sniff_stream(&head[..MAX_STREAM_SNIFF - 1], &[]),
             StreamProgress::NeedMore
         );
-        assert_eq!(sniff_stream(&head, &[]), StreamProgress::Unknown);
+        assert_eq!(sniff_stream(&head, &[]), done(Protocol::Http, None));
+        // A first line that never ends is not a request line.
+        let long_line = vec![b'a'; MAX_STREAM_SNIFF];
+        assert_eq!(sniff_stream(&long_line, &[]), StreamProgress::Unknown);
     }
 
     #[test]
