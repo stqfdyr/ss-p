@@ -90,6 +90,13 @@ systemctl daemon-reload && systemctl enable --now ssp
 ssp run                       运行；SIGHUP 或 ssp reload 重载配置
 ssp check                     校验配置，列出警告
 ssp format [-w]               统一配置的排版，保留注释；-w 写回文件
+ssp config show [--live]      全部生效值，默认值补全并标出，PSK 只显示哈希
+ssp config get [--live] <键>  一个值，如 tcp.idle_timeout、route.rules[0].action
+ssp config set [--reload] <键> <值>
+ssp config unset [--reload] <键>
+                              改配置文件，保留注释；改完整份校验通过才写回，
+                              --reload 顺带让运行中的服务重载
+ssp config diff               运行中的配置与文件的差异，即重载会改什么
 ssp reload                    让运行中的服务重载：全换或全不换
 ssp status                    运行中服务的计数与生效的配置
 ssp conns [--tcp|--udp] [--peer ip] [--target 文本]

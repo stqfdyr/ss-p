@@ -44,6 +44,9 @@ pub(crate) enum Command {
         #[arg(short, long)]
         write: bool,
     },
+    /// Configuration values by key: show, get, set, unset, and what a reload would change
+    #[command(subcommand)]
+    Config(ConfigCommand),
     /// Make the running server re-read its configuration: all of it or, on error, none
     Reload(ControlArgs),
     /// Counters and the configuration in force of the running server
@@ -204,6 +207,63 @@ pub(crate) enum ConnsAction {
         #[arg(long, value_name = "IP")]
         peer: Option<std::net::IpAddr>,
     },
+}
+
+const KEY_HELP: &str = "Key path: tcp.idle_timeout, route.rules[0].action";
+const VALUE_HELP: &str = "A TOML value (5, true, [\"a\", \"b\"], { action = \"reject\" }); \
+                          other text is a string (10s). At an index one past the end of an \
+                          array, appended";
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ConfigCommand {
+    /// Every value, defaults filled in and marked; the PSK as a short hash
+    Show {
+        #[command(flatten)]
+        control: ControlArgs,
+        /// The configuration in force in the running server, not the file
+        #[arg(long)]
+        live: bool,
+        /// Show an inline PSK as it is
+        #[arg(long, conflicts_with = "live")]
+        reveal: bool,
+    },
+    /// One value; the default when the file leaves it out
+    Get {
+        #[command(flatten)]
+        control: ControlArgs,
+        /// The configuration in force in the running server, not the file
+        #[arg(long)]
+        live: bool,
+        /// Show an inline PSK as it is
+        #[arg(long, conflicts_with = "live")]
+        reveal: bool,
+        #[arg(help = KEY_HELP)]
+        key: String,
+    },
+    /// Set a value in the file, comments kept; written only if the whole file is then valid
+    Set {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Then make the running server re-read the file
+        #[arg(long)]
+        reload: bool,
+        #[arg(help = KEY_HELP)]
+        key: String,
+        #[arg(allow_hyphen_values = true, help = VALUE_HELP)]
+        value: String,
+    },
+    /// Remove a key or an array element from the file, so the default applies; checked as for set
+    Unset {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Then make the running server re-read the file
+        #[arg(long)]
+        reload: bool,
+        #[arg(help = KEY_HELP)]
+        key: String,
+    },
+    /// What a reload would change: the running server's configuration against the file
+    Diff(ControlArgs),
 }
 
 #[derive(Debug, Subcommand)]

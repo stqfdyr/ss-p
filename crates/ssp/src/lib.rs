@@ -8,6 +8,7 @@ mod dial;
 mod dns;
 pub mod fetch;
 pub mod format;
+pub mod keys;
 pub mod logging;
 pub mod notify;
 mod route;
