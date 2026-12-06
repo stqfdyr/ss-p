@@ -15,14 +15,20 @@ pub const MAX_ADDRS: usize = 16;
 const HEADER_LEN: usize = 12;
 const MAX_WIRE_NAME: usize = 255;
 const MAX_TEXT_NAME: usize = 253;
+/// Dotted form with the trailing dot: the wire form less its root byte.
+const MAX_DOTTED_NAME: usize = MAX_WIRE_NAME - 1;
 const OPT_LEN: usize = 11;
 const EDNS_UDP_SIZE: u16 = 1232;
 const CLASS_IN: u16 = 1;
 const TYPE_A: u16 = 1;
+const TYPE_NS: u16 = 2;
 const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const TYPE_AAAA: u16 = 28;
 const MAX_CNAME_HOPS: usize = 16;
+const FLAG_TC: u16 = 0x0200;
+/// RFC 2181 section 8: a TTL with the top bit set counts as zero.
+const MAX_TTL: u32 = (1 << 31) - 1;
 
 /// Address family of a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,7 +38,7 @@ pub enum Family {
 }
 
 impl Family {
-    fn qtype(self) -> u16 {
+    const fn qtype(self) -> u16 {
         match self {
             Self::V4 => TYPE_A,
             Self::V6 => TYPE_AAAA,
@@ -61,7 +67,11 @@ pub enum ResponseError {
     Truncated,
     /// The server failed (SERVFAIL, REFUSED, ...).
     #[error("server returned rcode {0}")]
-    Rcode(u8),
+    Rcode(u16),
+    /// A referral instead of an answer (RFC 2308 2.2: no addresses, and NS
+    /// without SOA in the authority section). Another server may answer.
+    #[error("referral instead of an answer")]
+    Referral,
     #[error("malformed response")]
     Malformed,
 }
@@ -87,13 +97,15 @@ pub fn encode_query(
         if label.is_empty() || label.len() > 63 || !label.bytes().all(|b| b.is_ascii_graphic()) {
             return None;
         }
-        out[at] = label.len() as u8;
+        let len = u8::try_from(label.len()).ok()?;
+        out[at] = len;
         out[at + 1..at + 1 + label.len()].copy_from_slice(label.as_bytes());
         at += 1 + label.len();
     }
     out[at] = 0;
     at += 1;
-    out[at..at + 4].copy_from_slice(&[0, family.qtype() as u8, 0, CLASS_IN as u8]);
+    out[at..at + 2].copy_from_slice(&family.qtype().to_be_bytes());
+    out[at + 2..at + 4].copy_from_slice(&CLASS_IN.to_be_bytes());
     at += 4;
     // OPT: root owner, type 41, class = UDP payload size, TTL 0, no options.
     let size = EDNS_UDP_SIZE.to_be_bytes();
@@ -133,10 +145,10 @@ pub fn parse_response(
     if !owner.eq_ignore_case(name) || qtype != family.qtype() || qclass != CLASS_IN {
         return Err(ResponseError::Mismatch);
     }
-    if flags & 0x0200 != 0 {
+    if flags & FLAG_TC != 0 {
         return Err(ResponseError::Truncated);
     }
-    let rcode = (flags & 0x000F) as u8;
+    let rcode = flags & 0x000F;
     if rcode != 0 && rcode != 3 {
         return Err(ResponseError::Rcode(rcode));
     }
@@ -188,11 +200,16 @@ pub fn parse_response(
     if !addrs.is_empty() && rcode == 0 {
         return Ok(Answer::Addresses { addrs, ttl });
     }
+    // No addresses: an SOA in the authority section makes a negative
+    // answer; NS records without one, a referral (RFC 2308 2.2). The header
+    // flags cannot tell them apart: a forwarder may leave RA clear.
     let mut negative = None;
+    let mut delegated = false;
     for _ in 0..ns {
         r.name(&mut owner)?;
         let (rtype, rclass, rttl, rdata) = r.record_header()?;
         if rtype != TYPE_SOA || rclass != CLASS_IN {
+            delegated |= rtype == TYPE_NS && rclass == CLASS_IN;
             r.skip(rdata)?;
             continue;
         }
@@ -203,11 +220,19 @@ pub fn parse_response(
         if r.at != end {
             return Err(ResponseError::Malformed);
         }
-        let minimum = u32::from_be_bytes([fixed[16], fixed[17], fixed[18], fixed[19]]);
+        let minimum = ttl_of([fixed[16], fixed[17], fixed[18], fixed[19]]);
         negative = Some(rttl.min(minimum));
         break;
     }
+    if rcode == 0 && delegated && negative.is_none() {
+        return Err(ResponseError::Referral);
+    }
     Ok(Answer::Negative { ttl: negative })
+}
+
+const fn ttl_of(raw: [u8; 4]) -> u32 {
+    let ttl = u32::from_be_bytes(raw);
+    if ttl > MAX_TTL { 0 } else { ttl }
 }
 
 fn push(addrs: &mut Vec<IpAddr>, ip: IpAddr, ttl: &mut u32, rttl: u32) {
@@ -219,20 +244,20 @@ fn push(addrs: &mut Vec<IpAddr>, ip: IpAddr, ttl: &mut u32, rttl: u32) {
 
 /// A decompressed name in dotted form, lowercased.
 struct NameBuf {
-    buf: [u8; MAX_WIRE_NAME],
+    buf: [u8; MAX_DOTTED_NAME],
     len: usize,
 }
 
 impl NameBuf {
     fn new() -> Self {
         Self {
-            buf: [0; MAX_WIRE_NAME],
+            buf: [0; MAX_DOTTED_NAME],
             len: 0,
         }
     }
 
     fn set(&mut self, name: &str) {
-        let n = name.len().min(MAX_WIRE_NAME);
+        let n = name.len().min(MAX_DOTTED_NAME);
         self.buf[..n].copy_from_slice(&name.as_bytes()[..n]);
         self.buf[..n].make_ascii_lowercase();
         self.len = n;
@@ -271,24 +296,23 @@ impl<'a> Reader<'a> {
         Ok(u16::from_be_bytes([b[0], b[1]]))
     }
 
-    /// Type, class, TTL and RDATA length; the length is checked against the message.
+    /// Type, class, TTL and RDATA length. Every caller consumes exactly the
+    /// RDATA length or fails, so a length past the message fails there.
     fn record_header(&mut self) -> Result<(u16, u16, u32, usize), ResponseError> {
         let b = self.take(10)?;
         let rdata = usize::from(u16::from_be_bytes([b[8], b[9]]));
-        if self.msg.len() - self.at < rdata {
-            return Err(ResponseError::Malformed);
-        }
         Ok((
             u16::from_be_bytes([b[0], b[1]]),
             u16::from_be_bytes([b[2], b[3]]),
-            u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
+            ttl_of([b[4], b[5], b[6], b[7]]),
             rdata,
         ))
     }
 
     /// Reads a possibly compressed name into `out`. Every pointer must point
     /// before the one that led to it, so decoding always terminates. A label
-    /// containing a dot is rejected: in dotted form it would alias another name.
+    /// containing a dot is rejected: in dotted form it would alias another
+    /// name. So is a name over 255 bytes in wire form (RFC 1035 3.1).
     fn name(&mut self, out: &mut NameBuf) -> Result<(), ResponseError> {
         out.len = 0;
         let mut pos = self.at;
@@ -311,7 +335,7 @@ impl<'a> Reader<'a> {
                         .msg
                         .get(pos + 1..pos + 1 + usize::from(len))
                         .ok_or(ResponseError::Malformed)?;
-                    if label.contains(&b'.') || out.len + label.len() + 1 > MAX_WIRE_NAME {
+                    if label.contains(&b'.') || out.len + label.len() + 1 > MAX_DOTTED_NAME {
                         return Err(ResponseError::Malformed);
                     }
                     let dst = &mut out.buf[out.len..out.len + label.len()];
@@ -360,8 +384,8 @@ mod tests {
         let question_end = n - OPT_LEN;
         let mut msg = q[..question_end].to_vec();
         msg[2..4].copy_from_slice(&flags.to_be_bytes());
-        msg[6..8].copy_from_slice(&(an.len() as u16).to_be_bytes());
-        msg[8..10].copy_from_slice(&(ns.len() as u16).to_be_bytes());
+        msg[6..8].copy_from_slice(&u16::try_from(an.len()).unwrap().to_be_bytes());
+        msg[8..10].copy_from_slice(&u16::try_from(ns.len()).unwrap().to_be_bytes());
         msg[10..12].copy_from_slice(&[0, 0]);
         for r in an.iter().chain(ns) {
             msg.extend_from_slice(r);
@@ -374,7 +398,7 @@ mod tests {
         out.extend_from_slice(&rtype.to_be_bytes());
         out.extend_from_slice(&CLASS_IN.to_be_bytes());
         out.extend_from_slice(&ttl.to_be_bytes());
-        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
         out.extend_from_slice(rdata);
         out
     }
@@ -385,7 +409,7 @@ mod tests {
     fn wire(name: &str) -> Vec<u8> {
         let mut out = Vec::new();
         for l in name.split('.') {
-            out.push(l.len() as u8);
+            out.push(u8::try_from(l.len()).unwrap());
             out.extend_from_slice(l.as_bytes());
         }
         out.push(0);
@@ -562,5 +586,197 @@ mod tests {
         };
         assert_eq!(addrs.len(), MAX_ADDRS);
         assert_eq!(ttl, 30);
+    }
+
+    #[test]
+    fn names_over_255_wire_bytes_are_rejected() {
+        let chain = |target: &str| {
+            let cname = rr(QNAME, TYPE_CNAME, 60, &wire(target));
+            let a = rr(&wire(target), TYPE_A, 60, &[192, 0, 2, 1]);
+            let msg = response(1, "a.test", Family::V4, 0x8180, &[&cname, &a], &[]);
+            parse_response(&msg, 1, "a.test", Family::V4)
+        };
+        let labels = |last: usize| {
+            format!(
+                "{}.{}.{}.{}",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(last)
+            )
+        };
+        assert_eq!(wire(&labels(61)).len(), MAX_WIRE_NAME);
+        assert!(matches!(chain(&labels(61)), Ok(Answer::Addresses { .. })));
+        assert_eq!(chain(&labels(62)), Err(ResponseError::Malformed));
+    }
+
+    #[test]
+    fn ttls_with_the_top_bit_set_count_as_zero() {
+        let a = rr(QNAME, TYPE_A, 0x8000_0000, &[192, 0, 2, 1]);
+        let msg = response(1, "a.test", Family::V4, 0x8180, &[&a], &[]);
+        assert_eq!(
+            parse_response(&msg, 1, "a.test", Family::V4),
+            Ok(Answer::Addresses {
+                addrs: vec!["192.0.2.1".parse().unwrap()],
+                ttl: 0
+            })
+        );
+        let a = rr(QNAME, TYPE_A, MAX_TTL, &[192, 0, 2, 1]);
+        let msg = response(1, "a.test", Family::V4, 0x8180, &[&a], &[]);
+        assert!(matches!(
+            parse_response(&msg, 1, "a.test", Family::V4),
+            Ok(Answer::Addresses { ttl: MAX_TTL, .. })
+        ));
+        let mut soa = wire("ns.test");
+        soa.extend_from_slice(&wire("admin.test"));
+        soa.extend_from_slice(&[0; 16]);
+        soa.extend_from_slice(&u32::MAX.to_be_bytes());
+        let soa = rr(&wire("test"), TYPE_SOA, 900, &soa);
+        let nx = response(1, "a.test", Family::V4, 0x8183, &[], &[&soa]);
+        assert_eq!(
+            parse_response(&nx, 1, "a.test", Family::V4),
+            Ok(Answer::Negative { ttl: Some(0) })
+        );
+    }
+
+    #[test]
+    fn referrals_are_not_negative_answers() {
+        // RFC 2308 2.2: NS and no SOA in the authority section, whatever the
+        // flags and additional records (glue, an EDNS OPT).
+        let ns = rr(&wire("test"), TYPE_NS, 172_800, &wire("ns.test"));
+        let glue = rr(&wire("ns.test"), TYPE_A, 172_800, &[192, 0, 2, 53]);
+        let opt = [0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0];
+        for flags in [0x8000, 0x8080] {
+            let mut referral = response(1, "a.test", Family::V4, flags, &[], &[&ns]);
+            referral[10..12].copy_from_slice(&2u16.to_be_bytes());
+            referral.extend_from_slice(&glue);
+            referral.extend_from_slice(&opt);
+            assert_eq!(
+                parse_response(&referral, 1, "a.test", Family::V4),
+                Err(ResponseError::Referral),
+                "{flags:#x}"
+            );
+        }
+        // A CNAME into a zone the server only refers to.
+        let cname = rr(QNAME, TYPE_CNAME, 60, &wire("b.example"));
+        let delegation = rr(&wire("example"), TYPE_NS, 172_800, &wire("ns.example"));
+        let msg = response(1, "a.test", Family::V4, 0x8400, &[&cname], &[&delegation]);
+        assert_eq!(
+            parse_response(&msg, 1, "a.test", Family::V4),
+            Err(ResponseError::Referral)
+        );
+        // NODATA: the zone's SOA, with or after its NS; or no records at all,
+        // from a server that leaves RA clear.
+        let mut rdata = wire("ns.test");
+        rdata.extend_from_slice(&wire("admin.test"));
+        rdata.extend_from_slice(&[0; 16]);
+        rdata.extend_from_slice(&30u32.to_be_bytes());
+        let soa = rr(&wire("test"), TYPE_SOA, 60, &rdata);
+        for authority in [[&soa[..], &ns[..]], [&ns[..], &soa[..]]] {
+            let msg = response(1, "a.test", Family::V4, 0x8000, &[], &authority);
+            assert_eq!(
+                parse_response(&msg, 1, "a.test", Family::V4),
+                Ok(Answer::Negative { ttl: Some(30) })
+            );
+        }
+        let mut bare = response(1, "a.test", Family::V4, 0x8000, &[], &[]);
+        bare[10..12].copy_from_slice(&1u16.to_be_bytes());
+        bare.extend_from_slice(&opt);
+        assert_eq!(
+            parse_response(&bare, 1, "a.test", Family::V4),
+            Ok(Answer::Negative { ttl: None })
+        );
+        // NS records of another class delegate nothing.
+        let mut chaos = ns.clone();
+        chaos[8..10].copy_from_slice(&3u16.to_be_bytes());
+        let msg = response(1, "a.test", Family::V4, 0x8000, &[], &[&chaos]);
+        assert_eq!(
+            parse_response(&msg, 1, "a.test", Family::V4),
+            Ok(Answer::Negative { ttl: None })
+        );
+        // NXDOMAIN is an answer, NS records or not (RFC 2308 type 4).
+        let nx = response(1, "a.test", Family::V4, 0x8003, &[], &[&ns]);
+        assert_eq!(
+            parse_response(&nx, 1, "a.test", Family::V4),
+            Ok(Answer::Negative { ttl: None })
+        );
+    }
+
+    #[test]
+    fn cname_chain_limits_and_order() {
+        let chain = |hops: usize| {
+            let names: Vec<String> = (0..hops).map(|i| format!("c{i}.test")).collect();
+            let mut records = Vec::new();
+            let mut owner = QNAME.to_vec();
+            for name in &names {
+                records.push(rr(&owner, TYPE_CNAME, 60, &wire(name)));
+                owner = wire(name);
+            }
+            records.push(rr(&owner, TYPE_A, 60, &[192, 0, 2, 1]));
+            let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+            let msg = response(1, "a.test", Family::V4, 0x8180, &refs, &[]);
+            parse_response(&msg, 1, "a.test", Family::V4)
+        };
+        assert!(matches!(
+            chain(MAX_CNAME_HOPS),
+            Ok(Answer::Addresses { .. })
+        ));
+        assert_eq!(chain(MAX_CNAME_HOPS + 1), Err(ResponseError::Malformed));
+        // Once addresses are found, a later CNAME of the same owner is not
+        // followed; nor are records of the other family.
+        let a = rr(QNAME, TYPE_A, 60, &[192, 0, 2, 1]);
+        let aaaa = rr(
+            QNAME,
+            TYPE_AAAA,
+            60,
+            &[0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        );
+        let late = rr(QNAME, TYPE_CNAME, 60, &wire("other.test"));
+        let other = rr(&wire("other.test"), TYPE_A, 60, &[192, 0, 2, 2]);
+        let msg = response(
+            1,
+            "a.test",
+            Family::V4,
+            0x8180,
+            &[&aaaa, &a, &late, &other],
+            &[],
+        );
+        assert_eq!(
+            parse_response(&msg, 1, "a.test", Family::V4),
+            Ok(Answer::Addresses {
+                addrs: vec!["192.0.2.1".parse().unwrap()],
+                ttl: 60
+            })
+        );
+    }
+
+    #[test]
+    fn negative_ttl_from_the_first_soa() {
+        let soa = |minimum: u32| {
+            let mut rdata = wire("ns.test");
+            rdata.extend_from_slice(&wire("admin.test"));
+            rdata.extend_from_slice(&[0; 16]);
+            rdata.extend_from_slice(&minimum.to_be_bytes());
+            rdata
+        };
+        // The root zone's SOA answers names under a missing TLD; an NS record
+        // and a non-IN SOA before it are skipped.
+        let ns = rr(&wire("test"), 2, 60, &wire("ns.test"));
+        let mut chaos = rr(&[0], TYPE_SOA, 5, &soa(5));
+        chaos[3..5].copy_from_slice(&3u16.to_be_bytes());
+        let root = rr(&[0], TYPE_SOA, 86_400, &soa(900));
+        let second = rr(&[0], TYPE_SOA, 1, &soa(1));
+        let nx = response(
+            1,
+            "a.invalid",
+            Family::V4,
+            0x8183,
+            &[],
+            &[&ns, &chaos, &root, &second],
+        );
+        assert_eq!(
+            parse_response(&nx, 1, "a.invalid", Family::V4),
+            Ok(Answer::Negative { ttl: Some(900) })
+        );
     }
 }

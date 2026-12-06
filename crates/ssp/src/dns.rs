@@ -32,8 +32,9 @@ use crate::config::DnsConfig;
 const MAX_INFLIGHT: usize = 256;
 /// One try at one server; the lookup moves to the next server after it.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
-/// Large enough for any UDP answer to an EDNS0 query of 1232 bytes, and for
-/// TCP answers the parser caps addresses from anyway.
+/// UDP receive buffer: room for any answer to an EDNS0 query advertising
+/// 1232 bytes. A larger datagram is cut short, and parses only if the
+/// sections the parser reads fit.
 const MAX_RESPONSE: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,10 +237,11 @@ async fn exchange(
     }
     let mut stream = TcpStream::connect(server).await?;
     let len = u16::try_from(query.len()).map_err(io::Error::other)?;
-    let mut framed = [0u8; MAX_QUERY_LEN + 2];
-    framed[..2].copy_from_slice(&len.to_be_bytes());
-    framed[2..2 + query.len()].copy_from_slice(query);
-    stream.write_all(&framed[..2 + query.len()]).await?;
+    // One write, so the prefix and the query share a segment; this path
+    // already allocates for the answer.
+    stream
+        .write_all(&[&len.to_be_bytes()[..], query].concat())
+        .await?;
     let mut len = [0u8; 2];
     stream.read_exact(&mut len).await?;
     let len = usize::from(u16::from_be_bytes(len));
@@ -265,4 +267,150 @@ fn literal(name: &str, family: Family) -> Option<Addrs> {
         IpAddr::V4(_) => ip,
     };
     (ip.is_ipv4() == (family == Family::V4)).then(|| Arc::from([ip]))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// How the fake server answers every query.
+    #[derive(Clone, Copy)]
+    enum Mode {
+        /// SERVFAIL.
+        Fail,
+        /// NOERROR without records.
+        NoData,
+        /// Truncated over UDP; 192.0.2.7 over TCP.
+        Truncated,
+    }
+
+    /// The reply to `query` (header, question, OPT) with `flags` and, if
+    /// `a`, one A record for the question name.
+    fn reply(query: &[u8], flags: u16, a: bool) -> Vec<u8> {
+        let question = &query[12..query.len() - 11];
+        let mut out = query[..2].to_vec();
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&[0, 1, 0, u8::from(a), 0, 0, 0, 0]);
+        out.extend_from_slice(question);
+        if a {
+            out.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+        }
+        out
+    }
+
+    /// A server on UDP and TCP at one port; counts the queries on each.
+    async fn server(mode: Mode) -> (SocketAddr, Rc<Cell<u32>>, Rc<Cell<u32>>) {
+        // The TCP port may be taken; pick UDP ports until it is not.
+        let mut tries = 0;
+        let (udp, tcp) = loop {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            match TcpListener::bind(udp.local_addr().unwrap()).await {
+                Ok(tcp) => break (udp, tcp),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries < 100 => tries += 1,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let addr = udp.local_addr().unwrap();
+        let (udp_count, tcp_count) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let count = Rc::clone(&udp_count);
+        tokio::task::spawn_local(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+                count.set(count.get() + 1);
+                let flags = match mode {
+                    Mode::Fail => 0x8182,
+                    Mode::NoData => 0x8180,
+                    Mode::Truncated => 0x8380,
+                };
+                let _ = udp.send_to(&reply(&buf[..n], flags, false), from).await;
+            }
+        });
+        let count = Rc::clone(&tcp_count);
+        tokio::task::spawn_local(async move {
+            while let Ok((mut stream, _)) = tcp.accept().await {
+                count.set(count.get() + 1);
+                let mut len = [0u8; 2];
+                stream.read_exact(&mut len).await.unwrap();
+                let mut query = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                stream.read_exact(&mut query).await.unwrap();
+                let answer = reply(&query, 0x8180, true);
+                let mut framed = u16::try_from(answer.len()).unwrap().to_be_bytes().to_vec();
+                framed.extend_from_slice(&answer);
+                stream.write_all(&framed).await.unwrap();
+            }
+        });
+        (addr, udp_count, tcp_count)
+    }
+
+    fn run(test: impl AsyncFnOnce()) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, test());
+    }
+
+    fn resolver(servers: &[SocketAddr]) -> Rc<Resolver> {
+        Rc::new(Resolver::new(&DnsConfig::default(), servers.to_vec()))
+    }
+
+    #[test]
+    fn truncated_answers_are_asked_again_over_tcp() {
+        run(async || {
+            let (addr, udp, tcp) = server(Mode::Truncated).await;
+            let addrs = resolver(&[addr])
+                .lookup("Big.Test.", Family::V4)
+                .await
+                .unwrap();
+            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!((udp.get(), tcp.get()), (1, 1));
+        });
+    }
+
+    #[test]
+    fn each_server_is_tried_three_times() {
+        run(async || {
+            let (a, a_count, _) = server(Mode::Fail).await;
+            let (b, b_count, _) = server(Mode::Fail).await;
+            let result = resolver(&[a, b]).lookup("x.test", Family::V4).await;
+            assert_eq!(result, Err(LookupError::Failed));
+            assert_eq!((a_count.get(), b_count.get()), (3, 3));
+        });
+    }
+
+    #[test]
+    fn negative_answers_are_cached() {
+        run(async || {
+            let (addr, count, _) = server(Mode::NoData).await;
+            let resolver = resolver(&[addr]);
+            for _ in 0..2 {
+                let result = resolver.lookup("x.test", Family::V6).await;
+                assert_eq!(result, Err(LookupError::NotFound));
+            }
+            assert_eq!(count.get(), 1);
+        });
+    }
+
+    #[test]
+    fn literals_answer_only_their_family() {
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(literal("192.0.2.1", Family::V4).as_deref(), Some(&[v4][..]));
+        assert_eq!(
+            literal("::ffff:192.0.2.1", Family::V4).as_deref(),
+            Some(&[v4][..])
+        );
+        assert_eq!(literal("192.0.2.1", Family::V6), None);
+        assert_eq!(literal("::ffff:192.0.2.1", Family::V6), None);
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(
+            literal("2001:db8::1", Family::V6).as_deref(),
+            Some(&[v6][..])
+        );
+        assert_eq!(literal("2001:db8::1", Family::V4), None);
+        assert_eq!(literal("a.test", Family::V4), None);
+    }
 }

@@ -70,11 +70,6 @@ impl Cache {
         }
     }
 
-    #[must_use]
-    pub fn config(&self) -> &CacheConfig {
-        &self.config
-    }
-
     /// `name` must already be lowercase without a trailing dot.
     #[must_use]
     pub fn lookup(&self, name: &str, family: Family, now: Instant) -> Lookup {
@@ -118,14 +113,9 @@ impl Cache {
         entry
     }
 
-    #[must_use]
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.v4.len() + self.v6.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     fn map(&self, family: Family) -> &HashMap<Box<str>, Entry> {
@@ -143,28 +133,31 @@ impl Cache {
     }
 }
 
-/// Drops unusable entries; if that frees less than an eighth of the map, also
-/// drops the entries closest to expiry. Runs once per capacity / 8 inserts at
-/// most, so the sort amortizes.
+/// Makes room in a full map: drops unusable entries, and if that leaves more
+/// than `keep` (an eighth below capacity, at least one below), the entries
+/// closest to expiry down to `keep`. So it runs at most once per capacity / 8
+/// inserts, and the linear selection amortizes.
 fn evict(map: &mut HashMap<Box<str>, Entry>, now: Instant, stale: Duration, capacity: usize) {
-    let target = capacity - capacity / 8;
+    let keep = capacity - (capacity / 8).max(1);
     map.retain(|_, e| now < e.expires || (!e.addrs.is_empty() && now < e.expires + stale));
-    if map.len() < target {
+    let Some(drop) = map.len().checked_sub(keep).filter(|&n| n > 0) else {
         return;
-    }
+    };
     let mut expiries: Vec<Instant> = map.values().map(|e| e.expires).collect();
-    let cut = map.len() - target;
-    expiries.select_nth_unstable(cut);
-    let threshold = expiries[cut];
-    map.retain(|_, e| e.expires > threshold);
-    // Equal expiries can leave the map above the target; drop arbitrarily.
-    let excess = map.len().saturating_sub(target);
-    if excess > 0 {
-        let victims: Vec<Box<str>> = map.keys().take(excess).cloned().collect();
-        for k in victims {
-            map.remove(&k);
+    let (_, &mut threshold, _) = expiries.select_nth_unstable(drop - 1);
+    // All entries expiring before the threshold go, and as many expiring at
+    // it as make up the count.
+    let mut ties = drop - expiries.iter().filter(|&&t| t < threshold).count();
+    map.retain(|_, e| {
+        if e.expires < threshold {
+            return false;
         }
-    }
+        if e.expires == threshold && ties > 0 {
+            ties -= 1;
+            return false;
+        }
+        true
+    });
 }
 
 #[cfg(test)]
@@ -247,5 +240,145 @@ mod tests {
             cache.lookup("h999.test", Family::V4, t0),
             Lookup::Fresh(_)
         ));
+    }
+
+    fn exact() -> CacheConfig {
+        CacheConfig {
+            min_ttl: Duration::ZERO,
+            max_ttl: Duration::from_hours(1),
+            negative_ttl: Duration::from_secs(30),
+            stale: Duration::from_secs(5),
+            capacity: 16,
+        }
+    }
+
+    fn present(cache: &Cache, name: &str, now: Instant) -> bool {
+        !matches!(cache.lookup(name, Family::V4, now), Lookup::Miss)
+    }
+
+    #[test]
+    fn expiry_is_exclusive() {
+        let mut cache = Cache::new(exact());
+        let t0 = Instant::now();
+        cache.insert("a.test", Family::V4, &addrs(10), t0);
+        let at = t0 + Duration::from_secs(10);
+        assert!(matches!(
+            cache.lookup(
+                "a.test",
+                Family::V4,
+                t0 + Duration::from_nanos(9_999_999_999)
+            ),
+            Lookup::Fresh(_)
+        ));
+        assert!(matches!(
+            cache.lookup("a.test", Family::V4, at),
+            Lookup::Stale(_)
+        ));
+        assert!(matches!(
+            cache.lookup("a.test", Family::V4, at + Duration::from_secs(5)),
+            Lookup::Miss
+        ));
+    }
+
+    #[test]
+    fn eviction_keeps_the_longest_lived() {
+        let mut cache = Cache::new(exact());
+        let t0 = Instant::now();
+        for i in 1..=16 {
+            cache.insert(&format!("h{i}"), Family::V4, &addrs(i), t0);
+        }
+        // Replacing a cached name never evicts.
+        cache.insert("h16", Family::V4, &addrs(100), t0);
+        assert_eq!(cache.len(), 16);
+        // A new name trims to 14 (16 less an eighth), then is added.
+        cache.insert("new", Family::V4, &addrs(50), t0);
+        assert_eq!(cache.len(), 15);
+        for i in 1..=2 {
+            assert!(!present(&cache, &format!("h{i}"), t0), "h{i}");
+        }
+        for i in 3..=16 {
+            assert!(present(&cache, &format!("h{i}"), t0), "h{i}");
+        }
+        // The other family has its own budget.
+        cache.insert("new", Family::V6, &addrs(50), t0);
+        assert_eq!(cache.len(), 16);
+    }
+
+    #[test]
+    fn eviction_drops_unusable_entries_first() {
+        let mut cache = Cache::new(exact());
+        let t0 = Instant::now();
+        for i in 0..4 {
+            let negative = Answer::Negative { ttl: Some(1) };
+            cache.insert(&format!("neg{i}"), Family::V4, &negative, t0);
+            cache.insert(&format!("gone{i}"), Family::V4, &addrs(1), t0);
+            cache.insert(&format!("stale{i}"), Family::V4, &addrs(2), t0);
+            cache.insert(&format!("fresh{i}"), Family::V4, &addrs(100), t0);
+        }
+        // At t0 + 6 s: negatives expired, "gone" past its stale window,
+        // "stale" inside it.
+        let now = t0 + Duration::from_secs(6);
+        cache.insert("new", Family::V4, &addrs(100), now);
+        assert_eq!(cache.len(), 9);
+        for i in 0..4 {
+            assert!(present(&cache, &format!("stale{i}"), now));
+            assert!(present(&cache, &format!("fresh{i}"), now));
+        }
+    }
+
+    #[test]
+    fn eviction_with_equal_expiries_drops_only_what_it_must() {
+        let mut cache = Cache::new(exact());
+        let t0 = Instant::now();
+        for i in 0..16 {
+            cache.insert(&format!("h{i}"), Family::V4, &addrs(60), t0);
+        }
+        cache.insert("new", Family::V4, &addrs(60), t0);
+        assert_eq!(cache.len(), 15);
+        // Capacities under 8 still make room for one.
+        let mut small = Cache::new(CacheConfig {
+            capacity: 3,
+            ..exact()
+        });
+        for i in 0..10 {
+            small.insert(&format!("h{i}"), Family::V4, &addrs(60), t0);
+            assert!(small.len() <= 3);
+        }
+        assert!(present(&small, "h9", t0));
+    }
+
+    #[test]
+    fn eviction_boundaries() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_secs(10);
+        let negative = |ttl| Answer::Negative { ttl: Some(ttl) };
+        // Unexpired negatives are usable; one expiring right now is not.
+        let mut cache = Cache::new(exact());
+        for i in 0..8 {
+            cache.insert(&format!("neg{i}"), Family::V4, &negative(30), t0);
+            cache.insert(&format!("gone{i}"), Family::V4, &addrs(1), t0);
+        }
+        cache.insert("gone0", Family::V4, &negative(10), t0);
+        cache.insert("new", Family::V4, &addrs(100), now);
+        assert_eq!(cache.len(), 9);
+        assert!(!present(&cache, "gone0", t0));
+        // Exactly `keep` usable entries left: nothing more goes.
+        let mut cache = Cache::new(exact());
+        for i in 0..14 {
+            cache.insert(&format!("h{i}"), Family::V4, &addrs(100), t0);
+        }
+        cache.insert("gone0", Family::V4, &addrs(1), t0);
+        cache.insert("gone1", Family::V4, &addrs(1), t0);
+        cache.insert("new", Family::V4, &addrs(100), now);
+        assert_eq!(cache.len(), 15);
+        // One entry before a tie: it goes, and one of the tie.
+        let mut cache = Cache::new(exact());
+        cache.insert("soon", Family::V4, &addrs(1), t0);
+        for i in 0..15 {
+            cache.insert(&format!("h{i}"), Family::V4, &addrs(60), t0);
+        }
+        cache.insert("new", Family::V4, &addrs(60), t0);
+        assert_eq!(cache.len(), 15);
+        assert!(!present(&cache, "soon", t0));
     }
 }
