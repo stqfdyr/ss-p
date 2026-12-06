@@ -56,7 +56,11 @@ pub(crate) struct SetState {
     pub(crate) next_check_at: Option<u64>,
     /// How the last check went, and why it failed.
     pub(crate) last: Option<(UpdateResult, Option<String>)>,
-    /// Checks so far: a forced update waits for the count to pass its own.
+    /// Checks begun; one ahead of `checks` while a check runs.
+    pub(crate) started: u64,
+    /// Checks finished. A forced update waits for this to pass what
+    /// `started` was when it kicked: a check that ran into the kick began
+    /// before it, and is not the one asked for.
     pub(crate) checks: u64,
 }
 
@@ -86,6 +90,11 @@ impl Reporter {
             s.last = Some((result, error));
             s.checks += 1;
         });
+    }
+
+    /// Marks the start of a check, which [`Reporter::checked`] ends.
+    fn begin(&self) {
+        self.state.send_modify(|s| s.started += 1);
     }
 
     fn loaded(&self) {
@@ -199,6 +208,7 @@ async fn watch_local(live: Rc<Live>, local: Local, reporter: Reporter) {
             continue;
         }
         seen = current;
+        reporter.begin();
         if current.is_none() {
             warn!(tag = %local.tag, "rule-set file {} is gone; keeping the rules in force", local.path.display());
             reporter.checked(
@@ -265,6 +275,7 @@ async fn keep_updated(
     }
     loop {
         reporter.wait(wait).await;
+        reporter.begin();
         wait = remote.update_interval;
         // Revalidating a copy that is gone would leave the disk without one.
         if Stamp::of(&remote.cache).is_none() {

@@ -1,6 +1,6 @@
 //! The command line: every command, argument and help text.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::OnceLock};
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 
@@ -85,8 +85,12 @@ pub(crate) fn command() -> clap::Command {
     let mut command = Cli::command();
     // `--version` says what `ssp version` says.
     if let Some(commit) = option_env!("SSP_COMMIT") {
-        let version = format!("{} ({commit})", env!("CARGO_PKG_VERSION"));
-        command = command.version(&*Box::leak(version.into_boxed_str()));
+        static VERSION: OnceLock<String> = OnceLock::new();
+        command = command.version(
+            VERSION
+                .get_or_init(|| format!("{} ({commit})", env!("CARGO_PKG_VERSION")))
+                .as_str(),
+        );
     }
     if std::env::var_os("SSP_CONFIG").is_some_and(|v| v.is_empty()) {
         without_config_env(command)
@@ -162,9 +166,9 @@ pub(crate) struct ConnFilter {
     /// Only those whose destination contains this text
     #[arg(long, value_name = "TEXT")]
     pub(crate) target: Option<String>,
-    /// Order: by ID (oldest first), age (longest open first) or traffic (most first)
-    #[arg(long, value_enum, default_value_t = ConnOrder::Id)]
-    pub(crate) sort: ConnOrder,
+    /// Order: by ID (oldest first, the default), age (longest open first) or traffic (most first)
+    #[arg(long, value_enum)]
+    pub(crate) sort: Option<ConnOrder>,
     /// At most this many
     #[arg(long, value_name = "N")]
     pub(crate) limit: Option<usize>,
@@ -177,7 +181,7 @@ impl ConnFilter {
             || self.udp
             || self.peer.is_some()
             || self.target.is_some()
-            || self.sort != ConnOrder::Id
+            || self.sort.is_some()
             || self.limit.is_some()
     }
 }

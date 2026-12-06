@@ -217,6 +217,7 @@ fn usage_errors_exit_with_two() {
         &["--peer", "192.0.2.1"],
         &["--target", "x"],
         &["--sort", "age"],
+        &["--sort", "id"],
         &["--limit", "1"],
     ] {
         let mut args = vec!["conns"];
@@ -776,7 +777,34 @@ fn runtime_commands_ask_the_running_server() {
         "{}",
         stdout(&out)
     );
-    fs::write(dir.join("local.json"), good).unwrap();
+    fs::write(dir.join("local.json"), &good).unwrap();
+
+    // A forced update answers with a check begun after it, not with one
+    // already running: the poll is held reading a FIFO swapped in for the
+    // file, and the update arrives meanwhile.
+    let path = dir.join("local.json");
+    let fifo = dir.join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::rename(&fifo, &path).unwrap();
+    // Opening the write end waits for the poll to open the read end.
+    let mut writer = fs::File::options().write(true).open(&path).unwrap();
+    fs::write(dir.join("next.json"), &good).unwrap();
+    fs::rename(dir.join("next.json"), &path).unwrap();
+    let update = {
+        let cfg = cfg.to_owned();
+        std::thread::spawn(move || ssp(&["rule-set", "update", "local", "-c", &cfg]))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    std::io::Write::write_all(&mut writer, b"{").unwrap();
+    drop(writer);
+    let out = update.join().unwrap();
+    assert_eq!(stdout(&out), "local updated rules=1\n", "{}", stderr(&out));
     fails(
         &["rule-set", "update", "inl", "-c", cfg],
         "inline: nothing to update",

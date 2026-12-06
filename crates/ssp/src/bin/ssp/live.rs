@@ -120,7 +120,7 @@ pub(crate) fn conns(out: Out, args: &ControlArgs, filter: &ConnFilter) -> Result
                     .is_none_or(|text| c.target.as_deref().is_some_and(|t| t.contains(text)))
         })
         .collect();
-    match filter.sort {
+    match filter.sort.unwrap_or(ConnOrder::Id) {
         ConnOrder::Id => {}
         ConnOrder::Age => conns.sort_by_key(|c| std::cmp::Reverse(c.age_secs)),
         ConnOrder::Traffic => {
