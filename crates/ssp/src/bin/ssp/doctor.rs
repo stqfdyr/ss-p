@@ -1,0 +1,353 @@
+//! `ssp doctor`: every check an operator would run by hand, each passed,
+//! warned or failed with what to do about it.
+
+use std::{fmt::Write as _, os::unix::fs::MetadataExt as _, path::Path};
+
+use serde::Serialize;
+use ssp::{
+    config::{Checked, Config},
+    control::{
+        self, DnsAnswer, Request, RuleSetKind, RuleSets, Status as ServerStatus, UpdateResult,
+    },
+    fetch,
+    keys::{self, Effective},
+};
+
+use crate::{
+    out::{Failure, Out},
+    probe,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Pass,
+    Warn,
+    Fail,
+    /// Could not be checked; the detail says why.
+    Skip,
+}
+
+#[derive(Debug, Serialize)]
+struct Check {
+    name: String,
+    status: Status,
+    detail: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct Report {
+    checks: Vec<Check>,
+    pass: usize,
+    warn: usize,
+    fail: usize,
+    skip: usize,
+}
+
+impl Report {
+    fn add(&mut self, name: impl Into<String>, status: Status, detail: impl Into<String>) {
+        *match status {
+            Status::Pass => &mut self.pass,
+            Status::Warn => &mut self.warn,
+            Status::Fail => &mut self.fail,
+            Status::Skip => &mut self.skip,
+        } += 1;
+        self.checks.push(Check {
+            name: name.into(),
+            status,
+            detail: detail.into(),
+        });
+    }
+}
+
+/// `ssp doctor`: fails, after printing, when any check failed.
+pub(crate) fn doctor(out: Out, path: &Path, probe: bool) -> Result<(), Failure> {
+    let mut report = Report::default();
+    run(&mut report, path, probe);
+    let failed = report.fail > 0;
+    out.emit(&report, |r| {
+        let mut text = String::new();
+        for c in &r.checks {
+            let status = match c.status {
+                Status::Pass => "pass",
+                Status::Warn => "warn",
+                Status::Fail => "FAIL",
+                Status::Skip => "skip",
+            };
+            let _ = writeln!(text, "{status}  {:<16} {}", c.name, c.detail);
+        }
+        let _ = writeln!(
+            text,
+            "{} passed, {} warned, {} failed, {} skipped",
+            r.pass, r.warn, r.fail, r.skip
+        );
+        text
+    })?;
+    if failed {
+        Err(Failure::Reported)
+    } else {
+        Ok(())
+    }
+}
+
+fn run(report: &mut Report, path: &Path, probe: bool) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => {
+            report.add("config", Status::Fail, format!("{}: {e}", path.display()));
+            return;
+        }
+    };
+    let checked = match Config::check(&text, path) {
+        Ok(checked) => checked,
+        Err(e) => {
+            report.add("config", Status::Fail, format!("{}: {e}", path.display()));
+            return;
+        }
+    };
+    let config = &checked.config;
+    report.add(
+        "config",
+        Status::Pass,
+        format!("{} is valid", path.display()),
+    );
+    for warning in &config.route.warnings {
+        report.add("config", Status::Warn, warning.clone());
+    }
+    psk(report, &checked, path);
+    tls(report, config);
+    match &config.control {
+        None => report.add(
+            "server",
+            Status::Warn,
+            "control.socket is not set: status, reload and the runtime commands are unavailable",
+        ),
+        Some(socket) => server(report, socket, &text),
+    }
+    if !probe {
+        return;
+    }
+    if !checked.psk_read {
+        report.add(
+            "probe",
+            Status::Skip,
+            "the PSK file is not readable here: run as root",
+        );
+        return;
+    }
+    let options = match probe::Options::from_config(config, None) {
+        Ok(options) => options,
+        Err(e) => {
+            report.add("probe", Status::Skip, e);
+            return;
+        }
+    };
+    let probed = probe::probe(&config.psk, &options);
+    for (name, leg) in [("probe tcp", &probed.tcp), ("probe udp", &probed.udp)] {
+        match leg {
+            Some(leg) => report.add(
+                name,
+                if leg.ok { Status::Pass } else { Status::Fail },
+                format!(
+                    "{} via {}: {}",
+                    probed.server,
+                    probed.target,
+                    leg.summary(&probed.name)
+                ),
+            ),
+            None => report.add(name, Status::Skip, "udp.enabled = false"),
+        }
+    }
+}
+
+/// Who can read the key.
+fn psk(report: &mut Report, checked: &Checked, path: &Path) {
+    let file = checked
+        .config
+        .effective
+        .config
+        .get("psk_file")
+        .and_then(toml::Value::as_str);
+    let Some(file) = file else {
+        // Inline: the configuration file is the key file.
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.mode() & 0o044 != 0 => report.add(
+                "psk",
+                Status::Warn,
+                format!(
+                    "the PSK is inline and {} is readable by others (mode {:o}): \
+                     move it to psk_file, or make the file 0600",
+                    path.display(),
+                    meta.mode() & 0o777
+                ),
+            ),
+            _ => report.add(
+                "psk",
+                Status::Pass,
+                "inline, in a file only its owner reads",
+            ),
+        }
+        return;
+    };
+    let file = path.parent().unwrap_or_else(|| Path::new(".")).join(file);
+    if !checked.psk_read {
+        report.add(
+            "psk",
+            Status::Warn,
+            format!(
+                "{} is not readable here: run as root, or check it as the service user",
+                file.display()
+            ),
+        );
+        return;
+    }
+    match std::fs::metadata(&file) {
+        Ok(meta) if meta.mode() & 0o077 != 0 => report.add(
+            "psk",
+            Status::Warn,
+            format!(
+                "{} is readable by others (mode {:o}): make it 0600",
+                file.display(),
+                meta.mode() & 0o777
+            ),
+        ),
+        _ => report.add(
+            "psk",
+            Status::Pass,
+            format!("{} is readable only by its owner", file.display()),
+        ),
+    }
+}
+
+/// The CA bundle, when a rule-set is downloaded over HTTPS.
+fn tls(report: &mut Report, config: &Config) {
+    if !config.route.remotes.iter().any(|r| r.url.https) {
+        return;
+    }
+    match fetch::tls_connector(fetch::CA_BUNDLE) {
+        Ok(_) => report.add("tls", Status::Pass, format!("{} loads", fetch::CA_BUNDLE)),
+        Err(e) => report.add(
+            "tls",
+            Status::Fail,
+            format!("{e}: remote rule-sets cannot be downloaded"),
+        ),
+    }
+}
+
+/// The running server: alive, on this file, rule-sets current, DNS working.
+fn server(report: &mut Report, socket: &Path, text: &str) {
+    let status: ServerStatus = match control::request(socket, &Request::Status) {
+        Ok(status) => status,
+        Err(e) => {
+            report.add("server", Status::Fail, e.to_string());
+            return;
+        }
+    };
+    report.add(
+        "server",
+        Status::Pass,
+        format!(
+            "ssp {} running, pid {}, up {}s",
+            status.version, status.pid, status.uptime_secs
+        ),
+    );
+    if let Some(error) = &status.reloads.last_error {
+        report.add(
+            "reload",
+            Status::Warn,
+            format!("the last reload failed: {error}"),
+        );
+    }
+    let running = control::request::<Effective>(socket, &Request::Config);
+    match (running, keys::effective(text, false)) {
+        (Ok(running), Ok(file)) => {
+            let changes = keys::diff(&running.config, &file.config);
+            if changes.is_empty() {
+                report.add(
+                    "config in force",
+                    Status::Pass,
+                    "the server runs this file as it is",
+                );
+            } else {
+                report.add(
+                    "config in force",
+                    Status::Warn,
+                    format!(
+                        "{} key(s) differ from the file: ssp config diff lists them, \
+                         ssp reload applies them",
+                        changes.len()
+                    ),
+                );
+            }
+        }
+        (Err(e), _) => report.add("config in force", Status::Fail, e.to_string()),
+        (_, Err(e)) => report.add("config in force", Status::Fail, e),
+    }
+    match control::request::<RuleSets>(socket, &Request::RuleSets) {
+        Ok(sets) => rule_sets(report, &sets),
+        Err(e) => report.add("rule-sets", Status::Fail, e.to_string()),
+    }
+    let lookup = Request::DnsLookup {
+        name: "example.com".to_owned(),
+        family: None,
+    };
+    match control::request::<DnsAnswer>(socket, &lookup) {
+        Ok(answer) => {
+            let addrs: usize = answer.answers.iter().map(|a| a.addrs.len()).sum();
+            if addrs > 0 {
+                report.add(
+                    "dns",
+                    Status::Pass,
+                    format!("example.com: {addrs} address(es) through the server's resolver"),
+                );
+            } else {
+                let errors: Vec<String> = answer
+                    .answers
+                    .iter()
+                    .filter_map(|a| a.error.as_ref().map(|e| format!("{:?}: {e}", a.family)))
+                    .collect();
+                report.add(
+                    "dns",
+                    Status::Fail,
+                    format!("example.com: no address; {}", errors.join("; ")),
+                );
+            }
+        }
+        Err(e) => report.add("dns", Status::Fail, e.to_string()),
+    }
+}
+
+fn rule_sets(report: &mut Report, sets: &RuleSets) {
+    let mut fine = 0;
+    for set in &sets.rule_sets {
+        let name = format!("rule-set {}", set.tag);
+        match (set.kind, set.last_result, &set.error, set.loaded_at) {
+            (_, Some(UpdateResult::Failed), error, loaded) => report.add(
+                name,
+                Status::Warn,
+                format!(
+                    "the last check failed: {}; {}",
+                    error.as_deref().unwrap_or("no reason given"),
+                    if loaded.is_some() {
+                        "the rules loaded before stay in force"
+                    } else {
+                        "matching nothing"
+                    }
+                ),
+            ),
+            (RuleSetKind::Remote, _, _, None) => report.add(
+                name,
+                Status::Warn,
+                "not downloaded yet: matching nothing (ssp rule-set update)",
+            ),
+            _ => fine += 1,
+        }
+    }
+    if fine > 0 {
+        report.add(
+            "rule-sets",
+            Status::Pass,
+            format!("{fine} of {} in force", sets.rule_sets.len()),
+        );
+    }
+}

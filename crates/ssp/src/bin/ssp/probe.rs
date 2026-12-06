@@ -1,0 +1,372 @@
+//! `ssp probe`: a DNS query sent through the local server with its PSK, over
+//! TCP and over UDP, as a client would send it: listener, key, rules and the
+//! way out, all in one round trip.
+
+use std::{
+    fmt::Write as _,
+    io::{self, Read as _, Write as _},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use ring::rand::{SecureRandom as _, SystemRandom};
+use serde::Serialize;
+use ss2022::{
+    Address, Psk, Salt, TAG_LEN,
+    client::{RequestSealer, open_response_head, open_server_packet, seal_client_packet},
+    tcp::{Chunk, response_fixed_len},
+    udp::{HeaderKey, SeparateHeader, SessionKey},
+};
+use ssp::config::Config;
+use ssp_dns::{Answer, Family, MAX_QUERY_LEN, ResponseError, encode_query, parse_response};
+
+use crate::{
+    cli::ProbeArgs,
+    out::{Failure, Out},
+};
+
+/// Queried when the configuration names no DNS server a probe may reach.
+const FALLBACK_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+
+/// Where a client on this host reaches the server: the first listen
+/// address, loopback for a wildcard.
+fn local_server(config: &Config) -> Result<SocketAddr, String> {
+    let listen = *config.listen.first().ok_or("no listen address")?;
+    if listen.port() == 0 {
+        return Err(format!("listen {listen} has no fixed port: give --server"));
+    }
+    let ip = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    Ok(SocketAddr::new(ip, listen.port()))
+}
+
+/// What to probe and how.
+#[derive(Debug, Clone)]
+pub(crate) struct Options {
+    pub(crate) server: SocketAddr,
+    /// The DNS server the query goes to, through the server.
+    pub(crate) target: SocketAddr,
+    pub(crate) name: String,
+    pub(crate) timeout: Duration,
+    pub(crate) tcp: bool,
+    pub(crate) udp: bool,
+}
+
+impl Options {
+    /// Defaults from the configuration: its first listen address (loopback
+    /// for a wildcard), and the first DNS server it names that the server
+    /// may connect to, else 1.1.1.1:53.
+    pub(crate) fn from_config(config: &Config, server: Option<SocketAddr>) -> Result<Self, String> {
+        let server = match server {
+            Some(server) => server,
+            None => local_server(config)?,
+        };
+        let target = config
+            .dns
+            .servers
+            .iter()
+            .map(|s| s.0)
+            .find(|s| !config.route.block_private || !ssp::is_forbidden(s.ip()))
+            .unwrap_or(FALLBACK_TARGET);
+        Ok(Self {
+            server,
+            target,
+            name: "example.com".to_owned(),
+            timeout: Duration::from_secs(5),
+            tcp: true,
+            udp: config.udp.enabled,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Probed {
+    pub(crate) server: SocketAddr,
+    pub(crate) target: SocketAddr,
+    pub(crate) name: String,
+    /// Null when not probed.
+    pub(crate) tcp: Option<Leg>,
+    pub(crate) udp: Option<Leg>,
+}
+
+impl Probed {
+    pub(crate) fn ok(&self) -> bool {
+        [&self.tcp, &self.udp]
+            .into_iter()
+            .flatten()
+            .all(|leg| leg.ok)
+    }
+}
+
+/// One transport's round trip.
+#[derive(Debug, Serialize)]
+pub(crate) struct Leg {
+    /// A DNS answer came back through the server.
+    pub(crate) ok: bool,
+    /// From connecting (TCP) or sending (UDP) to the answer.
+    pub(crate) ms: Option<u64>,
+    pub(crate) addrs: Vec<IpAddr>,
+    /// What the answer said when it held no address.
+    pub(crate) note: Option<String>,
+    /// Why no answer came back.
+    pub(crate) error: Option<String>,
+}
+
+impl Leg {
+    /// `23 ms, example.com: 93.184.215.14`, or why it failed.
+    pub(crate) fn summary(&self, name: &str) -> String {
+        if let Some(error) = &self.error {
+            return error.clone();
+        }
+        let mut text = format!("{} ms, {name}: ", self.ms.unwrap_or_default());
+        if let Some(note) = &self.note {
+            text.push_str(note);
+        } else {
+            let addrs: Vec<String> = self.addrs.iter().map(ToString::to_string).collect();
+            text.push_str(&addrs.join(" "));
+        }
+        text
+    }
+}
+
+/// `ssp probe`: the configuration's defaults, overridden by the arguments.
+pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
+    let config = crate::load(&args.config.config)?;
+    let mut options = Options::from_config(&config, args.server).map_err(Failure::Usage)?;
+    if args.tcp || args.udp {
+        options.tcp = args.tcp;
+        options.udp = args.udp;
+    }
+    options.target = args.target.unwrap_or(options.target);
+    options.name = args.name;
+    options.timeout = Duration::from_secs(args.timeout);
+    let probed = probe(&config.psk, &options);
+    let ok = probed.ok();
+    out.emit(&probed, |p| {
+        let mut text = format!(
+            "server {}, DNS query for {} to {}\n",
+            p.server, p.name, p.target
+        );
+        for (transport, leg) in [("tcp", &p.tcp), ("udp", &p.udp)] {
+            let _ = match leg {
+                Some(leg) if leg.ok => writeln!(text, "{transport} ok: {}", leg.summary(&p.name)),
+                Some(leg) => writeln!(text, "{transport} failed: {}", leg.summary(&p.name)),
+                None => writeln!(text, "{transport} not probed"),
+            };
+        }
+        text
+    })?;
+    if ok { Ok(()) } else { Err(Failure::Reported) }
+}
+
+/// Probes each transport `options` asks for.
+pub(crate) fn probe(psk: &Psk, options: &Options) -> Probed {
+    let rng = SystemRandom::new();
+    Probed {
+        server: options.server,
+        target: options.target,
+        name: options.name.clone(),
+        tcp: options.tcp.then(|| leg(tcp(psk, options, &rng))),
+        udp: options.udp.then(|| leg(udp(psk, options, &rng))),
+    }
+}
+
+type RoundTrip = Result<(Duration, Result<Answer, ResponseError>), String>;
+
+fn leg(result: RoundTrip) -> Leg {
+    let (elapsed, answer) = match result {
+        Ok(reply) => reply,
+        Err(error) => {
+            return Leg {
+                ok: false,
+                ms: None,
+                addrs: Vec::new(),
+                note: None,
+                error: Some(error),
+            };
+        }
+    };
+    let (addrs, note) = match answer {
+        Ok(Answer::Addresses { addrs, .. }) => (addrs, None),
+        Ok(Answer::Negative { .. }) => (Vec::new(), Some("no address for the name".to_owned())),
+        Err(e) => (
+            Vec::new(),
+            Some(format!("the DNS server answered, but {e}")),
+        ),
+    };
+    Leg {
+        ok: true,
+        ms: Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+        addrs,
+        note,
+        error: None,
+    }
+}
+
+/// A query for `name` with a random ID.
+fn query(rng: &SystemRandom, name: &str) -> Result<(u16, Vec<u8>), String> {
+    let mut id = [0u8; 2];
+    rng.fill(&mut id)
+        .map_err(|_| "system random number generator failed")?;
+    let id = u16::from_be_bytes(id);
+    let mut buf = [0u8; MAX_QUERY_LEN];
+    let len = encode_query(id, name, Family::V4, &mut buf)
+        .ok_or_else(|| format!("{name:?} is not a host name"))?;
+    Ok((id, buf[..len].to_vec()))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What a silent server most likely means.
+fn no_reply(options: &Options, udp: bool) -> String {
+    format!(
+        "no reply within {}s: the server answers nothing to a PSK that does not match, \
+         the rules may drop it (ssp route trace{} {}), or {} did not answer",
+        options.timeout.as_secs(),
+        if udp { " --udp" } else { "" },
+        options.target,
+        options.target
+    )
+}
+
+/// DNS over TCP inside one ss stream: the query rides in the request header.
+fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
+    let (id, query) = query(rng, &options.name)?;
+    let start = Instant::now();
+    let mut stream = TcpStream::connect_timeout(&options.server, options.timeout)
+        .map_err(|e| format!("connect {}: {e}", options.server))?;
+    stream
+        .set_read_timeout(Some(options.timeout))
+        .and_then(|()| stream.set_write_timeout(Some(options.timeout)))
+        .map_err(|e| e.to_string())?;
+    let method = psk.method();
+    let mut salt = [0u8; 32];
+    let salt = &mut salt[..method.salt_len()];
+    rng.fill(salt)
+        .map_err(|_| "system random number generator failed")?;
+    let salt = Salt::new(salt);
+    let len = u16::try_from(query.len()).map_err(|_| "query too long")?;
+    let mut payload = len.to_be_bytes().to_vec();
+    payload.extend_from_slice(&query);
+    let mut wire = Vec::new();
+    RequestSealer::new(psk, salt)
+        .seal_head(&Address::Ip(options.target), 0, &payload, now(), &mut wire)
+        .map_err(|e| e.to_string())?;
+    stream.write_all(&wire).map_err(|e| format!("send: {e}"))?;
+
+    let read = |stream: &mut TcpStream, buf: &mut [u8]| {
+        stream.read_exact(buf).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => no_reply(options, false),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => format!(
+                "the server closed the connection: it could not reach {}, or the rules \
+                 reject it (ssp route trace {})",
+                options.target, options.target
+            ),
+            _ => e.to_string(),
+        })
+    };
+    let mut head = vec![0u8; response_fixed_len(method)];
+    read(&mut stream, &mut head)?;
+    let mut reader = open_response_head(psk, &mut head, &salt, now())
+        .map_err(|e| format!("the reply did not authenticate: {e}"))?;
+    let mut message = Vec::new();
+    let mut buf = vec![0u8; 0xFFFF + TAG_LEN];
+    loop {
+        if let [a, b, rest @ ..] = message.as_slice() {
+            let len = usize::from(u16::from_be_bytes([*a, *b]));
+            if rest.len() >= len {
+                let answer = parse_response(&rest[..len], id, &options.name, Family::V4);
+                return Ok((start.elapsed(), answer));
+            }
+        }
+        let chunk = &mut buf[..reader.needed()];
+        read(&mut stream, chunk)?;
+        if let Chunk::Payload(plain) = reader
+            .open(chunk)
+            .map_err(|e| format!("the reply did not authenticate: {e}"))?
+        {
+            message.extend_from_slice(plain);
+        }
+    }
+}
+
+/// One ss UDP packet each way. Packets that are not the answer, or not
+/// for this session, are passed over until the time is up.
+fn udp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
+    let (id, query) = query(rng, &options.name)?;
+    let mut session = [0u8; 8];
+    rng.fill(&mut session)
+        .map_err(|_| "system random number generator failed")?;
+    let session = u64::from_be_bytes(session);
+    let local: SocketAddr = if options.server.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = UdpSocket::bind(local)
+        .and_then(|s| s.connect(options.server).map(|()| s))
+        .map_err(|e| format!("udp socket for {}: {e}", options.server))?;
+    let key = HeaderKey::new(psk);
+    let packet = seal_client_packet(
+        &key,
+        &SessionKey::new(psk, session),
+        SeparateHeader {
+            session_id: session,
+            packet_id: 0,
+        },
+        &Address::Ip(options.target),
+        0,
+        &query,
+        now(),
+    );
+    let start = Instant::now();
+    let deadline = start + options.timeout;
+    socket
+        .send(&packet)
+        .map_err(|e| format!("send to {}: {e}", options.server))?;
+    let mut buf = vec![0u8; 0xFFFF];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(no_reply(options, true));
+        }
+        socket
+            .set_read_timeout(Some(left))
+            .map_err(|e| e.to_string())?;
+        let n = match socket.recv(&mut buf) {
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(no_reply(options, true));
+            }
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                return Err(format!(
+                    "nothing receives UDP at {} (udp.enabled = false?)",
+                    options.server
+                ));
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let Ok(packet) = open_server_packet(&key, psk, &mut buf[..n], now()) else {
+            continue;
+        };
+        if packet.client_session_id != session {
+            continue;
+        }
+        match parse_response(packet.payload, id, &options.name, Family::V4) {
+            Err(ResponseError::Mismatch) => {}
+            answer => return Ok((start.elapsed(), answer)),
+        }
+    }
+}

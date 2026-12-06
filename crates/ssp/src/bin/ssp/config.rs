@@ -144,7 +144,7 @@ fn edit(
     let mut warnings = Vec::new();
     let changed = new.as_ref().is_some_and(|new| *new != text);
     if let Some(new) = new.filter(|_| changed) {
-        warnings = Config::check(&new, path).map_err(|e| {
+        warnings = Config::check(&new, path).map(|c| c.warnings).map_err(|e| {
             at(
                 path,
                 format!("left as it is, the edit would make it invalid: {e}"),
@@ -233,10 +233,10 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
     let text = read(path)?;
     let file = keys::effective(&text, false).map_err(|e| at(path, e))?;
     let check = match Config::check(&text, path) {
-        Ok(warnings) => Checked {
+        Ok(checked) => Checked {
             ok: true,
             error: None,
-            warnings,
+            warnings: checked.warnings,
         },
         Err(e) => Checked {
             ok: false,

@@ -5,9 +5,12 @@
 mod cli;
 mod commands;
 mod config;
+mod doctor;
 mod files;
 mod live;
 mod out;
+mod probe;
+mod share;
 
 use std::{fmt::Write as _, path::Path, process::ExitCode};
 
@@ -66,6 +69,9 @@ fn dispatch(out: Out, command: Command) -> Result<(), Failure> {
         Command::Check(args) => check(out, &args.config),
         Command::Format { config, write } => files::format(out, &config.config, write),
         Command::Config(command) => config::dispatch(out, command),
+        Command::Probe(args) => probe::command(out, args),
+        Command::Doctor { config, no_probe } => doctor::doctor(out, &config.config, !no_probe),
+        Command::Share(args) => share::share(out, args),
         Command::Reload(control) => live::reload(out, &control),
         Command::Status(control) => live::status(out, &control),
         Command::Conns {

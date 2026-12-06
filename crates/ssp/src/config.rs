@@ -868,6 +868,16 @@ struct ControlOnly {
     control: RawControl,
 }
 
+/// What `Config::check` found.
+#[derive(Debug)]
+pub struct Checked {
+    /// Holds a stand-in key when `psk_read` is false: not for serving.
+    pub config: Config,
+    /// The PSK file's, then the configuration's.
+    pub warnings: Vec<String>,
+    pub psk_read: bool,
+}
+
 /// Every key that has a default, with its default: the sections and the
 /// scalar keys of `route`. Keys without one (`listen`, `method`, `psk`,
 /// `psk_file`, `control.socket`, `route.cache_dir`) are absent.
@@ -929,15 +939,20 @@ impl Config {
     /// Validates configuration text for the file at `path` as `load`
     /// would, except that a `psk_file` this process cannot read (one only
     /// the service can, say) is a warning: the rest is checked with a
-    /// stand-in key. Returns the warnings.
+    /// stand-in key.
     ///
     /// # Errors
     /// The content is invalid.
-    pub fn check(text: &str, path: &Path) -> Result<Vec<String>, ConfigError> {
+    pub fn check(text: &str, path: &Path) -> Result<Checked, ConfigError> {
         let (config, unread) = Self::build(text, base_of(path), true)?;
+        let psk_read = unread.is_none();
         let mut warnings = Vec::from_iter(unread);
-        warnings.extend(config.route.warnings);
-        Ok(warnings)
+        warnings.extend(config.route.warnings.iter().cloned());
+        Ok(Checked {
+            config,
+            warnings,
+            psk_read,
+        })
     }
 
     /// `parse`, and with `lenient` a warning in place of an unreadable
@@ -1114,7 +1129,9 @@ mod tests {
         let path = Path::new("/nonexistent/config.toml");
         let text =
             "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-256-gcm\"\npsk_file = \"psk\"\n";
-        let warnings = Config::check(text, path).unwrap();
+        let checked = Config::check(text, path).unwrap();
+        assert!(!checked.psk_read);
+        let warnings = checked.warnings;
         assert_eq!(warnings.len(), 1);
         assert!(
             warnings[0].starts_with("psk_file: read /nonexistent/psk:"),
