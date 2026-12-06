@@ -97,6 +97,7 @@ impl IpItems {
     /// `ip_cidr` of a rule-set rule under `match_source`. Rule-set rules
     /// have no `ip_is_private` (sing-box would keep that on the destination).
     fn cidr_contains_source(&self, md: &Metadata<'_>) -> bool {
+        debug_assert!(!self.private, "rule-set rules have no ip_is_private");
         self.cidr
             .as_ref()
             .is_some_and(|c| c.contains(md.source.ip()))

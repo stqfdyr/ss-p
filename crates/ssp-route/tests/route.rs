@@ -230,42 +230,32 @@ fn mixed_rule_sets_in_one_rule() {
         "#,
         &["ips", "two"],
     );
-    let ips = RuleSet::from_json(br#"{"version":3,"rules":[{"ip_cidr":"192.0.2.0/24"}]}"#).unwrap();
+    let ips =
+        RuleSet::from_json(br#"{"version":3,"rules":[{"ip_cidr":"192.0.2.0/24","port":9999}]}"#)
+            .unwrap();
     let two = RuleSet::from_json(br#"{"version":3,"rules":[{"domain":"x.test"},{"port":8080}]}"#)
         .unwrap();
     r.set_rule_set(0, Arc::new(ips));
     r.set_rule_set(1, Arc::new(two));
-    // The mergeable set: outer domain OR its ip_cidr.
-    assert_eq!(first(&r, Probe::domain("outer.test")), Some(0));
-    assert_eq!(first(&r, Probe::ip("192.0.2.1")), Some(0));
-    // The other set needs the outer domain group first.
-    assert_eq!(first(&r, Probe::domain("x.test")), None);
-    assert_eq!(
-        first(
-            &r,
-            Probe {
-                port: 8080,
-                ..Probe::domain("outer.test")
-            }
-        ),
-        Some(0)
-    );
-    // Both satisfy the destination group at once.
+    let at = |port, probe| Probe { port, ..probe };
+    // The mergeable set: (outer domain OR its ip_cidr) AND its port.
+    assert_eq!(first(&r, at(9999, Probe::domain("outer.test"))), Some(0));
+    assert_eq!(first(&r, at(9999, Probe::ip("192.0.2.1"))), Some(0));
+    assert_eq!(first(&r, Probe::ip("192.0.2.1")), None);
     let resolved = ["192.0.2.9".parse().unwrap()];
-    assert_eq!(
-        first(
-            &r,
-            Probe {
-                resolved: &resolved,
-                ..Probe::domain("outer.test")
-            }
-        ),
-        Some(0)
-    );
-    // Both the outer rule and the merged set require the destination
-    // group; neither satisfies it.
-    assert_eq!(first(&r, Probe::domain("nothing.test")), None);
-    assert_eq!(first(&r, Probe::ip("198.51.100.1")), None);
+    let resolving = Probe {
+        resolved: &resolved,
+        ..Probe::domain("other.test")
+    };
+    assert_eq!(first(&r, at(9999, resolving)), Some(0));
+    assert_eq!(first(&r, resolving), None);
+    // The other set is tested whole, after the outer domain group.
+    assert_eq!(first(&r, Probe::domain("outer.test")), None);
+    assert_eq!(first(&r, at(8080, Probe::domain("outer.test"))), Some(0));
+    assert_eq!(first(&r, at(8080, Probe::domain("x.test"))), None);
+    // Neither the outer domain nor the merged ip_cidr.
+    assert_eq!(first(&r, at(9999, Probe::domain("nothing.test"))), None);
+    assert_eq!(first(&r, at(9999, Probe::ip("198.51.100.1"))), None);
 }
 
 #[test]
