@@ -352,7 +352,8 @@ async fn resolve(live: &Live, name: &str, r: &Resolve) -> Result<Addrs, LookupEr
 /// Whether `block_private` refuses this address: anything not reachable on
 /// the public internet, including addresses embedded in IPv4-mapped and
 /// NAT64 (`64:ff9b::/96`) forms.
-pub(crate) fn is_forbidden(ip: IpAddr) -> bool {
+#[must_use]
+pub fn is_forbidden(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => forbidden_v4(v4),
         IpAddr::V6(v6) => {

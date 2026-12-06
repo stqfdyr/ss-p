@@ -20,4 +20,5 @@ pub mod trace;
 mod udp;
 mod upkeep;
 
+pub use route::is_forbidden;
 pub use server::{Listeners, Reloader, Reloads, reloader};
