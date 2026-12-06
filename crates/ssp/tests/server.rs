@@ -1193,12 +1193,13 @@ fn udp_override_port_redirects_the_destination() {
 /// A DNS server answering A queries for `echo.test` with 127.0.0.1 and
 /// everything else with NODATA; counts the queries it gets.
 async fn fake_dns() -> (SocketAddr, Rc<Cell<u32>>) {
-    fake_dns_with_flags([0x81, 0x80]).await
+    fake_dns_server(false).await
 }
 
-/// `fake_dns` answering with the given header flags; without RA (0x0080)
-/// its empty answers read as referrals from a server that does not recurse.
-async fn fake_dns_with_flags(flags: [u8; 2]) -> (SocketAddr, Rc<Cell<u32>>) {
+/// `fake_dns`, or with `refer` a server that does not recurse: it answers
+/// every query as an authoritative-only server does, with a referral to the
+/// `test` zone's name server, its glue and an EDNS OPT record.
+async fn fake_dns_server(refer: bool) -> (SocketAddr, Rc<Cell<u32>>) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let queries = Rc::new(Cell::new(0));
@@ -1211,14 +1212,23 @@ async fn fake_dns_with_flags(flags: [u8; 2]) -> (SocketAddr, Rc<Cell<u32>>) {
             let question = &buf[12..n - 11];
             let qtype =
                 u16::from_be_bytes([question[question.len() - 4], question[question.len() - 3]]);
-            let hit =
-                flags[1] & 0x80 != 0 && qtype == 1 && &question[..11] == b"\x04echo\x04test\x00";
+            let hit = !refer && qtype == 1 && &question[..11] == b"\x04echo\x04test\x00";
             let mut reply = buf[..2].to_vec();
-            reply.extend_from_slice(&flags);
-            reply.extend_from_slice(&[0, 1, 0, u8::from(hit), 0, 0, 0, 0]);
+            reply.extend_from_slice(if refer { &[0x80, 0x00] } else { &[0x81, 0x80] });
+            let (ns, ar) = (u8::from(refer), 2 * u8::from(refer));
+            reply.extend_from_slice(&[0, 1, 0, u8::from(hit), 0, ns, 0, ar]);
             reply.extend_from_slice(question);
             if hit {
                 reply.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            }
+            if refer {
+                reply.extend_from_slice(
+                    b"\x04test\x00\x00\x02\x00\x01\x00\x02\xa3\x00\x00\x09\x02ns\x04test\x00",
+                );
+                reply.extend_from_slice(
+                    b"\x02ns\x04test\x00\x00\x01\x00\x01\x00\x02\xa3\x00\x00\x04\xc0\x00\x02\x35",
+                );
+                reply.extend_from_slice(&[0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0]);
             }
             let _ = socket.send_to(&reply, from).await;
         }
@@ -1229,7 +1239,7 @@ async fn fake_dns_with_flags(flags: [u8; 2]) -> (SocketAddr, Rc<Cell<u32>>) {
 #[test]
 fn a_server_that_does_not_recurse_is_skipped() {
     run(async || {
-        let (lame, lame_queries) = fake_dns_with_flags([0x80, 0x00]).await;
+        let (lame, lame_queries) = fake_dns_server(true).await;
         let (good, good_queries) = fake_dns().await;
         let mut config = config_with(&["127.0.0.1:0"], lame, OPEN_ROUTE);
         config.dns.servers.push(DnsServer(good));

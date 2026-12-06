@@ -21,13 +21,12 @@ const OPT_LEN: usize = 11;
 const EDNS_UDP_SIZE: u16 = 1232;
 const CLASS_IN: u16 = 1;
 const TYPE_A: u16 = 1;
+const TYPE_NS: u16 = 2;
 const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const TYPE_AAAA: u16 = 28;
 const MAX_CNAME_HOPS: usize = 16;
-const FLAG_AA: u16 = 0x0400;
 const FLAG_TC: u16 = 0x0200;
-const FLAG_RA: u16 = 0x0080;
 /// RFC 2181 section 8: a TTL with the top bit set counts as zero.
 const MAX_TTL: u32 = (1 << 31) - 1;
 
@@ -69,10 +68,10 @@ pub enum ResponseError {
     /// The server failed (SERVFAIL, REFUSED, ...).
     #[error("server returned rcode {0}")]
     Rcode(u16),
-    /// Neither an answer nor authoritative: a referral from a server that
-    /// does not recurse. Another server may answer.
-    #[error("server does not recurse")]
-    Lame,
+    /// A referral (RFC 2308 2.2: NS and no SOA in the authority section)
+    /// from a server that does not recurse. Another server may answer.
+    #[error("referral from a server that does not recurse")]
+    Referral,
     #[error("malformed response")]
     Malformed,
 }
@@ -132,7 +131,7 @@ pub fn parse_response(
         return Err(ResponseError::Mismatch);
     }
     let count = |i: usize| u16::from_be_bytes([header[i], header[i + 1]]);
-    let (qd, an, ns, ar) = (count(4), count(6), count(8), count(10));
+    let (qd, an, ns) = (count(4), count(6), count(8));
     if qd != 1 {
         return Err(ResponseError::Mismatch);
     }
@@ -152,12 +151,6 @@ pub fn parse_response(
     let rcode = flags & 0x000F;
     if rcode != 0 && rcode != 3 {
         return Err(ResponseError::Rcode(rcode));
-    }
-    // Lame only with an empty additional section, as glibc and Go judge it:
-    // an EDNS-capable server always adds OPT, so this catches the plain
-    // referral and nothing a forwarder that leaves RA clear may send.
-    if rcode == 0 && an == 0 && ar == 0 && flags & (FLAG_AA | FLAG_RA) == 0 {
-        return Err(ResponseError::Lame);
     }
 
     // The chain is followed in answer order, which is how servers emit it;
@@ -207,11 +200,16 @@ pub fn parse_response(
     if !addrs.is_empty() && rcode == 0 {
         return Ok(Answer::Addresses { addrs, ttl });
     }
+    // No addresses: an SOA in the authority section makes a negative
+    // answer; NS records without one, a referral (RFC 2308 2.2). The header
+    // flags cannot tell them apart: a forwarder may leave RA clear.
     let mut negative = None;
+    let mut delegated = false;
     for _ in 0..ns {
         r.name(&mut owner)?;
         let (rtype, rclass, rttl, rdata) = r.record_header()?;
         if rtype != TYPE_SOA || rclass != CLASS_IN {
+            delegated |= rtype == TYPE_NS && rclass == CLASS_IN;
             r.skip(rdata)?;
             continue;
         }
@@ -225,6 +223,9 @@ pub fn parse_response(
         let minimum = ttl_of([fixed[16], fixed[17], fixed[18], fixed[19]]);
         negative = Some(rttl.min(minimum));
         break;
+    }
+    if rcode == 0 && delegated && negative.is_none() {
+        return Err(ResponseError::Referral);
     }
     Ok(Answer::Negative { ttl: negative })
 }
@@ -639,34 +640,62 @@ mod tests {
     }
 
     #[test]
-    fn lame_referrals_are_not_negative_answers() {
-        let ns = rr(&wire("test"), 2, 172_800, &wire("ns.test"));
-        // No answer, neither authoritative nor recursive.
-        let lame = response(1, "a.test", Family::V4, 0x8000, &[], &[&ns]);
-        assert_eq!(
-            parse_response(&lame, 1, "a.test", Family::V4),
-            Err(ResponseError::Lame)
-        );
-        // NODATA from the zone's server, or from a recursive one.
-        for flags in [0x8400, 0x8080] {
-            let nodata = response(1, "a.test", Family::V4, flags, &[], &[]);
+    fn referrals_are_not_negative_answers() {
+        // RFC 2308 2.2: NS and no SOA in the authority section, whatever the
+        // flags and additional records (glue, an EDNS OPT).
+        let ns = rr(&wire("test"), TYPE_NS, 172_800, &wire("ns.test"));
+        let glue = rr(&wire("ns.test"), TYPE_A, 172_800, &[192, 0, 2, 53]);
+        let opt = [0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0];
+        for flags in [0x8000, 0x8080] {
+            let mut referral = response(1, "a.test", Family::V4, flags, &[], &[&ns]);
+            referral[10..12].copy_from_slice(&2u16.to_be_bytes());
+            referral.extend_from_slice(&glue);
+            referral.extend_from_slice(&opt);
             assert_eq!(
-                parse_response(&nodata, 1, "a.test", Family::V4),
-                Ok(Answer::Negative { ttl: None }),
+                parse_response(&referral, 1, "a.test", Family::V4),
+                Err(ResponseError::Referral),
                 "{flags:#x}"
             );
         }
-        // As in glibc and Go, any additional record (an EDNS OPT included)
-        // makes it an answer.
-        let mut opt = response(1, "a.test", Family::V4, 0x8000, &[], &[]);
-        opt[10..12].copy_from_slice(&1u16.to_be_bytes());
-        opt.extend_from_slice(&[0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0]);
+        // A CNAME into a zone the server only refers to.
+        let cname = rr(QNAME, TYPE_CNAME, 60, &wire("b.example"));
+        let delegation = rr(&wire("example"), TYPE_NS, 172_800, &wire("ns.example"));
+        let msg = response(1, "a.test", Family::V4, 0x8400, &[&cname], &[&delegation]);
         assert_eq!(
-            parse_response(&opt, 1, "a.test", Family::V4),
+            parse_response(&msg, 1, "a.test", Family::V4),
+            Err(ResponseError::Referral)
+        );
+        // NODATA: the zone's SOA, with or after its NS; or no records at all,
+        // from a server that leaves RA clear.
+        let mut rdata = wire("ns.test");
+        rdata.extend_from_slice(&wire("admin.test"));
+        rdata.extend_from_slice(&[0; 16]);
+        rdata.extend_from_slice(&30u32.to_be_bytes());
+        let soa = rr(&wire("test"), TYPE_SOA, 60, &rdata);
+        for authority in [[&soa[..], &ns[..]], [&ns[..], &soa[..]]] {
+            let msg = response(1, "a.test", Family::V4, 0x8000, &[], &authority);
+            assert_eq!(
+                parse_response(&msg, 1, "a.test", Family::V4),
+                Ok(Answer::Negative { ttl: Some(30) })
+            );
+        }
+        let mut bare = response(1, "a.test", Family::V4, 0x8000, &[], &[]);
+        bare[10..12].copy_from_slice(&1u16.to_be_bytes());
+        bare.extend_from_slice(&opt);
+        assert_eq!(
+            parse_response(&bare, 1, "a.test", Family::V4),
             Ok(Answer::Negative { ttl: None })
         );
-        // NXDOMAIN is an answer either way.
-        let nx = response(1, "a.test", Family::V4, 0x8003, &[], &[]);
+        // NS records of another class delegate nothing.
+        let mut chaos = ns.clone();
+        chaos[8..10].copy_from_slice(&3u16.to_be_bytes());
+        let msg = response(1, "a.test", Family::V4, 0x8000, &[], &[&chaos]);
+        assert_eq!(
+            parse_response(&msg, 1, "a.test", Family::V4),
+            Ok(Answer::Negative { ttl: None })
+        );
+        // NXDOMAIN is an answer, NS records or not (RFC 2308 type 4).
+        let nx = response(1, "a.test", Family::V4, 0x8003, &[], &[&ns]);
         assert_eq!(
             parse_response(&nx, 1, "a.test", Family::V4),
             Ok(Answer::Negative { ttl: None })
