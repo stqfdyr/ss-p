@@ -47,7 +47,7 @@ pub struct Config {
     pub source: Option<PathBuf>,
     /// The text it was parsed from, for `ssp config show --live` and
     /// `ssp config diff`; kept as text, the smallest form of it.
-    pub text: Box<str>,
+    pub text: Text,
 }
 
 /// Outbound tags rules may name, by index.
@@ -895,6 +895,23 @@ pub(crate) fn defaults() -> Result<toml::Table, String> {
     Ok(table)
 }
 
+/// Configuration text. `Debug` gives only its length: an inline PSK is
+/// part of it.
+pub struct Text(Box<str>);
+
+impl Text {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Text({} bytes)", self.0.len())
+    }
+}
+
 /// Valid configuration text, as [`Config::check`] found it.
 #[derive(Debug)]
 pub struct Checked {
@@ -1000,7 +1017,7 @@ impl Config {
             route: raw.route.compile(base)?,
             control: raw.control.socket.map(|s| base.join(s)),
             source: None,
-            text: text.into(),
+            text: Text(text.into()),
         };
         Ok((config, unread))
     }
@@ -1098,8 +1115,12 @@ mod tests {
         // Every key of every section, so `config show` lists them all.
         let tcp = toml::Table::try_from(TcpConfig::default()).unwrap();
         assert_eq!(tcp.len(), 10);
+        assert!(
+            !format!("{config:?}").contains(PSK16),
+            "Debug leaves the text out"
+        );
         assert_eq!(
-            crate::keys::effective(&config.text, false)
+            crate::keys::effective(config.text.as_str(), false)
                 .unwrap()
                 .defaults,
             Vec::<String>::new()

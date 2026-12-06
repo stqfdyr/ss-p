@@ -191,6 +191,10 @@ fn edit(
 /// The value given on the command line; `-` reads it from stdin.
 fn given(value: &str) -> Result<toml_edit::Value, Failure> {
     let value = if value == "-" {
+        use std::io::IsTerminal as _;
+        if std::io::stdin().is_terminal() {
+            eprintln!("reading the value from stdin; end it with Ctrl-D");
+        }
         std::io::read_to_string(std::io::stdin())
             .map_err(|e| Failure::Failed(format!("reading the value from stdin: {e}")))?
     } else {
@@ -202,15 +206,12 @@ fn given(value: &str) -> Result<toml_edit::Value, Failure> {
 /// Checks the edited text `new` of the file at `path`, read as `old`;
 /// returns the warnings.
 fn validate(path: &Path, old: &str, new: &str, key: &KeyPath) -> Result<Vec<String>, Failure> {
-    let checked = Config::check(new, path).map_err(|e| {
-        if Config::check(old, path).is_err() {
-            at(path, format!("already invalid, so left as it is: {e}"))
-        } else {
-            at(
-                path,
-                format!("left as it is, the edit would make it invalid: {e}"),
-            )
-        }
+    let checked = Config::check(new, path).map_err(|e| match Config::check(old, path) {
+        Err(old) => at(path, format!("already invalid, so left as it is: {old}")),
+        Ok(_) => at(
+            path,
+            format!("left as it is, the edit would make it invalid: {e}"),
+        ),
     })?;
     // Without the key, a change to it or to the method it must fit cannot be
     // checked, and `ssp check` would refuse what is written.
@@ -220,7 +221,7 @@ fn validate(path: &Path, old: &str, new: &str, key: &KeyPath) -> Result<Vec<Stri
         return Err(at(
             path,
             format!(
-                "left as it is: psk_file cannot be read here, so a change to {key} cannot be checked; run as a user that can read it"
+                "left as it is: psk_file cannot be read here, so a change to {key} cannot be checked; run as a user that can read it, or set psk_file to a file this user can read"
             ),
         ));
     }

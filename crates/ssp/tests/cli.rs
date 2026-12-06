@@ -825,15 +825,8 @@ fn config_edits_guard_the_file() {
     assert!(read(&file).contains(&format!("psk = \"{PSK}\"")));
     // Text that starts as TOML must be TOML.
     misused(
-        &[
-            "config",
-            "set",
-            "control.socket",
-            "\"/x.sock\" # c",
-            "-c",
-            cfg,
-        ],
-        "is not a TOML value",
+        &["config", "set", "control.socket", "\"/x.sock", "-c", cfg],
+        "not a TOML value",
     );
     // An invalid file is not blamed on the edit.
     fs::write(
@@ -842,8 +835,8 @@ fn config_edits_guard_the_file() {
     )
     .unwrap();
     fails(
-        &["config", "set", "log.level", "debug", "-c", cfg],
-        "already invalid, so left as it is: ",
+        &["config", "set", "method", "bogus", "-c", cfg],
+        "already invalid, so left as it is: tcp.keepalive must be whole seconds",
     );
 
     // An unreadable psk_file: other keys can be edited, the key and the

@@ -345,8 +345,9 @@ pub fn render(effective: &Effective) -> Result<String, String> {
 
 /// A value given on the command line, trimmed: TOML when it reads as a
 /// value, else the text as a string. A date is a string too: no key takes a
-/// date. Text that starts as a TOML string, array or table does must be
-/// one, so that a stray quote or comment does not end up in a string.
+/// date. Text that starts like a TOML string, array or table must be one,
+/// so that a stray quote or comment does not end up in a string; a
+/// bracketed IPv6 address (`[::]:8388`) is the exception.
 ///
 /// # Errors
 /// The text starts as TOML does and is not TOML.
@@ -358,12 +359,24 @@ pub fn parse_value(text: &str) -> Result<Value, String> {
             value.decor_mut().clear();
             Ok(value)
         }
-        Err(e) if text.starts_with(['"', '\'', '[', '{']) => Err(format!(
-            "{text} is not a TOML value: {}; quote a string that starts with one of \" ' [ {{",
-            e.message().trim_end()
-        )),
+        // The text itself stays out of the message: it may be a PSK.
+        Err(e) if text.starts_with(['"', '\'', '[', '{']) && !bracketed_address(text) => {
+            Err(format!(
+                "not a TOML value ({}); a string that starts with \" ' [ or {{ must be quoted",
+                e.message().trim_end()
+            ))
+        }
         Err(_) => Ok(Value::from(text)),
     }
+}
+
+/// `[::1]:53` or `[::1]`.
+fn bracketed_address(text: &str) -> bool {
+    text.parse::<std::net::SocketAddr>().is_ok()
+        || text
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
 }
 
 /// A table, array or array of tables inside a document.
@@ -525,12 +538,22 @@ fn place(root: &mut Table, key: &KeyPath, value: Value) -> Result<(), String> {
         (Node::Table(t, inline), Segment::Key(k)) => {
             if let Some(old) = t.get_mut(k) {
                 replace(old, value);
-            } else {
-                t.insert(k, fresh(value, inline));
-                if inline {
-                    // Else the space before `}` would come before the comma.
-                    t.fmt();
+            } else if inline {
+                // The space before `}` moves to the new last value; the
+                // rest of the table, comments included, stays as it is.
+                let end = last_value_decor(t).and_then(|decor| {
+                    let end = decor.suffix().cloned();
+                    if end.is_some() {
+                        decor.set_suffix("");
+                    }
+                    end
+                });
+                t.insert(k, Item::Value(value));
+                if let (Some(end), Some(Item::Value(new))) = (end, t.get_mut(k)) {
+                    new.decor_mut().set_suffix(end);
                 }
+            } else {
+                t.insert(k, fresh(value, false));
             }
         }
         (Node::Array(a), Segment::Index(i)) => {
@@ -569,6 +592,16 @@ fn place(root: &mut Table, key: &KeyPath, value: Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The decor of the last value of an inline table, whose suffix is the
+/// space before `}`.
+fn last_value_decor(table: &mut dyn TableLike) -> Option<&mut toml_edit::Decor> {
+    table
+        .iter_mut()
+        .last()
+        .and_then(|(_, item)| item.as_value_mut())
+        .map(Value::decor_mut)
 }
 
 /// `value` in place of `old`, in `old`'s form: sections stay sections.
@@ -633,12 +666,19 @@ pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, String> {
     let at = key.prefix(parent.len());
     let removed = match (node, last) {
         (Node::Table(t, inline), Segment::Key(k)) => {
-            let removed = t.remove(k).is_some();
-            if removed && inline {
-                // Else the space before `}` goes with the removed pair.
-                t.fmt();
+            let last = inline && t.iter().last().is_some_and(|(key, _)| key == k.as_str());
+            let removed = t.remove(k);
+            // The space before `}` goes to the new last value.
+            if last
+                && let Some(end) = removed
+                    .as_ref()
+                    .and_then(Item::as_value)
+                    .and_then(|value| value.decor().suffix().cloned())
+                && let Some(decor) = last_value_decor(t)
+            {
+                decor.set_suffix(end);
             }
-            removed
+            removed.is_some()
         }
         (Node::Array(a), Segment::Index(i)) => {
             let present = *i < a.len();
@@ -826,12 +866,15 @@ mod tests {
         assert_eq!(value(" debug "), "\"debug\"", "trimmed as values are");
         assert_eq!(value(" [ 1, 2 ] "), "[ 1, 2 ]");
         assert!(parse_value("{ a = 1 }").unwrap().is_inline_table());
+        assert_eq!(value("[::]:8388"), "\"[::]:8388\"");
+        assert_eq!(value("[::1]"), "\"[::1]\"");
+        assert!(!parse_value("\"secret").unwrap_err().contains("secret"));
         // What starts as TOML must be TOML: no quotes or comments in strings.
-        for bad in ["\"5m\" # moved", "\"x", "'x", "[1,", "{ a = }"] {
+        for bad in ["\"5m\" # moved", "\"x", "'x", "[1,", "{ a = }", "[::1"] {
             assert!(
                 parse_value(bad)
                     .unwrap_err()
-                    .contains("is not a TOML value"),
+                    .starts_with("not a TOML value ("),
                 "{bad}"
             );
         }
@@ -1026,10 +1069,22 @@ mod tests {
             .unwrap(),
             "tcp = { idle_timeout = \"5m\" }\n"
         );
+        // A multi-line inline table keeps its other comments; the one after
+        // the comma before the removed pair goes with it, as in arrays.
+        let multi = "tcp = { # timeouts\n  idle_timeout = \"5m\", # clients\n  keepalive = 0,\n}\n";
+        assert_eq!(
+            unset(multi, &key("tcp.keepalive")).unwrap().unwrap(),
+            "tcp = { # timeouts\n  idle_timeout = \"5m\",\n}\n"
+        );
+        let (out, _) = set(multi, &key("tcp.fast_open"), parse_value("5").unwrap()).unwrap();
+        assert_eq!(
+            out,
+            "tcp = { # timeouts\n  idle_timeout = \"5m\", # clients\n  keepalive = 0, fast_open = 5,\n}\n"
+        );
         // A section keeps the layout of what is left.
         assert_eq!(
             unset(
-                "[tcp]\nidle_timeout=\"5m\"\nkeepalive = 0\n",
+                "[tcp]\nidle_timeout=\"5m\"\nkeepalive = 0 # gone with it\n",
                 &key("tcp.keepalive")
             )
             .unwrap()

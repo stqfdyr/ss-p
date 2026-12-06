@@ -209,7 +209,7 @@ fn parse(line: &[u8]) -> Result<Request, String> {
 /// `ssp log level` set in place of the file's until the next reload.
 fn config_in_force(server: &Server) -> Result<Effective, String> {
     let live = server.live();
-    let mut effective = keys::effective(&live.config.text, false)?;
+    let mut effective = keys::effective(live.config.text.as_str(), false)?;
     let level = server.log_level.get();
     if level != live.config.log.level {
         effective.overlay(&["log", "level"], level.name().into());
