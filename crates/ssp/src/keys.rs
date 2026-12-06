@@ -270,17 +270,22 @@ pub fn diff(from: &toml::Table, to: &toml::Table) -> Vec<Change> {
                 to: Some((*value).clone()),
             }),
     );
-    // An empty array of tables against elements on the other side: the
-    // elements' keys tell it.
-    let expanded = |side: &[(String, &toml::Value)], key: &str| {
+    // An empty array or table against what is under it on the other side:
+    // those keys tell it.
+    let under = |side: &[(String, &toml::Value)], key: &str| {
         side.iter().any(|(k, _)| {
             k.strip_prefix(key)
-                .is_some_and(|rest| rest.starts_with('['))
+                .is_some_and(|rest| rest.starts_with(['[', '.']))
         })
     };
+    let hollow = |value: &toml::Value| match value {
+        toml::Value::Array(a) => a.is_empty(),
+        toml::Value::Table(t) => t.is_empty(),
+        _ => false,
+    };
     changes.retain(|c| match (&c.from, &c.to) {
-        (Some(toml::Value::Array(a)), None) if a.is_empty() => !expanded(&new, &c.key),
-        (None, Some(toml::Value::Array(a))) if a.is_empty() => !expanded(&old, &c.key),
+        (Some(value), None) if hollow(value) => !under(&new, &c.key),
+        (None, Some(value)) if hollow(value) => !under(&old, &c.key),
         _ => true,
     });
     changes
@@ -1031,6 +1036,13 @@ mod tests {
         assert_eq!(keys(diff(&none, &blank)), ["route.rules[0]"]);
         assert_eq!(keys(diff(&blank, &none)), ["route.rules[0]"]);
         assert_eq!(keys(diff(&table("[t]\n"), &table(""))), ["t"]);
+        assert_eq!(keys(diff(&blank, &one)), ["route.rules[0].action"]);
+        assert_eq!(keys(diff(&one, &blank)), ["route.rules[0].action"]);
+        assert_eq!(keys(diff(&table("[t]\n"), &table("[t]\na = 1\n"))), ["t.a"]);
+        assert_eq!(
+            keys(diff(&table("t = 1\n"), &table("[t]\na = 1\n"))),
+            ["t", "t.a"]
+        );
         // Only an empty array gives way to the elements.
         let plain = table("[route]\nrules = [1]\n");
         assert_eq!(
