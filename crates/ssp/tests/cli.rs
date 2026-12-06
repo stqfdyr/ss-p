@@ -27,8 +27,16 @@ fn ssp(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ssp"))
         .args(args)
         .env_remove("JOURNAL_STREAM")
+        .env_remove("SSP_CONFIG")
         .output()
         .unwrap()
+}
+
+/// The one JSON object `ssp --json` prints.
+fn json(out: &Output) -> serde_json::Value {
+    let text = stdout(out);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    serde_json::from_str(&text).unwrap()
 }
 
 fn stdout(out: &Output) -> String {
@@ -41,9 +49,19 @@ fn stderr(out: &Output) -> String {
 
 /// Asserts `args` fails with exit code 1 and `error` on stderr.
 fn fails(args: &[&str], error: &str) {
+    exits(args, 1, error);
+}
+
+/// Asserts `args` is a usage error (exit code 2) naming `error`.
+fn misused(args: &[&str], error: &str) {
+    exits(args, 2, error);
+}
+
+fn exits(args: &[&str], code: i32, error: &str) {
     let out = ssp(args);
-    assert_eq!(out.status.code(), Some(1), "{args:?}");
+    assert_eq!(out.status.code(), Some(code), "{args:?}: {}", stderr(&out));
     assert!(stderr(&out).contains(error), "{args:?}: {}", stderr(&out));
+    assert_eq!(stdout(&out), "", "{args:?}");
 }
 
 /// An empty directory for one test.
@@ -158,41 +176,280 @@ fn generate_prints_a_fresh_key_for_the_method() {
         Psk::from_base64(method, key.trim()).unwrap();
         assert_ne!(key, stdout(&ssp(args)), "{args:?}");
     }
-    fails(&["generate"], "usage: ssp generate psk");
-    fails(&["generate", "key"], "usage: ssp generate psk");
-    fails(&["generate", "psk", "aes"], "unknown method \"aes\"");
-    fails(
+    let out = json(&ssp(&["generate", "psk", AES_256, "--json"]));
+    assert_eq!(out["method"], AES_256);
+    Psk::from_base64(Method::Aes256Gcm, out["psk"].as_str().unwrap()).unwrap();
+    misused(&["generate"], "Usage: ssp generate");
+    misused(&["generate", "key"], "unrecognized subcommand 'key'");
+    misused(&["generate", "psk", "aes"], "invalid value 'aes'");
+    misused(
         &["generate", "psk", AES_128, AES_256],
         "unexpected argument",
     );
 }
 
 #[test]
-fn usage_errors_exit_with_one() {
-    let help = ssp(&[]);
+fn usage_errors_exit_with_two() {
+    let help = ssp(&["--help"]);
     assert!(help.status.success());
-    assert!(stdout(&help).contains("Usage:"));
+    assert!(stdout(&help).contains("Usage: ssp"));
+    assert!(stdout(&help).contains("Exit status: 0 done"));
     assert_eq!(stdout(&ssp(&["help"])), stdout(&help));
-    assert_eq!(
-        stdout(&ssp(&["version"])),
-        format!("ssp {}\n", env!("CARGO_PKG_VERSION"))
-    );
-    fails(&["bogus"], "unknown command \"bogus\"");
-    fails(&["check"], "missing -c <config.toml>");
-    fails(&["check", "-x"], "-x");
-    fails(&["status"], "give one of -c <config.toml> and -s <socket>");
-    fails(
+    let bare = ssp(&[]);
+    assert_eq!(bare.status.code(), Some(2));
+    assert!(stderr(&bare).contains("Usage: ssp"));
+    let version = format!("ssp {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(stdout(&ssp(&["version"])), version);
+    assert_eq!(stdout(&ssp(&["--version"])), version);
+    misused(&["bogus"], "unrecognized subcommand 'bogus'");
+    misused(&["check", "-x"], "unexpected argument '-x'");
+    misused(
         &["status", "-s", "/nonexistent", "extra"],
-        "unexpected arguments",
+        "unexpected argument 'extra'",
     );
-    fails(
-        &["conns", "close", "-s", "/nonexistent"],
-        "unexpected arguments",
+    misused(&["conns", "close", "-s", "/nonexistent"], "<IDS>");
+    misused(
+        &["conns", "close", "x", "-s", "/nonexistent"],
+        "invalid value 'x'",
     );
-    fails(
+    misused(
         &["conns", "shut", "5", "-s", "/nonexistent"],
-        "unexpected arguments",
+        "unrecognized subcommand 'shut'",
     );
+}
+
+#[test]
+fn errors_name_their_kind() {
+    // No server: exit 3, and a hint.
+    exits(
+        &["status", "-s", "/nonexistent/control.sock"],
+        3,
+        "is ssp running",
+    );
+    // The default configuration is /etc/ssp/config.toml, or $SSP_CONFIG.
+    let missing = "/nonexistent/config.toml";
+    for args in [
+        &["check"][..],
+        &["status"],
+        &["route", "trace", "a.test:80"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+            .args(args)
+            .env("SSP_CONFIG", missing)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = stderr(&out);
+        assert!(err.contains(missing) && err.contains("SSP_CONFIG"), "{err}");
+    }
+    // An empty SSP_CONFIG is unset; an empty -c is a usage error.
+    for args in [&["check"][..], &["status"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+            .args(args)
+            .env("SSP_CONFIG", "")
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        assert_ne!(out.status.code(), Some(2), "{err}");
+        if !Path::new("/etc/ssp/config.toml").exists() {
+            assert!(err.starts_with("ssp: read /etc/ssp/config.toml:"), "{err}");
+        }
+    }
+    misused(&["check", "-c", ""], "a value is required");
+    // The hint is for the configuration file, not for files it names.
+    let dir = scratch("psk-file");
+    let file = dir.join("c.toml");
+    let text = config(8388, "info", "").replace(&format!("psk = \"{PSK}\""), "psk_file = \"psk\"");
+    fs::write(&file, text).unwrap();
+    let out = ssp(&["check", "-c", file.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("SSP_CONFIG"), "{}", stderr(&out));
+    fs::remove_dir_all(dir).unwrap();
+    // -s overrides the configuration, given or from the environment.
+    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["status", "-c", missing, "-s", "/nonexistent/control.sock"])
+        .env("SSP_CONFIG", missing)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("/nonexistent/control.sock"));
+    // With --json, errors are JSON on stdout.
+    for (args, kind, code) in [
+        (&["bogus", "--json"][..], "usage", 2),
+        (
+            &["--json", "status", "-s", "/nonexistent"],
+            "unreachable",
+            3,
+        ),
+        (&["check", "-c", missing, "--json"], "failed", 1),
+    ] {
+        let out = ssp(args);
+        assert_eq!(out.status.code(), Some(code), "{args:?}");
+        assert_eq!(stderr(&out), "", "{args:?}");
+        let error = &json(&out)["error"];
+        assert_eq!(error["kind"], kind, "{args:?}");
+        assert!(error["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+}
+
+#[test]
+fn commands_lists_every_command() {
+    let text = stdout(&ssp(&["commands"]));
+    for name in [
+        "run",
+        "conns close",
+        "route trace",
+        "rule-set match",
+        "generate psk",
+    ] {
+        assert!(
+            text.lines().any(|l| l.starts_with(&format!("{name} "))),
+            "{name}: {text}"
+        );
+    }
+    let listed = json(&ssp(&["commands", "--json"]));
+    let commands = listed["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), text.lines().count());
+    // Each listed command has help of its own.
+    for command in commands {
+        let name = command["name"].as_str().unwrap();
+        let mut args: Vec<&str> = name.split(' ').collect();
+        args.push("--help");
+        let out = ssp(&args);
+        assert!(out.status.success(), "{name}");
+        assert!(
+            stdout(&out).contains(command["about"].as_str().unwrap()),
+            "{name}"
+        );
+        for arg in command["args"].as_array().unwrap() {
+            assert_ne!(arg["help"], "", "{name}: {arg}");
+        }
+    }
+}
+
+/// A control socket that closes the IDs of one request. Then it goes away,
+/// or, given `second`, takes one more request and answers it with that
+/// text, none if empty.
+fn fake_control(socket: &Path, second: Option<&'static str>) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead as _, Write as _};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let path = socket.to_owned();
+    std::thread::spawn(move || {
+        let request = |stream: &std::os::unix::net::UnixStream| {
+            let mut line = String::new();
+            std::io::BufReader::new(stream)
+                .read_line(&mut line)
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
+        let (stream, _) = listener.accept().unwrap();
+        let ids = request(&stream)["ids"].clone();
+        let reply = serde_json::json!({"v": 1, "ok": {"closed": ids, "unknown": []}});
+        let reply = format!("{reply}\n");
+        if let Some(answer) = second {
+            (&stream).write_all(reply.as_bytes()).unwrap();
+            drop(stream);
+            let (stream, _) = listener.accept().unwrap();
+            request(&stream);
+            (&stream).write_all(answer.as_bytes()).unwrap();
+        } else {
+            // Gone before the reply, so the next request cannot reach it.
+            drop(listener);
+            fs::remove_file(&path).unwrap();
+            (&stream).write_all(reply.as_bytes()).unwrap();
+        }
+    })
+}
+
+#[test]
+fn conns_close_names_what_earlier_batches_did() {
+    let dir = scratch("close-batches");
+    let socket = dir.join("control.sock");
+    let ids: Vec<String> = (1..=200).map(|id: u32| id.to_string()).collect();
+    let mut args = vec!["--json", "conns", "close", "-s", socket.to_str().unwrap()];
+    args.extend(ids.iter().map(String::as_str));
+    let run = |second| {
+        let server = fake_control(&socket, second);
+        let out = ssp(&args);
+        // Unblocks the fake if ssp never came, so the test fails, not hangs.
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
+        let _ = fs::remove_file(&socket);
+        (out, server)
+    };
+
+    // The server is gone: still exit 3, with what was done before.
+    let (out, server) = run(None);
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(3), "{error}");
+    assert_eq!(error["kind"], "unreachable", "{error}");
+    assert_eq!(error["closed"].as_array().unwrap().len(), 128, "{error}");
+    assert_eq!(error["unknown"], serde_json::json!([]), "{error}");
+    assert_eq!(error["unconfirmed"], serde_json::json!([]), "{error}");
+    assert_eq!(error["pending"].as_array().unwrap().len(), 72, "{error}");
+    assert_eq!(error["pending"][0], 129, "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("earlier batches closed 1 2 3"), "{error}");
+    assert!(message.contains("not sent: 129 130"), "{error}");
+    server.join().unwrap();
+
+    // A single batch sent and not answered: all of it may have been done.
+    let one = [
+        "--json",
+        "conns",
+        "close",
+        "-s",
+        socket.to_str().unwrap(),
+        "5",
+        "6",
+    ];
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
+    });
+    let out = ssp(&one);
+    let _ = std::os::unix::net::UnixStream::connect(&socket);
+    server.join().unwrap();
+    fs::remove_file(&socket).unwrap();
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert_eq!(error["unconfirmed"], serde_json::json!([5, 6]), "{error}");
+    assert_eq!(error["pending"], serde_json::json!([]), "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.ends_with("; unconfirmed: 5 6"), "{error}");
+
+    // The second batch was sent and not answered: it may have been done.
+    let (out, server) = run(Some(""));
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert_eq!(error["closed"].as_array().unwrap().len(), 128, "{error}");
+    assert_eq!(
+        error["unconfirmed"].as_array().unwrap().len(),
+        72,
+        "{error}"
+    );
+    assert_eq!(error["pending"], serde_json::json!([]), "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("unconfirmed: 129 130"), "{error}");
+    server.join().unwrap();
+
+    // The second batch was refused: not done.
+    let (out, server) = run(Some("{\"v\":1,\"error\":\"bad request\"}\n"));
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert_eq!(error["unconfirmed"], serde_json::json!([]), "{error}");
+    assert_eq!(error["pending"].as_array().unwrap().len(), 72, "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("bad request; earlier batches closed 1 2"),
+        "{error}"
+    );
+    server.join().unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -201,14 +458,32 @@ fn route_trace_arguments() {
     let path = dir.join("c.toml");
     fs::write(&path, config(free_port(), "info", "")).unwrap();
     let cfg = path.to_str().unwrap();
-    let usage = "usage: ssp route trace";
-    fails(&["route"], usage);
-    fails(&["route", "bogus", "-c", cfg, "192.0.2.1:80"], usage);
-    fails(&["route", "trace", "-c", cfg], usage);
-    fails(&["route", "trace", "192.0.2.1:80"], usage);
-    fails(
+    misused(&["route"], "Usage: ssp route");
+    misused(
+        &["route", "bogus", "-c", cfg, "192.0.2.1:80"],
+        "unrecognized subcommand",
+    );
+    misused(&["route", "trace", "-c", cfg], "<TARGET>");
+    misused(
         &["route", "trace", "-c", cfg, "192.0.2.1:80", "192.0.2.2:80"],
         "192.0.2.2:80",
+    );
+    misused(
+        &["route", "trace", "-c", cfg, "--source", "x", "192.0.2.1:80"],
+        "invalid value 'x'",
+    );
+    misused(&["route", "trace", "-c", cfg, "192.0.2.1"], "use ip:port");
+    misused(
+        &[
+            "route",
+            "trace",
+            "-c",
+            cfg,
+            "--sniff",
+            "ftp",
+            "192.0.2.1:80",
+        ],
+        "use tls, http or quic",
     );
     let out = ssp(&["route", "trace", "-c", cfg, "--udp", "192.0.2.1:80"]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -217,6 +492,19 @@ fn route_trace_arguments() {
         "{}",
         stdout(&out)
     );
+    let traced = json(&ssp(&[
+        "route",
+        "trace",
+        "-c",
+        cfg,
+        "--json",
+        "192.0.2.1:80",
+    ]));
+    assert_eq!(traced["outcome"], "direct");
+    assert_eq!(traced["verdict"], "direct to 192.0.2.1:80");
+    assert_eq!(traced["steps"], serde_json::json!(["final: direct"]));
+    assert_eq!(traced["warnings"], serde_json::json!([]));
+    assert_eq!(traced["plan"][0], "dial [192.0.2.1] (as_is)");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -236,6 +524,22 @@ fn check_prints_warnings_and_rejects_invalid_files() {
         "{out}"
     );
     assert!(out.ends_with("ok\n"), "{out}");
+    let checked = json(&ssp(&["check", "-c", path, "--json"]));
+    assert!(
+        checked["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("downloaded without TLS")),
+        "{checked}"
+    );
+    // The default path, from the environment.
+    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .arg("check")
+        .env("SSP_CONFIG", path)
+        .output()
+        .unwrap();
+    assert!(stdout(&out).ends_with("ok\n"), "{}", stderr(&out));
     fs::write(&file, "listen = [").unwrap();
     fails(&["check", "-c", path], "parse");
     fs::remove_dir_all(&dir).unwrap();
@@ -347,7 +651,16 @@ fn format_prints_or_rewrites_in_place() {
     fs::write(&file, multiline).unwrap();
     fails(&["format", "-w", "-c", path], "change a value");
     assert_eq!(read(&file), multiline);
-    fails(&["format"], "usage");
+    fs::write(&file, messy).unwrap();
+    assert_eq!(
+        json(&ssp(&["format", "-c", path, "--json"]))["formatted"],
+        tidy
+    );
+    let written = json(&ssp(&["format", "-w", "-c", path, "--json"]));
+    assert_eq!(written["changed"], true);
+    assert_eq!(read(&file), tidy);
+    let written = json(&ssp(&["format", "-w", "-c", path, "--json"]));
+    assert_eq!(written["changed"], false);
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -366,7 +679,21 @@ fn run_serves_reloads_and_stops_on_sigterm() {
 
     let status = stdout(&ssp(&["status", "-c", path]));
     assert!(status.starts_with("version "), "{status}");
-    assert!(status.contains("tcp open=0 accepted=0"), "{status}");
+    assert!(
+        status.contains("tcp open=0 accepted=0 rejected: none"),
+        "{status}"
+    );
+    let status = json(&ssp(&["status", "-c", path, "--json"]));
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(status["listen"][0], format!("127.0.0.1:{port}"));
+    assert_eq!(status["tcp"]["open"], 0);
+    // Every reason, in a fixed order, zeros included.
+    let reasons: Vec<&String> = status["tcp"]["rejected"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(reasons.len(), 7, "{status}");
     assert!(!read(&log).contains("serving"), "info line at warn level");
 
     // A UDP session to list and close.
@@ -394,15 +721,41 @@ fn run_serves_reloads_and_stops_on_sigterm() {
         listing = stdout(&ssp(&["conns", "-s", socket]));
         !listing.is_empty()
     });
+    assert!(listing.contains(" udp 127.0.0.1:"), "{listing}");
+    assert!(listing.contains("-> 127.0.0.1:9 "), "{listing}");
+    assert!(listing.contains(" session=0000000000000005"), "{listing}");
     let id = listing.split_whitespace().next().unwrap();
+    let conns = json(&ssp(&["conns", "-s", socket, "--json"]));
+    assert_eq!(conns["conns"][0]["id"].to_string(), id);
+    assert_eq!(conns["conns"][0]["transport"], "udp");
     assert_eq!(
         stdout(&ssp(&["conns", "close", id, "-s", socket])),
-        "closed\n"
+        format!("closed {id}\n")
     );
-    fails(&["conns", "close", id, "-s", socket], "no connection");
+    fails(
+        &["conns", "close", id, "-s", socket],
+        &format!("no connection {id}"),
+    );
+    // More IDs than one request holds go in batches; a repeat counts once.
+    let ids: Vec<String> = (1_000_000..1_000_300_u64)
+        .chain([1_000_000])
+        .map(|id| id.to_string())
+        .collect();
+    let mut args = vec!["--json", "conns", "close", "-s", socket];
+    args.extend(ids.iter().map(String::as_str));
+    let out = ssp(&args);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let error = &json(&out)["error"];
+    assert_eq!(error["kind"], "failed", "{error}");
+    assert_eq!(error["unknown"].as_array().unwrap().len(), 300, "{error}");
+    assert_eq!(error["closed"], serde_json::json!([]), "{error}");
 
     fs::write(&file, config(port, "info", "")).unwrap();
     assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+    assert_eq!(
+        json(&ssp(&["reload", "-c", path, "--json"]))["reloaded"],
+        true
+    );
     wait_for("the reload log line", || {
         read(&log).contains("configuration reloaded")
     });
@@ -535,13 +888,42 @@ fn rule_set_tools() {
         &["rule-set", "match", "-f", "source", binary, "a.com"],
         "rule-set JSON",
     );
-    fails(
-        &["rule-set", "match", "-f", "text", binary, "a.com"],
-        "unknown rule-set format",
+    assert_eq!(
+        json(&ssp(&[
+            "rule-set",
+            "match",
+            binary,
+            "www.example.com",
+            "--json"
+        ]))["matched"],
+        serde_json::json!([0])
     );
-    fails(&["rule-set", "compile", "-f", "source", source], "usage");
-    fails(&["rule-set", "decompile", "-f", "binary", binary], "usage");
-    fails(&["rule-set", "match", "-o", "x", binary, "a.com"], "usage");
+    assert_eq!(
+        json(&ssp(&[
+            "rule-set",
+            "match",
+            binary,
+            "example.org",
+            "--json"
+        ]))["matched"],
+        serde_json::json!([])
+    );
+    misused(
+        &["rule-set", "match", "-f", "text", binary, "a.com"],
+        "invalid value 'text'",
+    );
+    misused(
+        &["rule-set", "compile", "-f", "source", source],
+        "unexpected argument '-f'",
+    );
+    misused(
+        &["rule-set", "decompile", "-f", "binary", binary],
+        "unexpected argument '-f'",
+    );
+    misused(
+        &["rule-set", "match", "-o", "x", binary, "a.com"],
+        "unexpected argument '-o'",
+    );
     fails(
         &[
             "rule-set",

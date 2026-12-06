@@ -1,9 +1,15 @@
-//! Local control socket: one text command per connection (`status`,
-//! `reload`, `conns`, `close <id>`); the reply starts with `ok` or `error: `. Access is limited
-//! by the socket's mode (0600) and its directory.
+//! Local control socket: one request per connection in the protocol of
+//! [`proto`]. Access is limited by the socket's mode (0600) and its
+//! directory.
+
+mod proto;
+
+pub use proto::{
+    Closed, ConnInfo, Conns, Counts, MAX_CLOSE_IDS, PROTOCOL, Request, RuleSetStatus, Status,
+    TcpStatus, Traffic, Transport, UdpStatus,
+};
 
 use std::{
-    fmt::Write as _,
     io::{self, Read as _, Write as _},
     os::unix::fs::{FileTypeExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
@@ -11,17 +17,21 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize as _, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{UnixListener, UnixStream},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout_at},
 };
 use tracing::warn;
 
 use crate::server::{AbortOnDrop, Reloader, Server};
 
-/// Longest command line accepted.
-const MAX_REQUEST: usize = 64;
+/// Longest request accepted, newline included.
+const MAX_REQUEST: usize = 4096;
+/// Bytes read and dropped after an overlong request.
+const MAX_DISCARD: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Client side: a reload reads every rule-set and may take a while.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -97,112 +107,246 @@ async fn accept_loop(server: Rc<Server>, listener: UnixListener, reloader: Reloa
 
 async fn handle(server: Rc<Server>, mut stream: UnixStream, reloader: Reloader) {
     let mut buf = [0u8; MAX_REQUEST];
-    let mut len = 0;
-    let read = timeout(REQUEST_TIMEOUT, async {
-        while len < buf.len() && !buf[..len].contains(&b'\n') {
-            let n = stream.read(&mut buf[len..]).await?;
-            if n == 0 {
-                break;
-            }
-            len += n;
-        }
-        io::Result::Ok(())
-    })
-    .await;
-    if !matches!(read, Ok(Ok(()))) {
-        return;
-    }
-    let command = std::str::from_utf8(&buf[..len]).unwrap_or_default().trim();
-    let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
-    let reply = match (verb, arg.trim()) {
-        ("status", "") => format!("ok\n{}", status(&server)),
-        ("conns", "") => format!("ok\n{}", server.conns.list()),
-        ("close", id) => match id.parse() {
-            Ok(id) if server.conns.close(id) => "ok\n".to_owned(),
-            _ => format!("error: no connection {id:?}\n"),
-        },
-        ("reload", "") => match reloader.reload_from_disk().await {
-            Ok(()) => "ok\n".to_owned(),
-            Err(e) => format!("error: {e}\n"),
-        },
-        _ => {
-            format!("error: unknown command {command:?}; use status, reload, conns or close <id>\n")
-        }
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let parsed = match read_request(&mut stream, &mut buf, deadline).await {
+        Some(Read::Request(len)) => parse(&buf[..len]),
+        Some(Read::TooLong) => Err(format!("request longer than {MAX_REQUEST} bytes")),
+        None => return,
     };
-    let _ = stream.write_all(reply.as_bytes()).await;
+    let answer = match parsed {
+        Ok(request) => answer(&server, &reloader, request).await,
+        Err(e) => Err(e),
+    };
+    let reply = match answer {
+        Ok(value) => json!({ "v": PROTOCOL, "ok": value }),
+        Err(e) => json!({ "v": PROTOCOL, "error": e }),
+    };
+    let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
     let _ = stream.shutdown().await;
 }
 
-/// Counters since start and the configuration in force, one item per line.
-fn status(server: &Server) -> String {
-    let live = server.live();
-    let stats = &server.stats;
-    let mut out = String::new();
-    let _ = writeln!(out, "version {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(out, "uptime {}s", server.started.elapsed().as_secs());
-    let listen: Vec<String> = live.config.listen.iter().map(ToString::to_string).collect();
-    let _ = writeln!(out, "listen {}", listen.join(" "));
-    let _ = writeln!(
-        out,
-        "tcp open={} accepted={} rejected: {}",
-        stats.tcp_open.get(),
-        stats.tcp_accepted.get(),
-        stats.tcp_rejected.totals()
-    );
-    let _ = writeln!(
-        out,
-        "udp sessions={} rejected: {}",
-        stats.udp_sessions.get(),
-        stats.udp_rejected.totals()
-    );
-    let _ = writeln!(
-        out,
-        "bytes up={} down={}",
-        stats.bytes_up.get(),
-        stats.bytes_down.get()
-    );
-    let _ = writeln!(out, "salts {}", server.salts.borrow().len());
-    let dns: Vec<String> = live
-        .resolver
-        .servers()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    let _ = writeln!(out, "dns {}", dns.join(" "));
-    let router = live.router();
-    for (tag, set) in live.config.route.tags.iter().zip(router.rule_sets()) {
-        let _ = writeln!(out, "rule-set {tag} rules={}", set.len());
-    }
-    out
+/// What [`read_request`] found.
+enum Read {
+    /// A request of this many bytes, up to a newline or EOF.
+    Request(usize),
+    /// More than `MAX_REQUEST` bytes.
+    TooLong,
 }
 
-/// Sends one command to a running server; returns the reply after `ok`.
+/// Reads one request into `buf` by `deadline`; `None` when the client
+/// went quiet, closed early or failed. The rest of a request too long for
+/// `buf` is read and dropped, up to `MAX_DISCARD` bytes and within the
+/// deadline: closing with unread input makes the client's read fail with
+/// ECONNRESET before it sees the reply.
+async fn read_request(
+    stream: &mut UnixStream,
+    buf: &mut [u8; MAX_REQUEST],
+    deadline: Instant,
+) -> Option<Read> {
+    let mut len = 0;
+    while len < buf.len() {
+        let n = timeout_at(deadline, stream.read(&mut buf[len..]))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return Some(Read::Request(len));
+        }
+        // The request ends at its newline; anything after it is ignored.
+        if let Some(i) = buf[len..len + n].iter().position(|&b| b == b'\n') {
+            return Some(Read::Request(len + i));
+        }
+        len += n;
+    }
+    let mut rest = [0u8; 1024];
+    let mut discarded = 0;
+    while discarded < MAX_DISCARD {
+        match timeout_at(deadline, stream.read(&mut rest)).await {
+            // The request filled `buf` exactly and ended at EOF.
+            Ok(Ok(0)) if discarded == 0 => return Some(Read::Request(len)),
+            Ok(Ok(n)) if n > 0 && !rest[..n].contains(&b'\n') => discarded += n,
+            _ => break,
+        }
+    }
+    Some(Read::TooLong)
+}
+
+/// A request line, checked for this protocol version.
+fn parse(line: &[u8]) -> Result<Request, String> {
+    let value: Value = serde_json::from_slice(line.trim_ascii()).map_err(|_| {
+        format!(
+            "not a control protocol {PROTOCOL} request; use the ssp binary of the running server"
+        )
+    })?;
+    match value.get("v") {
+        Some(v) if v.as_u64() == Some(u64::from(PROTOCOL)) => {}
+        v => {
+            return Err(format!(
+                "control protocol {}; this server speaks {PROTOCOL}: use the ssp binary of the running server",
+                v.map_or_else(|| "missing".to_owned(), Value::to_string)
+            ));
+        }
+    }
+    Request::deserialize(value).map_err(|e| format!("bad request: {e}"))
+}
+
+async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Result<Value, String> {
+    let value = match request {
+        Request::Status => serde_json::to_value(status(server)),
+        Request::Conns => serde_json::to_value(Conns {
+            conns: server.conns.list(),
+        }),
+        Request::Close { mut ids } => {
+            // A TCP connection stays listed until its task ends, so a
+            // repeated ID would be counted closed twice.
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|id| seen.insert(*id));
+            let (closed, unknown) = ids.into_iter().partition(|&id| server.conns.close(id));
+            serde_json::to_value(Closed { closed, unknown })
+        }
+        Request::Reload => return reloader.reload_from_disk().await.map(|()| Value::Null),
+    };
+    value.map_err(|e| format!("encoding the reply: {e}"))
+}
+
+/// Counters since start and the configuration in force.
+fn status(server: &Server) -> Status {
+    let live = server.live();
+    let stats = &server.stats;
+    let router = live.router();
+    Status {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        uptime_secs: server.started.elapsed().as_secs(),
+        listen: live.config.listen.clone(),
+        tcp: TcpStatus {
+            open: stats.tcp_open.get(),
+            accepted: stats.tcp_accepted.get(),
+            rejected: stats.tcp_rejected.totals(),
+        },
+        udp: UdpStatus {
+            sessions: stats.udp_sessions.get(),
+            rejected: stats.udp_rejected.totals(),
+        },
+        bytes: Traffic {
+            up: stats.bytes_up.get(),
+            down: stats.bytes_down.get(),
+        },
+        salts: server.salts.borrow().len(),
+        dns: live.resolver.servers().to_vec(),
+        rule_sets: live
+            .config
+            .route
+            .tags
+            .iter()
+            .zip(router.rule_sets())
+            .map(|(tag, set)| RuleSetStatus {
+                tag: tag.clone(),
+                rules: set.len(),
+            })
+            .collect(),
+    }
+}
+
+/// A request as sent: the protocol version beside the request's fields.
+#[derive(Serialize)]
+struct Envelope<'a> {
+    v: u32,
+    #[serde(flatten)]
+    request: &'a Request,
+}
+
+/// Why a request to a running server failed, and whether it may have been
+/// carried out.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The socket could not be connected to: no server, or no access.
+    /// Nothing was sent.
+    #[error("{0}")]
+    Unreachable(String),
+    /// The request could not be sent: too long, say. Nothing was sent.
+    #[error("{0}")]
+    Unsent(String),
+    /// The server answered with an error. Its requests fail before they
+    /// act; only a reply it could not encode would come after, and the
+    /// reply types always encode.
+    #[error("{0}")]
+    Refused(String),
+    /// Failed once the request was sent: no reply, or nonsense. The server
+    /// may have carried it out.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl Error {
+    /// Whether the server may have carried the request out.
+    #[must_use]
+    pub const fn may_have_run(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+}
+
+/// Sends one request to a running server and decodes its answer.
 ///
 /// # Errors
-/// The server cannot be reached, or it answered with an error.
-pub fn request(socket: &Path, command: &str) -> Result<String, String> {
-    let failed = |e: io::Error| format!("{}: {e}", socket.display());
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(failed)?;
+/// [`Error::Unreachable`] and [`Error::Unsent`]: nothing was sent.
+/// [`Error::Refused`]: the server answered with an error. [`Error::Failed`]:
+/// no usable reply came, and the request may have been carried out, so
+/// retrying one that is not idempotent needs care ([`Error::may_have_run`]).
+pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<T, Error> {
+    let mut line = serde_json::to_string(&Envelope {
+        v: PROTOCOL,
+        request,
+    })
+    .map_err(|e| Error::Unsent(format!("encoding the request: {e}")))?;
+    line.push('\n');
+    if line.len() > MAX_REQUEST {
+        return Err(Error::Unsent(format!(
+            "request of {} bytes is over the control socket's limit of {MAX_REQUEST}",
+            line.len()
+        )));
+    }
+    let unsent = |e: io::Error| Error::Unsent(format!("{}: {e}", socket.display()));
+    let failed = |e: io::Error| Error::Failed(format!("{}: {e}", socket.display()));
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| {
+        let hint = match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                " (is ssp running with this control socket?)"
+            }
+            _ => "",
+        };
+        Error::Unreachable(format!("{}: {e}{hint}", socket.display()))
+    })?;
     stream
         .set_read_timeout(Some(REPLY_TIMEOUT))
-        .map_err(failed)?;
+        .map_err(unsent)?;
     stream
         .set_write_timeout(Some(REQUEST_TIMEOUT))
-        .map_err(failed)?;
-    stream
-        .write_all(format!("{command}\n").as_bytes())
-        .map_err(failed)?;
+        .map_err(unsent)?;
+    stream.write_all(line.as_bytes()).map_err(failed)?;
     let mut reply = String::new();
     stream.read_to_string(&mut reply).map_err(failed)?;
-    match reply.strip_prefix("ok\n") {
-        Some(body) => Ok(body.to_owned()),
-        None if reply.is_empty() => Err("no reply from the server".to_owned()),
-        None => Err(reply
-            .strip_prefix("error: ")
-            .unwrap_or(&reply)
-            .trim_end()
-            .to_owned()),
+    if reply.is_empty() {
+        return Err(Error::Failed("no reply from the server".to_owned()));
     }
+    let foreign = || {
+        Error::Failed(format!(
+            "the server does not speak control protocol {PROTOCOL} (it answered {:?}); use the ssp binary of the running server",
+            reply.lines().next().unwrap_or_default()
+        ))
+    };
+    let mut reply: Value = serde_json::from_str(&reply).map_err(|_| foreign())?;
+    if reply.get("v").and_then(Value::as_u64) != Some(u64::from(PROTOCOL)) {
+        return Err(foreign());
+    }
+    if let Some(error) = reply.get("error") {
+        return Err(Error::Refused(
+            error
+                .as_str()
+                .map_or_else(|| error.to_string(), str::to_owned),
+        ));
+    }
+    let ok = reply.get_mut("ok").ok_or_else(foreign)?.take();
+    serde_json::from_value(ok).map_err(|e| Error::Failed(format!("decoding the reply: {e}")))
 }
 
 #[cfg(test)]
@@ -255,11 +399,54 @@ mod tests {
             let mut line = String::new();
             std::io::BufRead::read_line(&mut std::io::BufReader::new(stream), &mut line).unwrap();
         });
-        assert_eq!(
-            request(&path, "status"),
-            Err("no reply from the server".to_owned())
+        let err = request::<Status>(&path, &Request::Status).unwrap_err();
+        assert!(
+            matches!(&err, Error::Failed(e) if e == "no reply from the server"),
+            "{err:?}"
         );
         server.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_close_request_of_the_most_ids_fits() {
+        let ids = Request::Close {
+            ids: vec![u64::MAX; MAX_CLOSE_IDS],
+        };
+        let line = serde_json::to_string(&Envelope {
+            v: PROTOCOL,
+            request: &ids,
+        })
+        .unwrap();
+        assert!(line.len() < MAX_REQUEST, "{}", line.len());
+        // A request of exactly MAX_REQUEST bytes, newline included, is sent;
+        // one byte more is refused before connecting.
+        let sized = |len: usize| {
+            let mut ids = vec![1; (len - 30) / 2];
+            loop {
+                let request = Request::Close { ids: ids.clone() };
+                let line = serde_json::to_string(&Envelope {
+                    v: PROTOCOL,
+                    request: &request,
+                })
+                .unwrap();
+                match (line.len() + 1).cmp(&len) {
+                    std::cmp::Ordering::Equal => return request,
+                    std::cmp::Ordering::Less => ids.push(1),
+                    std::cmp::Ordering::Greater => {
+                        ids.pop();
+                        ids[0] = 10;
+                    }
+                }
+            }
+        };
+        let nowhere = Path::new("/nonexistent/control.sock");
+        let err = request::<Closed>(nowhere, &sized(MAX_REQUEST)).unwrap_err();
+        assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
+        let err = request::<Closed>(nowhere, &sized(MAX_REQUEST + 1)).unwrap_err();
+        assert!(
+            matches!(&err, Error::Unsent(e) if e.contains("limit of 4096")),
+            "{err:?}"
+        );
     }
 }

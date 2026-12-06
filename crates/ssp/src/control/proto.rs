@@ -1,0 +1,181 @@
+//! Control protocol, version [`PROTOCOL`]: one JSON request per connection,
+//! `{"v":1,"op":"status"}`, answered by one JSON reply, `{"v":1,"ok":…}` or
+//! `{"v":1,"error":"…"}`. Client and server are the same binary, so a version
+//! mismatch is reported rather than bridged.
+
+use std::{fmt, net::SocketAddr};
+
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{MapAccess, Visitor},
+    ser::SerializeMap as _,
+};
+
+/// Bumped on any change a client of another version would misread.
+pub const PROTOCOL: u32 = 1;
+
+/// IDs per [`Request::Close`]: this many of the longest still fit in a
+/// request; a client sends more in batches.
+pub const MAX_CLOSE_IDS: usize = 128;
+
+/// What a client asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum Request {
+    /// Answered with [`Status`].
+    Status,
+    /// Re-read the configuration file; answered with `null`.
+    Reload,
+    /// Answered with [`Conns`].
+    Conns,
+    /// Close connections by ID; answered with [`Closed`].
+    Close { ids: Vec<u64> },
+}
+
+/// Counters since start and the configuration in force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub version: String,
+    pub uptime_secs: u64,
+    pub listen: Vec<SocketAddr>,
+    pub tcp: TcpStatus,
+    pub udp: UdpStatus,
+    pub bytes: Traffic,
+    /// Salts remembered for replay protection.
+    pub salts: usize,
+    pub dns: Vec<SocketAddr>,
+    pub rule_sets: Vec<RuleSetStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpStatus {
+    pub open: usize,
+    pub accepted: u64,
+    pub rejected: Counts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpStatus {
+    pub sessions: usize,
+    pub rejected: Counts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Traffic {
+    pub up: u64,
+    pub down: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleSetStatus {
+    pub tag: String,
+    pub rules: usize,
+}
+
+/// Counts by name, every name present and in a fixed order; a JSON object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Counts(pub Vec<(String, u64)>);
+
+impl Counts {
+    /// The count under `name`; 0 when absent.
+    #[must_use]
+    pub fn get(&self, name: &str) -> u64 {
+        self.0
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(0, |(_, c)| *c)
+    }
+}
+
+/// `name=count` for each non-zero count, or `none`.
+impl fmt::Display for Counts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut any = false;
+        for (name, count) in self.0.iter().filter(|(_, c)| *c > 0) {
+            if any {
+                f.write_str(" ")?;
+            }
+            write!(f, "{name}={count}")?;
+            any = true;
+        }
+        if any { Ok(()) } else { f.write_str("none") }
+    }
+}
+
+impl Serialize for Counts {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(Some(self.0.len()))?;
+        for (name, count) in &self.0 {
+            map.serialize_entry(name, count)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Counts {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct InOrder;
+        impl<'de> Visitor<'de> for InOrder {
+            type Value = Counts;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object of counts")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Counts, A::Error> {
+                let mut counts = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    counts.push(entry);
+                }
+                Ok(Counts(counts))
+            }
+        }
+        d.deserialize_map(InOrder)
+    }
+}
+
+/// Open TCP connections and UDP sessions, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conns {
+    pub conns: Vec<ConnInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+
+impl fmt::Display for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        })
+    }
+}
+
+/// One connection or session, as `ssp conns` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnInfo {
+    /// The key `ssp conns close` takes; also tags the log lines.
+    pub id: u64,
+    pub transport: Transport,
+    pub peer: SocketAddr,
+    /// The destination once the request header is read; for UDP, the last one sent to.
+    pub target: Option<String>,
+    pub age_secs: u64,
+    /// UDP: since the client last sent.
+    pub idle_secs: Option<u64>,
+    pub up: u64,
+    pub down: u64,
+    /// UDP: the client session ID, 16 hex digits.
+    pub session: Option<String>,
+}
+
+/// The outcome of [`Request::Close`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Closed {
+    pub closed: Vec<u64>,
+    /// IDs with no open connection: closed already, or never used.
+    pub unknown: Vec<u64>,
+}

@@ -7,10 +7,12 @@
 
 use std::{
     convert::Infallible,
-    fmt::Write as _,
+    fmt,
     net::{IpAddr, SocketAddr},
     rc::Rc,
 };
+
+use serde::Serialize;
 
 use ssp_dns::Family;
 use ssp_route::{MAX_DOMAIN_LEN, Network, Protocol, RejectMethod, lowercase};
@@ -38,13 +40,40 @@ pub struct TraceArgs {
     pub target: String,
 }
 
+/// One destination's way through the rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Trace {
+    /// Each rule visited and what it did, in order.
+    pub steps: Vec<String>,
+    /// `direct`, `block`, `reject` or `unreachable`.
+    pub outcome: &'static str,
+    /// The outcome with its detail: `direct to 192.0.2.1:443`, `reject (reset)`.
+    pub verdict: String,
+    /// Direct only: what was looked up or passed over, then the addresses
+    /// dialled or sent to.
+    pub plan: Vec<String>,
+}
+
+impl fmt::Display for Trace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for step in &self.steps {
+            writeln!(f, "{step}")?;
+        }
+        writeln!(f, "=> {}", self.verdict)?;
+        for line in &self.plan {
+            writeln!(f, "   {line}")?;
+        }
+        Ok(())
+    }
+}
+
 /// Runs the rules of `config` for one destination and describes each step.
 /// Must run inside a `tokio::task::LocalSet`: `resolve` rules and the
 /// final dial plan query the configured DNS servers.
 ///
 /// # Errors
 /// The arguments are malformed or no DNS server is known.
-pub async fn trace(config: Config, args: &TraceArgs) -> Result<String, String> {
+pub async fn trace(config: Config, args: &TraceArgs) -> Result<Trace, String> {
     let target = parse_target(&args.target)?;
     let sniffed = args.sniff.as_deref().map(parse_sniff).transpose()?;
     let source = args
@@ -70,32 +99,38 @@ pub async fn trace(config: Config, args: &TraceArgs) -> Result<String, String> {
         Some(&mut steps),
     )
     .await;
-    let mut out = String::new();
-    for step in &steps {
-        let _ = writeln!(out, "{step}");
-    }
-    let _ = match verdict {
-        Verdict::Block => writeln!(out, "=> block"),
-        Verdict::Reject(method) => writeln!(
-            out,
-            "=> reject ({})",
-            match method {
-                RejectMethod::Default => "reset",
-                RejectMethod::Drop => "drop",
-            }
+    let mut lines = Vec::new();
+    let (outcome, verdict) = match verdict {
+        Verdict::Block => ("block", "block".to_owned()),
+        Verdict::Reject(method) => (
+            "reject",
+            format!(
+                "reject ({})",
+                match method {
+                    RejectMethod::Default => "reset",
+                    RejectMethod::Drop => "drop",
+                }
+            ),
         ),
-        Verdict::Unresolved(e) => writeln!(out, "=> unreachable: resolve failed ({e:?})"),
+        Verdict::Unresolved(e) => (
+            "unreachable",
+            format!("unreachable: resolve failed ({e:?})"),
+        ),
         Verdict::Direct(plan) => {
-            describe_plan(&live, &plan, args.network, &mut out).await;
-            Ok(())
+            describe_plan(&live, &plan, args.network, &mut lines).await;
+            ("direct", format!("direct to {}", plan.target))
         }
     };
-    Ok(out)
+    Ok(Trace {
+        steps,
+        outcome,
+        verdict,
+        plan: lines,
+    })
 }
 
 /// The dial plan of a TCP connection, or where a UDP datagram goes.
-async fn describe_plan(live: &Live, plan: &Plan, network: Network, out: &mut String) {
-    let _ = writeln!(out, "=> direct to {}", plan.target);
+async fn describe_plan(live: &Live, plan: &Plan, network: Network, out: &mut Vec<String>) {
     if network == Network::Udp {
         describe_send(live, plan, udp::host_is_dual_stack(), out).await;
         return;
@@ -110,9 +145,7 @@ async fn describe_plan(live: &Live, plan: &Plan, network: Network, out: &mut Str
             for family in [Some(first), second].into_iter().flatten() {
                 match live.resolver.lookup(host, family).await {
                     Ok(a) => found.extend(a.iter().copied()),
-                    Err(e) => {
-                        let _ = writeln!(out, "   {}: {e:?}", record(family));
-                    }
+                    Err(e) => out.push(format!("{}: {e:?}", record(family))),
                 }
             }
             found
@@ -123,23 +156,22 @@ async fn describe_plan(live: &Live, plan: &Plan, network: Network, out: &mut Str
         .filter(|ip| block_private && is_forbidden(**ip))
         .collect();
     if !refused.is_empty() {
-        let _ = writeln!(out, "   block_private refuses {refused:?}");
+        out.push(format!("block_private refuses {refused:?}"));
     }
-    let _ = match guard(block_private, addrs.into()) {
-        Ok(addrs) if addrs.is_empty() => writeln!(out, "   nothing to dial (no address)"),
-        Ok(addrs) => writeln!(
-            out,
-            "   dial {:?} ({})",
+    out.push(match guard(block_private, addrs.into()) {
+        Ok(addrs) if addrs.is_empty() => "nothing to dial (no address)".to_owned(),
+        Ok(addrs) => format!(
+            "dial {:?} ({})",
             &*addrs,
             route::strategy_name(plan.strategy)
         ),
-        Err(e) => writeln!(out, "   nothing to dial ({e:?})"),
-    };
+        Err(e) => format!("nothing to dial ({e:?})"),
+    });
 }
 
 /// Where a UDP datagram goes, as the server picks it, after what was
 /// passed over on the way, in order.
-async fn describe_send(live: &Live, plan: &Plan, dual_stack: bool, out: &mut String) {
+async fn describe_send(live: &Live, plan: &Plan, dual_stack: bool, out: &mut Vec<String>) {
     let mut skipped = Vec::new();
     let route = udp::route_plan(live, plan, dual_stack, |s| skipped.push(s)).await;
     // Where a dual-stack socket would have asked AAAA: first, or after A
@@ -147,39 +179,53 @@ async fn describe_send(live: &Live, plan: &Plan, dual_stack: bool, out: &mut Str
     let (first, second) = families(plan.strategy);
     let unasked =
         !dual_stack && plan.resolved.is_none() && matches!(plan.target, Target::Domain(..));
-    let no_aaaa = "   no IPv6 on this host: AAAA not looked up";
+    let no_aaaa = || "no IPv6 on this host: AAAA not looked up".to_owned();
     if unasked && first == Family::V6 {
-        let _ = writeln!(out, "{no_aaaa}");
+        out.push(no_aaaa());
     }
     let block_private = live.config.route.block_private;
     for s in skipped {
-        let _ = match s {
-            Skipped::Lookup(family, e) => writeln!(out, "   {}: {e:?}", record(family)),
+        out.push(match s {
+            Skipped::Lookup(family, e) => format!("{}: {e:?}", record(family)),
             Skipped::Unusable(ip) => match (block_private && is_forbidden(ip), ip.is_ipv6()) {
-                (true, true) if !dual_stack => writeln!(
-                    out,
-                    "   block_private refuses {ip}; no IPv6 on this host either"
-                ),
-                (true, _) => writeln!(out, "   block_private refuses {ip}"),
-                (false, _) => writeln!(out, "   no IPv6 on this host for {ip}"),
+                (true, true) if !dual_stack => {
+                    format!("block_private refuses {ip}; no IPv6 on this host either")
+                }
+                (true, _) => format!("block_private refuses {ip}"),
+                (false, _) => format!("no IPv6 on this host for {ip}"),
             },
-        };
+        });
     }
     if unasked && second == Some(Family::V6) && route.is_none() {
-        let _ = writeln!(out, "{no_aaaa}");
+        out.push(no_aaaa());
     }
-    let _ = match route {
-        Some(route) => writeln!(
-            out,
-            "   send to {} (session timeout {:?})",
+    out.push(match route {
+        Some(route) => format!(
+            "send to {} (session timeout {:?})",
             route.addr, route.timeout
         ),
-        None => writeln!(out, "   nothing to send to (no usable address)"),
-    };
+        None => "nothing to send to (no usable address)".to_owned(),
+    });
 }
 
 fn record(family: Family) -> &'static str {
     if family == Family::V4 { "A" } else { "AAAA" }
+}
+
+/// Checks a target as [`trace`] parses it, for the command line.
+///
+/// # Errors
+/// The text is not `ip:port`, `[ipv6]:port` or `domain:port`.
+pub fn check_target(text: &str) -> Result<(), String> {
+    parse_target(text).map(|_| ())
+}
+
+/// Checks a sniff result as [`trace`] parses it, for the command line.
+///
+/// # Errors
+/// Not `tls`, `http` or `quic`, or the domain is too long.
+pub fn check_sniff(text: &str) -> Result<(), String> {
+    parse_sniff(text).map(|_| ())
 }
 
 fn parse_target(text: &str) -> Result<Target, String> {
@@ -241,6 +287,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .block_on(&runtime, trace(config, &args))
             .unwrap()
+            .to_string()
     }
 
     #[test]
@@ -304,10 +351,10 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let mut out = String::new();
+        let mut out = Vec::new();
         tokio::task::LocalSet::new()
             .block_on(&runtime, describe_send(&live, &plan, dual_stack, &mut out));
-        out
+        out.iter().flat_map(|line| ["   ", line, "\n"]).collect()
     }
 
     #[test]
@@ -410,7 +457,8 @@ mod tests {
                 .unwrap();
             let out = tokio::task::LocalSet::new()
                 .block_on(&runtime, trace(config, &args))
-                .unwrap();
+                .unwrap()
+                .to_string();
             out.lines().take(2).collect::<Vec<_>>().join("\n")
         };
         assert_eq!(

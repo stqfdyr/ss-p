@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "ssp"
-path = "src/main.rs"
+path = "src/bin/ssp/main.rs"
 
 [dependencies]
 ss2022.workspace = true
@@ -26,8 +26,11 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "tim
 # Configuration file.
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
-# Command line; a few subcommands do not justify clap.
-lexopt = "0.3"
+# Command line: some twenty subcommands, each with help an agent can list
+# (`ssp commands`). No colour, no terminal-width probing.
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "env"] }
+# Control protocol and `--json` output; already in the tree through ssp-route.
+serde_json = { version = "1", default-features = false, features = ["std"] }
 # Logging.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
