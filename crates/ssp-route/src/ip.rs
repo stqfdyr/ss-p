@@ -125,6 +125,18 @@ fn merge<T: Successor>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
 
 /// The fewest CIDR prefixes covering the set, IPv4 first, in address order
 /// (go4.org/netipx `IPRange.Prefixes`).
+/// How many prefixes [`prefixes`] yields, and how many ranges they come from.
+pub(crate) fn prefix_count(set: &IpSet) -> (usize, usize) {
+    let mut count = 0;
+    for &(from, to) in &*set.v4 {
+        split(u128::from(from), u128::from(to), 32, &mut |_, _| count += 1);
+    }
+    for &(from, to) in &*set.v6 {
+        split(from, to, 128, &mut |_, _| count += 1);
+    }
+    (count, set.v4.len() + set.v6.len())
+}
+
 pub(crate) fn prefixes(set: &IpSet) -> Vec<String> {
     let mut out = Vec::new();
     for &(from, to) in &*set.v4 {

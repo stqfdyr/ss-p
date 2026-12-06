@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::{
     Error, HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, Result,
     domain::{DomainItems, DomainSet, compile_regex, keywords},
-    ip::{IpSet, IpSetBuilder, prefixes},
+    ip::{IpSet, IpSetBuilder, prefix_count, prefixes},
     rule::{DefaultRule, IpItems, LogicalRule, MAX_DEPTH, Matcher, network_bit, port_set},
     ruleset::{Budget, MAX_BODY, MAX_VERSION},
     srs_write::{INTERFACE_TYPES, QUERY_TYPES},
@@ -193,6 +193,8 @@ impl<'a> Reader<'a, '_> {
         let mut source_ranges: Vec<&str> = Vec::new();
         let mut ports: Vec<u16> = Vec::new();
         let mut ranges: Vec<&str> = Vec::new();
+        // Client-only fields present with entries; the last of a repeated one counts.
+        let mut client: Vec<(&'static str, bool)> = Vec::new();
         loop {
             let item = self.byte()?;
             match item {
@@ -215,12 +217,11 @@ impl<'a> Reader<'a, '_> {
                         .keywords = keywords;
                 }
                 ITEM_DOMAIN_REGEX => {
-                    let patterns: Vec<String> =
-                        self.strings()?.into_iter().map(str::to_owned).collect();
+                    let patterns = self.strings()?;
                     let regex = if patterns.is_empty() {
                         None
                     } else {
-                        self.budget.regex_rule()?;
+                        self.budget.regex(&patterns)?;
                         Some(compile_regex(&patterns)?)
                     };
                     rule.domain.get_or_insert_with(DomainItems::default).regex = regex;
@@ -246,13 +247,20 @@ impl<'a> Reader<'a, '_> {
                     if rule.domain.as_ref().is_some_and(DomainItems::is_empty) {
                         rule.domain = None;
                     }
+                    for (field, present) in client {
+                        if present {
+                            self.never(&mut rule, field);
+                        }
+                    }
                     rule.source_port = port_set(&source_ports, &source_ranges)?;
                     rule.destination_port = port_set(&ports, &ranges)?;
                     return Ok(rule);
                 }
                 other => {
-                    if let Some(field) = self.client_only_item(other)? {
-                        self.never(&mut rule, field);
+                    let (field, present) = self.client_only_item(other)?;
+                    match client.iter_mut().find(|(f, _)| *f == field) {
+                        Some(seen) => seen.1 = present,
+                        None => client.push((field, present)),
                     }
                 }
             }
@@ -260,8 +268,8 @@ impl<'a> Reader<'a, '_> {
     }
 
     /// Skips a condition only a client device can evaluate; returns its
-    /// name, or `None` for an empty list, which is no condition.
-    fn client_only_item(&mut self, item: u8) -> Result<Option<&'static str>> {
+    /// name and whether it has entries (an empty list is no condition).
+    fn client_only_item(&mut self, item: u8) -> Result<(&'static str, bool)> {
         let (count, name) = match item {
             ITEM_ADGUARD_DOMAIN => {
                 // DNS filtering rules: parsed to stay in sync, never matched.
@@ -310,12 +318,14 @@ impl<'a> Reader<'a, '_> {
             }
             other => return Err(Error::new(format!("unknown rule item {other}"))),
         };
-        Ok((count > 0).then_some(name))
+        Ok((name, count > 0))
     }
 
     fn never(&mut self, rule: &mut DefaultRule, field: &'static str) {
         rule.never = true;
-        self.client_only.push(field);
+        if !self.client_only.contains(&field) {
+            self.client_only.push(field);
+        }
     }
 
     fn strings(&mut self) -> Result<Vec<&'a str>> {
@@ -324,6 +334,7 @@ impl<'a> Reader<'a, '_> {
         (0..count)
             .map(|_| {
                 let len = self.count(1)?;
+                self.budget.entry_bytes(len)?;
                 std::str::from_utf8(self.bytes(len)?).map_err(|_| Error::new("string is not UTF-8"))
             })
             .collect()
@@ -412,7 +423,9 @@ impl<'a> Reader<'a, '_> {
         let trie = self.succinct()?;
         self.budget.entries(trie.key_count())?;
         let mut set = DomainSet::default();
+        let budget = &mut self.budget;
         trie.for_each_key(|key| {
+            budget.entry_bytes(key.len())?;
             match key.first() {
                 Some(&PREFIX_LABEL) => set.add_string_suffix(utf8(&key[1..])?),
                 Some(&ROOT_LABEL) => set.add_root_suffix(utf8(&key[1..])?),
@@ -432,6 +445,7 @@ impl Reader<'_, '_> {
         if depth > MAX_DEPTH {
             return Err(Error::new("logical rules nested too deep"));
         }
+        self.budget.rule()?;
         match self.byte()? {
             0 => self.default_options(),
             1 => {
@@ -485,8 +499,8 @@ impl Reader<'_, '_> {
                 }
                 ITEM_DOMAIN_KEYWORD => o.domain_keyword = self.owned_strings()?,
                 ITEM_DOMAIN_REGEX => o.domain_regex = self.owned_strings()?,
-                ITEM_SOURCE_IP_CIDR => o.source_ip_cidr = prefixes(&self.ip_set()?),
-                ITEM_IP_CIDR => o.ip_cidr = prefixes(&self.ip_set()?),
+                ITEM_SOURCE_IP_CIDR => o.source_ip_cidr = self.prefixes()?,
+                ITEM_IP_CIDR => o.ip_cidr = self.prefixes()?,
                 ITEM_SOURCE_PORT => o.source_port = self.ports()?,
                 ITEM_PORT => o.port = self.ports()?,
                 ITEM_SOURCE_PORT_RANGE => o.source_port_range = self.owned_strings()?,
@@ -510,6 +524,7 @@ impl Reader<'_, '_> {
                 ITEM_NETWORK_IS_CONSTRAINED => o.network_is_constrained = true,
                 ITEM_NETWORK_INTERFACE_ADDRESS => {
                     let entries = self.count(2)?;
+                    self.budget.entries(entries)?;
                     let mut map = Vec::with_capacity(entries);
                     for _ in 0..entries {
                         let name = interface_name(self.byte()?);
@@ -533,6 +548,15 @@ impl Reader<'_, '_> {
                 other => return Err(Error::new(format!("unknown rule item {other}"))),
             }
         }
+    }
+
+    /// An IP set as CIDR strings; a range splits into up to 254 prefixes,
+    /// each charged beyond the one the range was.
+    fn prefixes(&mut self) -> Result<Vec<String>> {
+        let set = self.ip_set()?;
+        let (count, ranges) = prefix_count(&set);
+        self.budget.entries(count - ranges)?;
+        Ok(prefixes(&set))
     }
 
     fn owned_strings(&mut self) -> Result<Vec<String>> {
@@ -574,7 +598,9 @@ impl Reader<'_, '_> {
         let mut prefixed: BTreeSet<String> = BTreeSet::new();
         let mut suffixes: Vec<String> = Vec::new();
         self.budget.entries(trie.key_count())?;
+        let budget = &mut self.budget;
         trie.for_each_key(|key| {
+            budget.entry_bytes(key.len())?;
             match key.first() {
                 Some(&PREFIX_LABEL) => {
                     prefixed.insert(utf8(&key[1..])?.to_owned());
@@ -1079,5 +1105,90 @@ mod tests {
         assert!(!set.is_empty());
         assert!(crate::RuleSet::empty().is_empty());
         assert!(!matches(&rules(1, &rule), 443));
+    }
+
+    #[test]
+    fn entry_bytes_are_budgeted() {
+        // Keys sharing a 252-byte prefix: a small trie of full-length names.
+        let trie = |n: usize| {
+            let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789";
+            let keys: Vec<Vec<u8>> = (0..n)
+                .map(|mut i| {
+                    let mut key = vec![b'a'; 252];
+                    for _ in 0..4 {
+                        key.push(alphabet[i % alphabet.len()]);
+                        i /= alphabet.len();
+                    }
+                    key
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut rule = vec![0, ITEM_DOMAIN];
+            crate::srs_write::write_succinct(&mut rule, &keys);
+            rule.extend([ITEM_FINAL, 0]);
+            rules(1, &rule)
+        };
+        assert!(read_ok(&zlib(&trie(65_536))).is_ok());
+        assert!(error(&trie(65_537)).contains("bytes of entries"));
+    }
+
+    #[test]
+    fn repeated_client_only_items_replace() {
+        let set = |rule: &[u8]| rules(1, rule);
+        let emptied = [
+            0,
+            ITEM_PROCESS_NAME,
+            1,
+            1,
+            b'x',
+            ITEM_PROCESS_NAME,
+            0,
+            ITEM_FINAL,
+            0,
+        ];
+        assert!(matches(&set(&emptied), 443));
+        let filled = [
+            0,
+            ITEM_PROCESS_NAME,
+            0,
+            ITEM_PROCESS_NAME,
+            1,
+            1,
+            b'x',
+            ITEM_FINAL,
+            0,
+        ];
+        assert!(!matches(&set(&filled), 443));
+        // Each field is recorded once, however often it repeats.
+        let mut rule = vec![0];
+        rule.extend([ITEM_NETWORK_IS_EXPENSIVE; 1000]);
+        rule.extend([ITEM_FINAL, 0]);
+        let mut client_only = Vec::new();
+        read(&zlib(&set(&rule)), &mut client_only).unwrap();
+        assert_eq!(client_only, ["network_is_expensive"]);
+    }
+
+    #[test]
+    fn decompiling_is_budgeted() {
+        let err = decompile(&zlib(&rules(4097, &EMPTY_RULE))).unwrap_err();
+        assert!(err.to_string().contains("more than 4096 rules"), "{err}");
+        // IPv6 ranges that each split into 198 prefixes: they load as
+        // ranges, but decompile into more strings than the budget allows.
+        let n: u16 = 5100;
+        let mut rule = vec![0, ITEM_IP_CIDR, 1];
+        rule.extend(u64::from(n).to_be_bytes());
+        for i in 0..u128::from(n) {
+            let base = i << 101;
+            for ip in [base + 1, base + (1 << 100) - 2] {
+                rule.push(16);
+                rule.extend(ip.to_be_bytes());
+            }
+        }
+        rule.extend([ITEM_FINAL, 0]);
+        let body = rules(1, &rule);
+        assert!(read_ok(&zlib(&body)).is_ok());
+        let err = decompile(&zlib(&body)).unwrap_err();
+        assert!(err.to_string().contains("list entries"), "{err}");
     }
 }

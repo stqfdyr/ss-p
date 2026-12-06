@@ -10,7 +10,8 @@ impl PlainRuleSet {
     /// Parses a source-format (JSON) rule-set and checks its version.
     ///
     /// # Errors
-    /// Not valid JSON, over 16 MiB, or an unsupported version.
+    /// Not valid JSON, over 16 MiB or more objects and values than a
+    /// rule-set may hold, or an unsupported version.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_BODY {
             return Err(Error::new(format!(
@@ -18,6 +19,7 @@ impl PlainRuleSet {
                 MAX_BODY >> 20
             )));
         }
+        check_json_shape(bytes)?;
         let plain: Self =
             serde_json::from_slice(bytes).map_err(|e| Error::new(format!("rule-set JSON: {e}")))?;
         if plain.version == 0 || plain.version > MAX_VERSION {
@@ -71,7 +73,9 @@ pub(crate) const MAX_BODY: usize = 16 << 20;
 pub(crate) struct Budget {
     rules: usize,
     entries: usize,
+    entry_bytes: usize,
     regex_rules: usize,
+    regex_bytes: usize,
 }
 
 /// Rules at every nesting level; about 360 bytes each.
@@ -79,15 +83,25 @@ const MAX_RULES: usize = 4096;
 /// List entries (names, keywords, patterns, prefixes, ports...); short names
 /// cost about 90 bytes each.
 const MAX_ENTRIES: usize = 1_000_000;
+/// Bytes of names, keywords and other strings held. Caps what long entries
+/// cost, which the entry count alone does not: a trie sharing one long
+/// prefix decodes into as many full-length names as it has keys.
+const MAX_ENTRY_BYTES: usize = 16 << 20;
 /// Rules with `domain_regex`; each compiles to as much as the regex size limit.
 const MAX_REGEX_RULES: usize = 8;
+/// Bytes of `domain_regex` patterns. Parsing expands each Unicode class
+/// before the size limit applies: measured, 16 KiB of `(?i)\pL` peaks at
+/// 150 MiB. The largest published set has 4.2 KB of patterns.
+const MAX_REGEX_BYTES: usize = 16 << 10;
 
 impl Budget {
     pub(crate) const fn new() -> Self {
         Self {
             rules: MAX_RULES,
             entries: MAX_ENTRIES,
+            entry_bytes: MAX_ENTRY_BYTES,
             regex_rules: MAX_REGEX_RULES,
+            regex_bytes: MAX_REGEX_BYTES,
         }
     }
 
@@ -99,14 +113,72 @@ impl Budget {
         spend(&mut self.entries, n, MAX_ENTRIES, "list entries")
     }
 
-    pub(crate) fn regex_rule(&mut self) -> Result<()> {
+    pub(crate) fn entry_bytes(&mut self, n: usize) -> Result<()> {
+        spend(
+            &mut self.entry_bytes,
+            n,
+            MAX_ENTRY_BYTES,
+            "bytes of entries",
+        )
+    }
+
+    /// One rule's `domain_regex` patterns, before they are compiled.
+    pub(crate) fn regex<S: AsRef<str>>(&mut self, patterns: &[S]) -> Result<()> {
         spend(
             &mut self.regex_rules,
             1,
             MAX_REGEX_RULES,
             "rules with domain_regex",
+        )?;
+        spend(
+            &mut self.regex_bytes,
+            patterns.iter().map(|p| p.as_ref().len()).sum(),
+            MAX_REGEX_BYTES,
+            "bytes of domain_regex",
         )
     }
+}
+
+/// Objects the JSON text of a rule-set may hold: every rule and its
+/// `network_interface_address` map, and the root.
+const MAX_JSON_OBJECTS: usize = 2 * MAX_RULES + 1;
+/// Values: every entry, plus the fields of every rule.
+const MAX_JSON_VALUES: usize = MAX_ENTRIES + 64 * MAX_RULES;
+
+/// Counts objects and values outside strings before parsing: serde builds
+/// every rule (about 600 bytes, from a 3-byte `{},`) and every string before
+/// the budget can see them. A value follows `[`, `{` or `,`, so their count
+/// bounds the values.
+fn check_json_shape(bytes: &[u8]) -> Result<()> {
+    let (mut objects, mut values) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => {
+                objects += 1;
+                values += 1;
+            }
+            b'[' | b',' => values += 1,
+            _ => {}
+        }
+    }
+    if objects > MAX_JSON_OBJECTS || values > MAX_JSON_VALUES {
+        return Err(Error::new(format!(
+            "rule-set JSON holds more than {MAX_JSON_OBJECTS} objects or {MAX_JSON_VALUES} values"
+        )));
+    }
+    Ok(())
 }
 
 fn spend(left: &mut usize, n: usize, max: usize, what: &str) -> Result<()> {
@@ -244,8 +316,20 @@ fn compile(
         .iter()
         .sum(),
     )?;
+    budget.entry_bytes(
+        [
+            &o.domain,
+            &o.domain_suffix,
+            &o.domain_keyword,
+            &o.domain_regex,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::len)
+        .sum(),
+    )?;
     if !o.domain_regex.is_empty() {
-        budget.regex_rule()?;
+        budget.regex(&o.domain_regex)?;
     }
     let mut rule = DefaultRule {
         invert: o.invert,

@@ -25,8 +25,8 @@ use crate::{
 };
 
 /// Encodes `set` at its declared version, lowered as sing-box does when no
-/// rule needs the newer items. The rules are compiled first, so a set that
-/// would not load here is refused.
+/// rule needs the newer items. The rules are compiled first, and the output
+/// is loaded back, so a set that would not load here is refused.
 pub(crate) fn write(set: &PlainRuleSet) -> Result<Vec<u8>> {
     if set.version == 0 || set.version > MAX_VERSION {
         return Err(Error::new(format!(
@@ -47,6 +47,8 @@ pub(crate) fn write(set: &PlainRuleSet) -> Result<Vec<u8>> {
     let mut out = MAGIC.to_vec();
     out.push(version);
     out.extend(miniz_oxide::deflate::compress_to_vec_zlib(&w.out, 9));
+    // Encoding can grow a set past the budget: a version-1 suffix is two keys.
+    crate::srs::read(&out, &mut Vec::new()).map_err(|e| e.at("compiled set would not load"))?;
     Ok(out)
 }
 
@@ -477,7 +479,7 @@ fn reverse(s: &str) -> Vec<u8> {
 
 /// sing `newSuccinctSet` and `Write`: a breadth-first LOUDS trie of the
 /// sorted keys.
-fn write_succinct(out: &mut Vec<u8>, keys: &[Vec<u8>]) {
+pub(crate) fn write_succinct(out: &mut Vec<u8>, keys: &[Vec<u8>]) {
     let mut leaves: Vec<u64> = Vec::new();
     let mut bitmap: Vec<u64> = Vec::new();
     let mut labels: Vec<u8> = Vec::new();

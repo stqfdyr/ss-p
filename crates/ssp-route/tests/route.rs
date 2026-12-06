@@ -860,6 +860,14 @@ fn compile_refuses_what_would_not_load() {
     };
     assert!(unversioned.to_binary().is_err());
     assert!(PlainRuleSet::from_json(br#"{"version":0,"rules":[]}"#).is_err());
+    // A long entry with a control character names the character, not a
+    // raw prefix that would forge a log line.
+    let forged = format!(
+        r#"{{"version":3,"rules":[{{"domain":"\nWARN {}"}}]}}"#,
+        "a".repeat(300)
+    );
+    let err = compile(&forged).unwrap_err();
+    assert!(err.contains("control character"), "{err}");
     // Entries no name can match, or that would corrupt the binary trie.
     for entry in ["a\rb", "a\nb", &"a".repeat(256)] {
         let json = format!(r#"{{"version":3,"rules":[{{"domain_suffix":{entry:?}}}]}}"#);
@@ -899,6 +907,56 @@ fn rule_set_sources_are_budgeted() {
     };
     assert!(nested(32).is_ok());
     assert!(nested(33).unwrap_err().to_string().contains("too deep"));
+}
+
+#[test]
+fn rule_set_json_is_counted_before_parsing() {
+    let empty_rules = |n: usize| {
+        let rules = vec!["{}"; n].join(",");
+        PlainRuleSet::from_json(format!(r#"{{"version":3,"rules":[{rules}]}}"#).as_bytes())
+    };
+    assert!(empty_rules(8192).is_ok());
+    let err = empty_rules(8193).unwrap_err().to_string();
+    assert!(err.contains("more than 8193 objects"), "{err}");
+    // A value follows each `[`, `{` and `,`: n ports and the root's are n + 4.
+    let max_values = 1_000_000 + 64 * 4096;
+    let ports = |n: usize| {
+        let ports = vec!["1"; n].join(",");
+        RuleSet::from_json(format!(r#"{{"version":3,"rules":[{{"port":[{ports}]}}]}}"#).as_bytes())
+    };
+    let err = ports(max_values - 4).unwrap_err().to_string();
+    assert!(err.contains("list entries"), "{err}");
+    let err = ports(max_values - 3).unwrap_err().to_string();
+    assert!(err.contains("objects or"), "{err}");
+    // Brackets, braces, commas and escaped quotes inside strings are text.
+    let keyword = r#"\"{[,"#.repeat(9000);
+    let json = format!(r#"{{"version":3,"rules":[{{"domain_keyword":"{keyword}"}}]}}"#);
+    assert!(RuleSet::from_json(json.as_bytes()).is_ok());
+}
+
+#[test]
+fn regex_bytes_are_budgeted() {
+    let set = |len: usize| {
+        let pattern = "a".repeat(len / 2);
+        let rest = "b".repeat(len - len / 2);
+        RuleSet::from_json(
+            format!(r#"{{"version":3,"rules":[{{"domain_regex":["{pattern}","{rest}"]}}]}}"#)
+                .as_bytes(),
+        )
+    };
+    assert!(set(16 << 10).is_ok());
+    let err = set((16 << 10) + 1).unwrap_err().to_string();
+    assert!(err.contains("bytes of domain_regex"), "{err}");
+}
+
+#[test]
+fn compile_refuses_a_legacy_set_over_budget() {
+    // Version 1 writes each domain_suffix as two trie keys.
+    let suffixes: Vec<String> = (0..500_001).map(|i| format!("s{i}.test")).collect();
+    let json = serde_json::json!({ "version": 1, "rules": [{ "domain_suffix": suffixes }] });
+    let plain = PlainRuleSet::from_json(json.to_string().as_bytes()).unwrap();
+    let err = plain.to_binary().unwrap_err().to_string();
+    assert!(err.contains("would not load"), "{err}");
 }
 
 /// The fixture with every item type loads, not only decompiles: the two

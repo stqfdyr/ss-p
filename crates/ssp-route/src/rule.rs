@@ -328,13 +328,14 @@ fn check_domain_entry(entry: &str) -> Result<()> {
     if entry.is_empty() {
         return Err(Error::new("empty item is not allowed"));
     }
-    if entry.len() > MAX_DOMAIN_LEN {
-        return Err(Error::new(format!(
-            "{entry:.16}...: longer than {MAX_DOMAIN_LEN} bytes"
-        )));
-    }
     if entry.bytes().any(|b| b.is_ascii_control()) {
         return Err(Error::new(format!("{entry:?}: control character")));
+    }
+    if entry.len() > MAX_DOMAIN_LEN {
+        let head: String = entry.chars().take(16).collect();
+        return Err(Error::new(format!(
+            "{head:?}...: longer than {MAX_DOMAIN_LEN} bytes"
+        )));
     }
     Ok(())
 }

@@ -124,7 +124,7 @@ impl DomainItems {
 /// cannot make compilation take gigabytes.
 const REGEX_SIZE_LIMIT: usize = 8 << 20;
 
-pub(crate) fn compile_regex(patterns: &[String]) -> Result<RegexSet> {
+pub(crate) fn compile_regex(patterns: &[impl AsRef<str>]) -> Result<RegexSet> {
     regex::RegexSetBuilder::new(patterns)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
