@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{UnixListener, UnixStream},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout_at},
 };
 use tracing::warn;
 
@@ -107,13 +107,11 @@ async fn accept_loop(server: Rc<Server>, listener: UnixListener, reloader: Reloa
 
 async fn handle(server: Rc<Server>, mut stream: UnixStream, reloader: Reloader) {
     let mut buf = [0u8; MAX_REQUEST];
-    let Ok(Ok(request)) = timeout(REQUEST_TIMEOUT, read_request(&mut stream, &mut buf)).await
-    else {
-        return;
-    };
-    let parsed = match request {
-        Some(len) => parse(&buf[..len]),
-        None => Err(format!("request longer than {MAX_REQUEST} bytes")),
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let parsed = match read_request(&mut stream, &mut buf, deadline).await {
+        Some(Read::Request(len)) => parse(&buf[..len]),
+        Some(Read::TooLong) => Err(format!("request longer than {MAX_REQUEST} bytes")),
+        None => return,
     };
     let answer = match parsed {
         Ok(request) => answer(&server, &reloader, request).await,
@@ -127,35 +125,46 @@ async fn handle(server: Rc<Server>, mut stream: UnixStream, reloader: Reloader) 
     let _ = stream.shutdown().await;
 }
 
-/// Reads one request into `buf`, up to a newline or EOF, and gives its
-/// length; `None` when it does not fit. The rest of one that does not fit
-/// is read and dropped, up to `MAX_DISCARD` bytes: closing with unread
-/// input makes the client's read fail with ECONNRESET before it sees the
-/// reply.
+/// What [`read_request`] found.
+enum Read {
+    /// A request of this many bytes, up to a newline or EOF.
+    Request(usize),
+    /// More than `MAX_REQUEST` bytes.
+    TooLong,
+}
+
+/// Reads one request into `buf` by `deadline`; `None` when the client
+/// went quiet, closed early or failed. The rest of a request too long for
+/// `buf` is read and dropped, up to `MAX_DISCARD` bytes and within the
+/// deadline: closing with unread input makes the client's read fail with
+/// ECONNRESET before it sees the reply.
 async fn read_request(
     stream: &mut UnixStream,
     buf: &mut [u8; MAX_REQUEST],
-) -> io::Result<Option<usize>> {
+    deadline: Instant,
+) -> Option<Read> {
     let mut len = 0;
     while len < buf.len() {
-        let n = stream.read(&mut buf[len..]).await?;
+        let n = timeout_at(deadline, stream.read(&mut buf[len..]))
+            .await
+            .ok()?
+            .ok()?;
         if n == 0 || buf[len..len + n].contains(&b'\n') {
-            return Ok(Some(len + n));
+            return Some(Read::Request(len + n));
         }
         len += n;
     }
     let mut rest = [0u8; 1024];
     let mut discarded = 0;
-    loop {
-        let n = stream.read(&mut rest).await?;
-        if n == 0 && discarded == 0 {
-            return Ok(Some(len));
-        }
-        discarded += n;
-        if n == 0 || rest[..n].contains(&b'\n') || discarded >= MAX_DISCARD {
-            return Ok(None);
+    while discarded < MAX_DISCARD {
+        match timeout_at(deadline, stream.read(&mut rest)).await {
+            // The request filled `buf` exactly and ended at EOF.
+            Ok(Ok(0)) if discarded == 0 => return Some(Read::Request(len)),
+            Ok(Ok(n)) if n > 0 && !rest[..n].contains(&b'\n') => discarded += n,
+            _ => break,
         }
     }
+    Some(Read::TooLong)
 }
 
 /// A request line, checked for this protocol version.

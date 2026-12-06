@@ -305,6 +305,7 @@ fn commands_lists_every_command() {
 fn one_shot_control(socket: &Path) -> std::thread::JoinHandle<()> {
     use std::io::{BufRead as _, Write as _};
     let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let path = socket.to_owned();
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut line = String::new();
@@ -312,6 +313,9 @@ fn one_shot_control(socket: &Path) -> std::thread::JoinHandle<()> {
             .read_line(&mut line)
             .unwrap();
         let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        // Gone before the reply, so the next request cannot reach it.
+        drop(listener);
+        fs::remove_file(&path).unwrap();
         let reply = serde_json::json!({"v": 1, "ok": {"closed": request["ids"], "unknown": []}});
         (&stream)
             .write_all(format!("{reply}\n").as_bytes())
@@ -329,17 +333,17 @@ fn conns_close_names_what_earlier_batches_closed() {
     args.extend(ids.iter().map(String::as_str));
     let out = ssp(&args);
     server.join().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    // The server is gone: still exit 3, with what was done before.
+    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
     let error = &json(&out)["error"];
-    assert_eq!(error["kind"], "failed", "{error}");
+    assert_eq!(error["kind"], "unreachable", "{error}");
     assert_eq!(error["closed"].as_array().unwrap().len(), 128, "{error}");
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("earlier batches closed 1 2 3"),
-        "{error}"
-    );
+    assert_eq!(error["unknown"], serde_json::json!([]), "{error}");
+    assert_eq!(error["pending"].as_array().unwrap().len(), 72, "{error}");
+    assert_eq!(error["pending"][0], 129, "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("earlier batches closed 1 2 3"), "{error}");
+    assert!(message.contains("not sent: 129 130"), "{error}");
     fs::remove_dir_all(dir).unwrap();
 }
 

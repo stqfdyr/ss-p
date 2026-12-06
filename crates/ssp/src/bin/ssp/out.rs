@@ -12,29 +12,43 @@ use tracing::Level;
 pub(crate) enum Failure {
     /// The command ran and failed: exit 1.
     Failed(String),
-    /// As [`Failure::Failed`], with fields a script can read beside the
-    /// message; JSON output only.
-    FailedWith(String, Map<String, Value>),
     /// The command line is wrong: exit 2, with clap's message.
     Usage(String),
     /// The running server could not be reached: exit 3.
     Unreachable(String),
+    /// A failure with fields a script can read beside the message, such as
+    /// what was done before it; JSON output only. Made by [`Failure::with`].
+    Detailed(Box<Failure>, Map<String, Value>),
 }
 
 impl Failure {
-    const fn kind(&self) -> &'static str {
+    /// This failure, with `detail` beside its kind and message.
+    pub(crate) fn with(self, detail: Map<String, Value>) -> Self {
+        Self::Detailed(Box::new(self), detail)
+    }
+
+    fn kind(&self) -> &'static str {
         match self {
-            Self::Failed(_) | Self::FailedWith(..) => "failed",
+            Self::Failed(_) => "failed",
             Self::Usage(_) => "usage",
             Self::Unreachable(_) => "unreachable",
+            Self::Detailed(failure, _) => failure.kind(),
         }
     }
 
-    const fn code(&self) -> u8 {
+    fn code(&self) -> u8 {
         match self {
-            Self::Failed(_) | Self::FailedWith(..) => 1,
+            Self::Failed(_) => 1,
             Self::Usage(_) => 2,
             Self::Unreachable(_) => 3,
+            Self::Detailed(failure, _) => failure.code(),
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Failed(message) | Self::Usage(message) | Self::Unreachable(message) => message,
+            Self::Detailed(failure, _) => failure.message(),
         }
     }
 }
@@ -87,13 +101,10 @@ impl Out {
     /// and only here; under journald every line of a multi-line one carries
     /// the error priority.
     pub(crate) fn fail(self, failure: &Failure) -> ExitCode {
-        let (Failure::Failed(message)
-        | Failure::FailedWith(message, _)
-        | Failure::Usage(message)
-        | Failure::Unreachable(message)) = failure;
+        let message = failure.message();
         if self.json {
             let mut error = match failure {
-                Failure::FailedWith(_, detail) => detail.clone(),
+                Failure::Detailed(_, detail) => detail.clone(),
                 _ => Map::new(),
             };
             error.insert("kind".to_owned(), failure.kind().into());

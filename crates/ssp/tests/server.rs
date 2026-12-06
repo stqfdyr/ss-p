@@ -2288,6 +2288,20 @@ async fn refuses_other_requests(socket: &Path) {
     assert_eq!(reply["error"], "request longer than 4096 bytes", "{reply}");
     let reply = control_line(socket, padded(40_000)).await;
     assert_eq!(reply["error"], "request longer than 4096 bytes", "{reply}");
+    // A client that keeps sending past the limit still hears why, once the
+    // read deadline passes.
+    let socket = socket.to_owned();
+    let reply = tokio::task::spawn_blocking(move || {
+        use std::io::{Read as _, Write as _};
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        stream.write_all(&[b'x'; 5000]).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    })
+    .await
+    .unwrap();
+    assert!(reply.contains("request longer than 4096 bytes"), "{reply}");
 }
 
 #[test]

@@ -250,8 +250,19 @@ fn conns(out: Out, control: &ControlArgs, action: Option<ConnsAction>) -> Result
             }
             // Earlier batches have done their part: say what it was.
             Err(e) if i > 0 => {
-                let message = format!("{e}; earlier batches closed {}", list(&closed.closed));
-                return Err(Failure::FailedWith(message, detail(&closed)));
+                let pending = &ids[i * control::MAX_CLOSE_IDS..];
+                let mut done = format!("earlier batches closed {}", list(&closed.closed));
+                if !closed.unknown.is_empty() {
+                    let _ = write!(done, " and found no connection {}", list(&closed.unknown));
+                }
+                let _ = write!(done, "; not sent: {}", list(pending));
+                let failure = match e {
+                    control::Error::Unreachable(m) => Failure::Unreachable(format!("{m}; {done}")),
+                    control::Error::Failed(m) => Failure::Failed(format!("{m}; {done}")),
+                };
+                let mut fields = detail(&closed);
+                fields.insert("pending".to_owned(), serde_json::json!(pending));
+                return Err(failure.with(fields));
             }
             Err(e) => return Err(e.into()),
         }
@@ -261,7 +272,7 @@ fn conns(out: Out, control: &ControlArgs, action: Option<ConnsAction>) -> Result
         if !closed.closed.is_empty() {
             let _ = write!(message, "; closed {}", list(&closed.closed));
         }
-        return Err(Failure::FailedWith(message, detail(&closed)));
+        return Err(Failure::Failed(message).with(detail(&closed)));
     }
     out.emit(&closed, |c| format!("closed {}\n", list(&c.closed)))
 }
@@ -287,12 +298,9 @@ fn route_trace(out: Out, path: &Path, args: &TraceArgs) -> Result<(), Failure> {
         }
     }
     let warned = |e: String| {
-        Failure::FailedWith(
-            e,
-            detail(&Warned {
-                warnings: &warnings,
-            }),
-        )
+        Failure::Failed(e).with(detail(&Warned {
+            warnings: &warnings,
+        }))
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
