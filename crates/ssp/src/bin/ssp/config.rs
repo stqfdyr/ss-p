@@ -108,8 +108,9 @@ fn edit(
     value: Option<&str>,
 ) -> Result<(), Failure> {
     #[derive(Serialize)]
-    struct Edited<'a> {
-        path: &'a Path,
+    struct Edited {
+        /// Lossy: JSON has no other form, and the file is written by then.
+        path: String,
         key: String,
         /// As it reads back from the file; null for unset.
         value: Option<toml::Value>,
@@ -118,11 +119,6 @@ fn edit(
         warnings: Vec<String>,
         /// Null unless --reload.
         reload: Option<Reloaded>,
-    }
-    #[derive(Serialize)]
-    struct Reloaded {
-        ok: bool,
-        error: Option<String>,
     }
     let key = parse_key(key)?;
     let stamp = Stamp::of(path);
@@ -135,8 +131,7 @@ fn edit(
     };
     let (new, mut value) = match value {
         Some(value) => {
-            let (new, landed) =
-                keys::set(&text, &key, keys::parse_value(value)).map_err(|e| at(path, e))?;
+            let (new, landed) = keys::set(&text, &key, given(value)?).map_err(|e| at(path, e))?;
             (Some(new), Some(landed))
         }
         None => (keys::unset(&text, &key).map_err(|e| at(path, e))?, None),
@@ -144,12 +139,7 @@ fn edit(
     let mut warnings = Vec::new();
     let changed = new.as_ref().is_some_and(|new| *new != text);
     if let Some(new) = new.filter(|_| changed) {
-        warnings = Config::check(&new, path).map_err(|e| {
-            at(
-                path,
-                format!("left as it is, the edit would make it invalid: {e}"),
-            )
-        })?;
+        warnings = validate(path, &text, &new, &key)?;
         // Another edit since the read would be lost.
         if Stamp::of(path) != stamp {
             return Err(at(
@@ -166,21 +156,9 @@ fn edit(
     {
         *psk = keys::mask_psk(psk);
     }
-    let reload = socket.map(
-        |socket| match control::request::<()>(&socket, &Request::Reload) {
-            Ok(()) => Reloaded {
-                ok: true,
-                error: None,
-            },
-            Err(e) => Reloaded {
-                ok: false,
-                error: Some(e.to_string()),
-            },
-        },
-    );
-    let failed = reload.as_ref().is_some_and(|r| !r.ok);
+    let (reload, failure) = socket.map_or((None, None), |socket| reload_now(&socket));
     let edited = Edited {
-        path,
+        path: path.to_string_lossy().into_owned(),
         key: key.to_string(),
         value,
         changed,
@@ -207,10 +185,80 @@ fn edit(
         };
         text
     })?;
-    if failed {
-        return Err(Failure::Reported);
+    failure.map_or(Ok(()), Err)
+}
+
+/// The value given on the command line; `-` reads it from stdin.
+fn given(value: &str) -> Result<toml_edit::Value, Failure> {
+    let value = if value == "-" {
+        std::io::read_to_string(std::io::stdin())
+            .map_err(|e| Failure::Failed(format!("reading the value from stdin: {e}")))?
+    } else {
+        value.to_owned()
+    };
+    keys::parse_value(&value).map_err(Failure::Usage)
+}
+
+/// Checks the edited text `new` of the file at `path`, read as `old`;
+/// returns the warnings.
+fn validate(path: &Path, old: &str, new: &str, key: &KeyPath) -> Result<Vec<String>, Failure> {
+    let checked = Config::check(new, path).map_err(|e| {
+        if Config::check(old, path).is_err() {
+            at(path, format!("already invalid, so left as it is: {e}"))
+        } else {
+            at(
+                path,
+                format!("left as it is, the edit would make it invalid: {e}"),
+            )
+        }
+    })?;
+    // Without the key, a change to it or to the method it must fit cannot be
+    // checked, and `ssp check` would refuse what is written.
+    if !checked.key_checked
+        && matches!(key.segments().first(), Some(Segment::Key(k)) if KEY_SETTINGS.contains(&k.as_str()))
+    {
+        return Err(at(
+            path,
+            format!(
+                "left as it is: psk_file cannot be read here, so a change to {key} cannot be checked; run as a user that can read it"
+            ),
+        ));
     }
-    Ok(())
+    Ok(checked.warnings)
+}
+
+#[derive(Serialize)]
+struct Reloaded {
+    ok: bool,
+    error: Option<String>,
+}
+
+/// Asks the server at `socket` to reload: the outcome to print and, when
+/// it failed, how to exit after printing it.
+fn reload_now(socket: &Path) -> (Option<Reloaded>, Option<Failure>) {
+    match control::request::<()>(socket, &Request::Reload) {
+        Ok(()) => (
+            Some(Reloaded {
+                ok: true,
+                error: None,
+            }),
+            None,
+        ),
+        Err(e) => {
+            let failure = if matches!(e, control::Error::Unreachable(_)) {
+                Failure::ReportedUnreachable
+            } else {
+                Failure::Reported
+            };
+            (
+                Some(Reloaded {
+                    ok: false,
+                    error: Some(e.to_string()),
+                }),
+                Some(failure),
+            )
+        }
+    }
 }
 
 /// `ssp config diff`: fails, after printing, when the file would not load.
@@ -233,10 +281,10 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
     let text = read(path)?;
     let file = keys::effective(&text, false).map_err(|e| at(path, e))?;
     let check = match Config::check(&text, path) {
-        Ok(warnings) => Checked {
+        Ok(checked) => Checked {
             ok: true,
             error: None,
-            warnings,
+            warnings: checked.warnings,
         },
         Err(e) => Checked {
             ok: false,
@@ -275,6 +323,9 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
     }
     Ok(())
 }
+
+/// The top-level keys of the PSK and of the method it must fit.
+const KEY_SETTINGS: [&str; 3] = ["method", "psk", "psk_file"];
 
 fn parse_key(key: &str) -> Result<KeyPath, Failure> {
     key.parse().map_err(Failure::Usage)

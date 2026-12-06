@@ -212,11 +212,12 @@ pub(crate) enum ConnsAction {
 const KEY_HELP: &str = "Key path: tcp.idle_timeout, route.rules[0].action";
 const VALUE_HELP: &str = "A TOML value (5, true, [\"a\", \"b\"], { action = \"reject\" }); \
                           other text is a string (10s). At an index one past the end of an \
-                          array, appended";
+                          array, appended. - reads it from stdin, keeping a PSK off the \
+                          command line";
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
-    /// Every value, defaults filled in and marked; the PSK as a short hash
+    /// Every value, defaults filled in and marked (rule-set entries as written); the PSK as a short hash
     Show {
         #[command(flatten)]
         control: ControlArgs,

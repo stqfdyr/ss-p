@@ -344,16 +344,25 @@ pub fn render(effective: &Effective) -> Result<String, String> {
 }
 
 /// A value given on the command line, trimmed: TOML when it reads as a
-/// value, else the text as a string. A date is a string too: no key takes a date.
-#[must_use]
-pub fn parse_value(text: &str) -> Value {
+/// value, else the text as a string. A date is a string too: no key takes a
+/// date. Text that starts as a TOML string, array or table does must be
+/// one, so that a stray quote or comment does not end up in a string.
+///
+/// # Errors
+/// The text starts as TOML does and is not TOML.
+pub fn parse_value(text: &str) -> Result<Value, String> {
     let text = text.trim();
     match text.parse::<Value>() {
-        Ok(Value::Datetime(_)) | Err(_) => Value::from(text),
+        Ok(Value::Datetime(_)) => Ok(Value::from(text)),
         Ok(mut value) => {
             value.decor_mut().clear();
-            value
+            Ok(value)
         }
+        Err(e) if text.starts_with(['"', '\'', '[', '{']) => Err(format!(
+            "{text} is not a TOML value: {}; quote a string that starts with one of \" ' [ {{",
+            e.message().trim_end()
+        )),
+        Err(_) => Ok(Value::from(text)),
     }
 }
 
@@ -623,7 +632,14 @@ pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, String> {
     };
     let at = key.prefix(parent.len());
     let removed = match (node, last) {
-        (Node::Table(t, _), Segment::Key(k)) => t.remove(k).is_some(),
+        (Node::Table(t, inline), Segment::Key(k)) => {
+            let removed = t.remove(k).is_some();
+            if removed && inline {
+                // Else the space before `}` goes with the removed pair.
+                t.fmt();
+            }
+            removed
+        }
         (Node::Array(a), Segment::Index(i)) => {
             let present = *i < a.len();
             if present {
@@ -793,7 +809,7 @@ mod tests {
 
     #[test]
     fn parse_value_takes_toml_or_else_a_string() {
-        let value = |text: &str| parse_value(text).to_string();
+        let value = |text: &str| parse_value(text).unwrap().to_string();
         assert_eq!(value("5"), "5");
         assert_eq!(value("-1"), "-1");
         assert_eq!(value("true"), "true");
@@ -809,14 +825,23 @@ mod tests {
         assert_eq!(value(""), "\"\"");
         assert_eq!(value(" debug "), "\"debug\"", "trimmed as values are");
         assert_eq!(value(" [ 1, 2 ] "), "[ 1, 2 ]");
-        assert!(parse_value("{ a = 1 }").is_inline_table());
+        assert!(parse_value("{ a = 1 }").unwrap().is_inline_table());
+        // What starts as TOML must be TOML: no quotes or comments in strings.
+        for bad in ["\"5m\" # moved", "\"x", "'x", "[1,", "{ a = }"] {
+            assert!(
+                parse_value(bad)
+                    .unwrap_err()
+                    .contains("is not a TOML value"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
     fn set_keeps_comments_and_the_layout() {
         let text = "# top\nmethod = \"m\"\nlisten = [\"[::]:8388\"]\n\n[tcp] # timeouts\n# idle\nidle_timeout = \"5m\" # clients\n\n\
                     # sniff first\n[[route.rules]]\naction = \"sniff\"\n";
-        let set_ = |text: &str, k: &str, v: &str| set(text, &key(k), parse_value(v));
+        let set_ = |text: &str, k: &str, v: &str| set(text, &key(k), parse_value(v).unwrap());
         // A replaced value keeps its comments.
         let (out, landed) = set_(text, "tcp.idle_timeout", "10m").unwrap();
         assert_eq!(out, text.replace("\"5m\"", "\"10m\""));
@@ -899,7 +924,7 @@ mod tests {
 
     #[test]
     fn set_makes_an_array_the_file_leaves_out() {
-        let set_ = |text: &str, k: &str, v: &str| set(text, &key(k), parse_value(v));
+        let set_ = |text: &str, k: &str, v: &str| set(text, &key(k), parse_value(v).unwrap());
         let rule = "{ action = \"reject\", port = 25 }";
         let (out, landed) = set_("method = \"m\"\n", "route.rules[0]", rule).unwrap();
         assert_eq!(
@@ -992,6 +1017,25 @@ mod tests {
         ] {
             assert_eq!(unset_(absent).unwrap(), None, "{absent}");
         }
+        assert_eq!(
+            unset(
+                "tcp = { idle_timeout = \"5m\", keepalive = 0 }\n",
+                &key("tcp.keepalive")
+            )
+            .unwrap()
+            .unwrap(),
+            "tcp = { idle_timeout = \"5m\" }\n"
+        );
+        // A section keeps the layout of what is left.
+        assert_eq!(
+            unset(
+                "[tcp]\nidle_timeout=\"5m\"\nkeepalive = 0\n",
+                &key("tcp.keepalive")
+            )
+            .unwrap()
+            .unwrap(),
+            "[tcp]\nidle_timeout=\"5m\"\n"
+        );
         assert!(unset_("listen.x").is_err());
         assert!(unset_("route.rules.action").is_err());
     }

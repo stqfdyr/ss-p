@@ -14,7 +14,7 @@ use ss2022::{Method, Psk};
 use ssp_dns::CacheConfig;
 use ssp_route::{HeadlessRuleOptions, Router, RuleOptions, RuleSet, Strategy};
 
-use crate::{fetch::Url, keys::Effective};
+use crate::fetch::Url;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -45,9 +45,9 @@ pub struct Config {
     pub control: Option<PathBuf>,
     /// The file this was loaded from; reloads read it again.
     pub source: Option<PathBuf>,
-    /// Every value, defaults filled in and the PSK masked, for
-    /// `ssp config show --live` and `ssp config diff`.
-    pub effective: Effective,
+    /// The text it was parsed from, for `ssp config show --live` and
+    /// `ssp config diff`; kept as text, the smallest form of it.
+    pub text: Box<str>,
 }
 
 /// Outbound tags rules may name, by index.
@@ -788,7 +788,8 @@ impl FromStr for Span {
     }
 }
 
-/// The shortest form `FromStr` reads back: `0s`, `300ms`, `1h30m`, `1s500ms`.
+/// A form `FromStr` reads back, whole units from the largest down: `0s`,
+/// `300ms`, `1h30m`, `1s500ms`.
 impl fmt::Display for Span {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let nanos = self.0.as_nanos();
@@ -894,6 +895,15 @@ pub(crate) fn defaults() -> Result<toml::Table, String> {
     Ok(table)
 }
 
+/// Valid configuration text, as [`Config::check`] found it.
+#[derive(Debug)]
+pub struct Checked {
+    pub warnings: Vec<String>,
+    /// The key was read and checked against `method`: false when
+    /// `psk_file` could not be read, and then neither were checked.
+    pub key_checked: bool,
+}
+
 impl Config {
     /// Reads and validates a configuration file.
     ///
@@ -929,15 +939,16 @@ impl Config {
     /// Validates configuration text for the file at `path` as `load`
     /// would, except that a `psk_file` this process cannot read (one only
     /// the service can, say) is a warning: the rest is checked with a
-    /// stand-in key. Returns the warnings.
+    /// stand-in key, and [`Checked::key_checked`] is false.
     ///
     /// # Errors
     /// The content is invalid.
-    pub fn check(text: &str, path: &Path) -> Result<Vec<String>, ConfigError> {
+    pub fn check(text: &str, path: &Path) -> Result<Checked, ConfigError> {
         let (config, unread) = Self::build(text, base_of(path), true)?;
-        let mut warnings = Vec::from_iter(unread);
-        warnings.extend(config.route.warnings);
-        Ok(warnings)
+        Ok(Checked {
+            key_checked: unread.is_none(),
+            warnings: unread.into_iter().chain(config.route.warnings).collect(),
+        })
     }
 
     /// `parse`, and with `lenient` a warning in place of an unreadable
@@ -978,7 +989,6 @@ impl Config {
         raw.udp.check().map_err(invalid)?;
         raw.limits.check(raw.udp.enabled).map_err(invalid)?;
         raw.dns.check().map_err(invalid)?;
-        let effective = crate::keys::effective(text, false).map_err(invalid)?;
         let config = Self {
             listen: raw.listen,
             psk,
@@ -990,7 +1000,7 @@ impl Config {
             route: raw.route.compile(base)?,
             control: raw.control.socket.map(|s| base.join(s)),
             source: None,
-            effective,
+            text: text.into(),
         };
         Ok((config, unread))
     }
@@ -1088,7 +1098,12 @@ mod tests {
         // Every key of every section, so `config show` lists them all.
         let tcp = toml::Table::try_from(TcpConfig::default()).unwrap();
         assert_eq!(tcp.len(), 10);
-        assert_eq!(config.effective.defaults, Vec::<String>::new());
+        assert_eq!(
+            crate::keys::effective(&config.text, false)
+                .unwrap()
+                .defaults,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -1114,7 +1129,9 @@ mod tests {
         let path = Path::new("/nonexistent/config.toml");
         let text =
             "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-256-gcm\"\npsk_file = \"psk\"\n";
-        let warnings = Config::check(text, path).unwrap();
+        let checked = Config::check(text, path).unwrap();
+        assert!(!checked.key_checked);
+        let warnings = checked.warnings;
         assert_eq!(warnings.len(), 1);
         assert!(
             warnings[0].starts_with("psk_file: read /nonexistent/psk:"),

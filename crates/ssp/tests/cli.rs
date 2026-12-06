@@ -5,6 +5,7 @@
 
 use std::{
     fs,
+    io::Write as _,
     net::{SocketAddr, UdpSocket},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
@@ -790,7 +791,102 @@ fn config_reads_and_edits_the_file() {
         stdout(&run(&["config", "unset", "dns.timeout"])),
         "dns.timeout is not in the file\n"
     );
+    fs::remove_dir_all(&dir).unwrap();
+}
 
+/// Edits that are refused before the file is touched, and values from stdin.
+#[test]
+fn config_edits_guard_the_file() {
+    let dir = scratch("config-guards");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let text = config(free_port(), "info", "[tcp]\n");
+    fs::write(&file, &text).unwrap();
+    let run = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["-c", cfg]);
+        ssp(&all)
+    };
+
+    // A value from stdin keeps a PSK off the command line.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["config", "set", "psk", "-", "-c", cfg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{PSK}\n").as_bytes())
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert!(read(&file).contains(&format!("psk = \"{PSK}\"")));
+    // Text that starts as TOML must be TOML.
+    misused(
+        &[
+            "config",
+            "set",
+            "control.socket",
+            "\"/x.sock\" # c",
+            "-c",
+            cfg,
+        ],
+        "is not a TOML value",
+    );
+    // An invalid file is not blamed on the edit.
+    fs::write(
+        &file,
+        read(&file).replace("[tcp]\n", "[tcp]\nkeepalive = \"1ms\"\n"),
+    )
+    .unwrap();
+    fails(
+        &["config", "set", "log.level", "debug", "-c", cfg],
+        "already invalid, so left as it is: ",
+    );
+
+    // An unreadable psk_file: other keys can be edited, the key and the
+    // method it must fit cannot.
+    fs::write(&file, &text).unwrap();
+    fs::write(
+        &file,
+        read(&file).replace(&format!("psk = \"{PSK}\""), "psk_file = \"missing\""),
+    )
+    .unwrap();
+    let edited = run(&["config", "set", "log.level", "debug"]);
+    assert!(edited.status.success(), "{}", stderr(&edited));
+    assert!(stdout(&edited).starts_with("warning: psk_file: read "));
+    for (key, value) in [("method", AES_256), ("psk_file", "other")] {
+        fails(
+            &["config", "set", key, value, "-c", cfg],
+            "psk_file cannot be read here",
+        );
+    }
+    fails(
+        &["config", "unset", "psk_file", "-c", cfg],
+        "set exactly one of psk and psk_file",
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A path JSON cannot hold as it is: the result says what was written.
+#[test]
+fn config_edit_reports_a_non_utf8_path() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = scratch("config-non-utf8");
+    let file = dir.join(std::ffi::OsStr::from_bytes(b"c\xff.toml"));
+    fs::write(&file, config(free_port(), "info", "")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["config", "set", "tcp.idle_timeout", "7m", "--json", "-c"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stdout(&out));
+    let edited = json(&out);
+    assert_eq!(edited["path"], file.to_string_lossy().as_ref());
+    assert_eq!(edited["changed"], true);
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -888,7 +984,7 @@ fn config_compares_with_and_reloads_the_running_server() {
     // A reload with no server: written, then reported, exit 1.
     fs::write(&file, &text).unwrap();
     let out = run(&["config", "set", "--reload", "log.level", "warn"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     assert!(
         stdout(&out).starts_with("log.level = \"warn\"\nreload failed: "),
         "{}",
