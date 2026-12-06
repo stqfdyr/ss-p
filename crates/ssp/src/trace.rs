@@ -1,6 +1,7 @@
 //! `ssp route trace`: the rules one destination goes through, step by
 //! step, as the server would apply them. Nothing is sniffed from real
-//! traffic: the protocol and domain a sniff would find are given.
+//! traffic: the protocol and domain a sniff would find are given. The rule
+//! sets are those on disk: remote ones as last downloaded.
 
 use std::{convert::Infallible, fmt::Write as _, net::SocketAddr, rc::Rc};
 
@@ -11,9 +12,10 @@ use crate::{
     config::Config,
     dial::families,
     dns::Resolver,
-    route::{self, Sniffed, Verdict, guard, is_forbidden},
+    route::{self, Plan, Sniffed, Verdict, guard, is_forbidden},
     server::{Live, dns_servers},
     target::{Target, unmap},
+    udp,
 };
 
 /// What to trace.
@@ -65,7 +67,6 @@ pub async fn trace(config: Config, args: &TraceArgs) -> Result<String, String> {
     for step in &steps {
         let _ = writeln!(out, "{step}");
     }
-    let block_private = live.config.route.block_private;
     let _ = match verdict {
         Verdict::Block => writeln!(out, "=> block"),
         Verdict::Reject(method) => writeln!(
@@ -78,45 +79,72 @@ pub async fn trace(config: Config, args: &TraceArgs) -> Result<String, String> {
         ),
         Verdict::Unresolved(e) => writeln!(out, "=> unreachable: resolve failed ({e:?})"),
         Verdict::Direct(plan) => {
-            let _ = writeln!(out, "=> direct to {}", plan.target);
-            let addrs: Vec<std::net::IpAddr> = match (&plan.target, &plan.resolved) {
-                (Target::Ip(addr), _) => vec![addr.ip()],
-                (Target::Domain(..), Some(addrs)) => addrs.to_vec(),
-                (Target::Domain(host, _), None) => {
-                    let (first, second) = families(plan.strategy);
-                    let mut found = Vec::new();
-                    for family in [Some(first), second].into_iter().flatten() {
-                        match live.resolver.lookup(host, family).await {
-                            Ok(a) => found.extend(a.iter().copied()),
-                            Err(e) => {
-                                let name = if family == Family::V4 { "A" } else { "AAAA" };
-                                let _ = writeln!(out, "   {name}: {e:?}");
-                            }
-                        }
-                    }
-                    found
-                }
-            };
-            let refused: Vec<_> = addrs
-                .iter()
-                .filter(|ip| block_private && is_forbidden(**ip))
-                .collect();
-            if !refused.is_empty() {
-                let _ = writeln!(out, "   block_private refuses {refused:?}");
-            }
-            match guard(block_private, addrs.into()) {
-                Ok(addrs) if addrs.is_empty() => writeln!(out, "   nothing to dial (no address)"),
-                Ok(addrs) => writeln!(
-                    out,
-                    "   dial {:?} ({})",
-                    &*addrs,
-                    route::strategy_name(plan.strategy)
-                ),
-                Err(e) => writeln!(out, "   nothing to dial ({e:?})"),
-            }
+            describe_plan(&live, &plan, args.network, &mut out).await;
+            Ok(())
         }
     };
     Ok(out)
+}
+
+/// The dial plan of a TCP connection, or where a UDP datagram goes.
+async fn describe_plan(live: &Live, plan: &Plan, network: Network, out: &mut String) {
+    let _ = writeln!(out, "=> direct to {}", plan.target);
+    if network == Network::Udp {
+        let dual_stack = udp::host_is_dual_stack();
+        let _ = match udp::route_plan(live, plan, dual_stack).await {
+            Some(route) => writeln!(
+                out,
+                "   send to {} (session timeout {:?})",
+                route.addr, route.timeout
+            ),
+            None => writeln!(
+                out,
+                "   nothing to send to (no usable address{})",
+                if dual_stack {
+                    ""
+                } else {
+                    "; without IPv6 only IPv4 is usable"
+                }
+            ),
+        };
+        return;
+    }
+    let block_private = live.config.route.block_private;
+    let addrs: Vec<std::net::IpAddr> = match (&plan.target, &plan.resolved) {
+        (Target::Ip(addr), _) => vec![addr.ip()],
+        (Target::Domain(..), Some(addrs)) => addrs.to_vec(),
+        (Target::Domain(host, _), None) => {
+            let (first, second) = families(plan.strategy);
+            let mut found = Vec::new();
+            for family in [Some(first), second].into_iter().flatten() {
+                match live.resolver.lookup(host, family).await {
+                    Ok(a) => found.extend(a.iter().copied()),
+                    Err(e) => {
+                        let name = if family == Family::V4 { "A" } else { "AAAA" };
+                        let _ = writeln!(out, "   {name}: {e:?}");
+                    }
+                }
+            }
+            found
+        }
+    };
+    let refused: Vec<_> = addrs
+        .iter()
+        .filter(|ip| block_private && is_forbidden(**ip))
+        .collect();
+    if !refused.is_empty() {
+        let _ = writeln!(out, "   block_private refuses {refused:?}");
+    }
+    let _ = match guard(block_private, addrs.into()) {
+        Ok(addrs) if addrs.is_empty() => writeln!(out, "   nothing to dial (no address)"),
+        Ok(addrs) => writeln!(
+            out,
+            "   dial {:?} ({})",
+            &*addrs,
+            route::strategy_name(plan.strategy)
+        ),
+        Err(e) => writeln!(out, "   nothing to dial ({e:?})"),
+    };
 }
 
 fn parse_target(text: &str) -> Result<Target, String> {
@@ -154,6 +182,116 @@ fn parse_sniff(text: &str) -> Result<Sniffed, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn traced(network: Network, target: &str, rules: &str) -> String {
+        let config = Config::parse(
+            &format!(
+                "listen = [\"127.0.0.1:0\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
+                 psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"\n[dns]\nservers = [\"127.0.0.1:9\"]\n{rules}"
+            ),
+            std::path::Path::new("."),
+        )
+        .unwrap();
+        let args = TraceArgs {
+            network,
+            source: None,
+            sniff: None,
+            target: target.into(),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new()
+            .block_on(&runtime, trace(config, &args))
+            .unwrap()
+    }
+
+    #[test]
+    fn udp_shows_where_datagrams_go() {
+        let rules =
+            "[[route.rules]]\nport = 4000\naction = \"route-options\"\nudp_timeout = \"1m\"\n";
+        assert_eq!(
+            traced(Network::Udp, "192.0.2.1:4000", rules),
+            "rules[0] route-options udp_timeout=60s\nfinal: direct\n=> direct to 192.0.2.1:4000\n   send to 192.0.2.1:4000 (session timeout 60s)\n"
+        );
+        let out = traced(Network::Udp, "10.0.0.1:4000", "");
+        assert!(
+            out.ends_with("   nothing to send to (no usable address)\n")
+                || out.ends_with("without IPv6 only IPv4 is usable)\n"),
+            "{out}"
+        );
+        // TCP shows the dial plan, and what block_private refuses.
+        assert!(
+            traced(
+                Network::Tcp,
+                "10.0.0.1:80",
+                "[route]\nblock_private = true\n"
+            )
+            .ends_with("   block_private refuses [10.0.0.1]\n   nothing to dial (Forbidden)\n")
+        );
+        // Nothing resolved: port 9 refuses at once.
+        assert!(
+            traced(Network::Tcp, "a.test:80", "")
+                .ends_with("   AAAA: Failed\n   A: Failed\n   nothing to dial (no address)\n")
+        );
+        assert!(
+            traced(Network::Tcp, "192.0.2.1:4000", "").ends_with("   dial [192.0.2.1] (as_is)\n")
+        );
+    }
+
+    #[test]
+    fn sniffs_find_only_what_the_rule_and_network_allow() {
+        let sniffed = |network, sniff: &str, sniffers: &str| {
+            let rules = format!("[[route.rules]]\naction = \"sniff\"\n{sniffers}");
+            let config = Config::parse(
+                &format!(
+                    "listen = [\"127.0.0.1:0\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
+                     psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"\n[dns]\nservers = [\"127.0.0.1:9\"]\n{rules}"
+                ),
+                std::path::Path::new("."),
+            )
+            .unwrap();
+            let args = TraceArgs {
+                network,
+                source: None,
+                sniff: Some(sniff.into()),
+                target: "192.0.2.1:443".into(),
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let out = tokio::task::LocalSet::new()
+                .block_on(&runtime, trace(config, &args))
+                .unwrap();
+            out.lines().take(2).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(
+            sniffed(Network::Tcp, "tls:a.test", ""),
+            "rules[0] sniff\n  sniffed: tls a.test"
+        );
+        assert_eq!(
+            sniffed(Network::Tcp, "http", "sniffer = [\"tls\", \"http\"]"),
+            "rules[0] sniff tls,http\n  sniffed: http, no domain"
+        );
+        assert_eq!(
+            sniffed(Network::Tcp, "tls:a.test", "sniffer = [\"http\"]"),
+            "rules[0] sniff http\n  sniffed: nothing"
+        );
+        assert_eq!(
+            sniffed(Network::Tcp, "quic:a.test", ""),
+            "rules[0] sniff\n  sniffed: nothing"
+        );
+        assert_eq!(
+            sniffed(Network::Udp, "quic:a.test", "sniffer = [\"quic\"]"),
+            "rules[0] sniff quic\n  sniffed: quic a.test"
+        );
+        assert_eq!(
+            sniffed(Network::Udp, "tls:a.test", ""),
+            "rules[0] sniff\n  sniffed: nothing"
+        );
+    }
 
     #[test]
     fn arguments() {

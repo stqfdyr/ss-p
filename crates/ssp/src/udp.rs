@@ -49,8 +49,8 @@ use tracing::debug;
 
 use crate::{
     conns::{Conn, Registration},
-    route::{self, Sniffed, Verdict},
-    server::{AbortOnDrop, Server, now as unix_time},
+    route::{self, Plan, Sniffed, Verdict},
+    server::{AbortOnDrop, Live, Server, now as unix_time},
     stats::{Counted, Reject, add},
     target::{Target, for_socket, unmap},
 };
@@ -120,7 +120,7 @@ impl Relay {
                 vec![0u8; REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD + TAG_LEN].into_boxed_slice(),
             ),
             queued: Rc::default(),
-            dual_stack: ssp_net::udp_socket(ANY_V6).is_ok(),
+            dual_stack: host_is_dual_stack(),
         }
     }
 
@@ -589,10 +589,10 @@ struct Memo {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Route {
-    addr: SocketAddr,
+pub(crate) struct Route {
+    pub(crate) addr: SocketAddr,
     /// Idle timeout this destination asks of the outbound socket.
-    timeout: Duration,
+    pub(crate) timeout: Duration,
 }
 
 /// A destination whose route is being decided.
@@ -705,10 +705,14 @@ impl Drop for Pending {
     }
 }
 
+/// Whether outbound sockets can be dual-stack: false on a host without IPv6.
+pub(crate) fn host_is_dual_stack() -> bool {
+    ssp_net::udp_socket(ANY_V6).is_ok()
+}
+
 /// Runs the rules and picks the address to send to.
 async fn route_destination(server: &Server, session: &Session, pending: &Pending) -> Option<Route> {
     let live = server.live();
-    let dual_stack = server.udp.dual_stack;
     let sniff = async |rule: &Sniff| Ok::<_, Infallible>(pending.sniff(rule).await);
     let Ok(Verdict::Direct(plan)) = route::decide(
         &live,
@@ -722,6 +726,12 @@ async fn route_destination(server: &Server, session: &Session, pending: &Pending
     else {
         return None;
     };
+    route_plan(&live, &plan, server.udp.dual_stack).await
+}
+
+/// The address a direct plan sends to, and the session timeout it asks
+/// for: the first usable address, resolving a domain family by family.
+pub(crate) async fn route_plan(live: &Live, plan: &Plan, dual_stack: bool) -> Option<Route> {
     let block_private = live.config.route.block_private;
     let usable = |ip: &IpAddr| usable(*ip, dual_stack, block_private);
     let port = plan.target.port();
