@@ -726,7 +726,7 @@ mod tests {
         let largest = MAX_CHUNK_PAYLOAD + TAG_LEN;
         let sizes = [18, 30_000, largest, 3, largest, 18, largest, 1];
         let data: Vec<u8> = (0..sizes.iter().sum::<usize>())
-            .map(|i| (i % 251) as u8)
+            .map(|i| u8::try_from(i % 251).unwrap())
             .collect();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()

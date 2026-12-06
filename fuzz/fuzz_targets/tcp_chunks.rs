@@ -16,7 +16,11 @@ fuzz_target!(|data: &[u8]| {
     let mut wire = stream.salt.clone();
     let mut fixed = [0u8; 11];
     fixed[1..9].copy_from_slice(&NOW.to_be_bytes());
-    fixed[9..].copy_from_slice(&(VARIABLE.len() as u16).to_be_bytes());
+    fixed[9..].copy_from_slice(
+        &u16::try_from(VARIABLE.len())
+            .expect("10 bytes")
+            .to_be_bytes(),
+    );
     stream.chunk(&fixed, &mut wire);
     stream.chunk(&VARIABLE, &mut wire);
     // Each record: u16 length field, then that many plaintext bytes (or fewer).

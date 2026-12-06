@@ -135,13 +135,14 @@ impl Salt {
     /// `bytes` is not 16 or 32 bytes long; callers size it from [`Method::salt_len`].
     #[must_use]
     pub fn new(bytes: &[u8]) -> Self {
-        assert!(
-            bytes.len() == 16 || bytes.len() == 32,
-            "salt must be 16 or 32 bytes"
-        );
+        let len = match bytes.len() {
+            16 => 16,
+            32 => 32,
+            _ => panic!("salt must be 16 or 32 bytes"),
+        };
         let mut salt = Self {
             bytes: [0u8; 32],
-            len: bytes.len() as u8,
+            len,
         };
         salt.bytes[..bytes.len()].copy_from_slice(bytes);
         salt
@@ -175,6 +176,18 @@ mod tests {
         assert_eq!(Method::from_name("2022-blake3-chacha20-poly1305"), None);
         assert_eq!(Method::from_name("aes-128-gcm"), None);
         assert_eq!(Method::Aes256Gcm.to_string(), "2022-blake3-aes-256-gcm");
+    }
+
+    #[test]
+    fn salts_keep_their_length() {
+        assert_eq!(Salt::new(&[7; 16]).as_bytes(), &[7; 16]);
+        assert_eq!(Salt::new(&[7; 32]).as_bytes(), &[7; 32]);
+    }
+
+    #[test]
+    #[should_panic(expected = "salt must be 16 or 32 bytes")]
+    fn salts_of_other_lengths_are_refused() {
+        let _ = Salt::new(&[7; 24]);
     }
 
     #[test]

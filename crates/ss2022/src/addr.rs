@@ -101,7 +101,8 @@ impl<'a> Address<'a> {
             Self::Domain(domain, port) => {
                 assert!(self.is_encodable(), "domain length must be 1..=255");
                 out[0] = ATYP_DOMAIN;
-                out[1] = domain.len() as u8;
+                // is_encodable bounds the length to one byte.
+                out[1] = domain.len().to_le_bytes()[0];
                 out[2..2 + domain.len()].copy_from_slice(domain.as_bytes());
                 out[2 + domain.len()..].copy_from_slice(&port.to_be_bytes());
             }
@@ -198,5 +199,11 @@ mod tests {
     #[should_panic(expected = "domain length")]
     fn refuses_to_write_empty_domain() {
         Address::Domain("", 1).write(&mut [0u8; 8]);
+    }
+
+    #[test]
+    #[should_panic(expected = "domain length")]
+    fn refuses_to_write_a_domain_over_255_bytes() {
+        Address::Domain(&"a".repeat(256), 1).write(&mut [0u8; 300]);
     }
 }

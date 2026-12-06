@@ -327,8 +327,8 @@ pub(crate) const INTERFACE_TYPES: [&str; 4] = ["wifi", "cellular", "ethernet", "
 
 fn interface_type(v: &Value) -> Result<u8> {
     v.as_str()
-        .and_then(|name| INTERFACE_TYPES.iter().position(|t| *t == name))
-        .map(|i| i as u8)
+        .and_then(|name| (0u8..).zip(INTERFACE_TYPES).find(|(_, t)| *t == name))
+        .map(|(i, _)| i)
         .ok_or_else(|| Error::new(format!("unknown interface type {}", quoted_value(v))))
 }
 
@@ -530,8 +530,8 @@ fn set_bit(words: &mut Vec<u64>, i: usize, value: bool) {
 
 pub(crate) fn uvarint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
-        out.push((v as u8) | 0x80);
+        out.push(v.to_le_bytes()[0] | 0x80);
         v >>= 7;
     }
-    out.push(v as u8);
+    out.push(v.to_le_bytes()[0]);
 }

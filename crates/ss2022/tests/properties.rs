@@ -90,7 +90,7 @@ proptest! {
             let prefix = sealer.prefix_len();
             let start = wire.len();
             wire.resize(start + prefix + len + TAG_LEN, 0);
-            wire[start + prefix..start + prefix + len].fill(i as u8);
+            wire[start + prefix..start + prefix + len].fill(u8::try_from(i).unwrap());
             sealer.seal(&mut wire[start..], NOW).unwrap();
         }
 
@@ -105,7 +105,7 @@ proptest! {
             }
             rest = tail;
         }
-        let expected: Vec<_> = lens.iter().enumerate().map(|(i, &len)| (len, Some(i as u8), true)).collect();
+        let expected: Vec<_> = lens.iter().enumerate().map(|(i, &len)| (len, Some(u8::try_from(i).unwrap()), true)).collect();
         prop_assert_eq!(received, expected);
         prop_assert!(reader.at_boundary());
     }

@@ -15,6 +15,9 @@ use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 
 /// Listen backlog; the kernel caps it at `net.core.somaxconn`.
 const BACKLOG: i32 = 1024;
+/// The size of a `c_int` option value, as `setsockopt` and `getsockopt` take it.
+#[expect(clippy::cast_possible_truncation, reason = "a c_int is 4 bytes")]
+const C_INT_LEN: libc::socklen_t = size_of::<libc::c_int>() as libc::socklen_t;
 
 /// Options for accepted and outbound TCP connections.
 #[derive(Debug, Clone, Copy)]
@@ -62,7 +65,7 @@ pub fn set_fast_open(socket: &impl AsFd, queue: u32) -> io::Result<()> {
             libc::IPPROTO_TCP,
             libc::TCP_FASTOPEN,
             (&raw const value).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
+            C_INT_LEN,
         )
     };
     if rc == 0 {
@@ -156,7 +159,7 @@ mod tests {
     /// `TCP_FASTOPEN` as the kernel reports it: the queue length, 0 when off.
     fn fast_open_queue(socket: &impl AsFd) -> libc::c_int {
         let mut value: libc::c_int = -1;
-        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        let mut len = C_INT_LEN;
         // SAFETY: the fd is borrowed open for the call; value and len point to
         // a c_int and its size on the stack, which the kernel writes at most.
         let rc = unsafe {
