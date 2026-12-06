@@ -242,18 +242,29 @@ fn errors_name_their_kind() {
         let err = stderr(&out);
         assert!(err.contains(missing) && err.contains("SSP_CONFIG"), "{err}");
     }
-    // An empty SSP_CONFIG is the default, not a usage error.
-    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
-        .arg("check")
-        .env("SSP_CONFIG", "")
-        .output()
-        .unwrap();
+    // An empty SSP_CONFIG is unset; an empty -c is a usage error.
+    if !Path::new("/etc/ssp/config.toml").exists() {
+        for args in [&["check"][..], &["status"]] {
+            let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+                .args(args)
+                .env("SSP_CONFIG", "")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            let err = stderr(&out);
+            assert!(err.starts_with("ssp: read /etc/ssp/config.toml:"), "{err}");
+        }
+    }
+    misused(&["check", "-c", ""], "a value is required");
+    // The hint is for the configuration file, not for files it names.
+    let dir = scratch("psk-file");
+    let file = dir.join("c.toml");
+    let text = config(8388, "info", "").replace(&format!("psk = \"{PSK}\""), "psk_file = \"psk\"");
+    fs::write(&file, text).unwrap();
+    let out = ssp(&["check", "-c", file.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    assert!(
-        stderr(&out).contains("/etc/ssp/config.toml"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(!stderr(&out).contains("SSP_CONFIG"), "{}", stderr(&out));
+    fs::remove_dir_all(dir).unwrap();
     // -s overrides the configuration, given or from the environment.
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
         .args(["status", "-c", missing, "-s", "/nonexistent/control.sock"])
@@ -317,8 +328,9 @@ fn commands_lists_every_command() {
 }
 
 /// A control socket that closes the IDs of one request. Then it goes away,
-/// or, if `then_silent`, takes one more request and drops it unanswered.
-fn fake_control(socket: &Path, then_silent: bool) -> std::thread::JoinHandle<()> {
+/// or, given `second`, takes one more request and answers it with that
+/// text, none if empty.
+fn fake_control(socket: &Path, second: Option<&'static str>) -> std::thread::JoinHandle<()> {
     use std::io::{BufRead as _, Write as _};
     let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
     let path = socket.to_owned();
@@ -334,11 +346,12 @@ fn fake_control(socket: &Path, then_silent: bool) -> std::thread::JoinHandle<()>
         let ids = request(&stream)["ids"].clone();
         let reply = serde_json::json!({"v": 1, "ok": {"closed": ids, "unknown": []}});
         let reply = format!("{reply}\n");
-        if then_silent {
+        if let Some(answer) = second {
             (&stream).write_all(reply.as_bytes()).unwrap();
             drop(stream);
-            let (second, _) = listener.accept().unwrap();
-            request(&second);
+            let (stream, _) = listener.accept().unwrap();
+            request(&stream);
+            (&stream).write_all(answer.as_bytes()).unwrap();
         } else {
             // Gone before the reply, so the next request cannot reach it.
             drop(listener);
@@ -355,8 +368,8 @@ fn conns_close_names_what_earlier_batches_did() {
     let ids: Vec<String> = (1..=200).map(|id: u32| id.to_string()).collect();
     let mut args = vec!["--json", "conns", "close", "-s", socket.to_str().unwrap()];
     args.extend(ids.iter().map(String::as_str));
-    let run = |then_silent| {
-        let server = fake_control(&socket, then_silent);
+    let run = |second| {
+        let server = fake_control(&socket, second);
         let out = ssp(&args);
         // Unblocks the fake if ssp never came, so the test fails, not hangs.
         let _ = std::os::unix::net::UnixStream::connect(&socket);
@@ -365,7 +378,7 @@ fn conns_close_names_what_earlier_batches_did() {
     };
 
     // The server is gone: still exit 3, with what was done before.
-    let (out, server) = run(false);
+    let (out, server) = run(None);
     let error = &json(&out)["error"];
     assert_eq!(out.status.code(), Some(3), "{error}");
     assert_eq!(error["kind"], "unreachable", "{error}");
@@ -379,8 +392,38 @@ fn conns_close_names_what_earlier_batches_did() {
     assert!(message.contains("not sent: 129 130"), "{error}");
     server.join().unwrap();
 
+    // A single batch sent and not answered: all of it may have been done.
+    let one = [
+        "--json",
+        "conns",
+        "close",
+        "-s",
+        socket.to_str().unwrap(),
+        "5",
+        "6",
+    ];
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
+    });
+    let out = ssp(&one);
+    let _ = std::os::unix::net::UnixStream::connect(&socket);
+    server.join().unwrap();
+    fs::remove_file(&socket).unwrap();
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert_eq!(error["unconfirmed"], serde_json::json!([5, 6]), "{error}");
+    assert_eq!(error["pending"], serde_json::json!([]), "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.ends_with("; unconfirmed: 5 6"), "{error}");
+
     // The second batch was sent and not answered: it may have been done.
-    let (out, server) = run(true);
+    let (out, server) = run(Some(""));
     let error = &json(&out)["error"];
     assert_eq!(out.status.code(), Some(1), "{error}");
     assert_eq!(error["closed"].as_array().unwrap().len(), 128, "{error}");
@@ -392,6 +435,19 @@ fn conns_close_names_what_earlier_batches_did() {
     assert_eq!(error["pending"], serde_json::json!([]), "{error}");
     let message = error["message"].as_str().unwrap();
     assert!(message.contains("unconfirmed: 129 130"), "{error}");
+    server.join().unwrap();
+
+    // The second batch was refused: not done.
+    let (out, server) = run(Some("{\"v\":1,\"error\":\"bad request\"}\n"));
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert_eq!(error["unconfirmed"], serde_json::json!([]), "{error}");
+    assert_eq!(error["pending"].as_array().unwrap().len(), 72, "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("bad request; earlier batches closed 1 2"),
+        "{error}"
+    );
     server.join().unwrap();
     fs::remove_dir_all(dir).unwrap();
 }

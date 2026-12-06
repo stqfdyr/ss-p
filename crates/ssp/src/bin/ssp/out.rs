@@ -45,6 +45,16 @@ impl Failure {
         }
     }
 
+    /// The same failure, with `more` after its message.
+    pub(crate) fn and(self, more: &str) -> Self {
+        match self {
+            Self::Failed(m) => Self::Failed(m + more),
+            Self::Usage(m) => Self::Usage(m + more),
+            Self::Unreachable(m) => Self::Unreachable(m + more),
+            Self::Detailed(failure, detail) => Self::Detailed(Box::new(failure.and(more)), detail),
+        }
+    }
+
     fn message(&self) -> &str {
         match self {
             Self::Failed(message) | Self::Usage(message) | Self::Unreachable(message) => message,
@@ -69,7 +79,9 @@ impl From<control::Error> for Failure {
     fn from(e: control::Error) -> Self {
         match e {
             control::Error::Unreachable(m) => Self::Unreachable(m),
-            control::Error::Failed(m) => Self::Failed(m),
+            control::Error::Unsent(m) | control::Error::Refused(m) | control::Error::Failed(m) => {
+                Self::Failed(m)
+            }
         }
     }
 }

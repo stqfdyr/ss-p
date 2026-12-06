@@ -255,15 +255,32 @@ struct Envelope<'a> {
     request: &'a Request,
 }
 
-/// Why a request to a running server failed.
+/// Why a request to a running server failed, and whether it may have been
+/// carried out.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The socket could not be connected to: no server, or no access.
+    /// Nothing was sent.
     #[error("{0}")]
     Unreachable(String),
-    /// The server refused the request, failed it, or answered nonsense.
+    /// The request could not be sent: too long, say. Nothing was sent.
+    #[error("{0}")]
+    Unsent(String),
+    /// The server answered with an error and did not carry the request out.
+    #[error("{0}")]
+    Refused(String),
+    /// Failed once the request was sent: no reply, or nonsense. The server
+    /// may have carried it out.
     #[error("{0}")]
     Failed(String),
+}
+
+impl Error {
+    /// Whether the server may have carried the request out.
+    #[must_use]
+    pub const fn may_have_run(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
 }
 
 /// Sends one request to a running server and decodes its answer.
@@ -275,14 +292,15 @@ pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<
         v: PROTOCOL,
         request,
     })
-    .map_err(|e| Error::Failed(format!("encoding the request: {e}")))?;
+    .map_err(|e| Error::Unsent(format!("encoding the request: {e}")))?;
     line.push('\n');
     if line.len() > MAX_REQUEST {
-        return Err(Error::Failed(format!(
+        return Err(Error::Unsent(format!(
             "request of {} bytes is over the control socket's limit of {MAX_REQUEST}",
             line.len()
         )));
     }
+    let unsent = |e: io::Error| Error::Unsent(format!("{}: {e}", socket.display()));
     let failed = |e: io::Error| Error::Failed(format!("{}: {e}", socket.display()));
     let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| {
         let hint = match e.kind() {
@@ -295,10 +313,10 @@ pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<
     })?;
     stream
         .set_read_timeout(Some(REPLY_TIMEOUT))
-        .map_err(failed)?;
+        .map_err(unsent)?;
     stream
         .set_write_timeout(Some(REQUEST_TIMEOUT))
-        .map_err(failed)?;
+        .map_err(unsent)?;
     stream.write_all(line.as_bytes()).map_err(failed)?;
     let mut reply = String::new();
     stream.read_to_string(&mut reply).map_err(failed)?;
@@ -316,7 +334,7 @@ pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<
         return Err(foreign());
     }
     if let Some(error) = reply.get("error") {
-        return Err(Error::Failed(
+        return Err(Error::Refused(
             error
                 .as_str()
                 .map_or_else(|| error.to_string(), str::to_owned),
@@ -422,7 +440,7 @@ mod tests {
         assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
         let err = request::<Closed>(nowhere, &sized(MAX_REQUEST + 1)).unwrap_err();
         assert!(
-            matches!(&err, Error::Failed(e) if e.contains("limit of 4096")),
+            matches!(&err, Error::Unsent(e) if e.contains("limit of 4096")),
             "{err:?}"
         );
     }

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 
 /// Where systemd and `dist/ssp.service` keep the configuration.
 pub(crate) const DEFAULT_CONFIG: &str = "/etc/ssp/config.toml";
@@ -70,6 +70,32 @@ pub(crate) enum Command {
     Commands,
 }
 
+/// The command line to parse. An empty `SSP_CONFIG`, as `SSP_CONFIG=`
+/// leaves it, counts as unset; clap would take it for an empty `-c`, and
+/// an empty `-c` given on the command line stays a usage error.
+pub(crate) fn command() -> clap::Command {
+    let command = Cli::command();
+    if std::env::var_os("SSP_CONFIG").is_some_and(|v| v.is_empty()) {
+        without_config_env(command)
+    } else {
+        command
+    }
+}
+
+fn without_config_env(mut command: clap::Command) -> clap::Command {
+    if command.get_arguments().any(|a| a.get_id() == "config") {
+        command = command.mut_arg("config", |a| a.env(None::<&str>));
+    }
+    let names: Vec<String> = command
+        .get_subcommands()
+        .map(|c| c.get_name().to_owned())
+        .collect();
+    for name in names {
+        command = command.mut_subcommand(name, without_config_env);
+    }
+    command
+}
+
 /// The configuration file.
 #[derive(Debug, Args)]
 pub(crate) struct ConfigArg {
@@ -78,21 +104,9 @@ pub(crate) struct ConfigArg {
         short,
         long,
         env = "SSP_CONFIG",
-        default_value = DEFAULT_CONFIG,
-        value_parser = config_path
+        default_value = DEFAULT_CONFIG
     )]
     pub(crate) config: PathBuf,
-}
-
-/// A configuration path; empty, as an `SSP_CONFIG=` left blank gives it,
-/// means the default.
-#[expect(clippy::unnecessary_wraps, reason = "clap's value parser signature")]
-fn config_path(text: &str) -> Result<PathBuf, std::convert::Infallible> {
-    Ok(PathBuf::from(if text.is_empty() {
-        DEFAULT_CONFIG
-    } else {
-        text
-    }))
 }
 
 fn target(text: &str) -> Result<String, String> {
@@ -112,7 +126,6 @@ pub(crate) struct ControlArgs {
         long,
         env = "SSP_CONFIG",
         default_value = DEFAULT_CONFIG,
-        value_parser = config_path,
         global = true
     )]
     pub(crate) config: PathBuf,

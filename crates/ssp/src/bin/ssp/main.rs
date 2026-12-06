@@ -14,7 +14,7 @@ use std::{
 };
 
 use base64::Engine as _;
-use clap::{Parser as _, error::ErrorKind};
+use clap::{FromArgMatches as _, error::ErrorKind};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 use ss2022::Method;
@@ -42,7 +42,10 @@ fn main() -> ExitCode {
             .take_while(|a| a != "--")
             .any(|a| a == "--json"),
     };
-    let failure = match Cli::try_parse() {
+    let failure = match cli::command()
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+    {
         Ok(cli) => match dispatch(Out { json: cli.json }, cli.command) {
             Ok(()) => return ExitCode::SUCCESS,
             Err(failure) => failure,
@@ -122,17 +125,21 @@ fn dispatch(out: Out, command: Command) -> Result<(), Failure> {
 fn socket(args: &ControlArgs) -> Result<PathBuf, Failure> {
     match &args.socket {
         Some(socket) => Ok(socket.clone()),
-        None => Config::control_socket(&args.config).map_err(|e| config_error(&e)),
+        None => Config::control_socket(&args.config).map_err(|e| config_error(&args.config, &e)),
     }
 }
 
 fn load(path: &Path) -> Result<Config, Failure> {
-    Config::load(path).map_err(|e| config_error(&e))
+    Config::load(path).map_err(|e| config_error(path, &e))
 }
 
-fn config_error(e: &ConfigError) -> Failure {
+/// A configuration error; the hint only when the file itself is missing,
+/// not one it names.
+fn config_error(config: &Path, e: &ConfigError) -> Failure {
     let hint = match &e {
-        ConfigError::Read { source, .. } => config_hint(source),
+        ConfigError::Read { path, source } if *path == config.display().to_string() => {
+            config_hint(source)
+        }
         _ => "",
     };
     Failure::Failed(format!("{e}{hint}"))
@@ -255,32 +262,32 @@ fn conns(out: Out, control: &ControlArgs, action: Option<ConnsAction>) -> Result
                 closed.closed.extend(reply.closed);
                 closed.unknown.extend(reply.unknown);
             }
-            // Earlier batches have done their part: say what it was. A
-            // batch that failed after connecting may have been carried out.
-            Err(e) if i > 0 => {
-                let next = (i + 1) * control::MAX_CLOSE_IDS;
-                let (unconfirmed, pending) = match e {
-                    control::Error::Unreachable(_) => (&[][..], &ids[i * control::MAX_CLOSE_IDS..]),
-                    control::Error::Failed(_) => (batch, ids.get(next..).unwrap_or_default()),
+            // Say what is known to be done, what may be, and what is not.
+            Err(e) => {
+                let start = i * control::MAX_CLOSE_IDS;
+                let (unconfirmed, pending) = if e.may_have_run() {
+                    (batch, &ids[start + batch.len()..])
+                } else {
+                    (&[][..], &ids[start..])
                 };
-                let mut done = format!("earlier batches closed {}", list(&closed.closed));
-                if !closed.unknown.is_empty() {
-                    let _ = write!(done, " and found no connection {}", list(&closed.unknown));
+                let mut done = String::new();
+                if i > 0 {
+                    let _ = write!(done, "; earlier batches closed {}", list(&closed.closed));
+                    if !closed.unknown.is_empty() {
+                        let _ = write!(done, " and found no connection {}", list(&closed.unknown));
+                    }
                 }
                 if !unconfirmed.is_empty() {
                     let _ = write!(done, "; unconfirmed: {}", list(unconfirmed));
                 }
-                let _ = write!(done, "; not sent: {}", list(pending));
-                let failure = match e {
-                    control::Error::Unreachable(m) => Failure::Unreachable(format!("{m}; {done}")),
-                    control::Error::Failed(m) => Failure::Failed(format!("{m}; {done}")),
-                };
+                if !pending.is_empty() && pending.len() < ids.len() {
+                    let _ = write!(done, "; not sent: {}", list(pending));
+                }
                 let mut fields = detail(&closed);
                 fields.insert("unconfirmed".to_owned(), serde_json::json!(unconfirmed));
                 fields.insert("pending".to_owned(), serde_json::json!(pending));
-                return Err(failure.with(fields));
+                return Err(Failure::from(e).and(&done).with(fields));
             }
-            Err(e) => return Err(e.into()),
         }
     }
     if !closed.unknown.is_empty() {
