@@ -16,7 +16,10 @@ use ss2022::{
     tcp::{Chunk, ChunkReader, ChunkSealer, request_fixed_len, response_fixed_len},
     udp::{HeaderKey, SeparateHeader, SessionKey},
 };
-use ssp::{Listeners, Reloader, config::Config};
+use ssp::{
+    Listeners, Reloader,
+    config::{Config, DnsServer},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -1190,6 +1193,12 @@ fn udp_override_port_redirects_the_destination() {
 /// A DNS server answering A queries for `echo.test` with 127.0.0.1 and
 /// everything else with NODATA; counts the queries it gets.
 async fn fake_dns() -> (SocketAddr, Rc<Cell<u32>>) {
+    fake_dns_with_flags([0x81, 0x80]).await
+}
+
+/// `fake_dns` answering with the given header flags; without RA (0x0080)
+/// its empty answers read as referrals from a server that does not recurse.
+async fn fake_dns_with_flags(flags: [u8; 2]) -> (SocketAddr, Rc<Cell<u32>>) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let queries = Rc::new(Cell::new(0));
@@ -1202,9 +1211,11 @@ async fn fake_dns() -> (SocketAddr, Rc<Cell<u32>>) {
             let question = &buf[12..n - 11];
             let qtype =
                 u16::from_be_bytes([question[question.len() - 4], question[question.len() - 3]]);
-            let hit = qtype == 1 && &question[..11] == b"\x04echo\x04test\x00";
+            let hit =
+                flags[1] & 0x80 != 0 && qtype == 1 && &question[..11] == b"\x04echo\x04test\x00";
             let mut reply = buf[..2].to_vec();
-            reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(hit), 0, 0, 0, 0]);
+            reply.extend_from_slice(&flags);
+            reply.extend_from_slice(&[0, 1, 0, u8::from(hit), 0, 0, 0, 0]);
             reply.extend_from_slice(question);
             if hit {
                 reply.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
@@ -1213,6 +1224,23 @@ async fn fake_dns() -> (SocketAddr, Rc<Cell<u32>>) {
         }
     });
     (addr, queries)
+}
+
+#[test]
+fn a_server_that_does_not_recurse_is_skipped() {
+    run(async || {
+        let (lame, lame_queries) = fake_dns_with_flags([0x80, 0x00]).await;
+        let (good, good_queries) = fake_dns().await;
+        let mut config = config_with(&["127.0.0.1:0"], lame, OPEN_ROUTE);
+        config.dns.servers.push(DnsServer(good));
+        let server = start_config(config);
+        let echo = tcp_echo().await;
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        let wire = request_to(&Address::Domain("echo.test", echo.port()), 11, b"hi", &[]);
+        stream.write_all(&wire).await.unwrap();
+        assert_eq!(read_response(&mut stream, 11, 2).await, b"hi");
+        assert_eq!((lame_queries.get(), good_queries.get()), (2, 2));
+    });
 }
 
 #[test]

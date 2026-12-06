@@ -32,8 +32,8 @@ use crate::config::DnsConfig;
 const MAX_INFLIGHT: usize = 256;
 /// One try at one server; the lookup moves to the next server after it.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
-/// Large enough for any UDP answer to an EDNS0 query of 1232 bytes, and for
-/// TCP answers the parser caps addresses from anyway.
+/// UDP receive buffer: room for any answer to an EDNS0 query advertising
+/// 1232 bytes. A larger datagram is cut short and fails to parse.
 const MAX_RESPONSE: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
