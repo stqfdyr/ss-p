@@ -391,3 +391,40 @@ pub struct PlainRuleSet {
     #[serde(default)]
     pub rules: Vec<HeadlessRuleOptions>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_only_budget() {
+        let rule: HeadlessRuleOptions = serde_json::from_str(
+            r#"{
+                "query_type": ["A", 28],
+                "process_name": ["ab", "cde"],
+                "wifi_ssid": "wifi",
+                "network_type": "cellular",
+                "network_interface_address": {"wifi": ["10.0.0.0/8", "fd00::/8"], "ethernet": "192.0.2.0/24"},
+                "package_name": [{"k": "vv"}, ["x", 1]]
+            }"#,
+        )
+        .unwrap();
+        // 2 + 2 + 1 + 1 + 2 list entries, 2 interface types with 3 prefixes.
+        // Bytes: strings only, nested ones and object keys included.
+        assert_eq!(
+            rule.client_only_entries(),
+            (8 + 2 + 3, 2 + 3 + 4 + (1 + 2) + 1)
+        );
+        assert_eq!(
+            rule.client_only_fields(),
+            [
+                "query_type",
+                "process_name",
+                "package_name",
+                "network_type",
+                "wifi_ssid",
+                "network_interface_address"
+            ]
+        );
+    }
+}

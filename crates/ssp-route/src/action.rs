@@ -5,9 +5,9 @@ use std::{net::IpAddr, time::Duration};
 
 use crate::{Error, Result, RuleOptions, duration::parse_duration};
 
-/// What a matched rule does. [`Action::is_final`] ones end matching; the
-/// others are carried out by the caller, which then asks for the next match
-/// after this rule.
+/// What a matched rule does. `Route` and `Reject` end matching; the others
+/// are carried out by the caller, which then asks for the next match after
+/// this rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Connect through an outbound, given as its index in the tag list the
@@ -22,13 +22,6 @@ pub enum Action {
     /// and dial those addresses without resolving again.
     Resolve(Resolve),
     Sniff(Sniff),
-}
-
-impl Action {
-    #[must_use]
-    pub const fn is_final(&self) -> bool {
-        matches!(self, Self::Route { .. } | Self::Reject(_))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,4 +315,94 @@ fn parse_host(text: &str) -> Result<Host> {
         return Err(bad("not an IP address or host name"));
     }
     Ok(Host::Domain(text.to_ascii_lowercase().into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(toml: &str) -> RuleOptions {
+        toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn later_route_options_override_field_by_field() {
+        let ms = Duration::from_millis;
+        let mut options = RouteOptions {
+            override_address: Some(Host::Domain("a.test".into())),
+            override_port: Some(1),
+            fallback_delay: Some(ms(1)),
+            udp_timeout: Some(ms(2)),
+        };
+        options.merge(&RouteOptions {
+            override_port: Some(2),
+            udp_timeout: Some(ms(3)),
+            ..RouteOptions::default()
+        });
+        assert_eq!(
+            options,
+            RouteOptions {
+                override_address: Some(Host::Domain("a.test".into())),
+                override_port: Some(2),
+                fallback_delay: Some(ms(1)),
+                udp_timeout: Some(ms(3)),
+            }
+        );
+        options.merge(&RouteOptions {
+            override_address: Some(Host::Ip([192, 0, 2, 1].into())),
+            fallback_delay: Some(ms(4)),
+            ..RouteOptions::default()
+        });
+        assert_eq!(
+            options.override_address,
+            Some(Host::Ip([192, 0, 2, 1].into()))
+        );
+        assert_eq!(options.fallback_delay, Some(ms(4)));
+    }
+
+    #[test]
+    fn resolve_and_strategies() {
+        for (name, strategy) in [
+            ("", Strategy::AsIs),
+            ("as_is", Strategy::AsIs),
+            ("prefer_ipv4", Strategy::PreferIpv4),
+            ("prefer_ipv6", Strategy::PreferIpv6),
+            ("ipv4_only", Strategy::Ipv4Only),
+            ("ipv6_only", Strategy::Ipv6Only),
+        ] {
+            assert_eq!(Strategy::from_name(name), Some(strategy), "{name}");
+        }
+        assert_eq!(Strategy::from_name("ipv4"), None);
+        let o = rule(
+            "action = \"resolve\"\nstrategy = \"ipv6_only\"\ntimeout = \"2s\"\ndisable_cache = true\n",
+        );
+        assert_eq!(
+            compile(&o, &[]).unwrap(),
+            Action::Resolve(Resolve {
+                strategy: Strategy::Ipv6Only,
+                timeout: Some(Duration::from_secs(2)),
+                disable_cache: true,
+            })
+        );
+    }
+
+    #[test]
+    fn reject_no_drop_only_with_the_default_method() {
+        let o = rule("action = \"reject\"\nno_drop = true\n");
+        assert_eq!(
+            compile(&o, &[]).unwrap(),
+            Action::Reject(Reject {
+                method: RejectMethod::Default,
+                no_drop: true,
+            })
+        );
+        let o = rule("action = \"reject\"\nmethod = \"drop\"\nno_drop = false\n");
+        assert_eq!(
+            compile(&o, &[]).unwrap(),
+            Action::Reject(Reject {
+                method: RejectMethod::Drop,
+                no_drop: false,
+            })
+        );
+    }
 }

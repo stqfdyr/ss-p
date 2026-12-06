@@ -85,6 +85,10 @@ mod tests {
         assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_mins(90));
         assert_eq!(parse_duration(".5s").unwrap(), ms(500));
         assert_eq!(
+            parse_duration("1h1m1s1ms1us1ns").unwrap(),
+            Duration::new(3661, 1_001_001)
+        );
+        assert_eq!(
             parse_duration("10\u{b5}s").unwrap(),
             Duration::from_micros(10)
         );

@@ -38,3 +38,21 @@ pub(crate) fn quoted(text: &str) -> String {
     let more = if head.len() < text.len() { "..." } else { "" };
     format!("{head:?}{more}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quoted("short"), "\"short\"");
+        assert_eq!(quoted("exactly 16 chars"), "\"exactly 16 chars\"");
+        assert_eq!(quoted("seventeen chars!!"), "\"seventeen chars!\"...");
+        assert_eq!(quoted("a\nb\u{1b}"), "\"a\\nb\\u{1b}\"");
+        // Cut by characters, not bytes.
+        assert_eq!(quoted(&"é".repeat(17)), format!("{:?}...", "é".repeat(16)));
+        assert_eq!(quoted_value(&serde_json::json!([1])), "an array");
+        assert_eq!(quoted_value(&serde_json::json!({"a": 1})), "an object");
+        assert_eq!(quoted_value(&serde_json::json!(7)), "7");
+    }
+}

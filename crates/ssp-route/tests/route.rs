@@ -535,7 +535,7 @@ fn non_final_actions_continue() {
         let mut from = 0;
         while let Some((i, action)) = r.first_match(from, md) {
             out.push(i);
-            if action.is_final() {
+            if matches!(action, Action::Route { .. } | Action::Reject(_)) {
                 break;
             }
             from = i + 1;
