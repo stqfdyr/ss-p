@@ -29,7 +29,7 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
-use ssp_route::{Network, RejectMethod, Sniff};
+use ssp_route::{MAX_HELLO, Network, RejectMethod, Sniff, StreamProgress, sniff_stream};
 
 use crate::{
     config::TcpConfig,
@@ -376,27 +376,22 @@ async fn relay(
         mut reader,
         request_salt,
     } = accepted;
-    // Sniff rules need data; most clients send it with the request header.
-    let mut early = None;
-    if initial_payload.is_empty()
-        && let Some(limit) = live.router().sniff_timeout(route::SNIFF_TIMEOUT)
-    {
-        early = first_payload(
-            &mut upstream,
-            &mut reader,
-            &mut client,
-            Instant::now() + limit,
-        )
-        .await?;
-    }
-    let payload = if initial_payload.is_empty() {
-        early.as_deref()
-    } else {
-        Some(&upstream.buf[initial_payload.clone()])
+    let mut sniffing = Peek {
+        upstream: &mut upstream,
+        reader: &mut reader,
+        client: &mut client,
+        initial: initial_payload.clone(),
+        peeked: None,
+        exhausted: false,
+        failed: None,
     };
-    let sniff =
-        async |s: &Sniff| payload.and_then(|b| ssp_route::sniff(Network::Tcp, b, &s.sniffers));
-    let plan = match route::decide(&live, Network::Tcp, peer, &target, sniff, None).await {
+    let sniff = async |s: &Sniff| sniffing.sniff(s).await;
+    let verdict = route::decide(&live, Network::Tcp, peer, &target, sniff, None).await;
+    let Peek { peeked, failed, .. } = sniffing;
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    let plan = match verdict {
         Verdict::Direct(plan) => plan,
         Verdict::Block => return Ok(()),
         Verdict::Reject(RejectMethod::Default) => {
@@ -412,7 +407,7 @@ async fn relay(
         Verdict::Unresolved(e) => return Err(e.into()),
     };
     let mut remote = connect(&live, &plan).await?;
-    let first = early.as_deref().unwrap_or(&upstream.buf[initial_payload]);
+    let first = peeked.as_deref().unwrap_or(&upstream.buf[initial_payload]);
     if !first.is_empty() {
         remote.write_all(first).await?;
         add(&server.stats.bytes_up, first.len());
@@ -554,24 +549,80 @@ async fn pump_down(
     }
 }
 
-/// Reads the first payload chunk for sniffing, giving up at `deadline`.
-/// Chunk state carries over, so relaying resumes exactly where this stopped.
-async fn first_payload(
+/// What `sniff` rules see of the client's stream: the payload that came with
+/// the request header (most clients send some), and further chunks read only
+/// while a sniffer needs them. Everything read goes upstream first.
+struct Peek<'a> {
+    upstream: &'a mut ReadAhead,
+    reader: &'a mut ChunkReader,
+    client: &'a mut TcpStream,
+    /// The request header's payload, in `upstream`.
+    initial: Range<usize>,
+    /// Everything sniffed, once more than the header's payload was needed.
+    peeked: Option<Vec<u8>>,
+    /// Nothing more came in time or the client closed: later sniff rules
+    /// use what is here without waiting again.
+    exhausted: bool,
+    failed: Option<io::Error>,
+}
+
+impl Peek<'_> {
+    async fn sniff(&mut self, rule: &Sniff) -> Option<route::Sniffed> {
+        let deadline = Instant::now() + rule.timeout.unwrap_or(route::SNIFF_TIMEOUT);
+        loop {
+            let data = self
+                .peeked
+                .as_deref()
+                .unwrap_or(&self.upstream.buf[self.initial.clone()]);
+            match sniff_stream(data, &rule.sniffers) {
+                StreamProgress::Done(protocol, host) => return Some((protocol, host)),
+                StreamProgress::Unknown => return None,
+                StreamProgress::NeedMore if self.exhausted || data.len() >= MAX_HELLO => {
+                    return None;
+                }
+                StreamProgress::NeedMore => {}
+            }
+            // Copied out before reading on: a read may move the buffer.
+            let peeked = self
+                .peeked
+                .get_or_insert_with(|| self.upstream.buf[self.initial.clone()].to_vec());
+            match next_payload(self.upstream, self.reader, self.client, deadline, peeked).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.exhausted = true;
+                    return None;
+                }
+                Err(e) => {
+                    self.exhausted = true;
+                    self.failed = Some(e);
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Appends the client's next payload chunk to `out`. `Ok(false)`: none
+/// came before `deadline`, or the client closed. Chunk state carries over,
+/// so relaying resumes exactly where this stopped.
+async fn next_payload(
     upstream: &mut ReadAhead,
     reader: &mut ChunkReader,
     from: &mut TcpStream,
     deadline: Instant,
-) -> io::Result<Option<Vec<u8>>> {
+    out: &mut Vec<u8>,
+) -> io::Result<bool> {
     loop {
         let need = reader.needed();
         match timeout_at(deadline, upstream.fill(from, need)).await {
-            Err(_) | Ok(Ok(false)) => return Ok(None),
+            Err(_) | Ok(Ok(false)) => return Ok(false),
             Ok(Err(e)) => return Err(e),
             Ok(Ok(true)) => {}
         }
         let chunk = upstream.take(need);
         if let Chunk::Payload(payload) = reader.open(&mut upstream.buf[chunk]).map_err(invalid)? {
-            return Ok(Some(payload.to_vec()));
+            out.extend_from_slice(payload);
+            return Ok(true);
         }
     }
 }

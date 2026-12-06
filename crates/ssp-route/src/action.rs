@@ -151,9 +151,9 @@ fn present_fields(o: &RuleOptions) -> [bool; FIELDS.len()] {
         o.fallback_delay.is_some(),
         o.udp_timeout.is_some(),
         o.method.is_some(),
-        o.no_drop,
+        o.no_drop.is_some(),
         o.strategy.is_some(),
-        o.disable_cache,
+        o.disable_cache.is_some(),
         o.timeout.is_some(),
         !o.sniffer.is_empty(),
     ]
@@ -192,6 +192,9 @@ pub(crate) fn compile(o: &RuleOptions, outbounds: &[&str]) -> Result<Action> {
             )));
         }
     }
+    // sing-box reads 0 in these fields as unset; here 0 would mean "never
+    // wait" or "port 0", so it is an error. fallback_delay 0 is meaningful:
+    // start every attempt at once, as `tcp.fallback_delay = "0"` does.
     let duration = |field: &str, value: &Option<String>| -> Result<Option<Duration>> {
         value
             .as_deref()
@@ -199,12 +202,23 @@ pub(crate) fn compile(o: &RuleOptions, outbounds: &[&str]) -> Result<Action> {
             .transpose()
             .map_err(|e| e.at(field))
     };
+    let positive = |field: &str, value: &Option<String>| -> Result<Option<Duration>> {
+        match duration(field, value)? {
+            Some(Duration::ZERO) => Err(Error::new(format!(
+                "{field} must be positive; leave it out for the default"
+            ))),
+            other => Ok(other),
+        }
+    };
     let options = || -> Result<RouteOptions> {
+        if o.override_port == Some(0) {
+            return Err(Error::new("override_port must not be 0"));
+        }
         Ok(RouteOptions {
             override_address: o.override_address.as_deref().map(parse_host).transpose()?,
             override_port: o.override_port,
             fallback_delay: duration("fallback_delay", &o.fallback_delay)?,
-            udp_timeout: duration("udp_timeout", &o.udp_timeout)?,
+            udp_timeout: positive("udp_timeout", &o.udp_timeout)?,
         })
     };
     Ok(match name {
@@ -235,8 +249,8 @@ pub(crate) fn compile(o: &RuleOptions, outbounds: &[&str]) -> Result<Action> {
             Action::Resolve(Resolve {
                 strategy: Strategy::from_name(strategy)
                     .ok_or_else(|| Error::new(format!("unknown strategy {strategy:?}")))?,
-                timeout: duration("timeout", &o.timeout)?,
-                disable_cache: o.disable_cache,
+                timeout: positive("timeout", &o.timeout)?,
+                disable_cache: o.disable_cache.unwrap_or(false),
             })
         }
         _ => {
@@ -247,7 +261,7 @@ pub(crate) fn compile(o: &RuleOptions, outbounds: &[&str]) -> Result<Action> {
                 .collect::<Result<_>>()?;
             Action::Sniff(Sniff {
                 sniffers,
-                timeout: duration("timeout", &o.timeout)?,
+                timeout: positive("timeout", &o.timeout)?,
             })
         }
     })
@@ -264,13 +278,11 @@ fn reject(o: &RuleOptions) -> Result<Reject> {
         }
         Some(other) => return Err(Error::new(format!("unknown reject method {other:?}"))),
     };
-    if method == RejectMethod::Drop && o.no_drop {
+    let no_drop = o.no_drop.unwrap_or(false);
+    if method == RejectMethod::Drop && no_drop {
         return Err(Error::new("no_drop does not apply to method \"drop\""));
     }
-    Ok(Reject {
-        method,
-        no_drop: o.no_drop,
-    })
+    Ok(Reject { method, no_drop })
 }
 
 fn sniffer(name: &str) -> Result<Sniffer> {
@@ -284,15 +296,30 @@ fn sniffer(name: &str) -> Result<Sniffer> {
     }
 }
 
+/// An IP address, or a host name the resolver can look up: labels of 1 to
+/// 63 letters, digits, `-` or `_`, at most 253 bytes, an optional final
+/// dot (RFC 1035 2.3.4; `_` as in service names).
 fn parse_host(text: &str) -> Result<Host> {
     if let Ok(ip) = text.parse::<IpAddr>() {
         return Ok(Host::Ip(ip));
     }
-    if text.is_empty() || text.len() > 253 || text.contains(|c: char| c.is_whitespace() || c == '/')
-    {
-        return Err(Error::new(format!(
-            "override_address {text:?}: not an IP address or domain"
-        )));
+    let bad = |why: &str| Error::new(format!("override_address {text:?}: {why}"));
+    if text.contains(':') {
+        return Err(bad(
+            "write the address alone, without brackets or a port (override_port sets the port)",
+        ));
+    }
+    let name = text.strip_suffix('.').unwrap_or(text);
+    let valid = !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    if !valid {
+        return Err(bad("not an IP address or host name"));
     }
     Ok(Host::Domain(text.to_ascii_lowercase().into()))
 }

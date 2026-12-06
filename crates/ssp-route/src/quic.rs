@@ -108,7 +108,7 @@ impl QuicSniffer {
             self.conn = Some(Conn {
                 version: initial.version,
                 dcid,
-                dcid_len: initial.dcid.len() as u8,
+                dcid_len: initial.dcid.len(),
                 keys: derived,
             });
         }
@@ -168,13 +168,13 @@ impl Version {
 struct Conn {
     version: Version,
     dcid: [u8; MAX_CID],
-    dcid_len: u8,
+    dcid_len: usize,
     keys: Keys,
 }
 
 impl Conn {
     fn dcid(&self) -> &[u8] {
-        &self.dcid[..usize::from(self.dcid_len)]
+        &self.dcid[..self.dcid_len]
     }
 }
 
@@ -450,7 +450,7 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Network, Protocol, sniff};
+    use crate::{StreamProgress, sniff_stream};
 
     struct Case {
         name: String,
@@ -508,10 +508,17 @@ mod tests {
             // Out of order: the CRYPTO stream is reassembled by offset.
             run(&case, (0..n).rev());
             run(&case, (0..n).cycle().skip(1).take(n));
-            let one_shot = sniff(Network::Udp, &case.datagrams[0], &[]);
-            let expect = (used == 1).then(|| case.host.clone().into_boxed_str());
-            assert_eq!(one_shot, Some((Protocol::Quic, expect)), "{}", case.name);
-            assert_eq!(sniff(Network::Tcp, &case.datagrams[0], &[]), None);
+            let one_shot = QuicSniffer::new().push(&case.datagrams[0]);
+            let expect = if used == 1 {
+                QuicProgress::Done(Some(case.host.clone().into()))
+            } else {
+                QuicProgress::NeedMore
+            };
+            assert_eq!(one_shot, expect, "{}", case.name);
+            assert_eq!(
+                sniff_stream(&case.datagrams[0], &[]),
+                StreamProgress::Unknown
+            );
         }
     }
 

@@ -5,11 +5,13 @@
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use serde::Deserialize;
 use ssp_route::{
-    Action, Destination, Metadata, Network, PlainRuleSet, Protocol, Router, RuleOptions, RuleSet,
+    Action, Destination, Host, Metadata, Network, PlainRuleSet, Protocol, Reject, RejectMethod,
+    Router, RuleOptions, RuleSet,
 };
 
 #[derive(Deserialize)]
@@ -462,33 +464,6 @@ fn logical_nesting_is_bounded() {
 }
 
 #[test]
-fn sniff_timeout_is_the_longest() {
-    let default = std::time::Duration::from_millis(300);
-    let r = router(
-        r#"
-        [[rules]]
-        action = "sniff"
-
-        [[rules]]
-        action = "sniff"
-        timeout = "1s"
-
-        [[rules]]
-        outbound = "direct"
-        "#,
-        &[],
-    );
-    assert_eq!(
-        r.sniff_timeout(default),
-        Some(std::time::Duration::from_secs(1))
-    );
-    let long = std::time::Duration::from_secs(2);
-    assert_eq!(r.sniff_timeout(long), Some(long));
-    let none = router("[[rules]]\noutbound = \"direct\"\n", &[]);
-    assert_eq!(none.sniff_timeout(default), None);
-}
-
-#[test]
 fn ip_cidr_can_match_the_source() {
     let mut r = router(
         r#"
@@ -574,6 +549,121 @@ fn non_final_actions_continue() {
     };
     let action = with_resolved.with(|md| r.first_match(2, md).map(|(_, a)| a.clone()));
     assert!(matches!(action, Some(Action::Reject(_))));
+}
+
+#[test]
+fn route_options_values() {
+    let action = |options: &str| {
+        let r = router(
+            &format!("[[rules]]\naction = \"route-options\"\n{options}\n"),
+            &[],
+        );
+        Probe::domain("a.test").with(|md| match r.first_match(0, md) {
+            Some((_, Action::RouteOptions(o))) => o.clone(),
+            other => panic!("{options}: {other:?}"),
+        })
+    };
+    for (written, host) in [
+        ("Example.COM", Host::Domain("example.com".into())),
+        ("_svc.example.", Host::Domain("_svc.example.".into())),
+        ("192.0.2.1", Host::Ip("192.0.2.1".parse().unwrap())),
+        ("2001:db8::1", Host::Ip("2001:db8::1".parse().unwrap())),
+    ] {
+        let o = action(&format!("override_address = {written:?}"));
+        assert_eq!(o.override_address, Some(host), "{written}");
+    }
+    let longest = [
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61),
+    ]
+    .join(".");
+    assert_eq!(longest.len(), 253);
+    assert!(
+        action(&format!("override_address = {longest:?}"))
+            .override_address
+            .is_some()
+    );
+    // fallback_delay 0: no wait between attempts, as tcp.fallback_delay = "0".
+    assert_eq!(
+        action("fallback_delay = \"0\"").fallback_delay,
+        Some(Duration::ZERO)
+    );
+    let reject = router("[[rules]]\naction = \"reject\"\nno_drop = false\n", &[]);
+    Probe::domain("a.test").with(|md| {
+        assert_eq!(
+            reject.first_match(0, md).map(|(_, a)| a.clone()),
+            Some(Action::Reject(Reject {
+                method: RejectMethod::Default,
+                no_drop: false
+            }))
+        );
+    });
+}
+
+#[test]
+fn action_values_sing_box_would_ignore_are_errors() {
+    let cases = [
+        // 0 is not "unset" as in sing-box: it would never wait, or dial port 0.
+        (
+            "[[rules]]\naction = \"resolve\"\ntimeout = \"0s\"\n",
+            "timeout must be positive",
+        ),
+        (
+            "[[rules]]\naction = \"sniff\"\ntimeout = \"0\"\n",
+            "timeout must be positive",
+        ),
+        (
+            "[[rules]]\naction = \"route-options\"\nudp_timeout = \"0ms\"\n",
+            "udp_timeout must be positive",
+        ),
+        (
+            "[[rules]]\noutbound = \"direct\"\noverride_port = 0\n",
+            "override_port must not be 0",
+        ),
+        // A field of another action is an error even when false.
+        (
+            "[[rules]]\noutbound = \"direct\"\nno_drop = false\n",
+            "no_drop does not apply",
+        ),
+        (
+            "[[rules]]\naction = \"sniff\"\ndisable_cache = false\n",
+            "disable_cache does not apply",
+        ),
+        (
+            "[[rules]]\ntype = \"logical\"\nmode = \"and\"\nrules = [{ domain = \"a\", no_drop = false }]\noutbound = \"direct\"\n",
+            "no_drop: sub-rules take no action",
+        ),
+        (
+            "[[rules]]\noutbound = \"direct\"\nport = \"443\"\n",
+            "a value or a list of values",
+        ),
+    ];
+    for (text, expected) in cases {
+        let error = compile_error(text);
+        assert!(error.contains(expected), "{text:?}: {error}");
+    }
+}
+
+#[test]
+fn override_address_must_be_a_host() {
+    for (address, expected) in [
+        ("1.2.3.4:80", "without brackets or a port"),
+        ("[::1]", "without brackets or a port"),
+        ("", "not an IP address or host name"),
+        ("a..b", "not an IP address or host name"),
+        ("a b.test", "not an IP address or host name"),
+        ("a/b.test", "not an IP address or host name"),
+        (".", "not an IP address or host name"),
+        (&"a".repeat(64), "not an IP address or host name"),
+        (&["a"; 128].join("."), "not an IP address or host name"),
+    ] {
+        let text =
+            format!("[[rules]]\naction = \"route-options\"\noverride_address = {address:?}\n");
+        let error = compile_error(&text);
+        assert!(error.contains(expected), "{address:?}: {error}");
+    }
 }
 
 #[test]

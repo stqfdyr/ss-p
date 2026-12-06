@@ -16,7 +16,7 @@ where
 {
     // A list first: a JSON value item would otherwise take the whole array.
     #[derive(Deserialize)]
-    #[serde(untagged)]
+    #[serde(untagged, expecting = "a value or a list of values")]
     enum OneOrMany<T> {
         Many(Vec<T>),
         One(T),
@@ -97,10 +97,10 @@ pub struct RuleOptions {
     pub fallback_delay: Option<String>,
     pub udp_timeout: Option<String>,
     pub method: Option<String>,
-    pub no_drop: bool,
+    pub no_drop: Option<bool>,
     pub strategy: Option<String>,
     pub timeout: Option<String>,
-    pub disable_cache: bool,
+    pub disable_cache: Option<bool>,
     #[serde(deserialize_with = "listable")]
     pub sniffer: Vec<String>,
 }
@@ -259,44 +259,47 @@ pub struct HeadlessRuleOptions {
 }
 
 impl HeadlessRuleOptions {
+    /// The client-only list fields: name, values, and whether the values are
+    /// strings (the binary format stores the others as fixed-size codes and
+    /// addresses). `network_interface_address` is a map, counted apart.
+    fn client_only_lists(&self) -> [(&'static str, &[Value], bool); 10] {
+        [
+            ("query_type", &self.query_type, false),
+            ("process_name", &self.process_name, true),
+            ("process_path", &self.process_path, true),
+            ("process_path_regex", &self.process_path_regex, true),
+            ("package_name", &self.package_name, true),
+            ("package_name_regex", &self.package_name_regex, true),
+            ("network_type", &self.network_type, false),
+            ("wifi_ssid", &self.wifi_ssid, true),
+            ("wifi_bssid", &self.wifi_bssid, true),
+            (
+                "default_interface_address",
+                &self.default_interface_address,
+                false,
+            ),
+        ]
+    }
+
     /// Entries and string bytes of the client-only fields, charged to a
     /// rule-set's budget as the binary paths charge them.
     pub(crate) fn client_only_entries(&self) -> (usize, usize) {
-        let values = [
-            &self.query_type,
-            &self.process_name,
-            &self.process_path,
-            &self.process_path_regex,
-            &self.package_name,
-            &self.package_name_regex,
-            &self.network_type,
-            &self.wifi_ssid,
-            &self.wifi_bssid,
-            &self.default_interface_address,
-        ];
+        let lists = self.client_only_lists();
         let interfaces = self
             .network_interface_address
             .as_ref()
             .map_or(&[][..], |m| &m.0[..]);
-        let entries = values.iter().map(|v| v.len()).sum::<usize>()
+        let entries = lists.iter().map(|(_, v, _)| v.len()).sum::<usize>()
             + interfaces.len()
             + interfaces.iter().map(|(_, p)| p.len()).sum::<usize>();
-        // Only the string lists: the binary format stores the other fields
-        // as fixed-size codes and addresses, and charges them no bytes. In a
-        // JSON file they stay within `MAX_BODY`, which the entry-byte budget
-        // is asserted to cover; inline sets are the operator's own config.
-        let strings = [
-            &self.process_name,
-            &self.process_path,
-            &self.process_path_regex,
-            &self.package_name,
-            &self.package_name_regex,
-            &self.wifi_ssid,
-            &self.wifi_bssid,
-        ];
-        let bytes = strings
+        // Only the string lists are charged bytes, as in the binary format.
+        // In a JSON file the rest stay within `MAX_BODY`, which the
+        // entry-byte budget is asserted to cover; inline sets are the
+        // operator's own config.
+        let bytes = lists
             .iter()
-            .flat_map(|v| v.iter())
+            .filter(|(_, _, strings)| *strings)
+            .flat_map(|(_, v, _)| v.iter())
             .map(string_bytes)
             .sum();
         (entries, bytes)
@@ -304,32 +307,19 @@ impl HeadlessRuleOptions {
 
     /// Names of the client-only fields this rule uses.
     pub(crate) fn client_only_fields(&self) -> Vec<&'static str> {
-        let lists: [(&'static str, usize); 11] = [
-            ("query_type", self.query_type.len()),
-            ("process_name", self.process_name.len()),
-            ("process_path", self.process_path.len()),
-            ("process_path_regex", self.process_path_regex.len()),
-            ("package_name", self.package_name.len()),
-            ("package_name_regex", self.package_name_regex.len()),
-            ("network_type", self.network_type.len()),
-            ("wifi_ssid", self.wifi_ssid.len()),
-            ("wifi_bssid", self.wifi_bssid.len()),
-            (
-                "default_interface_address",
-                self.default_interface_address.len(),
-            ),
-            (
-                "network_interface_address",
-                self.network_interface_address
-                    .as_ref()
-                    .map_or(0, |m| m.0.len()),
-            ),
-        ];
-        let mut found: Vec<&'static str> = lists
+        let mut found: Vec<&'static str> = self
+            .client_only_lists()
             .iter()
-            .filter(|(_, n)| *n > 0)
-            .map(|(name, _)| *name)
+            .filter(|(_, v, _)| !v.is_empty())
+            .map(|(name, _, _)| *name)
             .collect();
+        if self
+            .network_interface_address
+            .as_ref()
+            .is_some_and(|m| !m.0.is_empty())
+        {
+            found.push("network_interface_address");
+        }
         if self.network_is_expensive {
             found.push("network_is_expensive");
         }

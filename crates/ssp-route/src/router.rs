@@ -94,19 +94,6 @@ impl Router {
             .find(|(_, rule)| rule.matcher.matches(&cx))
             .map(|(i, rule)| (i, &rule.action))
     }
-
-    /// How long to wait for the client's first bytes before matching, if
-    /// any rule sniffs: the longest sniff timeout, `default` where unset.
-    #[must_use]
-    pub fn sniff_timeout(&self, default: std::time::Duration) -> Option<std::time::Duration> {
-        self.rules
-            .iter()
-            .filter_map(|rule| match &rule.action {
-                Action::Sniff(s) => Some(s.timeout.unwrap_or(default)),
-                _ => None,
-            })
-            .max()
-    }
 }
 
 fn compile_matcher(o: &RuleOptions, rule_sets: &[&str], depth: usize) -> Result<Matcher> {

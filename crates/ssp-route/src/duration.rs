@@ -11,10 +11,10 @@ use crate::{Error, Result};
 /// Malformed text, an unknown unit, or a value beyond `u64` nanoseconds.
 pub fn parse_duration(text: &str) -> Result<Duration> {
     let bad = || Error::new(format!("invalid duration {text:?}"));
-    if text == "0" {
+    let mut rest = text.strip_prefix('+').unwrap_or(text);
+    if rest == "0" {
         return Ok(Duration::ZERO);
     }
-    let mut rest = text.strip_prefix('+').unwrap_or(text);
     if rest.is_empty() {
         return Err(bad());
     }
@@ -59,7 +59,9 @@ pub fn parse_duration(text: &str) -> Result<Duration> {
         let mut unit_scale = scale;
         for digit in frac_part.bytes() {
             unit_scale /= 10;
-            value += u128::from(digit - b'0') * unit_scale;
+            value = value
+                .checked_add(u128::from(digit - b'0') * unit_scale)
+                .ok_or_else(bad)?;
         }
         total = total.checked_add(value).ok_or_else(bad)?;
         rest = after;
@@ -76,6 +78,8 @@ mod tests {
     fn go_durations() {
         let ms = Duration::from_millis;
         assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("+0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("+2s").unwrap(), ms(2000));
         assert_eq!(parse_duration("300ms").unwrap(), ms(300));
         assert_eq!(parse_duration("1.5s").unwrap(), ms(1500));
         assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_mins(90));
@@ -84,8 +88,23 @@ mod tests {
             parse_duration("10\u{b5}s").unwrap(),
             Duration::from_micros(10)
         );
-        for bad in ["", "5", "s", "1d", "-1s", "1.s.", "99999999999999h"] {
+        for bad in [
+            "",
+            "+",
+            "5",
+            "s",
+            "1d",
+            "-1s",
+            "-0",
+            "1.s.",
+            "99999999999999h",
+        ] {
             assert!(parse_duration(bad).is_err(), "{bad}");
         }
+        // The largest whole hour count that fits u128 nanoseconds: its
+        // fraction overflows the sum, which must fail rather than wrap.
+        let hours = u128::MAX / 3_600_000_000_000;
+        assert!(parse_duration(&format!("{hours}.9h")).is_err());
+        assert!(parse_duration(&format!("{hours}h")).is_err());
     }
 }

@@ -7,7 +7,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use ss2022_fuzz::quic_initial;
-use ssp_route::{MAX_DOMAIN_LEN, Network, QuicProgress, QuicSniffer, sniff};
+use ssp_route::{MAX_DOMAIN_LEN, QuicProgress, QuicSniffer};
 
 const DCID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
 
@@ -46,7 +46,7 @@ fuzz_target!(|data: &[u8]| {
                 check(host);
             }
         }
-        if let Some((_, Some(host))) = sniff(Network::Udp, &datagram, &[]) {
+        if let QuicProgress::Done(Some(host)) = QuicSniffer::new().push(&datagram) {
             check(&host);
         }
     }

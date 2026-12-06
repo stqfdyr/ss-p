@@ -1375,6 +1375,80 @@ fn rules_reject_block_and_sniff() {
     });
 }
 
+/// A target that speaks first: it greets, then echoes.
+async fn tcp_greeter() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::task::spawn_local(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::task::spawn_local(async move {
+                let (mut r, mut w) = stream.split();
+                if w.write_all(b"220 hello\r\n").await.is_ok() {
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                }
+                let _ = w.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+#[test]
+fn tcp_sniff_reads_on_while_the_head_is_incomplete() {
+    run(async || {
+        let echo = tcp_echo().await;
+        let route = format!(
+            "{OPEN_ROUTE}\
+             [[route.rules]]\naction = \"sniff\"\ntimeout = \"2s\"\n\
+             [[route.rules]]\ndomain = \"split.test\"\naction = \"reject\"\n"
+        );
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        // The request head arrives over three chunks, the Host header split.
+        let parts: [&[u8]; 3] = [b"GET / HTTP/1.1\r\nHo", b"st: Split.", b"Test\r\n\r\n"];
+        let wire = padded_request(echo, 41, &parts);
+        assert_eq!(
+            wire_outcome(server.tcp, &wire, 41, 0).await,
+            Err(std::io::ErrorKind::ConnectionReset)
+        );
+        // The same split for another host: every chunk reaches the target once, in order.
+        let parts: [&[u8]; 3] = [b"GET / HTTP/1.1\r\nHo", b"st: other.", b"test\r\n\r\n"];
+        let wire = padded_request(echo, 42, &parts);
+        assert_eq!(
+            wire_outcome(server.tcp, &wire, 42, parts.concat().len())
+                .await
+                .unwrap(),
+            parts.concat()
+        );
+    });
+}
+
+#[test]
+fn tcp_waits_for_data_only_when_a_sniff_rule_is_reached() {
+    run(async || {
+        let greeter = tcp_greeter().await;
+        // A sniff rule this connection never reaches, with a long timeout.
+        let route = format!(
+            "{OPEN_ROUTE}\
+             [[route.rules]]\nport = 1\naction = \"sniff\"\ntimeout = \"30s\"\n"
+        );
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        let started = tokio::time::Instant::now();
+        let greeting = b"220 hello\r\n";
+        let wire = padded_request(greeter, 43, &[]);
+        assert_eq!(
+            wire_outcome(server.tcp, &wire, 43, greeting.len())
+                .await
+                .unwrap(),
+            greeting
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    });
+}
+
 /// Datagrams of one client from the sniffer's QUIC test vectors.
 fn quic_datagrams(name: &str) -> Vec<Vec<u8>> {
     let data = include_str!("../../ssp-route/tests/data/quic.json");
@@ -2298,5 +2372,53 @@ fn route_trace_shows_each_step() {
             "{out}"
         );
         assert!(out.contains("block_private refuses [10.0.0.2]"), "{out}");
+        // The server speaks first on SMTP: nothing to sniff, so no wait.
+        let out = trace(args(Tcp, Some("tls:mail.test"), "192.0.2.1:25")).await;
+        assert!(
+            out.starts_with(
+                "rules[0] sniff\n  not sniffed: the server speaks first on this port\n"
+            ),
+            "{out}"
+        );
+    });
+}
+
+#[test]
+fn route_options_apply_as_soon_as_matched() {
+    use ssp_route::Network::Tcp;
+    run(async || {
+        let (dns, _) = fake_dns().await;
+        // Later rules see the overridden destination, as in sing-box.
+        let route = "[[route.rules]]\ndomain = \"ip.test\"\naction = \"route-options\"\noverride_address = \"192.0.2.9\"\noverride_port = 8443\n\
+             [[route.rules]]\nip_cidr = \"192.0.2.9/32\"\nport = 8443\noutbound = \"block\"\n\
+             [[route.rules]]\ndomain = \"name.test\"\naction = \"route-options\"\noverride_address = \"Echo.Test\"\n\
+             [[route.rules]]\ndomain = \"echo.test\"\naction = \"resolve\"\nstrategy = \"ipv4_only\"\n\
+             [[route.rules]]\nip_cidr = \"127.0.0.0/8\"\nport = 80\noutbound = \"block\"\n";
+        let trace = async |target: &str| {
+            let args = ssp::trace::TraceArgs {
+                network: Tcp,
+                source: None,
+                sniff: None,
+                target: target.into(),
+            };
+            ssp::trace::trace(config_with(&["127.0.0.1:0"], dns, route), &args)
+                .await
+                .unwrap()
+        };
+        let out = trace("ip.test:80").await;
+        assert!(out.ends_with("rules[1] route block\n=> block\n"), "{out}");
+        // A resolve after the override looks up the new name.
+        let out = trace("name.test:80").await;
+        assert!(
+            out.contains("rules[3] resolve ipv4_only\n  resolved: [127.0.0.1]\n"),
+            "{out}"
+        );
+        assert!(out.ends_with("rules[4] route block\n=> block\n"), "{out}");
+        // Untouched destinations go on as before.
+        let out = trace("other.test:80").await;
+        assert!(
+            out.starts_with("final: direct\n=> direct to other.test:80\n"),
+            "{out}"
+        );
     });
 }
