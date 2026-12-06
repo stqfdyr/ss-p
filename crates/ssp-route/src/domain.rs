@@ -145,8 +145,9 @@ fn regex_error(patterns: &[impl AsRef<str>], e: &regex::Error) -> Error {
         .unwrap_or_default()
         .trim()
         .trim_start_matches("error: ");
-    // A zero size limit stops each pattern right after parsing (which the
-    // failed set build already paid for), so only a syntax error remains.
+    // A zero size limit stops each pattern right after parsing, so a syntax
+    // error is the only one left. This parses again up to the culprit; the
+    // regex byte budget bounds that as it bounds the set build.
     let culprit = patterns.iter().enumerate().find(|(_, p)| {
         matches!(
             regex::RegexBuilder::new(p.as_ref()).size_limit(0).build(),
