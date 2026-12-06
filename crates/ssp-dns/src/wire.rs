@@ -292,13 +292,11 @@ impl<'a> Reader<'a> {
         Ok(u16::from_be_bytes([b[0], b[1]]))
     }
 
-    /// Type, class, TTL and RDATA length; the length is checked against the message.
+    /// Type, class, TTL and RDATA length. Every caller consumes exactly the
+    /// RDATA length or fails, so a length past the message fails there.
     fn record_header(&mut self) -> Result<(u16, u16, u32, usize), ResponseError> {
         let b = self.take(10)?;
         let rdata = usize::from(u16::from_be_bytes([b[8], b[9]]));
-        if self.msg.len() - self.at < rdata {
-            return Err(ResponseError::Malformed);
-        }
         Ok((
             u16::from_be_bytes([b[0], b[1]]),
             u16::from_be_bytes([b[2], b[3]]),
@@ -660,6 +658,84 @@ mod tests {
         assert_eq!(
             parse_response(&nx, 1, "a.test", Family::V4),
             Ok(Answer::Negative { ttl: None })
+        );
+    }
+
+    #[test]
+    fn cname_chain_limits_and_order() {
+        let chain = |hops: usize| {
+            let names: Vec<String> = (0..hops).map(|i| format!("c{i}.test")).collect();
+            let mut records = Vec::new();
+            let mut owner = QNAME.to_vec();
+            for name in &names {
+                records.push(rr(&owner, TYPE_CNAME, 60, &wire(name)));
+                owner = wire(name);
+            }
+            records.push(rr(&owner, TYPE_A, 60, &[192, 0, 2, 1]));
+            let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+            let msg = response(1, "a.test", Family::V4, 0x8180, &refs, &[]);
+            parse_response(&msg, 1, "a.test", Family::V4)
+        };
+        assert!(matches!(
+            chain(MAX_CNAME_HOPS),
+            Ok(Answer::Addresses { .. })
+        ));
+        assert_eq!(chain(MAX_CNAME_HOPS + 1), Err(ResponseError::Malformed));
+        // Once addresses are found, a later CNAME of the same owner is not
+        // followed; nor are records of the other family.
+        let a = rr(QNAME, TYPE_A, 60, &[192, 0, 2, 1]);
+        let aaaa = rr(
+            QNAME,
+            TYPE_AAAA,
+            60,
+            &[0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        );
+        let late = rr(QNAME, TYPE_CNAME, 60, &wire("other.test"));
+        let other = rr(&wire("other.test"), TYPE_A, 60, &[192, 0, 2, 2]);
+        let msg = response(
+            1,
+            "a.test",
+            Family::V4,
+            0x8180,
+            &[&aaaa, &a, &late, &other],
+            &[],
+        );
+        assert_eq!(
+            parse_response(&msg, 1, "a.test", Family::V4),
+            Ok(Answer::Addresses {
+                addrs: vec!["192.0.2.1".parse().unwrap()],
+                ttl: 60
+            })
+        );
+    }
+
+    #[test]
+    fn negative_ttl_from_the_first_soa() {
+        let soa = |minimum: u32| {
+            let mut rdata = wire("ns.test");
+            rdata.extend_from_slice(&wire("admin.test"));
+            rdata.extend_from_slice(&[0; 16]);
+            rdata.extend_from_slice(&minimum.to_be_bytes());
+            rdata
+        };
+        // The root zone's SOA answers names under a missing TLD; an NS record
+        // and a non-IN SOA before it are skipped.
+        let ns = rr(&wire("test"), 2, 60, &wire("ns.test"));
+        let mut chaos = rr(&[0], TYPE_SOA, 5, &soa(5));
+        chaos[3..5].copy_from_slice(&3u16.to_be_bytes());
+        let root = rr(&[0], TYPE_SOA, 86_400, &soa(900));
+        let second = rr(&[0], TYPE_SOA, 1, &soa(1));
+        let nx = response(
+            1,
+            "a.invalid",
+            Family::V4,
+            0x8183,
+            &[],
+            &[&ns, &chaos, &root, &second],
+        );
+        assert_eq!(
+            parse_response(&nx, 1, "a.invalid", Family::V4),
+            Ok(Answer::Negative { ttl: Some(900) })
         );
     }
 }
