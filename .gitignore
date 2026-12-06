@@ -16,6 +16,7 @@ flamegraph*.svg
 /fuzz/merging/
 /fuzz/target/
 /fuzz/coverage/
+/fuzz/fuzz-*.log
 
 # Runtime state, secrets and deployment-specific configuration
 *.local.toml
