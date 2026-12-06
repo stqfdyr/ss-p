@@ -45,7 +45,7 @@ pub struct Url {
 impl Url {
     /// Parses an absolute URL. The scheme is matched without regard to case;
     /// spaces, non-ASCII and the other bytes a request target may not hold
-    /// are percent-encoded, as Go's net/url does; the fragment is dropped.
+    /// are percent-encoded (see `encode_target`); the fragment is dropped.
     ///
     /// # Errors
     /// Not http or https; credentials, control characters or a malformed
@@ -221,9 +221,9 @@ fn remove_dot_segments(path: &str) -> String {
     kept.iter().flat_map(|segment| ["/", segment]).collect()
 }
 
-/// Percent-encodes the bytes a request target may not hold (RFC 3986
-/// section 2; the set Go's net/url escapes in paths) and keeps existing
-/// escapes.
+/// Percent-encodes the bytes RFC 3986 section 2 does not allow in a path or
+/// query, except `[` and `]`, which Go's net/url and browsers also leave
+/// in paths; keeps existing escapes.
 fn encode_target(target: &str) -> Result<String, &'static str> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let bytes = target.as_bytes();
@@ -312,9 +312,14 @@ impl Head {
                 // Obsolete line folding continues the previous field; a user
                 // agent replaces it with a space (RFC 9112 section 5.2).
                 let (_, previous) = fields.last_mut().ok_or("bad header line")?;
+                // Empty pieces add nothing, so the value stays trimmed.
                 let previous = previous.to_mut();
-                previous.push(b' ');
-                previous.extend_from_slice(value);
+                if !value.is_empty() {
+                    if !previous.is_empty() {
+                        previous.push(b' ');
+                    }
+                    previous.extend_from_slice(value);
+                }
                 continue;
             }
             let colon = line
@@ -706,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn targets_are_percent_encoded_as_go_does() {
+    fn targets_are_percent_encoded() {
         assert_eq!(&*url("https://h/a b.srs").path, "/a%20b.srs");
         assert_eq!(&*url("https://h/规则.srs").path, "/%E8%A7%84%E5%88%99.srs");
         assert_eq!(
@@ -896,6 +901,18 @@ mod tests {
             response(b"HTTP/1.1 302 Found\r\nLocation: /a\r\n\t/b\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
         assert_eq!(folded.location.as_deref(), Some("/a /b"));
+        // A value may start on a continuation line; blank ones add nothing.
+        for (raw, location) in [
+            (&b"HTTP/1.1 302 Found\r\nLocation:\r\n /b\r\n\r\n"[..], "/b"),
+            (
+                b"HTTP/1.1 302 Found\r\nLocation: /b\r\n \r\n\t\r\n\r\n",
+                "/b",
+            ),
+        ] {
+            assert_eq!(response(raw).unwrap().location.as_deref(), Some(location));
+        }
+        let length = response(b"HTTP/1.1 200 OK\r\nContent-Length:\r\n 2\r\n\r\nab").unwrap();
+        assert_eq!(length.body, b"ab");
         // obs-text elsewhere is opaque; an ETag holding it is not kept.
         let latin1 = response(
             b"HTTP/1.1 200 OK\r\nX-Name: caf\xe9\r\nETag: \"\xe9\"\r\nContent-Length: 2\r\n\r\nab",
