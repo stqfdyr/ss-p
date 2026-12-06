@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::{Error, Result};
+use crate::{Error, Result, error::quoted};
 
 /// Inclusive address ranges.
 pub(crate) type Range4 = (u32, u32);
@@ -179,7 +179,7 @@ fn split(mut from: u128, to: u128, width: u32, emit: &mut dyn FnMut(u128, u32)) 
 /// Parses `192.0.2.0/24`, `2001:db8::/32`, or a bare address (a full-length prefix).
 /// Host bits under the prefix are ignored.
 pub(crate) fn parse_prefix(text: &str) -> Result<(IpAddr, u8)> {
-    let bad = || Error::new(format!("invalid prefix {text:?}"));
+    let bad = || Error::new(format!("invalid prefix {}", quoted(text)));
     let (addr, bits) = match text.split_once('/') {
         Some((addr, bits)) => (addr, Some(bits)),
         None => (text, None),

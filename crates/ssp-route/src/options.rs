@@ -259,9 +259,9 @@ pub struct HeadlessRuleOptions {
 }
 
 impl HeadlessRuleOptions {
-    /// Names of the client-only fields this rule uses.
     /// Entries and string bytes of the client-only fields, charged to a
-    /// rule-set's budget as the binary paths charge them.
+    /// rule-set's budget as the binary paths charge them. Bytes count every
+    /// string a value holds, whatever its type.
     pub(crate) fn client_only_entries(&self) -> (usize, usize) {
         let values = [
             &self.query_type,
@@ -282,23 +282,17 @@ impl HeadlessRuleOptions {
         let entries = values.iter().map(|v| v.len()).sum::<usize>()
             + interfaces.len()
             + interfaces.iter().map(|(_, p)| p.len()).sum::<usize>();
-        let strings = [
-            &self.process_name,
-            &self.process_path,
-            &self.process_path_regex,
-            &self.package_name,
-            &self.package_name_regex,
-            &self.wifi_ssid,
-            &self.wifi_bssid,
-        ];
-        let bytes = strings
+        let bytes = values
             .iter()
             .flat_map(|v| v.iter())
-            .map(|v| v.as_str().map_or(0, str::len))
-            .sum();
+            .chain(interfaces.iter().flat_map(|(_, p)| p))
+            .map(string_bytes)
+            .sum::<usize>()
+            + interfaces.iter().map(|(name, _)| name.len()).sum::<usize>();
         (entries, bytes)
     }
 
+    /// Names of the client-only fields this rule uses.
     pub(crate) fn client_only_fields(&self) -> Vec<&'static str> {
         let lists: [(&'static str, usize); 11] = [
             ("query_type", self.query_type.len()),
@@ -333,6 +327,16 @@ impl HeadlessRuleOptions {
             found.push("network_is_constrained");
         }
         found
+    }
+}
+
+/// Bytes of the strings in a JSON value, nested ones included.
+fn string_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(string_bytes).sum(),
+        Value::Object(map) => map.iter().map(|(k, v)| k.len() + string_bytes(v)).sum(),
+        _ => 0,
     }
 }
 

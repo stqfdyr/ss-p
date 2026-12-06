@@ -938,6 +938,26 @@ fn rule_set_json_is_counted_before_parsing() {
 }
 
 #[test]
+fn errors_quote_remote_text_short() {
+    for (rule, quoted) in [
+        (
+            r#""port_range":"1:LONG""#,
+            r#"bad port range "1:aaaaaaaaaaaaaa"..."#,
+        ),
+        (
+            r#""ip_cidr":"LONG""#,
+            r#"invalid prefix "aaaaaaaaaaaaaaaa"..."#,
+        ),
+        (r#""network":"\nLONG""#, r#"network "\naaaaaaaaaaaaaaa"..."#),
+    ] {
+        let rule = rule.replace("LONG", &"a".repeat(1000));
+        let json = format!(r#"{{"version":3,"rules":[{{{rule}}}]}}"#);
+        let err = RuleSet::from_json(json.as_bytes()).unwrap_err().to_string();
+        assert!(err.contains(quoted) && err.len() < 100, "{err}");
+    }
+}
+
+#[test]
 fn client_only_entries_are_budgeted() {
     let ports = vec!["1"; 999_999].join(",");
     let json =

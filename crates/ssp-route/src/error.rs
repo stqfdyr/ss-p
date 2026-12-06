@@ -19,3 +19,12 @@ impl Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// `text` for an error message: escaped, and cut to its first 16
+/// characters. Entries can come from a remote rule-set, and a message must
+/// neither forge log lines nor carry megabytes into them.
+pub(crate) fn quoted(text: &str) -> String {
+    let head: String = text.chars().take(16).collect();
+    let more = if head.len() < text.len() { "..." } else { "" };
+    format!("{head:?}{more}")
+}

@@ -14,6 +14,7 @@ use std::{net::IpAddr, sync::Arc};
 use crate::{
     Error, Metadata, Network, Protocol, Result, RuleSet,
     domain::{DomainItems, DomainSet, MAX_DOMAIN_LEN, compile_regex, keywords},
+    error::quoted,
     ip::{IpSet, IpSetBuilder, is_public, parse_prefix},
     port::{PortSet, PortSetBuilder},
 };
@@ -273,8 +274,9 @@ impl DefaultRule {
         if !c.network.is_empty() {
             let mut bits = 0;
             for name in c.network {
-                bits |= network_bit(name)
-                    .ok_or_else(|| Error::new(format!("network {name:?}: use tcp or udp")))?;
+                bits |= network_bit(name).ok_or_else(|| {
+                    Error::new(format!("network {}: use tcp or udp", quoted(name)))
+                })?;
             }
             self.networks = Some(bits);
         }
@@ -328,19 +330,13 @@ fn check_domain_entry(entry: &str) -> Result<()> {
     if entry.is_empty() {
         return Err(Error::new("empty item is not allowed"));
     }
-    // Entries can come from a remote set: quote at most a short head.
-    let head = || {
-        let head: String = entry.chars().take(16).collect();
-        let more = if head.len() < entry.len() { "..." } else { "" };
-        format!("{head:?}{more}")
-    };
     if entry.bytes().any(|b| b.is_ascii_control()) {
-        return Err(Error::new(format!("{}: control character", head())));
+        return Err(Error::new(format!("{}: control character", quoted(entry))));
     }
     if entry.len() > MAX_DOMAIN_LEN {
         return Err(Error::new(format!(
             "{}: longer than {MAX_DOMAIN_LEN} bytes",
-            head()
+            quoted(entry)
         )));
     }
     Ok(())
