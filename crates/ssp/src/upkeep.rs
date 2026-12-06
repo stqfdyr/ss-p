@@ -155,26 +155,38 @@ async fn keep_updated(live: Rc<Live>, mut remote: Remote, tls: Option<TlsConnect
             Ok(Fetched::Body {
                 body,
                 etag: new_etag,
-            }) => match parse_set(&body, remote.binary) {
-                Ok(set) => {
-                    let rules = set.len();
-                    live.set_rule_set(remote.index, set);
-                    // An ETag is only sent for the copy on disk it names.
-                    etag = match store(&remote, &body, new_etag.as_deref()) {
-                        Ok(()) => new_etag,
-                        Err(e) => {
-                            warn!(tag = %remote.tag, error = %e, "rule-set updated but not saved");
-                            wait = RETRY_AFTER.min(remote.update_interval);
-                            None
-                        }
-                    };
-                    info!(tag = %remote.tag, rules, bytes = body.len(), "rule-set updated");
+            }) => {
+                // Parsing a set near the size limit takes about half a second,
+                // so it runs off the runtime thread. Storing stays here: a
+                // generation aborted by a reload then never writes the copy
+                // while the next generation does.
+                let binary = remote.binary;
+                let parsed = tokio::task::spawn_blocking(move || {
+                    parse_set(&body, binary).map(|set| (set, body))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                match parsed {
+                    Ok((set, body)) => {
+                        let rules = set.len();
+                        live.set_rule_set(remote.index, set);
+                        // An ETag is only sent for the copy on disk it names.
+                        etag = match store(&remote, &body, new_etag.as_deref()) {
+                            Ok(()) => new_etag,
+                            Err(e) => {
+                                warn!(tag = %remote.tag, error = %e, "rule-set updated but not saved");
+                                wait = RETRY_AFTER.min(remote.update_interval);
+                                None
+                            }
+                        };
+                        info!(tag = %remote.tag, rules, bytes = body.len(), "rule-set updated");
+                    }
+                    Err(e) => {
+                        warn!(tag = %remote.tag, error = %e, "downloaded rule-set is invalid; keeping the old one");
+                        wait = RETRY_AFTER.min(remote.update_interval);
+                    }
                 }
-                Err(e) => {
-                    warn!(tag = %remote.tag, error = %e, "downloaded rule-set is invalid; keeping the old one");
-                    wait = RETRY_AFTER.min(remote.update_interval);
-                }
-            },
+            }
             Err(e) => {
                 warn!(tag = %remote.tag, url = %remote.url, error = %e, "rule-set download failed");
                 wait = RETRY_AFTER.min(remote.update_interval);

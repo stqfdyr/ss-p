@@ -128,11 +128,14 @@ impl Remote {
         Ok(set)
     }
 
-    /// What `origin` says about the cached copy.
+    /// What `origin` says about the cached copy. The recorded URL is parsed
+    /// before it is compared, so one that differs only where `Url::parse`
+    /// normalizes (scheme and host case, IPv6 form, bytes it percent-encodes)
+    /// still counts.
     #[must_use]
     pub fn origin(&self) -> Origin {
         match std::fs::read_to_string(&self.origin) {
-            Ok(s) if s.trim() == self.url.to_string() => Origin::Url,
+            Ok(s) if Url::parse(s.trim()).is_ok_and(|url| url == self.url) => Origin::Url,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Origin::Unknown,
             _ => Origin::Other,
         }
@@ -1246,6 +1249,24 @@ mod tests {
         std::fs::write(dir.join("t.srs.url"), format!("{url}\n")).unwrap();
         assert_eq!(remote.origin(), Origin::Url);
         assert!(remote.load_cache().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_origin_in_another_spelling_of_the_url_counts() {
+        let dir = scratch("origin-spelling");
+        let mut remote =
+            rule_set("tag = \"t\"\ntype = \"remote\"\nurl = \"https://[0:0::1]/a b.srs\"\n")
+                .remote(0, Some(&dir))
+                .unwrap();
+        remote.binary = false;
+        std::fs::write(dir.join("t.srs"), br#"{"version":3,"rules":[]}"#).unwrap();
+        // Unencoded, with an IPv6 address in a longer form.
+        std::fs::write(dir.join("t.srs.url"), "https://[0:0::1]/a b.srs\n").unwrap();
+        assert_eq!(remote.origin(), Origin::Url);
+        assert!(remote.load_cache().is_ok());
+        std::fs::write(dir.join("t.srs.url"), "https://[::1]/a%20b.srs").unwrap();
+        assert_eq!(remote.origin(), Origin::Url);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
