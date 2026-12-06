@@ -24,7 +24,8 @@ pub const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 pub const MAX_BODY: usize = ssp_route::MAX_BODY + (64 << 10);
 const MAX_HEAD: usize = 64 << 10;
 /// Most bytes read for one response: the head, the body, and chunk framing
-/// up to the size of the body, which chunks of 5 bytes and more stay within.
+/// up to the size of the body, as chunks of 5 bytes and more take without
+/// extensions or padded sizes.
 const MAX_READ: usize = MAX_HEAD + 2 * MAX_BODY;
 const MAX_REDIRECTS: usize = 3;
 /// Whole fetch, redirects included.

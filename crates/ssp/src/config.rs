@@ -6,7 +6,6 @@ use std::{
     ops::RangeInclusive,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Mutex, PoisonError},
     time::Duration,
 };
 
@@ -130,7 +129,9 @@ impl Remote {
     }
 
     /// What `origin` says about the cached copy. The recorded URL is parsed
-    /// before it is compared, so any spelling of the configured URL counts.
+    /// before it is compared, so one that differs only where `Url::parse`
+    /// normalizes (scheme and host case, IPv6 form, bytes it percent-encodes)
+    /// still counts.
     #[must_use]
     pub fn origin(&self) -> Origin {
         match std::fs::read_to_string(&self.origin) {
@@ -337,19 +338,11 @@ pub fn client_only_warning(tag: &str, set: &RuleSet) -> Option<String> {
     })
 }
 
-/// Rule-sets are parsed one at a time: a parse near the size limit holds
-/// its compiled form at full size, and one that a reload's aborted task
-/// started still runs to its end on the blocking pool. Only the parse is
-/// locked, so a read that blocks does not hold up the others.
-static PARSING: Mutex<()> = Mutex::new(());
-
-/// Parses rule-set bytes in either format. Never called on the runtime
-/// thread: it waits for any other parse.
+/// Parses rule-set bytes in either format.
 ///
 /// # Errors
 /// The content is not a valid rule-set.
 pub fn parse_set(bytes: &[u8], binary: bool) -> Result<RuleSet, String> {
-    let _parsing = PARSING.lock().unwrap_or_else(PoisonError::into_inner);
     if binary {
         RuleSet::from_binary(bytes)
     } else {
@@ -1257,20 +1250,6 @@ mod tests {
         assert_eq!(remote.origin(), Origin::Url);
         assert!(remote.load_cache().is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn rule_sets_are_parsed_one_at_a_time() {
-        let held = PARSING.lock().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let parse = std::thread::spawn(move || {
-            tx.send(parse_set(br#"{"version":3,"rules":[]}"#, false))
-                .unwrap();
-        });
-        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
-        drop(held);
-        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
-        parse.join().unwrap();
     }
 
     #[test]
