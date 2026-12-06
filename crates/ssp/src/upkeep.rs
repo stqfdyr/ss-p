@@ -5,9 +5,12 @@
 //! `ssp rule-set status`.
 
 use std::{
+    future::Future as _,
     io,
     path::{Path, PathBuf},
+    pin::pin,
     rc::Rc,
+    task::{Context, Waker},
     time::{Duration, SystemTime},
 };
 
@@ -92,8 +95,14 @@ impl Reporter {
         });
     }
 
-    /// Marks the start of a check, which [`Reporter::checked`] ends.
+    /// Marks the start of a check, which [`Reporter::checked`] ends. A kick
+    /// still pending asked for a check begun after it: this one, so it is
+    /// taken now rather than running a second check at once.
     fn begin(&self) {
+        let mut pending = pin!(self.kick.notified());
+        let _ = pending
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
         self.state.send_modify(|s| s.started += 1);
     }
 

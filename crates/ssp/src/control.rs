@@ -28,7 +28,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     time::{Instant, sleep, timeout_at},
 };
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::{
     logging,
@@ -220,10 +220,17 @@ async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Resul
         }),
         Request::LogLevel { level } => {
             if let Some(level) = level {
-                // A departure from the configuration, so a warning; logged
-                // under the more verbose of the two levels, so that going
-                // quieter is recorded too.
-                let said = || warn!(%level, "log level set until the next reload");
+                // Leaving the configured level is a warning, returning to it
+                // is not; logged under the more verbose of the two levels, so
+                // that going quieter is recorded too.
+                let configured = server.live().config.log.level;
+                let said = || {
+                    if level == configured {
+                        info!(%level, "log level back to the configured one");
+                    } else {
+                        warn!(%level, "log level set until the next reload");
+                    }
+                };
                 let quieter = level < server.log_level.get();
                 if quieter {
                     said();

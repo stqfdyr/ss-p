@@ -792,19 +792,33 @@ fn runtime_commands_ask_the_running_server() {
             .success()
     );
     fs::rename(&fifo, &path).unwrap();
-    // Opening the write end waits for the poll to open the read end.
-    let mut writer = fs::File::options().write(true).open(&path).unwrap();
+    // Opening the write end waits for the poll to open the read end; on a
+    // thread, so that a poll that never comes fails the test, not hangs it.
+    let (opened, writer) = std::sync::mpsc::channel();
+    let fifo_path = path.clone();
+    std::thread::spawn(move || {
+        let _ = opened.send(fs::File::options().write(true).open(&fifo_path));
+    });
+    let mut writer = writer
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the poll opens the FIFO")
+        .unwrap();
     fs::write(dir.join("next.json"), &good).unwrap();
     fs::rename(dir.join("next.json"), &path).unwrap();
-    let update = {
-        let cfg = cfg.to_owned();
-        std::thread::spawn(move || ssp(&["rule-set", "update", "local", "-c", &cfg]))
-    };
-    std::thread::sleep(Duration::from_millis(300));
+    // Requests are taken in the order they come: once a later one is
+    // answered, the update has kicked.
+    let mut update = std::os::unix::net::UnixStream::connect(dir.join("control.sock")).unwrap();
+    std::io::Write::write_all(
+        &mut update,
+        b"{\"v\":1,\"op\":\"update-rule-sets\",\"tags\":[\"local\"]}\n",
+    )
+    .unwrap();
+    assert!(run(&["rule-set", "status"]).status.success());
     std::io::Write::write_all(&mut writer, b"{").unwrap();
     drop(writer);
-    let out = update.join().unwrap();
-    assert_eq!(stdout(&out), "local updated rules=1\n", "{}", stderr(&out));
+    let mut reply = String::new();
+    std::io::Read::read_to_string(&mut update, &mut reply).unwrap();
+    assert!(reply.contains(r#""result":"updated""#), "{reply}");
     fails(
         &["rule-set", "update", "inl", "-c", cfg],
         "inline: nothing to update",
