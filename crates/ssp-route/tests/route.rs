@@ -949,6 +949,18 @@ fn errors_quote_remote_text_short() {
             r#"invalid prefix "aaaaaaaaaaaaaaaa"..."#,
         ),
         (r#""network":"\nLONG""#, r#"network "\naaaaaaaaaaaaaaa"..."#),
+        (
+            r#""type":"LONG""#,
+            r#"unknown rule type "aaaaaaaaaaaaaaaa"..."#,
+        ),
+        (
+            r#""type":"logical","mode":"LONG","rules":[{"domain":"a"}]"#,
+            r#"unknown logical mode "aaaaaaaaaaaaaaaa"..."#,
+        ),
+        (
+            r#""domain_regex":["a","(\nLONG"]"#,
+            r#"domain_regex[1] "(\naaaaaaaaaaaaaa"...: unclosed group"#,
+        ),
     ] {
         let rule = rule.replace("LONG", &"a".repeat(1000));
         let json = format!(r#"{{"version":3,"rules":[{{{rule}}}]}}"#);

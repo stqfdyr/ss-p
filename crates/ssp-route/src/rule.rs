@@ -391,7 +391,12 @@ pub(crate) fn logical_mode(
             let and = match mode {
                 Some("and") => true,
                 Some("or") => false,
-                Some(other) => return Err(Error::new(format!("unknown logical mode {other:?}"))),
+                Some(other) => {
+                    return Err(Error::new(format!(
+                        "unknown logical mode {}",
+                        quoted(other)
+                    )));
+                }
                 None => return Err(Error::new("logical rule needs a mode (and, or)")),
             };
             if sub_rules == 0 {
@@ -399,6 +404,6 @@ pub(crate) fn logical_mode(
             }
             Ok(Some(and))
         }
-        Some(other) => Err(Error::new(format!("unknown rule type {other:?}"))),
+        Some(other) => Err(Error::new(format!("unknown rule type {}", quoted(other)))),
     }
 }

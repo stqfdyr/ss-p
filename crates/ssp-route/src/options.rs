@@ -260,8 +260,7 @@ pub struct HeadlessRuleOptions {
 
 impl HeadlessRuleOptions {
     /// Entries and string bytes of the client-only fields, charged to a
-    /// rule-set's budget as the binary paths charge them. Bytes count every
-    /// string a value holds, whatever its type.
+    /// rule-set's budget as the binary paths charge them.
     pub(crate) fn client_only_entries(&self) -> (usize, usize) {
         let values = [
             &self.query_type,
@@ -282,13 +281,22 @@ impl HeadlessRuleOptions {
         let entries = values.iter().map(|v| v.len()).sum::<usize>()
             + interfaces.len()
             + interfaces.iter().map(|(_, p)| p.len()).sum::<usize>();
-        let bytes = values
+        // Only the string lists: the binary format stores the other fields
+        // as fixed-size codes and addresses, and charges them no bytes.
+        let strings = [
+            &self.process_name,
+            &self.process_path,
+            &self.process_path_regex,
+            &self.package_name,
+            &self.package_name_regex,
+            &self.wifi_ssid,
+            &self.wifi_bssid,
+        ];
+        let bytes = strings
             .iter()
             .flat_map(|v| v.iter())
-            .chain(interfaces.iter().flat_map(|(_, p)| p))
             .map(string_bytes)
-            .sum::<usize>()
-            + interfaces.iter().map(|(name, _)| name.len()).sum::<usize>();
+            .sum();
         (entries, bytes)
     }
 
