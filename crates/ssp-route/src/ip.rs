@@ -129,7 +129,8 @@ pub(crate) fn prefixes(set: &IpSet) -> Vec<String> {
     let mut out = Vec::new();
     for &(from, to) in &*set.v4 {
         split(u128::from(from), u128::from(to), 32, &mut |start, bits| {
-            out.push(format!("{}/{bits}", Ipv4Addr::from(start as u32)));
+            let start = u32::try_from(start).expect("IPv4 ranges split into IPv4 prefixes");
+            out.push(format!("{}/{bits}", Ipv4Addr::from(start)));
         });
     }
     for &(from, to) in &*set.v6 {

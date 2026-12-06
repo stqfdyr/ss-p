@@ -307,7 +307,7 @@ fn every_failed_handshake_looks_the_same() {
             .unwrap();
         let mut tampered = valid.clone();
         tampered[20] ^= 1;
-        let random: Vec<u8> = (0..fixed + 100).map(|i| (i * 7) as u8).collect();
+        let random: Vec<u8> = (0..fixed + 100).map(|i| (i * 7).to_le_bytes()[0]).collect();
 
         // The valid request goes through once; its replay is a probe like any other.
         let mut stream = TcpStream::connect(server.tcp).await.unwrap();

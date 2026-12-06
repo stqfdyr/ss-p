@@ -330,7 +330,7 @@ mod tests {
         let mut fixed = [0u8; REQUEST_FIXED_PLAIN_LEN + TAG_LEN];
         fixed[0] = HEADER_TYPE_CLIENT;
         fixed[1..9].copy_from_slice(&NOW.to_be_bytes());
-        fixed[9..11].copy_from_slice(&(variable.len() as u16).to_be_bytes());
+        fixed[9..11].copy_from_slice(&u16::try_from(variable.len()).unwrap().to_be_bytes());
         cipher.seal(&mut fixed).unwrap();
         out.extend_from_slice(&fixed);
         let mut chunk = variable.to_vec();

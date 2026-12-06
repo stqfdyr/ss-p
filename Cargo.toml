@@ -34,9 +34,6 @@ todo = "deny"
 unimplemented = "deny"
 print_stdout = "warn"
 print_stderr = "warn"
-# Protocol code converts between fixed-width integers on purpose; each cast is
-# checked by the surrounding length validation.
-cast_possible_truncation = "allow"
 module_name_repetitions = "allow"
 
 [profile.release]

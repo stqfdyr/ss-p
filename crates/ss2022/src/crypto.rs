@@ -208,7 +208,7 @@ mod tests {
         assert_ne!(chunks[0][..4], chunks[1][..4]);
         for (i, chunk) in chunks.iter_mut().enumerate() {
             assert_eq!(opener.open(chunk).unwrap(), 4);
-            assert_eq!(chunk[..4], [i as u8; 4]);
+            assert_eq!(chunk[..4], [u8::try_from(i).unwrap(); 4]);
         }
     }
 

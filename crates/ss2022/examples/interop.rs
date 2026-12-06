@@ -223,7 +223,9 @@ fn random_u64(rng: &SystemRandom) -> Result<u64> {
 }
 
 fn bulk() -> Vec<u8> {
-    (0..BULK_LEN).map(|i| (i * 31 % 251) as u8).collect()
+    (0..BULK_LEN)
+        .map(|i| u8::try_from(i * 31 % 251).expect("below 251"))
+        .collect()
 }
 
 fn spawn_tcp_echo() -> Result<SocketAddr> {
