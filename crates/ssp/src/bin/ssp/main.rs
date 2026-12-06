@@ -4,6 +4,7 @@
 
 mod cli;
 mod commands;
+mod config;
 mod files;
 mod live;
 mod out;
@@ -64,6 +65,7 @@ fn dispatch(out: Out, command: Command) -> Result<(), Failure> {
         Command::Run(args) => run(&args.config),
         Command::Check(args) => check(out, &args.config),
         Command::Format { config, write } => files::format(out, &config.config, write),
+        Command::Config(command) => config::dispatch(out, command),
         Command::Reload(control) => live::reload(out, &control),
         Command::Status(control) => live::status(out, &control),
         Command::Conns {

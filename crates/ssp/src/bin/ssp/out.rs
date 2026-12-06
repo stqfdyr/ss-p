@@ -21,6 +21,9 @@ pub(crate) enum Failure {
     Detailed(Box<Failure>, Map<String, Value>),
     /// The result, already printed, says what failed: exit 1, nothing more.
     Reported,
+    /// The result, already printed, says the running server could not be
+    /// reached: exit 3, nothing more.
+    ReportedUnreachable,
 }
 
 impl Failure {
@@ -33,7 +36,7 @@ impl Failure {
         match self {
             Self::Failed(_) | Self::Reported => "failed",
             Self::Usage(_) => "usage",
-            Self::Unreachable(_) => "unreachable",
+            Self::Unreachable(_) | Self::ReportedUnreachable => "unreachable",
             Self::Detailed(failure, _) => failure.kind(),
         }
     }
@@ -42,7 +45,7 @@ impl Failure {
         match self {
             Self::Failed(_) | Self::Reported => 1,
             Self::Usage(_) => 2,
-            Self::Unreachable(_) => 3,
+            Self::Unreachable(_) | Self::ReportedUnreachable => 3,
             Self::Detailed(failure, _) => failure.code(),
         }
     }
@@ -55,6 +58,7 @@ impl Failure {
             Self::Unreachable(m) => Self::Unreachable(m + more),
             Self::Detailed(failure, detail) => Self::Detailed(Box::new(failure.and(more)), detail),
             Self::Reported => Self::Reported,
+            Self::ReportedUnreachable => Self::ReportedUnreachable,
         }
     }
 
@@ -62,7 +66,7 @@ impl Failure {
         match self {
             Self::Failed(message) | Self::Usage(message) | Self::Unreachable(message) => message,
             Self::Detailed(failure, _) => failure.message(),
-            Self::Reported => "",
+            Self::Reported | Self::ReportedUnreachable => "",
         }
     }
 }
@@ -117,7 +121,7 @@ impl Out {
     /// and only here; under journald every line of a multi-line one carries
     /// the error priority.
     pub(crate) fn fail(self, failure: &Failure) -> ExitCode {
-        if matches!(failure, Failure::Reported) {
+        if matches!(failure, Failure::Reported | Failure::ReportedUnreachable) {
             return ExitCode::from(failure.code());
         }
         let message = failure.message();

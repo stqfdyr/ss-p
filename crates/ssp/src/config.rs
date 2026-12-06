@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use serde::{Deserialize, Deserializer, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use ss2022::{Method, Psk};
 use ssp_dns::CacheConfig;
 use ssp_route::{HeadlessRuleOptions, Router, RuleOptions, RuleSet, Strategy};
@@ -45,6 +45,9 @@ pub struct Config {
     pub control: Option<PathBuf>,
     /// The file this was loaded from; reloads read it again.
     pub source: Option<PathBuf>,
+    /// The text it was parsed from, for `ssp config show --live` and
+    /// `ssp config diff`; kept as text, the smallest form of it.
+    pub text: Text,
 }
 
 /// Outbound tags rules may name, by index.
@@ -433,7 +436,7 @@ impl RawRuleSet {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DnsConfig {
     /// `ip` or `ip:port`; empty means the nameservers in /etc/resolv.conf.
@@ -496,6 +499,12 @@ impl DnsConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DnsServer(pub SocketAddr);
 
+impl Serialize for DnsServer {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&self.0)
+    }
+}
+
 impl<'de> Deserialize<'de> for DnsServer {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
@@ -516,6 +525,12 @@ impl<'de> Deserialize<'de> for DnsServer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DnsStrategy(pub Strategy);
 
+impl Serialize for DnsStrategy {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.0.name())
+    }
+}
+
 impl<'de> Deserialize<'de> for DnsStrategy {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
@@ -527,7 +542,7 @@ impl<'de> Deserialize<'de> for DnsStrategy {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct TcpConfig {
     /// Time allowed to receive the complete request header.
@@ -608,7 +623,7 @@ impl TcpConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct UdpConfig {
     pub enabled: bool,
@@ -634,7 +649,7 @@ impl UdpConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
     /// Open TCP connections, including handshakes and rejected ones being held.
@@ -675,7 +690,7 @@ impl Limits {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LogConfig {
     pub level: LogLevel,
@@ -690,7 +705,7 @@ impl Default for LogConfig {
 }
 
 /// Ordered quietest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     Error,
@@ -773,6 +788,44 @@ impl FromStr for Span {
     }
 }
 
+/// A form `FromStr` reads back, whole units from the largest down: `0s`,
+/// `300ms`, `1h30m`, `1s500ms`.
+impl fmt::Display for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let nanos = self.0.as_nanos();
+        if nanos == 0 {
+            return f.write_str("0s");
+        }
+        // Each unit takes what the larger ones leave; below a second the
+        // largest unit that divides the rest exactly, so 1.5s is 1s500ms.
+        let mut rest = nanos;
+        for (unit, scale) in [
+            ("h", 3_600_000_000_000),
+            ("m", 60_000_000_000),
+            ("s", 1_000_000_000),
+        ] {
+            if rest >= scale {
+                write!(f, "{}{unit}", rest / scale)?;
+                rest %= scale;
+            }
+        }
+        if rest > 0 {
+            let (unit, scale) = [("ms", 1_000_000), ("us", 1_000), ("ns", 1)]
+                .into_iter()
+                .find(|(_, scale)| rest.is_multiple_of(*scale))
+                .unwrap_or(("ns", 1));
+            write!(f, "{}{unit}", rest / scale)?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for Span {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
 impl<'de> Deserialize<'de> for Span {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
@@ -816,6 +869,58 @@ struct ControlOnly {
     control: RawControl,
 }
 
+/// Every key that has a default, with its default: the sections and the
+/// scalar keys of `route`. Keys without one (`listen`, `method`, `psk`,
+/// `psk_file`, `control.socket`, `route.cache_dir`) are absent.
+///
+/// # Errors
+/// A section does not serialize; a bug.
+pub(crate) fn defaults() -> Result<toml::Table, String> {
+    fn section(value: impl Serialize) -> Result<toml::Value, String> {
+        toml::Value::try_from(value).map_err(|e| format!("default values: {e}"))
+    }
+    let route = RawRoute::default();
+    let mut table = toml::Table::new();
+    table.insert("tcp".into(), section(TcpConfig::default())?);
+    table.insert("udp".into(), section(UdpConfig::default())?);
+    table.insert("limits".into(), section(Limits::default())?);
+    table.insert("log".into(), section(LogConfig::default())?);
+    table.insert("dns".into(), section(DnsConfig::default())?);
+    let mut routing = toml::Table::new();
+    routing.insert("final".into(), route.final_outbound.into());
+    routing.insert("block_private".into(), route.block_private.into());
+    routing.insert("rules".into(), toml::Value::Array(Vec::new()));
+    routing.insert("rule_set".into(), toml::Value::Array(Vec::new()));
+    table.insert("route".into(), routing.into());
+    Ok(table)
+}
+
+/// Configuration text. `Debug` gives only its length: an inline PSK is
+/// part of it.
+pub struct Text(Box<str>);
+
+impl Text {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Text({} bytes)", self.0.len())
+    }
+}
+
+/// Valid configuration text, as [`Config::check`] found it.
+#[derive(Debug)]
+pub struct Checked {
+    pub warnings: Vec<String>,
+    /// The key was read and checked against `method`: false when
+    /// `psk_file` could not be read, and then neither were checked.
+    pub key_checked: bool,
+}
+
 impl Config {
     /// Reads and validates a configuration file.
     ///
@@ -845,6 +950,31 @@ impl Config {
     /// # Errors
     /// The PSK file cannot be read, or the content is invalid.
     pub fn parse(text: &str, base: &Path) -> Result<Self, ConfigError> {
+        Self::build(text, base, false).map(|(config, _)| config)
+    }
+
+    /// Validates configuration text for the file at `path` as `load`
+    /// would, except that a `psk_file` this process cannot read (one only
+    /// the service can, say) is a warning: the rest is checked with a
+    /// stand-in key, and [`Checked::key_checked`] is false.
+    ///
+    /// # Errors
+    /// The content is invalid.
+    pub fn check(text: &str, path: &Path) -> Result<Checked, ConfigError> {
+        let (config, unread) = Self::build(text, base_of(path), true)?;
+        Ok(Checked {
+            key_checked: unread.is_none(),
+            warnings: unread.into_iter().chain(config.route.warnings).collect(),
+        })
+    }
+
+    /// `parse`, and with `lenient` a warning in place of an unreadable
+    /// `psk_file`.
+    fn build(
+        text: &str,
+        base: &Path,
+        lenient: bool,
+    ) -> Result<(Self, Option<String>), ConfigError> {
         let raw: RawConfig = toml::from_str(text)?;
         let invalid = ConfigError::Invalid;
         check_listen(&raw.listen).map_err(invalid)?;
@@ -854,9 +984,20 @@ impl Config {
                 raw.method
             )));
         };
+        let mut unread = None;
         let encoded = match (raw.psk, raw.psk_file) {
             (Some(psk), None) => psk,
-            (None, Some(file)) => read(&base.join(file))?,
+            (None, Some(file)) => match read(&base.join(file)) {
+                Ok(encoded) => encoded,
+                Err(e) if lenient => {
+                    unread = Some(format!("psk_file: {e}; the key is not checked"));
+                    base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        vec![0; method.key_len()],
+                    )
+                }
+                Err(e) => return Err(e),
+            },
             _ => return Err(invalid("set exactly one of psk and psk_file".into())),
         };
         let psk =
@@ -865,7 +1006,7 @@ impl Config {
         raw.udp.check().map_err(invalid)?;
         raw.limits.check(raw.udp.enabled).map_err(invalid)?;
         raw.dns.check().map_err(invalid)?;
-        Ok(Self {
+        let config = Self {
             listen: raw.listen,
             psk,
             tcp: raw.tcp,
@@ -876,7 +1017,9 @@ impl Config {
             route: raw.route.compile(base)?,
             control: raw.control.socket.map(|s| base.join(s)),
             source: None,
-        })
+            text: Text(text.into()),
+        };
+        Ok((config, unread))
     }
 }
 
@@ -952,6 +1095,71 @@ mod tests {
 
     fn parse(text: &str) -> Result<Config, ConfigError> {
         Config::parse(text, Path::new("."))
+    }
+
+    #[test]
+    fn defaults_read_back_as_the_defaults() {
+        let text = toml::to_string(&defaults().unwrap()).unwrap();
+        let config = parse(&format!(
+            "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk = \"{PSK16}\"\n{text}"
+        ))
+        .unwrap();
+        assert_eq!(config.tcp, TcpConfig::default());
+        assert_eq!(config.udp, UdpConfig::default());
+        assert_eq!(config.limits, Limits::default());
+        assert_eq!(config.log, LogConfig::default());
+        assert_eq!(config.dns, DnsConfig::default());
+        let route = RawRoute::default();
+        assert_eq!(OUTBOUNDS[config.route.final_outbound], route.final_outbound);
+        assert_eq!(config.route.block_private, route.block_private);
+        // Every key of every section, so `config show` lists them all.
+        let tcp = toml::Table::try_from(TcpConfig::default()).unwrap();
+        assert_eq!(tcp.len(), 10);
+        assert!(
+            !format!("{config:?}").contains(PSK16),
+            "Debug leaves the text out"
+        );
+        assert_eq!(
+            crate::keys::effective(config.text.as_str(), false)
+                .unwrap()
+                .defaults,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn spans_print_as_they_parse() {
+        for (span, text) in [
+            (Duration::ZERO, "0s"),
+            (Duration::from_nanos(1), "1ns"),
+            (Duration::from_micros(1500), "1500us"),
+            (Duration::from_millis(300), "300ms"),
+            (Duration::from_millis(1500), "1s500ms"),
+            (Duration::from_secs(60), "1m"),
+            (Duration::from_mins(90), "1h30m"),
+            (Duration::new(90_061, 1_000_000), "25h1m1s1ms"),
+            (Duration::from_nanos(u64::MAX), "5124095h34m33s709551615ns"),
+        ] {
+            assert_eq!(Span(span).to_string(), text);
+            assert_eq!(text.parse::<Span>().unwrap(), Span(span), "{text}");
+        }
+    }
+
+    #[test]
+    fn check_tolerates_only_an_unreadable_psk_file() {
+        let path = Path::new("/nonexistent/config.toml");
+        let text =
+            "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-256-gcm\"\npsk_file = \"psk\"\n";
+        let checked = Config::check(text, path).unwrap();
+        assert!(!checked.key_checked);
+        let warnings = checked.warnings;
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("psk_file: read /nonexistent/psk:"),
+            "{warnings:?}"
+        );
+        assert!(Config::check(&format!("{text}[tcp]\nkeepalive = \"1ms\"\n"), path).is_err());
+        assert!(Config::parse(text, Path::new("/nonexistent")).is_err());
     }
 
     #[test]

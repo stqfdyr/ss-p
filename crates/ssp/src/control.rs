@@ -31,6 +31,7 @@ use tokio::{
 use tracing::warn;
 
 use crate::{
+    keys::{self, Effective},
     logging,
     server::{AbortOnDrop, Live, Reloader, Server, now},
     trace::{TraceArgs, trace_live},
@@ -204,6 +205,18 @@ fn parse(line: &[u8]) -> Result<Request, String> {
     Request::deserialize(value).map_err(|e| format!("bad request: {e}"))
 }
 
+/// The loaded configuration's values, the PSK masked, with the log level
+/// `ssp log level` set in place of the file's until the next reload.
+fn config_in_force(server: &Server) -> Result<Effective, String> {
+    let live = server.live();
+    let mut effective = keys::effective(live.config.text.as_str(), false)?;
+    let level = server.log_level.get();
+    if level != live.config.log.level {
+        effective.overlay(&["log", "level"], level.name().into());
+    }
+    Ok(effective)
+}
+
 async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Result<Value, String> {
     let encode = |value: Result<Value, serde_json::Error>| {
         value.map_err(|e| format!("encoding the reply: {e}"))
@@ -264,6 +277,7 @@ async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Resul
             ));
         }
         Request::Status => serde_json::to_value(status(server)),
+        Request::Config => serde_json::to_value(config_in_force(server)?),
         Request::Conns => serde_json::to_value(Conns {
             conns: server.conns.list(),
         }),

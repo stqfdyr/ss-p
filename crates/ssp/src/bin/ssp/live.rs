@@ -27,7 +27,7 @@ pub(crate) fn socket(args: &ControlArgs) -> Result<PathBuf, Failure> {
     }
 }
 
-fn ask<T: serde::de::DeserializeOwned>(
+pub(crate) fn ask<T: serde::de::DeserializeOwned>(
     args: &ControlArgs,
     request: &Request,
 ) -> Result<T, Failure> {

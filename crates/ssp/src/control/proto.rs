@@ -54,6 +54,9 @@ pub enum Request {
     /// Set the log level until the next reload, or only read it; answered
     /// with [`LogLevels`].
     LogLevel { level: Option<LogLevel> },
+    /// Answered with the configuration in force as
+    /// [`crate::keys::Effective`].
+    Config,
     /// Run the rules in force for one destination; answered with
     /// [`crate::trace::Trace`].
     Trace {

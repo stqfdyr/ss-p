@@ -25,7 +25,9 @@ ssp-route.workspace = true
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "signal", "macros", "sync"] }
 # Configuration file.
 serde = { version = "1", features = ["derive"] }
-toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+# `display`: `ssp config show` prints the values as TOML; toml_writer is
+# already in the tree through toml_edit.
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
 # Command line: some twenty subcommands, each with help an agent can list
 # (`ssp commands`). No colour, no terminal-width probing.
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "env"] }
