@@ -49,6 +49,7 @@ use tracing::debug;
 
 use crate::{
     conns::{Conn, Registration},
+    dns::LookupError,
     route::{self, Plan, Sniffed, Verdict},
     server::{AbortOnDrop, Live, Server, now as unix_time},
     stats::{Counted, Reject, add},
@@ -726,34 +727,46 @@ async fn route_destination(server: &Server, session: &Session, pending: &Pending
     else {
         return None;
     };
-    route_plan(&live, &plan, server.udp.dual_stack).await
+    route_plan(&live, &plan, server.udp.dual_stack, |_| ()).await
+}
+
+/// What `route_plan` passed over on the way, for `ssp route trace`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Skipped {
+    /// The lookup of this family failed.
+    Lookup(Family, LookupError),
+    /// `block_private` forbids it, or it is IPv6 and the socket is not
+    /// dual-stack.
+    Unusable(IpAddr),
 }
 
 /// The address a direct plan sends to, and the session timeout it asks
 /// for: the first usable address, resolving a domain family by family.
-pub(crate) async fn route_plan(live: &Live, plan: &Plan, dual_stack: bool) -> Option<Route> {
+/// `skipped` hears each failed lookup and unusable address passed over.
+pub(crate) async fn route_plan(
+    live: &Live,
+    plan: &Plan,
+    dual_stack: bool,
+    mut skipped: impl FnMut(Skipped),
+) -> Option<Route> {
     let block_private = live.config.route.block_private;
-    let usable = |ip: &IpAddr| usable(*ip, dual_stack, block_private);
+    let pick =
+        |addrs: &[IpAddr], skipped: &mut _| first_usable(addrs, dual_stack, block_private, skipped);
     let port = plan.target.port();
     let ip = match (&plan.target, &plan.resolved) {
-        (Target::Ip(addr), _) => Some(addr.ip()).filter(usable),
-        (Target::Domain(..), Some(addrs)) => addrs.iter().copied().find(usable),
+        (Target::Ip(addr), _) => pick(&[addr.ip()], &mut skipped),
+        (Target::Domain(..), Some(addrs)) => pick(addrs, &mut skipped),
         (Target::Domain(host, _), None) => {
             let (first, second) = udp_families(plan.strategy, dual_stack)?;
-            let resolver = &live.resolver;
-            let mut found = resolver
-                .lookup(host, first)
-                .await
-                .ok()
-                .and_then(|a| a.iter().copied().find(usable));
-            if found.is_none()
-                && let Some(second) = second
-            {
-                found = resolver
-                    .lookup(host, second)
-                    .await
-                    .ok()
-                    .and_then(|a| a.iter().copied().find(usable));
+            let mut found = None;
+            for family in [Some(first), second].into_iter().flatten() {
+                match live.resolver.lookup(host, family).await {
+                    Ok(addrs) => found = pick(&addrs, &mut skipped),
+                    Err(e) => skipped(Skipped::Lookup(family, e)),
+                }
+                if found.is_some() {
+                    break;
+                }
             }
             found
         }
@@ -763,6 +776,21 @@ pub(crate) async fn route_plan(live: &Live, plan: &Plan, dual_stack: bool) -> Op
         timeout: plan
             .udp_timeout
             .unwrap_or_else(|| protocol_timeout(port, live.config.udp.timeout.get())),
+    })
+}
+
+fn first_usable(
+    addrs: &[IpAddr],
+    dual_stack: bool,
+    block_private: bool,
+    skipped: &mut impl FnMut(Skipped),
+) -> Option<IpAddr> {
+    addrs.iter().copied().find(|&ip| {
+        let ok = usable(ip, dual_stack, block_private);
+        if !ok {
+            skipped(Skipped::Unusable(ip));
+        }
+        ok
     })
 }
 
