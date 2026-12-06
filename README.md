@@ -10,7 +10,7 @@ Rust 实现的 Shadowsocks 2022（[SIP022](https://github.com/Shadowsocks-NET/sh
 - **协议**：`2022-blake3-aes-128-gcm` 与 `2022-blake3-aes-256-gcm`，单用户，TCP 与 UDP。时间戳、盐重放池、UDP 滑动窗口都按规范原文实现，整包校验通过之后才更新状态。
 - **抗探测**：握手失败时不回任何数据，连接保持到固定时长后 RST，从外部看不出失败在哪一步。
 - **分流**：路由规则与规则集兼容 sing-box 的格式，支持源格式 JSON 和二进制 `.srs`（v1–v5）。本地规则集文件改了自动重载；远程规则集定时更新，用 ETag 复验，下载失败时继续用缓存。动作有 `route`、`route-options`、`reject`、`resolve`、`sniff`，可嗅探 TLS、HTTP 和跨数据报的 QUIC。
-- **出站防护**：默认拒绝连回环、私网、链路本地等地址，域名解析出来的地址同样检查。
+- **出站防护**：默认拒绝连回环、私网、链路本地等地址，域名解析出来的地址同样检查。本机自己的公网地址不在其列（同机托管的网站照常可达），只想本机访问的服务请绑在 `127.0.0.1`，不要只靠防火墙挡外部。
 - **DNS**：内置解析器与缓存，支持过期仍可用（stale）、负缓存，连接时用 Happy Eyeballs。
 - **运维**：SIGHUP 或 `ssp reload` 热重载，已有连接不断；控制 socket 提供计数、连接列表、按 ID 关闭连接；`ssp route trace` 显示一个目的地址依次命中哪些规则；附带 systemd 单元，含完整的沙箱加固。
 - **实现**：tokio 单线程运行时；协议核心（`ss2022`）与路由（`ssp-route`）是不做 IO 的独立 crate；`unsafe` 只出现在 `ssp-net`。测试包括 fuzz、proptest、从 shadowsocks-rust 抓下来的已知答案向量，以及与 shadowsocks-rust 的双向互通测试。
@@ -100,7 +100,10 @@ ssp rule-set decompile [-o out.json] <binary.srs>
 ssp rule-set match [-f source|binary] <rule-set> <domain|ip>
 ssp route trace -c <config.toml> [--udp] [--source ip:port]
       [--sniff tls|http|quic[:domain]] <ip:port|domain:port>
-                              一个目的地址依次经过的规则
+                              一个目的地址依次经过的规则，以及 TCP 的拨号
+                              地址或 UDP 的发送地址（不经运行中的服务端：规则集
+                              用磁盘上的文件，远程规则集用上次下载的缓存；DNS
+                              照样查配置里的服务器）
 ssp generate psk [METHOD]     生成随机 PSK
 ssp version
 ```

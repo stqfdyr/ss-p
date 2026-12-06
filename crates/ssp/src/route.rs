@@ -51,7 +51,9 @@ pub(crate) struct Plan {
     pub(crate) udp_timeout: Option<Duration>,
 }
 
-/// Per-rule rejection timestamps for the flood guard.
+/// Per-rule rejection timestamps for the flood guard. Only the latest
+/// `FLOOD_LIMIT + 1` are kept: more than `FLOOD_LIMIT` within the window
+/// is the same as the oldest of those being within it.
 #[derive(Debug, Default)]
 pub(crate) struct FloodGuard(RefCell<Vec<(usize, VecDeque<Instant>)>>);
 
@@ -65,17 +67,13 @@ impl FloodGuard {
             all.len() - 1
         };
         let times = &mut all[i].1;
-        while times
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > FLOOD_WINDOW)
-        {
+        if times.len() > FLOOD_LIMIT {
             times.pop_front();
         }
-        if times.len() > FLOOD_LIMIT {
-            return true;
-        }
         times.push_back(now);
-        times.len() > FLOOD_LIMIT
+        times
+            .front()
+            .is_some_and(|t| times.len() > FLOOD_LIMIT && now.duration_since(*t) <= FLOOD_WINDOW)
     }
 }
 
@@ -218,9 +216,17 @@ fn reject_method(
     r: ssp_route::Reject,
     trace: &mut Option<&mut Vec<String>>,
 ) -> RejectMethod {
-    if r.method == RejectMethod::Default && !r.no_drop && live.flood.flooded(index, Instant::now())
-    {
+    let method = degrade(r, || live.flood.flooded(index, Instant::now()));
+    if method != r.method {
         note(trace, || "  flood guard: drop instead".to_owned());
+    }
+    method
+}
+
+/// The method a rejection uses; the flood guard is consulted, and counts,
+/// only for a default rejection without `no_drop`.
+fn degrade(r: ssp_route::Reject, flooded: impl FnOnce() -> bool) -> RejectMethod {
+    if r.method == RejectMethod::Default && !r.no_drop && flooded() {
         RejectMethod::Drop
     } else {
         r.method
@@ -339,12 +345,11 @@ pub(crate) fn is_forbidden(ip: IpAddr) -> bool {
             if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
                 return forbidden_v4(Ipv4Addr::from(u32::from(s[6]) << 16 | u32::from(s[7])));
             }
-            v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
+            v6.is_multicast()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
-                // IPv4-compatible (deprecated) and discard-only prefixes.
+                // ::/96: unspecified, loopback and the deprecated
+                // IPv4-compatible form; then the discard-only prefix.
                 || s[..6] == [0; 6]
                 || s[..4] == [0x100, 0, 0, 0]
         }
@@ -458,5 +463,75 @@ mod tests {
         assert!(guard.flooded(3, t0));
         assert!(!guard.flooded(4, t0));
         assert!(!guard.flooded(3, t0 + FLOOD_WINDOW + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn the_window_includes_its_end() {
+        let guard = FloodGuard::default();
+        let t0 = Instant::now();
+        for _ in 0..FLOOD_LIMIT {
+            guard.flooded(1, t0);
+        }
+        assert!(guard.flooded(1, t0 + FLOOD_WINDOW));
+        let guard = FloodGuard::default();
+        for _ in 0..FLOOD_LIMIT {
+            guard.flooded(1, t0);
+        }
+        assert!(!guard.flooded(1, t0 + FLOOD_WINDOW + Duration::from_nanos(1)));
+    }
+
+    #[test]
+    fn only_default_rejections_degrade() {
+        use ssp_route::Reject;
+        let reject = |method, no_drop| Reject { method, no_drop };
+        let asked = std::cell::Cell::new(0);
+        let flooded = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert_eq!(
+            degrade(reject(RejectMethod::Default, false), flooded),
+            RejectMethod::Drop
+        );
+        assert_eq!(
+            degrade(reject(RejectMethod::Default, true), flooded),
+            RejectMethod::Default
+        );
+        assert_eq!(
+            degrade(reject(RejectMethod::Drop, false), flooded),
+            RejectMethod::Drop
+        );
+        assert_eq!(
+            degrade(reject(RejectMethod::Default, false), || false),
+            RejectMethod::Default
+        );
+        assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
+    fn flood_guard_stays_tripped_while_the_flood_lasts() {
+        // One rejection a quarter second: 120 per window, as sing-box counts.
+        let guard = FloodGuard::default();
+        let t0 = Instant::now();
+        let at = |i: u32| t0 + Duration::from_millis(250) * i;
+        let tripped: Vec<u32> = (0..400).filter(|&i| guard.flooded(0, at(i))).collect();
+        assert_eq!(tripped, (50..400).collect::<Vec<_>>());
+        // It clears once fewer than the limit fall in the window again.
+        let later = at(400) + FLOOD_WINDOW;
+        assert!(!guard.flooded(0, later));
+        assert!(guard.0.borrow()[0].1.len() <= FLOOD_LIMIT + 1);
+    }
+
+    #[test]
+    fn flood_guard_outlasts_a_burst_leaving_the_window() {
+        // A burst trips the guard; a steady flood after it keeps it tripped
+        // when the burst leaves the window together.
+        let guard = FloodGuard::default();
+        let t0 = Instant::now();
+        let burst: Vec<bool> = (0..=FLOOD_LIMIT).map(|_| guard.flooded(0, t0)).collect();
+        assert_eq!(burst.iter().filter(|&&f| f).count(), 1);
+        let at = |i: u32| t0 + Duration::from_millis(250) * i;
+        let let_through: Vec<u32> = (1..400).filter(|&i| !guard.flooded(0, at(i))).collect();
+        assert_eq!(let_through, Vec::<u32>::new());
     }
 }

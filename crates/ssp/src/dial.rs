@@ -264,7 +264,7 @@ mod tests {
 
     fn local<F: Future>(f: F) -> F::Output {
         let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
+            .enable_all()
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, f)
@@ -341,5 +341,25 @@ mod tests {
         ));
         assert_eq!(won.unwrap_err().to_string(), "refused");
         assert_eq!(order.len(), 2);
+    }
+
+    #[test]
+    fn resolved_addresses_are_split_by_family() {
+        local(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let addrs = [
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ];
+            let limit = Duration::from_secs(1);
+            let stream = dial_addrs(&addrs, port, Strategy::Ipv4Only, Duration::ZERO, limit)
+                .await
+                .unwrap();
+            assert_eq!(stream.peer_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+            let none =
+                dial_addrs(&addrs[..1], port, Strategy::Ipv4Only, Duration::ZERO, limit).await;
+            assert_eq!(none.unwrap_err().kind(), io::ErrorKind::NotFound);
+        });
     }
 }

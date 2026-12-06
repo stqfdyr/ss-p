@@ -196,6 +196,31 @@ fn usage_errors_exit_with_one() {
 }
 
 #[test]
+fn route_trace_arguments() {
+    let dir = scratch("route-trace");
+    let path = dir.join("c.toml");
+    fs::write(&path, config(free_port(), "info", "")).unwrap();
+    let cfg = path.to_str().unwrap();
+    let usage = "usage: ssp route trace";
+    fails(&["route"], usage);
+    fails(&["route", "bogus", "-c", cfg, "192.0.2.1:80"], usage);
+    fails(&["route", "trace", "-c", cfg], usage);
+    fails(&["route", "trace", "192.0.2.1:80"], usage);
+    fails(
+        &["route", "trace", "-c", cfg, "192.0.2.1:80", "192.0.2.2:80"],
+        "192.0.2.2:80",
+    );
+    let out = ssp(&["route", "trace", "-c", cfg, "--udp", "192.0.2.1:80"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("   send to 192.0.2.1:80 "),
+        "{}",
+        stdout(&out)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn check_prints_warnings_and_rejects_invalid_files() {
     let dir = scratch("check");
     let file = dir.join("config.toml");
