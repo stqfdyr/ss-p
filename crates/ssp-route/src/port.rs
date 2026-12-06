@@ -1,6 +1,6 @@
 //! Port sets: `port` lists and `port_range` strings share one group.
 
-use crate::{Error, Result};
+use crate::{Error, Result, error::quoted};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PortSet(Box<[(u16, u16)]>);
@@ -22,7 +22,7 @@ impl PortSetBuilder {
 
     /// `start:end`, `:end` or `start:`. An inverted range matches nothing, as in sing-box.
     pub(crate) fn add_range(&mut self, text: &str) -> Result<()> {
-        let bad = || Error::new(format!("bad port range {text:?}"));
+        let bad = || Error::new(format!("bad port range {}", quoted(text)));
         let (start, end) = text.split_once(':').ok_or_else(bad)?;
         let parse = |s: &str, empty: u16| -> Result<u16> {
             if s.is_empty() {

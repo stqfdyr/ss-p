@@ -13,7 +13,8 @@ use std::{net::IpAddr, sync::Arc};
 
 use crate::{
     Error, Metadata, Network, Protocol, Result, RuleSet,
-    domain::{DomainItems, DomainSet, compile_regex, keywords},
+    domain::{DomainItems, DomainSet, MAX_DOMAIN_LEN, compile_regex, keywords},
+    error::quoted,
     ip::{IpSet, IpSetBuilder, is_public, parse_prefix},
     port::{PortSet, PortSetBuilder},
 };
@@ -273,23 +274,20 @@ impl DefaultRule {
         if !c.network.is_empty() {
             let mut bits = 0;
             for name in c.network {
-                bits |= network_bit(name)
-                    .ok_or_else(|| Error::new(format!("network {name:?}: use tcp or udp")))?;
+                bits |= network_bit(name).ok_or_else(|| {
+                    Error::new(format!("network {}: use tcp or udp", quoted(name)))
+                })?;
             }
             self.networks = Some(bits);
         }
         if !c.domain.is_empty() || !c.domain_suffix.is_empty() {
             let mut set = DomainSet::default();
             for d in c.domain {
-                if d.is_empty() {
-                    return Err(Error::new("domain: empty item is not allowed"));
-                }
+                check_domain_entry(d).map_err(|e| e.at("domain"))?;
                 set.add_domain(d);
             }
             for d in c.domain_suffix {
-                if d.is_empty() {
-                    return Err(Error::new("domain_suffix: empty item is not allowed"));
-                }
+                check_domain_entry(d).map_err(|e| e.at("domain_suffix"))?;
                 set.add_suffix(d);
             }
             set.shrink();
@@ -326,6 +324,24 @@ impl DefaultRule {
     }
 }
 
+/// An entry no name can match is a mistake; one with a control character
+/// would also corrupt the markers of a binary rule-set's domain trie.
+fn check_domain_entry(entry: &str) -> Result<()> {
+    if entry.is_empty() {
+        return Err(Error::new("empty item is not allowed"));
+    }
+    if entry.bytes().any(|b| b.is_ascii_control()) {
+        return Err(Error::new(format!("{}: control character", quoted(entry))));
+    }
+    if entry.len() > MAX_DOMAIN_LEN {
+        return Err(Error::new(format!(
+            "{}: longer than {MAX_DOMAIN_LEN} bytes",
+            quoted(entry)
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn network_bit(name: &str) -> Option<u8> {
     match name {
         "tcp" => Some(Network::Tcp.bit()),
@@ -344,7 +360,7 @@ fn ip_set(prefixes: &[String]) -> Result<IpSet> {
     Ok(builder.build())
 }
 
-pub(crate) fn port_set(ports: &[u16], ranges: &[String]) -> Result<Option<PortSet>> {
+pub(crate) fn port_set(ports: &[u16], ranges: &[impl AsRef<str>]) -> Result<Option<PortSet>> {
     if ports.is_empty() && ranges.is_empty() {
         return Ok(None);
     }
@@ -353,7 +369,7 @@ pub(crate) fn port_set(ports: &[u16], ranges: &[String]) -> Result<Option<PortSe
         builder.add(port);
     }
     for range in ranges {
-        builder.add_range(range)?;
+        builder.add_range(range.as_ref())?;
     }
     Ok(Some(builder.build()))
 }
@@ -375,7 +391,12 @@ pub(crate) fn logical_mode(
             let and = match mode {
                 Some("and") => true,
                 Some("or") => false,
-                Some(other) => return Err(Error::new(format!("unknown logical mode {other:?}"))),
+                Some(other) => {
+                    return Err(Error::new(format!(
+                        "unknown logical mode {}",
+                        quoted(other)
+                    )));
+                }
                 None => return Err(Error::new("logical rule needs a mode (and, or)")),
             };
             if sub_rules == 0 {
@@ -383,6 +404,6 @@ pub(crate) fn logical_mode(
             }
             Ok(Some(and))
         }
-        Some(other) => Err(Error::new(format!("unknown rule type {other:?}"))),
+        Some(other) => Err(Error::new(format!("unknown rule type {}", quoted(other)))),
     }
 }

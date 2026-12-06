@@ -259,6 +259,49 @@ pub struct HeadlessRuleOptions {
 }
 
 impl HeadlessRuleOptions {
+    /// Entries and string bytes of the client-only fields, charged to a
+    /// rule-set's budget as the binary paths charge them.
+    pub(crate) fn client_only_entries(&self) -> (usize, usize) {
+        let values = [
+            &self.query_type,
+            &self.process_name,
+            &self.process_path,
+            &self.process_path_regex,
+            &self.package_name,
+            &self.package_name_regex,
+            &self.network_type,
+            &self.wifi_ssid,
+            &self.wifi_bssid,
+            &self.default_interface_address,
+        ];
+        let interfaces = self
+            .network_interface_address
+            .as_ref()
+            .map_or(&[][..], |m| &m.0[..]);
+        let entries = values.iter().map(|v| v.len()).sum::<usize>()
+            + interfaces.len()
+            + interfaces.iter().map(|(_, p)| p.len()).sum::<usize>();
+        // Only the string lists: the binary format stores the other fields
+        // as fixed-size codes and addresses, and charges them no bytes. In a
+        // JSON file they stay within `MAX_BODY`, which the entry-byte budget
+        // is asserted to cover; inline sets are the operator's own config.
+        let strings = [
+            &self.process_name,
+            &self.process_path,
+            &self.process_path_regex,
+            &self.package_name,
+            &self.package_name_regex,
+            &self.wifi_ssid,
+            &self.wifi_bssid,
+        ];
+        let bytes = strings
+            .iter()
+            .flat_map(|v| v.iter())
+            .map(string_bytes)
+            .sum();
+        (entries, bytes)
+    }
+
     /// Names of the client-only fields this rule uses.
     pub(crate) fn client_only_fields(&self) -> Vec<&'static str> {
         let lists: [(&'static str, usize); 11] = [
@@ -294,6 +337,16 @@ impl HeadlessRuleOptions {
             found.push("network_is_constrained");
         }
         found
+    }
+}
+
+/// Bytes of the strings in a JSON value, nested ones included.
+fn string_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(string_bytes).sum(),
+        Value::Object(map) => map.iter().map(|(k, v)| k.len() + string_bytes(v)).sum(),
+        _ => 0,
     }
 }
 

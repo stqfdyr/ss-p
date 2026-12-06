@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::{
     Error, HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, Result, RuleSet,
+    error::quoted_value,
     ip::{IpSetBuilder, parse_prefix},
     rule::logical_mode,
     ruleset::MAX_VERSION,
@@ -25,8 +26,8 @@ use crate::{
 };
 
 /// Encodes `set` at its declared version, lowered as sing-box does when no
-/// rule needs the newer items. The rules are compiled first, so a set that
-/// would not load here is refused.
+/// rule needs the newer items. The rules are compiled first, and the output
+/// is loaded back, so a set that would not load here is refused.
 pub(crate) fn write(set: &PlainRuleSet) -> Result<Vec<u8>> {
     if set.version == 0 || set.version > MAX_VERSION {
         return Err(Error::new(format!(
@@ -47,6 +48,8 @@ pub(crate) fn write(set: &PlainRuleSet) -> Result<Vec<u8>> {
     let mut out = MAGIC.to_vec();
     out.push(version);
     out.extend(miniz_oxide::deflate::compress_to_vec_zlib(&w.out, 9));
+    // Encoding can grow a set past the budget: a version-1 suffix is two keys.
+    crate::srs::read(&out, &mut Vec::new()).map_err(|e| e.at("compiled set would not load"))?;
     Ok(out)
 }
 
@@ -93,12 +96,8 @@ struct Writer {
 }
 
 impl Writer {
-    fn uvarint(&mut self, mut v: u64) {
-        while v >= 0x80 {
-            self.out.push((v as u8) | 0x80);
-            v >>= 7;
-        }
-        self.out.push(v as u8);
+    fn uvarint(&mut self, v: u64) {
+        uvarint(&mut self.out, v);
     }
 
     fn rule(&mut self, r: &HeadlessRuleOptions) -> Result<()> {
@@ -330,7 +329,7 @@ fn interface_type(v: &Value) -> Result<u8> {
     v.as_str()
         .and_then(|name| INTERFACE_TYPES.iter().position(|t| *t == name))
         .map(|i| i as u8)
-        .ok_or_else(|| Error::new(format!("unknown interface type {v}")))
+        .ok_or_else(|| Error::new(format!("unknown interface type {}", quoted_value(v))))
 }
 
 /// DNS query type names (miekg/dns `TypeToString`) sing-box reads and writes.
@@ -428,12 +427,13 @@ pub(crate) const QUERY_TYPES: &[(&str, u16)] = &[
 /// A query type as sing-box reads it: a number or a name.
 fn query_type(v: &Value) -> Result<u16> {
     if let Some(n) = v.as_u64() {
-        return u16::try_from(n).map_err(|_| Error::new(format!("unknown DNS query type {v}")));
+        return u16::try_from(n)
+            .map_err(|_| Error::new(format!("unknown DNS query type {}", quoted_value(v))));
     }
     v.as_str()
         .and_then(|name| QUERY_TYPES.iter().find(|(n, _)| *n == name))
         .map(|(_, t)| *t)
-        .ok_or_else(|| Error::new(format!("unknown DNS query type {v}")))
+        .ok_or_else(|| Error::new(format!("unknown DNS query type {}", quoted_value(v))))
 }
 
 /// sing `NewMatcher`: the trie keys for domains and suffixes, reversed and
@@ -481,7 +481,7 @@ fn reverse(s: &str) -> Vec<u8> {
 
 /// sing `newSuccinctSet` and `Write`: a breadth-first LOUDS trie of the
 /// sorted keys.
-fn write_succinct(out: &mut Vec<u8>, keys: &[Vec<u8>]) {
+pub(crate) fn write_succinct(out: &mut Vec<u8>, keys: &[Vec<u8>]) {
     let mut leaves: Vec<u64> = Vec::new();
     let mut bitmap: Vec<u64> = Vec::new();
     let mut labels: Vec<u8> = Vec::new();
@@ -528,7 +528,7 @@ fn set_bit(words: &mut Vec<u64>, i: usize, value: bool) {
     words[i / 64] |= u64::from(value) << (i % 64);
 }
 
-fn uvarint(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn uvarint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;

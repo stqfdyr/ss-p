@@ -834,6 +834,243 @@ fn compile_refuses_what_would_not_load() {
     // Version 5 without package_name_regex is written as version 2.
     let set = compile(r#"{"version":5,"rules":[{"domain":"a.com"}]}"#).expect("compiles");
     assert_eq!(set[3], 2);
+    // Each version-3 item alone keeps version 3.
+    for rule in [
+        r#"{"network_is_expensive":true}"#,
+        r#"{"network_is_constrained":true}"#,
+    ] {
+        let set = compile(&format!(r#"{{"version":3,"rules":[{rule}]}}"#)).expect(rule);
+        assert_eq!(set[3], 3, "{rule}");
+    }
+    // Each version-4 item alone keeps version 4; an empty map does not.
+    for rule in [
+        r#"{"default_interface_address":"10.0.0.0/8"}"#,
+        r#"{"network_interface_address":{"wifi":"10.0.0.0/8"}}"#,
+    ] {
+        let set = compile(&format!(r#"{{"version":4,"rules":[{rule}]}}"#)).expect(rule);
+        assert_eq!(set[3], 4, "{rule}");
+    }
+    let set =
+        compile(r#"{"version":4,"rules":[{"network_interface_address":{},"domain":"a.com"}]}"#)
+            .expect("compiles");
+    assert_eq!(set[3], 2);
+    let unversioned = PlainRuleSet {
+        version: 0,
+        rules: Vec::new(),
+    };
+    assert!(unversioned.to_binary().is_err());
+    assert!(PlainRuleSet::from_json(br#"{"version":0,"rules":[]}"#).is_err());
+    // A long entry with a control character is quoted escaped and cut
+    // short: remote content must not forge or flood log lines.
+    let forged = format!(
+        r#"{{"version":3,"rules":[{{"domain":"\nWARN {}"}}]}}"#,
+        "a".repeat(300)
+    );
+    let err = compile(&forged).unwrap_err();
+    assert!(
+        err.contains(r#""\nWARN aaaaaaaaaa"...: control character"#),
+        "{err}"
+    );
+    // Entries no name can match, or that would corrupt the binary trie.
+    for entry in ["a\rb", "a\nb", &"a".repeat(256)] {
+        let json = format!(r#"{{"version":3,"rules":[{{"domain_suffix":{entry:?}}}]}}"#);
+        assert!(compile(&json).is_err(), "{entry}");
+    }
+    assert!(
+        compile(&format!(
+            r#"{{"version":3,"rules":[{{"domain":"{}"}}]}}"#,
+            "a".repeat(255)
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn rule_set_sources_are_budgeted() {
+    let regex_rules = |n: usize| {
+        let rules = vec![r#"{"domain_regex":"a"}"#; n].join(",");
+        format!(r#"{{"version":3,"rules":[{rules}]}}"#)
+    };
+    assert!(RuleSet::from_json(regex_rules(8).as_bytes()).is_ok());
+    let err = RuleSet::from_json(regex_rules(9).as_bytes()).unwrap_err();
+    assert!(err.to_string().contains("domain_regex"), "{err}");
+    let mut big = br#"{"version":3,"rules":[]}"#.to_vec();
+    big.resize(16 << 20, b' ');
+    assert!(PlainRuleSet::from_json(&big).is_ok());
+    big.push(b' ');
+    let err = PlainRuleSet::from_json(&big).unwrap_err();
+    assert!(err.to_string().contains("16 MiB"), "{err}");
+    // Logical nesting: a leaf 32 levels down loads, 33 does not.
+    let nested = |depth: usize| {
+        let mut rule = r#"{"domain":"a.test"}"#.to_owned();
+        for _ in 0..depth {
+            rule = format!(r#"{{"type":"logical","mode":"and","rules":[{rule}]}}"#);
+        }
+        RuleSet::from_json(format!(r#"{{"version":3,"rules":[{rule}]}}"#).as_bytes())
+    };
+    assert!(nested(32).is_ok());
+    assert!(nested(33).unwrap_err().to_string().contains("too deep"));
+}
+
+#[test]
+fn rule_set_json_is_counted_before_parsing() {
+    let empty_rules = |n: usize| {
+        let rules = vec!["{}"; n].join(",");
+        PlainRuleSet::from_json(format!(r#"{{"version":3,"rules":[{rules}]}}"#).as_bytes())
+    };
+    assert!(empty_rules(8192).is_ok());
+    let err = empty_rules(8193).unwrap_err().to_string();
+    assert!(err.contains("more than 8193 objects"), "{err}");
+    // A value follows each `[`, `{` and `,`: n ports and the root's are n + 4.
+    let max_values = 1_000_000 + 64 * 4096;
+    let ports = |n: usize| {
+        let ports = vec!["1"; n].join(",");
+        RuleSet::from_json(format!(r#"{{"version":3,"rules":[{{"port":[{ports}]}}]}}"#).as_bytes())
+    };
+    let err = ports(max_values - 4).unwrap_err().to_string();
+    assert!(err.contains("list entries"), "{err}");
+    let err = ports(max_values - 3).unwrap_err().to_string();
+    assert!(err.contains("objects or"), "{err}");
+    // Brackets, braces, commas and escaped quotes inside strings are text.
+    let keyword = r#"\"{[,"#.repeat(9000);
+    let json = format!(r#"{{"version":3,"rules":[{{"domain_keyword":"{keyword}"}}]}}"#);
+    assert!(RuleSet::from_json(json.as_bytes()).is_ok());
+}
+
+#[test]
+fn errors_quote_remote_text_short() {
+    for (rule, quoted) in [
+        (
+            r#""port_range":"1:LONG""#,
+            r#"bad port range "1:aaaaaaaaaaaaaa"..."#,
+        ),
+        (
+            r#""ip_cidr":"LONG""#,
+            r#"invalid prefix "aaaaaaaaaaaaaaaa"..."#,
+        ),
+        (r#""network":"\nLONG""#, r#"network "\naaaaaaaaaaaaaaa"..."#),
+        (
+            r#""type":"LONG""#,
+            r#"unknown rule type "aaaaaaaaaaaaaaaa"..."#,
+        ),
+        (
+            r#""type":"logical","mode":"LONG","rules":[{"domain":"a"}]"#,
+            r#"unknown logical mode "aaaaaaaaaaaaaaaa"..."#,
+        ),
+        (
+            r#""domain_regex":["a","(\nLONG"]"#,
+            r#"domain_regex[1] "(\naaaaaaaaaaaaaa"...: unclosed group"#,
+        ),
+        (
+            r#""type":"logical","mode":"or","rules":[{"domain":"a"},{"domain_regex":["\\w{2000}","(LONG"]}]"#,
+            r#"rules[0]: rules[1]: domain_regex[1] "(aaaaaaaaaaaaaaa"...: unclosed group"#,
+        ),
+    ] {
+        let rule = rule.replace("LONG", &"a".repeat(1000));
+        let json = format!(r#"{{"version":3,"rules":[{{{rule}}}]}}"#);
+        let err = RuleSet::from_json(json.as_bytes()).unwrap_err().to_string();
+        assert!(err.contains(quoted) && err.len() < 100, "{err}");
+    }
+    // Compiling names a bad JSON value once, quoted, and an array by kind.
+    for (rule, expected) in [
+        (
+            r#"{"network_interface_address":{"wifiX":"10.0.0.0/8"}}"#,
+            r#"unknown interface type "wifiX""#,
+        ),
+        (
+            r#"{"query_type":["BOGUS"]}"#,
+            r#"unknown DNS query type "BOGUS""#,
+        ),
+        (
+            r#"{"query_type":[["A"]]}"#,
+            "unknown DNS query type an array",
+        ),
+    ] {
+        let json = format!(r#"{{"version":4,"rules":[{rule}]}}"#);
+        let plain = PlainRuleSet::from_json(json.as_bytes()).unwrap();
+        let err = plain.to_binary().unwrap_err().to_string();
+        assert!(err.contains(expected), "{err}");
+    }
+}
+
+#[test]
+fn client_only_entries_are_budgeted() {
+    let ports = vec!["1"; 999_999].join(",");
+    let json =
+        format!(r#"{{"version":3,"rules":[{{"port":[{ports}],"process_name":["a","b"]}}]}}"#);
+    let err = RuleSet::from_json(json.as_bytes()).unwrap_err().to_string();
+    assert!(err.contains("list entries"), "{err}");
+}
+
+#[test]
+fn regex_bytes_are_budgeted() {
+    let set = |len: usize| {
+        let pattern = "a".repeat(len / 2);
+        let rest = "b".repeat(len - len / 2);
+        RuleSet::from_json(
+            format!(r#"{{"version":3,"rules":[{{"domain_regex":["{pattern}","{rest}"]}}]}}"#)
+                .as_bytes(),
+        )
+    };
+    assert!(set(16 << 10).is_ok());
+    let err = set((16 << 10) + 1).unwrap_err().to_string();
+    assert!(err.contains("bytes of domain_regex"), "{err}");
+}
+
+#[test]
+fn compile_refuses_a_legacy_set_over_budget() {
+    // Version 1 writes each domain_suffix as two trie keys.
+    let suffixes: Vec<String> = (0..500_001).map(|i| format!("s{i}.test")).collect();
+    let json = serde_json::json!({ "version": 1, "rules": [{ "domain_suffix": suffixes }] });
+    let plain = PlainRuleSet::from_json(json.to_string().as_bytes()).unwrap();
+    let err = plain.to_binary().unwrap_err().to_string();
+    assert!(err.contains("would not load"), "{err}");
+}
+
+/// The fixture with every item type loads, not only decompiles: the two
+/// decoders of `.srs` items agree on what exists.
+#[test]
+fn every_item_type_loads() {
+    let srs = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/items.srs")).unwrap();
+    let set = RuleSet::from_binary(&srs).unwrap();
+    let plain = PlainRuleSet::from_binary(&srs).unwrap();
+    assert_eq!(set.len(), plain.rules.len());
+    let json = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/items.json"
+    ))
+    .unwrap();
+    let from_json = RuleSet::from_json(&json).unwrap();
+    assert_eq!(set.client_only_fields(), from_json.client_only_fields());
+    assert!(set.client_only_fields().contains(&"query_type"));
+}
+
+/// A trie spanning several bitmap words, with counts over one uvarint byte.
+#[test]
+fn larger_binary_sets_round_trip() {
+    let names: Vec<String> = (0..300).map(|i| format!("n{i}.example")).collect();
+    let json = serde_json::json!({ "version": 3, "rules": [{ "domain": names, "domain_keyword": "k".repeat(200) }] });
+    let binary = PlainRuleSet::from_json(json.to_string().as_bytes())
+        .unwrap()
+        .to_binary()
+        .unwrap();
+    let set = RuleSet::from_binary(&binary).unwrap();
+    let md = |name| Metadata {
+        network: Network::Tcp,
+        source: "192.0.2.1:1".parse().unwrap(),
+        destination: Destination::Domain(name, 1),
+        sniffed_domain: None,
+        protocol: None,
+        resolved: &[],
+    };
+    for name in &names {
+        assert_eq!(set.matching_rules(&md(name)), [0], "{name}");
+    }
+    assert_eq!(set.matching_rules(&md("n300.example")), [0usize; 0]);
+    assert_eq!(
+        set.matching_rules(&md(&format!("a{}b", "k".repeat(200)))),
+        [0]
+    );
 }
 
 #[test]

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use regex::RegexSet;
 
-use crate::{Error, Result};
+use crate::{Error, Result, error::quoted};
 
 /// The three kinds of key sing-box's domain matcher stores. Keys are kept
 /// ASCII-lowercase: names are matched lowercase, so an entry written with
@@ -106,6 +106,10 @@ pub(crate) struct DomainItems {
 }
 
 impl DomainItems {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.set.is_none() && self.keywords.is_empty() && self.regex.is_none()
+    }
+
     pub(crate) fn matches(&self, domain: Option<&str>) -> bool {
         let Some(domain) = domain else {
             return false;
@@ -120,11 +124,40 @@ impl DomainItems {
 /// cannot make compilation take gigabytes.
 const REGEX_SIZE_LIMIT: usize = 8 << 20;
 
-pub(crate) fn compile_regex(patterns: &[String]) -> Result<RegexSet> {
+pub(crate) fn compile_regex(patterns: &[impl AsRef<str>]) -> Result<RegexSet> {
     regex::RegexSetBuilder::new(patterns)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
-        .map_err(|e| Error::new(format!("domain_regex: {e}")))
+        .map_err(|e| regex_error(patterns, &e))
+}
+
+/// A syntax error names the pattern by index and quotes only its head: the
+/// crate's message repeats the pattern verbatim, newlines included, and
+/// patterns can come from a remote rule-set.
+fn regex_error(patterns: &[impl AsRef<str>], e: &regex::Error) -> Error {
+    let regex::Error::Syntax(message) = e else {
+        return Error::new(format!("domain_regex: {e}"));
+    };
+    // The last line is the kind of error, without the pattern.
+    let why = message
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .trim()
+        .trim_start_matches("error: ");
+    // A zero size limit stops each pattern right after parsing, so a syntax
+    // error is the only one left. This parses again up to the culprit; the
+    // regex byte budget bounds that as it bounds the set build.
+    let culprit = patterns.iter().enumerate().find(|(_, p)| {
+        matches!(
+            regex::RegexBuilder::new(p.as_ref()).size_limit(0).build(),
+            Err(regex::Error::Syntax(_))
+        )
+    });
+    match culprit {
+        Some((i, p)) => Error::new(format!("domain_regex[{i}] {}: {why}", quoted(p.as_ref()))),
+        None => Error::new(format!("domain_regex: {why}")),
+    }
 }
 
 /// Longest name a destination or sniffed domain can have here.

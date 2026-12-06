@@ -149,6 +149,8 @@ url = "https://example.com/ads.srs"
 update_interval = "24h"
 ```
 
+一个规则集（JSON、`.srs` 或 inline）最多 4096 条规则、100 万个列表条目（域名、关键字、IP 段、端口等，字符串合计 16 MiB）、8 条带 `domain_regex` 的规则（模式合计 16 KiB）；JSON 源与 `.srs` 解压后各不超过 16 MiB，JSON 还在解析前限制对象数（8193）与值的个数（1 262 144）。超出的整份拒绝，继续用上一份。
+
 ## 开发
 
 ```sh

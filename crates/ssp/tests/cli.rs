@@ -459,3 +459,71 @@ fn under_journald_lines_carry_their_priority() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn rule_set_tools() {
+    let dir = scratch("rule-set");
+    let source = dir.join("set.json");
+    fs::write(
+        &source,
+        r#"{"version":3,"rules":[{"domain_suffix":"example.com"},{"ip_cidr":"10.0.0.0/8"}]}"#,
+    )
+    .unwrap();
+    let source = source.to_str().unwrap();
+    let out = ssp(&["rule-set", "compile", source]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let binary = dir.join("set.srs");
+    let binary = binary.to_str().unwrap();
+    let decompiled = dir.join("back.json");
+    let out = ssp(&[
+        "rule-set",
+        "decompile",
+        "-o",
+        decompiled.to_str().unwrap(),
+        binary,
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        fs::read_to_string(&decompiled)
+            .unwrap()
+            .contains("example.com")
+    );
+    for (path, target, expected) in [
+        (binary, "www.example.com", "match rules[0]"),
+        (binary, "::ffff:10.1.2.3", "match rules[1]"),
+        (source, "10.1.2.3", "match rules[1]"),
+        (binary, "example.org", "no match"),
+    ] {
+        let out = ssp(&["rule-set", "match", path, target]);
+        assert_eq!(stdout(&out).trim(), expected, "{path} {target}");
+    }
+    let out = ssp(&[
+        "rule-set",
+        "match",
+        "-f",
+        "binary",
+        binary,
+        "www.example.com",
+    ]);
+    assert_eq!(stdout(&out).trim(), "match rules[0]");
+    fails(
+        &["rule-set", "match", "-f", "source", binary, "a.com"],
+        "rule-set JSON",
+    );
+    fails(
+        &["rule-set", "match", "-f", "text", binary, "a.com"],
+        "unknown rule-set format",
+    );
+    fails(&["rule-set", "compile", "-f", "source", source], "usage");
+    fails(&["rule-set", "decompile", "-f", "binary", binary], "usage");
+    fails(&["rule-set", "match", "-o", "x", binary, "a.com"], "usage");
+    fails(
+        &[
+            "rule-set",
+            "compile",
+            &dir.join("missing.json").to_string_lossy(),
+        ],
+        "missing.json",
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
