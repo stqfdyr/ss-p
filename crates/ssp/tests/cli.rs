@@ -211,18 +211,20 @@ fn usage_errors_exit_with_two() {
         "unexpected argument 'extra'",
     );
     misused(&["conns", "close", "-s", "/nonexistent"], "<IDS>");
-    misused(
-        &[
-            "conns",
-            "--udp",
-            "close",
-            "--peer",
-            "192.0.2.1",
-            "-s",
-            "/nonexistent",
-        ],
-        "the listing filters do not apply",
-    );
+    for filter in [
+        &["--tcp"][..],
+        &["--udp"],
+        &["--peer", "192.0.2.1"],
+        &["--target", "x"],
+        &["--sort", "age"],
+        &["--limit", "1"],
+    ] {
+        let mut args = vec!["conns"];
+        args.extend(filter);
+        args.extend(["close", "--peer", "192.0.2.1", "-s", "/nonexistent"]);
+        misused(&args, "the listing filters do not apply");
+    }
+
     misused(
         &["conns", "close", "x", "-s", "/nonexistent"],
         "invalid value 'x'",
@@ -405,6 +407,7 @@ fn conns_close_names_what_earlier_batches_did() {
     let message = error["message"].as_str().unwrap();
     assert!(message.contains("earlier batches closed 1 2 3"), "{error}");
     assert!(message.contains("not sent: 129 130"), "{error}");
+    assert!(!message.contains("found no connection"), "{error}");
     server.join().unwrap();
 
     // A single batch sent and not answered: all of it may have been done.
@@ -436,6 +439,8 @@ fn conns_close_names_what_earlier_batches_did() {
     assert_eq!(error["pending"], serde_json::json!([]), "{error}");
     let message = error["message"].as_str().unwrap();
     assert!(message.ends_with("; unconfirmed: 5 6"), "{error}");
+    assert!(!message.contains("earlier batches"), "{error}");
+    assert!(!message.contains("not sent"), "{error}");
 
     // The second batch was sent and not answered: it may have been done.
     let (out, server) = run(Some(""));
@@ -785,6 +790,10 @@ fn runtime_commands_ask_the_running_server() {
     let answer = json(&run(&["dns", "lookup", "-4", "192.0.2.7", "--json"]));
     assert_eq!(answer["answers"][0]["addrs"][0], "192.0.2.7");
     assert_eq!(answer["answers"][0]["cache"], "miss");
+    assert_eq!(answer["answers"].as_array().unwrap().len(), 1, "{answer}");
+    let answer = json(&run(&["dns", "lookup", "-6", "192.0.2.7", "--json"]));
+    assert_eq!(answer["answers"].as_array().unwrap().len(), 1, "{answer}");
+    assert_eq!(answer["answers"][0]["family"], "ipv6", "{answer}");
     let out = run(&["dns", "lookup", "name.test"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out).lines().count(), 2, "{}", stdout(&out));
