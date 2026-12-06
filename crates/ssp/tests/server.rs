@@ -1442,7 +1442,7 @@ fn tcp_sniff_keeps_a_recognized_protocol_when_the_rest_is_late() {
 }
 
 #[test]
-fn tcp_sniff_reads_a_bounded_number_of_chunks() {
+fn tcp_sniff_work_is_bounded() {
     run(async || {
         let echo = tcp_echo().await;
         let route = format!(
@@ -1451,19 +1451,30 @@ fn tcp_sniff_reads_a_bounded_number_of_chunks() {
              [[route.rules]]\ndomain = \"split.test\"\naction = \"reject\"\n"
         );
         let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
-        // A byte per chunk: the Host header lies past the chunks sniffed, so
-        // the head is relayed as it came.
-        let head = format!(
-            "GET / HTTP/1.1\r\nX-Pad: {}\r\nHost: split.test\r\n\r\n",
-            "x".repeat(64)
-        );
-        let parts: Vec<&[u8]> = head.as_bytes().chunks(1).collect();
+        let head = |pad: usize| {
+            format!(
+                "GET / HTTP/1.1\r\nX-Pad: {}\r\nHost: split.test\r\n\r\n",
+                "x".repeat(pad)
+            )
+        };
+        // 8 bytes a chunk, about 80 chunks: sniffed.
+        let small = head(600);
+        let parts: Vec<&[u8]> = small.as_bytes().chunks(8).collect();
         let wire = padded_request(echo, 45, &parts);
         assert_eq!(
-            wire_outcome(server.tcp, &wire, 45, head.len())
+            wire_outcome(server.tcp, &wire, 45, 0).await,
+            Err(std::io::ErrorKind::ConnectionReset)
+        );
+        // A byte a chunk: the sniffers' budget runs out about 1.4 KiB in,
+        // before the Host header, and the head is relayed as it came.
+        let tiny = head(2000);
+        let parts: Vec<&[u8]> = tiny.as_bytes().chunks(1).collect();
+        let wire = padded_request(echo, 46, &parts);
+        assert_eq!(
+            wire_outcome(server.tcp, &wire, 46, tiny.len())
                 .await
                 .unwrap(),
-            head.as_bytes()
+            tiny.as_bytes()
         );
     });
 }

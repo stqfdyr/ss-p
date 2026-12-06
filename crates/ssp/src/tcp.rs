@@ -29,7 +29,7 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
-use ssp_route::{Network, RejectMethod, Sniff, StreamProgress, sniff_stream};
+use ssp_route::{MAX_STREAM_SNIFF, Network, RejectMethod, Sniff, StreamProgress, sniff_stream};
 
 use crate::{
     config::TcpConfig,
@@ -383,7 +383,7 @@ async fn relay(
         initial: initial_payload.clone(),
         peeked: None,
         exhausted: false,
-        chunks: 0,
+        scanned: 0,
     };
     let sniff = async |s: &Sniff| sniffing.sniff(s).await;
     let verdict = route::decide(&live, Network::Tcp, peer, &target, sniff, None).await?;
@@ -557,18 +557,19 @@ struct Peek<'a> {
     initial: Range<usize>,
     /// Everything sniffed, once more than the header's payload was needed.
     peeked: Option<Vec<u8>>,
-    /// Nothing more came in time, the client closed, or `MAX_SNIFF_CHUNKS`
-    /// were read: later sniff rules use what is here without waiting again.
+    /// Nothing more came in time, the client closed, or the sniffers used up
+    /// `MAX_SNIFF_SCAN`: later sniff rules use what is here without waiting
+    /// again.
     exhausted: bool,
-    /// Payload chunks read so far.
-    chunks: usize,
+    /// Bytes the sniffers have gone over, counting each re-run.
+    scanned: usize,
 }
 
-/// Chunks read for sniffing at most. Each one re-runs the sniffers over
-/// everything so far, so this keeps a client sending tiny chunks from
-/// making that quadratic in `MAX_STREAM_SNIFF`; real clients send a hello
-/// in a few chunks.
-const MAX_SNIFF_CHUNKS: usize = 64;
+/// Bytes the sniffers go over at most, counting each re-run. Every chunk
+/// read re-runs them over everything so far, so tiny chunks would make the
+/// work quadratic in `MAX_STREAM_SNIFF`. 64 full passes: a 16 KiB hello in
+/// chunks of 256 bytes fits, a 2 KiB one in chunks of 4.
+const MAX_SNIFF_SCAN: usize = 64 * MAX_STREAM_SNIFF;
 
 impl Peek<'_> {
     /// A read error ends the routing decision: the connection is broken.
@@ -585,7 +586,8 @@ impl Peek<'_> {
                 StreamProgress::Unknown => return Ok(None),
                 StreamProgress::NeedMore(seen) => seen.map(|protocol| (protocol, None)),
             };
-            if self.exhausted || self.chunks == MAX_SNIFF_CHUNKS {
+            self.scanned += data.len();
+            if self.exhausted || self.scanned >= MAX_SNIFF_SCAN {
                 self.exhausted = true;
                 return Ok(settled);
             }
@@ -597,7 +599,6 @@ impl Peek<'_> {
                 self.exhausted = true;
                 return Ok(settled);
             }
-            self.chunks += 1;
         }
     }
 }

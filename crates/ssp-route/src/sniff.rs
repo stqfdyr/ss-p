@@ -194,9 +194,11 @@ fn tls(payload: &[u8]) -> Found {
             // A record header cut short must still read as a handshake record.
             let fits = records.first().is_none_or(|&b| b == HANDSHAKE)
                 && records.get(1).is_none_or(|&b| b == 3);
+            // Begun once the hello's header and legacy_version (3.x) are in:
+            // a lone type byte is too little to call a stream TLS.
             return if fits {
                 Found::More {
-                    begun: !message.is_empty(),
+                    begun: message.get(4) == Some(&3),
                 }
             } else {
                 Found::No
@@ -470,10 +472,12 @@ mod tests {
         for fragment in [1, 7, 40, MAX_FRAGMENT] {
             let stream = records(&message, fragment);
             assert_eq!(sniff_stream(&stream, &[]), expect, "fragment {fragment}");
-            // Every cut short of the end asks for more; TLS once a byte of
-            // the hello is in.
+            // Every cut short of the end asks for more; TLS once the hello's
+            // header and version are in.
+            let at =
+                |k: usize| k / fragment * (fragment + RECORD_HEADER) + RECORD_HEADER + k % fragment;
             for cut in 0..stream.len() {
-                let seen = (cut > RECORD_HEADER).then_some(Protocol::Tls);
+                let seen = (cut > at(4)).then_some(Protocol::Tls);
                 assert_eq!(
                     sniff_stream(&stream[..cut], &[]),
                     StreamProgress::NeedMore(seen),
