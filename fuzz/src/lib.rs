@@ -113,7 +113,8 @@ pub fn udp_packet(psk: &Psk, session_id: u64, packet_id: u64, body: &[u8]) -> Ve
 /// (v1) or RFC 9369 (v2) specify, with a 4-byte packet number.
 ///
 /// # Panics
-/// Never: keys, nonces and the header-protection sample have fixed lengths.
+/// `dcid` is longer than 255 bytes, or `frames` is 16 364 bytes or longer,
+/// past what the 2-byte Length field holds.
 #[must_use]
 pub fn quic_initial(v2: bool, dcid: &[u8], packet_number: u32, frames: &[u8]) -> Vec<u8> {
     let (version, salt, prefix, kind): (u32, [u8; 20], &str, u8) = if v2 {
@@ -139,11 +140,15 @@ pub fn quic_initial(v2: bool, dcid: &[u8], packet_number: u32, frames: &[u8]) ->
 
     let mut packet = vec![0xc3 | kind << 4];
     packet.extend_from_slice(&version.to_be_bytes());
-    packet.push(dcid.len() as u8);
+    packet.push(u8::try_from(dcid.len()).expect("connection ID length fits a byte"));
     packet.extend_from_slice(dcid);
     packet.extend_from_slice(&[0, 0]); // no source connection ID, no token
     let length = 4 + frames.len() + 16;
-    packet.extend_from_slice(&(0x4000 | length as u16).to_be_bytes());
+    let length = u16::try_from(length)
+        .ok()
+        .filter(|&n| n < 0x4000)
+        .expect("length fits a 2-byte varint");
+    packet.extend_from_slice(&(0x4000 | length).to_be_bytes());
     let pn_offset = packet.len();
     packet.extend_from_slice(&packet_number.to_be_bytes());
     let mut nonce = [0u8; 12];
@@ -193,8 +198,11 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
 /// HKDF-Expand-Label (RFC 8446 7.1) with an empty context, from HMAC.
 fn expand_label(secret: &[u8], label: &str, len: usize) -> Vec<u8> {
     let full = format!("tls13 {label}");
-    let mut info = (len as u16).to_be_bytes().to_vec();
-    info.push(full.len() as u8);
+    let mut info = u16::try_from(len)
+        .expect("output length fits u16")
+        .to_be_bytes()
+        .to_vec();
+    info.push(u8::try_from(full.len()).expect("label fits a byte"));
     info.extend_from_slice(full.as_bytes());
     info.push(0);
     let (mut out, mut block) = (Vec::new(), Vec::new());

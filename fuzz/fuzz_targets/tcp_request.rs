@@ -24,7 +24,11 @@ fuzz_target!(|data: &[u8]| {
         &NOW.wrapping_add_signed(i64::from(skew.cast_signed()))
             .to_be_bytes(),
     );
-    fixed[9..].copy_from_slice(&(variable.len() as u16).to_be_bytes());
+    fixed[9..].copy_from_slice(
+        &u16::try_from(variable.len())
+            .expect("clamped to 0xFFFF")
+            .to_be_bytes(),
+    );
     stream.chunk(&fixed, &mut wire);
     stream.chunk(variable, &mut wire);
 

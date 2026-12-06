@@ -99,12 +99,9 @@ impl<'a> Address<'a> {
                 out[17..19].copy_from_slice(&addr.port().to_be_bytes());
             }
             Self::Domain(domain, port) => {
-                let domain_len = u8::try_from(domain.len())
-                    .ok()
-                    .filter(|&n| n > 0)
-                    .expect("domain length must be 1..=255");
+                assert!(self.is_encodable(), "domain length must be 1..=255");
                 out[0] = ATYP_DOMAIN;
-                out[1] = domain_len;
+                out[1] = u8::try_from(domain.len()).expect("is_encodable bounds it");
                 out[2..2 + domain.len()].copy_from_slice(domain.as_bytes());
                 out[2 + domain.len()..].copy_from_slice(&port.to_be_bytes());
             }

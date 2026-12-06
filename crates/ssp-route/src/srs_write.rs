@@ -328,7 +328,7 @@ pub(crate) const INTERFACE_TYPES: [&str; 4] = ["wifi", "cellular", "ethernet", "
 fn interface_type(v: &Value) -> Result<u8> {
     v.as_str()
         .and_then(|name| INTERFACE_TYPES.iter().position(|t| *t == name))
-        .and_then(|i| u8::try_from(i).ok())
+        .map(|i| u8::try_from(i).expect("4 interface types"))
         .ok_or_else(|| Error::new(format!("unknown interface type {}", quoted_value(v))))
 }
 
