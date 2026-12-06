@@ -220,9 +220,18 @@ async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Resul
         }),
         Request::LogLevel { level } => {
             if let Some(level) = level {
+                // Logged under the more verbose of the two levels, so that
+                // going quieter is recorded too.
+                let said = || info!(%level, "log level set until the next reload");
+                let quieter = level < server.log_level.get();
+                if quieter {
+                    said();
+                }
                 logging::set_level(level);
                 server.log_level.set(level);
-                info!(%level, "log level set until the next reload");
+                if !quieter {
+                    said();
+                }
             }
             serde_json::to_value(LogLevels {
                 level: server.log_level.get(),
@@ -306,27 +315,28 @@ async fn update_rule_sets(server: &Server, tags: &[String]) -> Result<RuleSetUpd
     let mut waiting = Vec::new();
     {
         let handles = live.sets.borrow();
+        // Every tag checked before any set is kicked: a refused request
+        // must not have started a download.
         for tag in tags {
-            if !route.tags.contains(tag) {
+            let Some(index) = route.tags.iter().position(|t| t == tag) else {
                 return Err(format!("no rule-set {tag:?}"));
+            };
+            if handles.get(index).is_none_or(|h| h.kick.is_none()) {
+                return Err(format!("rule-set {tag:?} is inline: nothing to update"));
             }
         }
         for (index, tag) in route.tags.iter().enumerate() {
             if !tags.is_empty() && !tags.contains(tag) {
                 continue;
             }
-            match handles
+            if let Some((handle, kick)) = handles
                 .get(index)
                 .and_then(|h| h.kick.as_ref().map(|k| (h, k)))
             {
-                Some((handle, kick)) => {
-                    let mut state = handle.state.clone();
-                    let before = state.borrow_and_update().checks;
-                    kick.notify_one();
-                    waiting.push((index, tag.clone(), state, before));
-                }
-                None if tags.is_empty() => {}
-                None => return Err(format!("rule-set {tag:?} is inline: nothing to update")),
+                let mut state = handle.state.clone();
+                let before = state.borrow_and_update().checks;
+                kick.notify_one();
+                waiting.push((index, tag.clone(), state, before));
             }
         }
     }
@@ -351,12 +361,9 @@ async fn update_rule_sets(server: &Server, tags: &[String]) -> Result<RuleSetUpd
         results.push(RuleSetUpdate {
             tag,
             result,
-            rules: server
-                .live()
-                .router()
-                .rule_sets()
-                .get(index)
-                .map_or(0, |s| s.len()),
+            // The generation asked; after a reload, the index may be
+            // another set's.
+            rules: live.router().rule_sets().get(index).map_or(0, |s| s.len()),
             error,
         });
     }

@@ -228,12 +228,11 @@ fn reject_method(
     r: ssp_route::Reject,
     trace: &mut Option<&mut Vec<String>>,
 ) -> RejectMethod {
-    let now = Instant::now();
     let method = degrade(r, || {
         if trace.is_some() {
-            live.flood.would_flood(index, now)
+            live.flood.would_flood(index, Instant::now())
         } else {
-            live.flood.flooded(index, now)
+            live.flood.flooded(index, Instant::now())
         }
     });
     if method != r.method {

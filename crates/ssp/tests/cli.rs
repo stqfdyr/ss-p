@@ -198,7 +198,10 @@ fn usage_errors_exit_with_two() {
     let bare = ssp(&[]);
     assert_eq!(bare.status.code(), Some(2));
     assert!(stderr(&bare).contains("Usage: ssp"));
-    let version = format!("ssp {}\n", env!("CARGO_PKG_VERSION"));
+    let version = match option_env!("SSP_COMMIT") {
+        Some(commit) => format!("ssp {} ({commit})\n", env!("CARGO_PKG_VERSION")),
+        None => format!("ssp {}\n", env!("CARGO_PKG_VERSION")),
+    };
     assert_eq!(stdout(&ssp(&["version"])), version);
     assert_eq!(stdout(&ssp(&["--version"])), version);
     misused(&["bogus"], "unrecognized subcommand 'bogus'");
@@ -208,6 +211,18 @@ fn usage_errors_exit_with_two() {
         "unexpected argument 'extra'",
     );
     misused(&["conns", "close", "-s", "/nonexistent"], "<IDS>");
+    misused(
+        &[
+            "conns",
+            "--udp",
+            "close",
+            "--peer",
+            "192.0.2.1",
+            "-s",
+            "/nonexistent",
+        ],
+        "the listing filters do not apply",
+    );
     misused(
         &["conns", "close", "x", "-s", "/nonexistent"],
         "invalid value 'x'",
@@ -730,6 +745,16 @@ fn runtime_commands_ask_the_running_server() {
     assert_eq!(sets["rule_sets"][0]["rules"], 1);
     assert_eq!(sets["rule_sets"][1]["kind"], "inline");
     assert!(sets["rule_sets"][0]["loaded_at"].is_u64(), "{sets}");
+    // A request refused for one tag starts no check of the others.
+    fails(
+        &["rule-set", "update", "local", "inl", "-c", cfg],
+        "inline: nothing to update",
+    );
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(25));
+        let sets = json(&run(&["rule-set", "status", "--json"]));
+        assert!(sets["rule_sets"][0]["checked_at"].is_null(), "{sets}");
+    }
     assert_eq!(
         stdout(&run(&["rule-set", "update"])),
         "local updated rules=1\n"
@@ -766,6 +791,14 @@ fn runtime_commands_ask_the_running_server() {
     );
     assert_eq!(json(&run(&["status", "--json"]))["log_level"], "debug");
     misused(&["log", "level", "loud", "-c", cfg], "invalid value 'loud'");
+    // Going quieter is logged too, before it takes effect.
+    run(&["log", "level", "error"]);
+    assert_eq!(
+        read(&log).matches("log level set").count(),
+        2,
+        "{}",
+        read(&log)
+    );
     assert_eq!(stdout(&run(&["reload"])), "reloaded\n");
     assert_eq!(stdout(&run(&["log", "level"])), "info\n");
     let status = json(&run(&["status", "--json"]));
@@ -920,9 +953,18 @@ fn under_journald_lines_carry_their_priority() {
     let (log, stream) = log_file(&dir);
     let server = Server::start(&file, &log, Some(&stream));
     wait_for("the serving line", || read(&log).contains("serving"));
+    let socket = dir.join("control.sock");
+    // No copy and no download: nothing was ever loaded.
+    let sets = json(&ssp(&[
+        "rule-set",
+        "status",
+        "--json",
+        "-s",
+        socket.to_str().unwrap(),
+    ]));
+    assert!(sets["rule_sets"][0]["loaded_at"].is_null(), "{sets}");
     // A syntax error spans several lines; each is a journal entry.
     fs::write(&file, "listen = [").unwrap();
-    let socket = dir.join("control.sock");
     assert_eq!(
         ssp(&["reload", "-s", socket.to_str().unwrap()])
             .status

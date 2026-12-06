@@ -108,20 +108,22 @@ impl Reporter {
 /// `live` a handle on each of its rule-sets.
 pub(crate) fn start(live: &Rc<Live>, tls: Option<&TlsConnector>) -> Vec<AbortOnDrop> {
     let route = &live.config.route;
-    let loaded = SetState {
-        loaded_at: Some(now()),
+    // Loaded now when the configuration installed rules for it: always for
+    // an inline set, and when a file or kept copy was read otherwise.
+    let initial = |loaded: bool| SetState {
+        loaded_at: loaded.then(now),
         ..SetState::default()
     };
     let mut handles: Vec<SetHandle> = route
         .tags
         .iter()
         .map(|_| SetHandle {
-            state: watch::channel(loaded.clone()).1,
+            state: watch::channel(initial(true)).1,
             kick: None,
         })
         .collect();
-    let mut reporter = |index: usize| {
-        let (state, receiver) = watch::channel(loaded.clone());
+    let mut reporter = |index: usize, loaded: bool| {
+        let (state, receiver) = watch::channel(initial(loaded));
         let kick = Rc::new(Notify::new());
         handles[index] = SetHandle {
             state: receiver,
@@ -131,7 +133,7 @@ pub(crate) fn start(live: &Rc<Live>, tls: Option<&TlsConnector>) -> Vec<AbortOnD
     };
     let mut tasks = Vec::new();
     for remote in &route.remotes {
-        let reporter = reporter(remote.index);
+        let reporter = reporter(remote.index, remote.loaded.is_some());
         tasks.push(tokio::task::spawn_local(keep_updated(
             Rc::clone(live),
             remote.clone(),
@@ -140,7 +142,7 @@ pub(crate) fn start(live: &Rc<Live>, tls: Option<&TlsConnector>) -> Vec<AbortOnD
         )));
     }
     for local in &route.locals {
-        let reporter = reporter(local.index);
+        let reporter = reporter(local.index, local.loaded.is_some());
         tasks.push(tokio::task::spawn_local(watch_local(
             Rc::clone(live),
             local.clone(),

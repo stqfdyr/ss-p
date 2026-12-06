@@ -73,9 +73,17 @@ fn dispatch(out: Out, command: Command) -> Result<(), Failure> {
         } => live::conns(out, &control, &filter),
         Command::Conns {
             control,
+            filter,
             action: Some(ConnsAction::Close { ids, peer }),
-            ..
-        } => live::close(out, &control, ids, peer),
+        } => {
+            // clap takes them before the subcommand; close would ignore them.
+            if filter.is_set() {
+                return Err(Failure::Usage(
+                    "the listing filters do not apply to `ssp conns close`: close by ID, or by --peer after close".to_owned(),
+                ));
+            }
+            live::close(out, &control, ids, peer)
+        }
         Command::Dns(DnsCommand::Lookup {
             control,
             ipv4,

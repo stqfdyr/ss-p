@@ -226,7 +226,14 @@ pub(crate) fn close(
             }
         }
     }
-    // By peer, one that ended meanwhile is no failure.
+    // By peer, one that ended meanwhile is no failure; all of them is.
+    if let Some(ip) = peer
+        && closed.closed.is_empty()
+    {
+        return Err(
+            Failure::Failed(format!("no connection from {ip}")).with(crate::detail(&closed))
+        );
+    }
     if !closed.unknown.is_empty() && peer.is_none() {
         let mut message = format!("no connection {}", list(&closed.unknown));
         if !closed.closed.is_empty() {

@@ -82,7 +82,12 @@ pub(crate) enum Command {
 /// leaves it, counts as unset; clap would take it for an empty `-c`, and
 /// an empty `-c` given on the command line stays a usage error.
 pub(crate) fn command() -> clap::Command {
-    let command = Cli::command();
+    let mut command = Cli::command();
+    // `--version` says what `ssp version` says.
+    if let Some(commit) = option_env!("SSP_COMMIT") {
+        let version = format!("{} ({commit})", env!("CARGO_PKG_VERSION"));
+        command = command.version(&*Box::leak(version.into_boxed_str()));
+    }
     if std::env::var_os("SSP_CONFIG").is_some_and(|v| v.is_empty()) {
         without_config_env(command)
     } else {
@@ -163,6 +168,18 @@ pub(crate) struct ConnFilter {
     /// At most this many
     #[arg(long, value_name = "N")]
     pub(crate) limit: Option<usize>,
+}
+
+impl ConnFilter {
+    /// Whether any filter or order was given.
+    pub(crate) fn is_set(&self) -> bool {
+        self.tcp
+            || self.udp
+            || self.peer.is_some()
+            || self.target.is_some()
+            || self.sort != ConnOrder::Id
+            || self.limit.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
