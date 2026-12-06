@@ -14,6 +14,10 @@ use serde::{
 /// Bumped on any change a client of another version would misread.
 pub const PROTOCOL: u32 = 1;
 
+/// IDs per [`Request::Close`]: this many of the longest still fit in a
+/// request; a client sends more in batches.
+pub const MAX_CLOSE_IDS: usize = 128;
+
 /// What a client asks for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]

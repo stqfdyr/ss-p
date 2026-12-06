@@ -223,7 +223,21 @@ fn conns(out: Out, control: &ControlArgs, action: Option<ConnsAction>) -> Result
             text
         });
     };
-    let closed: Closed = control::request(&socket, &Request::Close { ids })?;
+    let mut ids = ids;
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    let mut closed = Closed {
+        closed: Vec::new(),
+        unknown: Vec::new(),
+    };
+    for batch in ids.chunks(control::MAX_CLOSE_IDS) {
+        let request = Request::Close {
+            ids: batch.to_vec(),
+        };
+        let reply: Closed = control::request(&socket, &request)?;
+        closed.closed.extend(reply.closed);
+        closed.unknown.extend(reply.unknown);
+    }
     if !closed.unknown.is_empty() {
         let list = |ids: &[u64]| {
             ids.iter()
@@ -235,7 +249,7 @@ fn conns(out: Out, control: &ControlArgs, action: Option<ConnsAction>) -> Result
         if !closed.closed.is_empty() {
             let _ = write!(message, "; closed {}", list(&closed.closed));
         }
-        return Err(Failure::Failed(message));
+        return Err(Failure::FailedWith(message, detail(&closed)));
     }
     out.emit(&closed, |c| {
         let ids: Vec<String> = c.closed.iter().map(ToString::to_string).collect();
@@ -251,20 +265,42 @@ fn route_trace(out: Out, path: &Path, args: &TraceArgs) -> Result<(), Failure> {
         #[serde(flatten)]
         trace: Trace,
     }
+    #[derive(Serialize)]
+    struct Warned<'a> {
+        warnings: &'a [String],
+    }
     let mut config = load(path)?;
     let warnings = std::mem::take(&mut config.route.warnings);
+    // Before the trace, which may fail: the warnings may say why.
+    if !out.json {
+        for warning in &warnings {
+            println!("warning: {warning}");
+        }
+    }
+    let warned = |e: String| {
+        Failure::FailedWith(
+            e,
+            detail(&Warned {
+                warnings: &warnings,
+            }),
+        )
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("runtime: {e}"))?;
-    let trace = tokio::task::LocalSet::new().block_on(&runtime, trace::trace(config, args))?;
-    out.emit(&Traced { warnings, trace }, |t| {
-        let mut text = String::new();
-        for warning in &t.warnings {
-            let _ = writeln!(text, "warning: {warning}");
-        }
-        text + &t.trace.to_string()
-    })
+        .map_err(|e| warned(format!("runtime: {e}")))?;
+    let trace = tokio::task::LocalSet::new()
+        .block_on(&runtime, trace::trace(config, args))
+        .map_err(warned)?;
+    out.emit(&Traced { warnings, trace }, |t| t.trace.to_string())
+}
+
+/// The fields of `value`, to go with an error; empty if it is not an object.
+fn detail<T: Serialize>(value: &T) -> serde_json::Map<String, serde_json::Value> {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
+    }
 }
 
 fn generate_psk(out: Out, method: &str) -> Result<(), Failure> {

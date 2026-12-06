@@ -204,10 +204,6 @@ fn usage_errors_exit_with_two() {
     misused(&["bogus"], "unrecognized subcommand 'bogus'");
     misused(&["check", "-x"], "unexpected argument '-x'");
     misused(
-        &["status", "-c", "a.toml", "-s", "b.sock"],
-        "cannot be used with",
-    );
-    misused(
         &["status", "-s", "/nonexistent", "extra"],
         "unexpected argument 'extra'",
     );
@@ -246,6 +242,14 @@ fn errors_name_their_kind() {
         let err = stderr(&out);
         assert!(err.contains(missing) && err.contains("SSP_CONFIG"), "{err}");
     }
+    // -s overrides the configuration, given or from the environment.
+    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["status", "-c", missing, "-s", "/nonexistent/control.sock"])
+        .env("SSP_CONFIG", missing)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("/nonexistent/control.sock"));
     // With --json, errors are JSON on stdout.
     for (args, kind, code) in [
         (&["bogus", "--json"][..], "usage", 2),
@@ -569,6 +573,19 @@ fn run_serves_reloads_and_stops_on_sigterm() {
         &["conns", "close", id, "-s", socket],
         &format!("no connection {id}"),
     );
+    // More IDs than one request holds go in batches; a repeat counts once.
+    let ids: Vec<String> = (1_000_000..1_000_300_u64)
+        .chain([1_000_000])
+        .map(|id| id.to_string())
+        .collect();
+    let mut args = vec!["--json", "conns", "close", "-s", socket];
+    args.extend(ids.iter().map(String::as_str));
+    let out = ssp(&args);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let error = &json(&out)["error"];
+    assert_eq!(error["kind"], "failed", "{error}");
+    assert_eq!(error["unknown"].as_array().unwrap().len(), 300, "{error}");
+    assert_eq!(error["closed"], serde_json::json!([]), "{error}");
 
     fs::write(&file, config(port, "info", "")).unwrap();
     assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");

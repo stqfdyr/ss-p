@@ -108,9 +108,9 @@ ssp version
 ssp commands                  列出全部命令与参数
 ```
 
-- 配置文件用 `-c` 指定，默认取环境变量 `SSP_CONFIG`，再默认 `/etc/ssp/config.toml`。`reload`、`status`、`conns` 也可以用 `-s <socket>` 直接指定控制 socket。
+- 配置文件用 `-c` 指定，默认取环境变量 `SSP_CONFIG`，再默认 `/etc/ssp/config.toml`。`reload`、`status`、`conns` 也可以用 `-s <socket>` 直接指定控制 socket，它优先于配置文件。
 - `ssp help <命令>` 看单个命令的说明；`ssp commands --json` 给出全部命令、参数、默认值与可选值，供脚本使用。
-- 加 `--json` 时结果是 stdout 上的一个 JSON 对象，出错时也是：`{"error":{"kind":"…","message":"…"}}`。
+- 加 `--json` 时结果是 stdout 上的一个 JSON 对象，出错时也是：`{"error":{"kind":"…","message":"…"}}`；`conns close` 部分失败时错误里另有 `closed`、`unknown`。帮助只出文本。
 - 退出码：0 成功，1 失败，2 用法错误，3 连不上运行中的服务。
 
 `status`、`reload`、`conns` 需要在配置里开启控制 socket：

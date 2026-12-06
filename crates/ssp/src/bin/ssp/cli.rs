@@ -22,7 +22,8 @@ With --json the result, or the error, is one JSON object on stdout.
     max_term_width = 100
 )]
 pub(crate) struct Cli {
-    /// Print the result as one JSON object on stdout; errors too, as {"error": {"kind", "message"}}
+    /// Print the result as one JSON object on stdout; errors too, as {"error": {"kind", "message"}}.
+    /// Help stays text: `ssp commands --json` describes every command
     #[arg(long, global = true)]
     pub(crate) json: bool,
     #[command(subcommand)]
@@ -89,8 +90,8 @@ pub(crate) struct ControlArgs {
         global = true
     )]
     pub(crate) config: PathBuf,
-    /// Control socket, instead of the one the configuration names
-    #[arg(short, long, global = true, conflicts_with = "config")]
+    /// Control socket; overrides the one the configuration names
+    #[arg(short, long, global = true)]
     pub(crate) socket: Option<PathBuf>,
 }
 

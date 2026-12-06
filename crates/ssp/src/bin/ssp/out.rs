@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 use serde::Serialize;
+use serde_json::{Map, Value};
 use ssp::{control, logging};
 use tracing::Level;
 
@@ -11,6 +12,9 @@ use tracing::Level;
 pub(crate) enum Failure {
     /// The command ran and failed: exit 1.
     Failed(String),
+    /// As [`Failure::Failed`], with fields a script can read beside the
+    /// message; JSON output only.
+    FailedWith(String, Map<String, Value>),
     /// The command line is wrong: exit 2, with clap's message.
     Usage(String),
     /// The running server could not be reached: exit 3.
@@ -20,7 +24,7 @@ pub(crate) enum Failure {
 impl Failure {
     const fn kind(&self) -> &'static str {
         match self {
-            Self::Failed(_) => "failed",
+            Self::Failed(_) | Self::FailedWith(..) => "failed",
             Self::Usage(_) => "usage",
             Self::Unreachable(_) => "unreachable",
         }
@@ -28,7 +32,7 @@ impl Failure {
 
     const fn code(&self) -> u8 {
         match self {
-            Self::Failed(_) => 1,
+            Self::Failed(_) | Self::FailedWith(..) => 1,
             Self::Usage(_) => 2,
             Self::Unreachable(_) => 3,
         }
@@ -83,13 +87,18 @@ impl Out {
     /// and only here; under journald every line of a multi-line one carries
     /// the error priority.
     pub(crate) fn fail(self, failure: &Failure) -> ExitCode {
-        let (Failure::Failed(message) | Failure::Usage(message) | Failure::Unreachable(message)) =
-            failure;
+        let (Failure::Failed(message)
+        | Failure::FailedWith(message, _)
+        | Failure::Usage(message)
+        | Failure::Unreachable(message)) = failure;
         if self.json {
-            let error = serde_json::json!({
-                "error": { "kind": failure.kind(), "message": message.trim_end() }
-            });
-            println!("{error}");
+            let mut error = match failure {
+                Failure::FailedWith(_, detail) => detail.clone(),
+                _ => Map::new(),
+            };
+            error.insert("kind".to_owned(), failure.kind().into());
+            error.insert("message".to_owned(), message.trim_end().into());
+            println!("{}", serde_json::json!({ "error": error }));
         } else {
             let prefix = logging::line_prefix(std::io::stderr(), Level::ERROR);
             let text = match failure {

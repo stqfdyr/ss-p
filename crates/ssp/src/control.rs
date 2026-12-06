@@ -5,8 +5,8 @@
 mod proto;
 
 pub use proto::{
-    Closed, ConnInfo, Conns, Counts, PROTOCOL, Request, RuleSetStatus, Status, TcpStatus, Traffic,
-    Transport, UdpStatus,
+    Closed, ConnInfo, Conns, Counts, MAX_CLOSE_IDS, PROTOCOL, Request, RuleSetStatus, Status,
+    TcpStatus, Traffic, Transport, UdpStatus,
 };
 
 use std::{
@@ -30,6 +30,8 @@ use crate::server::{AbortOnDrop, Reloader, Server};
 
 /// Longest request accepted, newline included.
 const MAX_REQUEST: usize = 4096;
+/// Reads of up to `MAX_REQUEST` spent discarding the rest of an overlong request.
+const DRAIN_READS: usize = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Client side: a reload reads every rule-set and may take a while.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -120,7 +122,25 @@ async fn handle(server: Rc<Server>, mut stream: UnixStream, reloader: Reloader) 
     if !matches!(read, Ok(Ok(()))) {
         return;
     }
-    let answer = match parse(&buf[..len]) {
+    let complete = len < buf.len() || buf[..len].contains(&b'\n');
+    let parsed = if complete {
+        parse(&buf[..len])
+    } else {
+        // Closing with unread input makes the client's read fail with
+        // ECONNRESET before it sees the reply; read the rest, within bounds.
+        let _ = timeout(REQUEST_TIMEOUT, async {
+            for _ in 0..DRAIN_READS {
+                let n = stream.read(&mut buf).await?;
+                if n == 0 || buf[..n].contains(&b'\n') {
+                    break;
+                }
+            }
+            io::Result::Ok(())
+        })
+        .await;
+        Err(format!("request longer than {MAX_REQUEST} bytes"))
+    };
+    let answer = match parsed {
         Ok(request) => answer(&server, &reloader, request).await,
         Err(e) => Err(e),
     };
@@ -228,6 +248,18 @@ pub enum Error {
 /// # Errors
 /// The server cannot be reached, or it answered with an error.
 pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<T, Error> {
+    let mut line = serde_json::to_string(&Envelope {
+        v: PROTOCOL,
+        request,
+    })
+    .map_err(|e| Error::Failed(format!("encoding the request: {e}")))?;
+    line.push('\n');
+    if line.len() > MAX_REQUEST {
+        return Err(Error::Failed(format!(
+            "request of {} bytes is over the control socket's limit of {MAX_REQUEST}",
+            line.len()
+        )));
+    }
     let failed = |e: io::Error| Error::Failed(format!("{}: {e}", socket.display()));
     let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| {
         let hint = match e.kind() {
@@ -244,14 +276,7 @@ pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<
     stream
         .set_write_timeout(Some(REQUEST_TIMEOUT))
         .map_err(failed)?;
-    let line = serde_json::to_string(&Envelope {
-        v: PROTOCOL,
-        request,
-    })
-    .map_err(|e| Error::Failed(format!("encoding the request: {e}")))?;
-    stream
-        .write_all(format!("{line}\n").as_bytes())
-        .map_err(failed)?;
+    stream.write_all(line.as_bytes()).map_err(failed)?;
     let mut reply = String::new();
     stream.read_to_string(&mut reply).map_err(failed)?;
     if reply.is_empty() {
@@ -335,5 +360,47 @@ mod tests {
         );
         server.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_close_request_of_the_most_ids_fits() {
+        let ids = Request::Close {
+            ids: vec![u64::MAX; MAX_CLOSE_IDS],
+        };
+        let line = serde_json::to_string(&Envelope {
+            v: PROTOCOL,
+            request: &ids,
+        })
+        .unwrap();
+        assert!(line.len() < MAX_REQUEST, "{}", line.len());
+        // A request of exactly MAX_REQUEST bytes, newline included, is sent;
+        // one byte more is refused before connecting.
+        let sized = |len: usize| {
+            let mut ids = vec![1; (len - 30) / 2];
+            loop {
+                let request = Request::Close { ids: ids.clone() };
+                let line = serde_json::to_string(&Envelope {
+                    v: PROTOCOL,
+                    request: &request,
+                })
+                .unwrap();
+                match (line.len() + 1).cmp(&len) {
+                    std::cmp::Ordering::Equal => return request,
+                    std::cmp::Ordering::Less => ids.push(1),
+                    std::cmp::Ordering::Greater => {
+                        ids.pop();
+                        ids[0] = 10;
+                    }
+                }
+            }
+        };
+        let nowhere = Path::new("/nonexistent/control.sock");
+        let err = request::<Closed>(nowhere, &sized(MAX_REQUEST)).unwrap_err();
+        assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
+        let err = request::<Closed>(nowhere, &sized(MAX_REQUEST + 1)).unwrap_err();
+        assert!(
+            matches!(&err, Error::Failed(e) if e.contains("limit of 4096")),
+            "{err:?}"
+        );
     }
 }

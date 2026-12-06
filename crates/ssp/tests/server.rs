@@ -2239,18 +2239,51 @@ async fn control<T: serde::de::DeserializeOwned + Send + 'static>(
 }
 
 /// The server's reply to one raw request line.
-async fn control_line(socket: &Path, line: &'static str) -> serde_json::Value {
+async fn control_line(socket: &Path, line: String) -> serde_json::Value {
     let socket = socket.to_owned();
     tokio::task::spawn_blocking(move || {
         use std::io::{Read as _, Write as _};
         let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         stream.write_all(line.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
         let mut reply = String::new();
         stream.read_to_string(&mut reply).unwrap();
         serde_json::from_str(&reply).unwrap()
     })
     .await
     .unwrap()
+}
+
+/// Requests the server must refuse, and the framing it must accept.
+async fn refuses_other_requests(socket: &Path) {
+    // A request of another protocol version, or none at all, is refused.
+    for line in [
+        "status\n",
+        "{\"v\":2,\"op\":\"status\"}\n",
+        "{\"v\":1,\"op\":\"restart\"}\n",
+    ] {
+        let reply = control_line(socket, line.to_owned()).await;
+        assert_eq!(reply["v"], 1, "{reply}");
+        assert!(reply["error"].is_string(), "{line}: {reply}");
+    }
+    // A request may end at EOF instead of a newline, and may fill the
+    // buffer exactly.
+    let status = control_line(socket, "{\"v\":1,\"op\":\"status\"}".to_owned()).await;
+    assert!(status["ok"]["tcp"].is_object(), "{status}");
+    let padded = |len: usize| {
+        let line = "{\"v\":1,\"op\":\"status\",\"x\":\"\"}\n";
+        line.replace("\"\"}", &format!("\"{}\"}}", "x".repeat(len - line.len())))
+    };
+    let full = padded(4096);
+    assert_eq!(full.len(), 4096);
+    let status = control_line(socket, full).await;
+    assert!(status["ok"]["tcp"].is_object(), "{status}");
+    // One byte more is reported as too long, not as another protocol,
+    // however many reads the rest takes.
+    let reply = control_line(socket, padded(4097)).await;
+    assert_eq!(reply["error"], "request longer than 4096 bytes", "{reply}");
+    let reply = control_line(socket, padded(40_000)).await;
+    assert_eq!(reply["error"], "request longer than 4096 bytes", "{reply}");
 }
 
 #[test]
@@ -2317,16 +2350,7 @@ fn control_socket_reports_status_and_reloads_from_disk() {
         std::fs::write(&file, "listen = [").unwrap();
         let err = ask(Request::Reload).await.unwrap_err();
         assert!(err.contains("parse"), "{err}");
-        // A request of another protocol version, or none at all, is refused.
-        for line in [
-            "status\n",
-            "{\"v\":2,\"op\":\"status\"}\n",
-            "{\"v\":1,\"op\":\"restart\"}\n",
-        ] {
-            let reply = control_line(&socket, line).await;
-            assert_eq!(reply["v"], 1, "{reply}");
-            assert!(reply["error"].is_string(), "{line}: {reply}");
-        }
+        refuses_other_requests(&socket).await;
 
         // The socket moves, then goes.
         let moved = dir.join("control2.sock");
