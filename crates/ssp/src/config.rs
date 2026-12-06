@@ -6,6 +6,7 @@ use std::{
     ops::RangeInclusive,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::{Mutex, PoisonError},
     time::Duration,
 };
 
@@ -129,8 +130,7 @@ impl Remote {
     }
 
     /// What `origin` says about the cached copy. The recorded URL is parsed
-    /// before it is compared, so one written in another spelling of the same
-    /// URL (as before percent-encoding) still counts.
+    /// before it is compared, so any spelling of the configured URL counts.
     #[must_use]
     pub fn origin(&self) -> Origin {
         match std::fs::read_to_string(&self.origin) {
@@ -337,11 +337,19 @@ pub fn client_only_warning(tag: &str, set: &RuleSet) -> Option<String> {
     })
 }
 
-/// Parses rule-set bytes in either format.
+/// Rule-sets are parsed one at a time: a parse near the size limit holds
+/// its compiled form at full size, and one that a reload's aborted task
+/// started still runs to its end on the blocking pool. Only the parse is
+/// locked, so a read that blocks does not hold up the others.
+static PARSING: Mutex<()> = Mutex::new(());
+
+/// Parses rule-set bytes in either format. Never called on the runtime
+/// thread: it waits for any other parse.
 ///
 /// # Errors
 /// The content is not a valid rule-set.
 pub fn parse_set(bytes: &[u8], binary: bool) -> Result<RuleSet, String> {
+    let _parsing = PARSING.lock().unwrap_or_else(PoisonError::into_inner);
     if binary {
         RuleSet::from_binary(bytes)
     } else {
@@ -1252,6 +1260,20 @@ mod tests {
     }
 
     #[test]
+    fn rule_sets_are_parsed_one_at_a_time() {
+        let held = PARSING.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let parse = std::thread::spawn(move || {
+            tx.send(parse_set(br#"{"version":3,"rules":[]}"#, false))
+                .unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        drop(held);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+        parse.join().unwrap();
+    }
+
+    #[test]
     fn an_origin_in_another_spelling_of_the_url_counts() {
         let dir = scratch("origin-spelling");
         let mut remote =
@@ -1260,7 +1282,7 @@ mod tests {
                 .unwrap();
         remote.binary = false;
         std::fs::write(dir.join("t.srs"), br#"{"version":3,"rules":[]}"#).unwrap();
-        // As written before URLs were normalized and percent-encoded.
+        // Unencoded, with an IPv6 address in a longer form.
         std::fs::write(dir.join("t.srs.url"), "https://[0:0::1]/a b.srs\n").unwrap();
         assert_eq!(remote.origin(), Origin::Url);
         assert!(remote.load_cache().is_ok());
