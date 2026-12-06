@@ -90,7 +90,9 @@ pub async fn trace(config: Config, args: &TraceArgs) -> Result<Trace, String> {
     let servers = dns_servers(&config).map_err(|e| e.to_string())?;
     let resolver = Rc::new(Resolver::new(&config.dns, servers));
     let live = Live::new(config, resolver);
-    trace_live(&live, args, udp::host_is_dual_stack()).await
+    // Only UDP reads it; the probe binds a socket.
+    let dual_stack = args.network == Network::Udp && udp::host_is_dual_stack();
+    trace_live(&live, args, dual_stack).await
 }
 
 /// Runs the rules of a configuration generation for one destination.
