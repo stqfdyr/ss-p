@@ -1304,36 +1304,20 @@ fn share_prints_a_sip002_link() {
     let file = dir.join("config.toml");
     let cfg = file.to_str().unwrap();
     fs::write(&file, config(8388, "info", "")).unwrap();
-    misused(&["share", "-c", cfg], "give --host");
-    for (listen, link) in [
-        ("\"192.0.2.7:8388\"", "@192.0.2.7:8388"),
-        (
-            "\"127.0.0.1:1\", \"[::ffff:192.0.2.7]:8389\"",
-            "@192.0.2.7:8389",
-        ),
-        ("\"[fe80::1%2]:1\", \"192.0.2.7:8390\"", "@192.0.2.7:8390"),
-        (
-            "\"169.254.0.1:1\", \"[::1]:1\", \"[2001:db8::7]:8391\"",
-            "@[2001:db8::7]:8391",
-        ),
-    ] {
-        fs::write(
-            &file,
-            config(8388, "info", "").replace("\"127.0.0.1:8388\"", listen),
-        )
-        .unwrap();
-        let listened = stdout(&ssp(&["share", "-c", cfg]));
-        assert!(listened.contains(link), "{listened}");
-    }
-    // A given host takes the port of the first listener clients may reach.
-    let listened = stdout(&ssp(&["share", "-c", cfg, "--host", "vpn.example"]));
-    assert!(listened.contains("@vpn.example:8391"), "{listened}");
+    misused(&["share", "-c", cfg], "--host");
+    // The port defaults to the first listener's, whatever its address.
     fs::write(
         &file,
-        config(8388, "info", "").replace("127.0.0.1", "[::ffff:0.0.0.0]"),
+        config(8388, "info", "").replace("\"127.0.0.1:8388\"", "\"[::]:8389\", \"192.0.2.7:8390\""),
     )
     .unwrap();
-    misused(&["share", "-c", cfg], "give --host");
+    let listened = stdout(&ssp(&["share", "-c", cfg, "--host", "vpn.example"]));
+    assert!(listened.contains("@vpn.example:8389"), "{listened}");
+    fs::write(&file, config(0, "info", "")).unwrap();
+    misused(
+        &["share", "-c", cfg, "--host", "vpn.example"],
+        "give --port",
+    );
     fs::write(&file, config(8388, "info", "")).unwrap();
     misused(
         &["share", "-c", cfg, "--host", "fe80::1%eth0"],

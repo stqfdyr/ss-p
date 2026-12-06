@@ -1,6 +1,6 @@
 //! `ssp share`: the SIP002 link clients import.
 
-use std::{fmt::Write as _, net::IpAddr};
+use std::fmt::Write as _;
 
 use base64::Engine as _;
 use serde::Serialize;
@@ -26,37 +26,13 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         revealed: bool,
     }
     let config = crate::load(&options.config.config)?;
-    // Loopback and link-local listeners are out of clients' reach. A
-    // wildcard is not an address to hand them, but a given --host may name
-    // the machine behind it, so its port is the one to use.
-    let local = |ip: IpAddr| match ip.to_canonical() {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local(),
-    };
-    let reachable = config
-        .listen
-        .iter()
-        .find(|a| !local(a.ip()) && !a.ip().to_canonical().is_unspecified());
-    let first = config
+    // The address clients use is not knowable from here (NAT, DNS names,
+    // several listeners), so it is always given.
+    let host = options.host;
+    let listen = *config
         .listen
         .first()
         .ok_or_else(|| Failure::Failed("no listen address".to_owned()))?;
-    let (host, listen) = match (options.host, reachable) {
-        (Some(host), _) => (
-            host,
-            *config
-                .listen
-                .iter()
-                .find(|a| !local(a.ip()))
-                .unwrap_or(first),
-        ),
-        (None, Some(listen)) => (listen.ip().to_canonical().to_string(), *listen),
-        (None, None) => {
-            return Err(Failure::Usage(
-                "no listen address is one clients reach: give --host".to_owned(),
-            ));
-        }
-    };
     let port = options.port.unwrap_or(listen.port());
     if port == 0 {
         return Err(Failure::Usage(format!(

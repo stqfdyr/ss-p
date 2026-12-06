@@ -154,10 +154,10 @@ fn sniff(text: &str) -> Result<String, String> {
 pub(crate) struct ShareArgs {
     #[command(flatten)]
     pub(crate) config: ConfigArg,
-    /// Address clients connect to; default: the listen address, unless a wildcard or loopback
+    /// Address clients connect to: an IP address or a DNS name
     #[arg(long)]
-    pub(crate) host: Option<String>,
-    /// Port clients connect to; default: the listen port
+    pub(crate) host: String,
+    /// Port clients connect to; default: the first listen address's port
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub(crate) port: Option<u16>,
     /// Name clients show for the server
