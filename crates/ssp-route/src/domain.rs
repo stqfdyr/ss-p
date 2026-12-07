@@ -160,6 +160,30 @@ fn regex_error(patterns: &[impl AsRef<str>], e: &regex::Error) -> Error {
     }
 }
 
+/// A DNS host name as the server takes one from a sniffed handshake or the
+/// configuration: labels of 1 to 63 letters, digits, `-` and `_` (`_` as
+/// in service names), none starting or ending with `-` (RFC 1123 2.1), at
+/// most 253 bytes without the optional final dot, and a last label that is
+/// not all digits (RFC 3696 2: such a name reads as an IPv4 address, as
+/// `127.1` and `10.0.0.01` do). Returns the name without the final dot.
+#[must_use]
+pub fn dns_name(text: &str) -> Option<&str> {
+    let name = text.strip_suffix('.').unwrap_or(text);
+    let label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    let numeric = name
+        .rsplit('.')
+        .next()
+        .is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()));
+    (name.len() <= 253 && !numeric && name.split('.').all(label)).then_some(name)
+}
+
 /// Longest name a destination or sniffed domain can have here.
 pub const MAX_DOMAIN_LEN: usize = 255;
 
@@ -178,6 +202,44 @@ pub fn lowercase<'a>(domain: &str, buf: &'a mut [u8; MAX_DOMAIN_LEN]) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_names_follow_rfc_1123() {
+        let long_label = "a".repeat(63);
+        let long_name = format!("{0}.{0}.{0}.{1}", long_label, "a".repeat(61));
+        assert_eq!(long_name.len(), 253);
+        for (text, name) in [
+            ("a", "a"),
+            ("a.test.", "a.test"),
+            ("_srv._tcp.a-b.test", "_srv._tcp.a-b.test"),
+            ("1a.2b", "1a.2b"),
+            (&*long_label, &*long_label),
+            (&*long_name, &*long_name),
+            (&*format!("{long_name}."), &*long_name),
+        ] {
+            assert_eq!(dns_name(text), Some(name), "{text}");
+        }
+        for text in [
+            "",
+            ".",
+            "a..b",
+            ".a",
+            "a..",
+            "-a",
+            "a-",
+            "a.-b.c",
+            "a b",
+            "a*b",
+            "127.1",
+            "999.1.1.1",
+            "10.0.0.01",
+            "a.123",
+            &format!("{long_label}a"),
+            &format!("{long_name}a"),
+        ] {
+            assert_eq!(dns_name(text), None, "{text:?}");
+        }
+    }
 
     fn set(domains: &[&str], suffixes: &[&str]) -> DomainSet {
         let mut s = DomainSet::default();
