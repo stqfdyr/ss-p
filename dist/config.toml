@@ -12,8 +12,12 @@ socket = "/run/ssp/control.sock"
 level = "info"
 
 [route]
-# Loopback, private and link-local destinations are refused, whatever the
-# rules say.
+# Destinations the IANA special-purpose registries mark not globally
+# reachable (loopback, private, link local, CGNAT, documentation,
+# benchmarking, ...), unallocated IPv6, multicast, and IPv6 forms embedding
+# such IPv4 addresses are refused, whatever the rules say. If this host runs
+# a fake-IP DNS (often 198.18.0.0/15), point [dns] servers at a real
+# resolver it does not intercept rather than turning this off.
 block_private = true
 cache_dir = "/var/lib/ssp/rule-sets"
 

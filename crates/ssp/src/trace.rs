@@ -22,7 +22,7 @@ use ssp_route::{MAX_DOMAIN_LEN, Network, Protocol, RejectMethod, lowercase};
 
 use crate::{
     config::Config,
-    dial::families,
+    dial::{families, is_of},
     dns::Resolver,
     route::{self, Plan, Sniffed, Verdict, guard, is_forbidden},
     server::{Live, dns_servers},
@@ -163,11 +163,17 @@ async fn describe_plan(
         return;
     }
     let block_private = live.config.route.block_private;
+    let (first, second) = families(plan.strategy);
+    // Addresses a `resolve` rule found pass the guard (`tcp::connect`), then
+    // only the strategy's families are dialed (`dial_addrs`).
+    let mut by_family = false;
     let addrs: Vec<IpAddr> = match (&plan.target, &plan.resolved) {
         (Target::Ip(addr), _) => vec![addr.ip()],
-        (Target::Domain(..), Some(addrs)) => addrs.to_vec(),
+        (Target::Domain(..), Some(addrs)) => {
+            by_family = true;
+            addrs.to_vec()
+        }
         (Target::Domain(host, _), None) => {
-            let (first, second) = families(plan.strategy);
             let mut found = Vec::new();
             for family in [Some(first), second].into_iter().flatten() {
                 match live.resolver.lookup(host, family).await {
@@ -185,14 +191,34 @@ async fn describe_plan(
     if !refused.is_empty() {
         out.push(format!("block_private refuses {refused:?}"));
     }
-    out.push(match guard(block_private, addrs.into()) {
-        Ok(addrs) if addrs.is_empty() => "nothing to dial (no address)".to_owned(),
-        Ok(addrs) => format!(
-            "dial {:?} ({})",
-            &*addrs,
-            route::strategy_name(plan.strategy)
-        ),
-        Err(e) => format!("nothing to dial ({e:?})"),
+    let strategy = route::strategy_name(plan.strategy);
+    let addrs = match guard(block_private, addrs.into()) {
+        Ok(addrs) => addrs,
+        Err(e) => {
+            out.push(format!("nothing to dial ({e:?})"));
+            return;
+        }
+    };
+    let (kept, skipped): (Vec<IpAddr>, Vec<IpAddr>) = addrs
+        .iter()
+        .partition(|ip| !by_family || is_of(**ip, first) || second.is_some_and(|f| is_of(**ip, f)));
+    if !skipped.is_empty() {
+        out.push(format!("{strategy} skips {skipped:?}"));
+    }
+    // Attempt order, as `race` makes it: families alternate, preferred first.
+    // When looking up, a preferred family that answers over 50 ms after the
+    // other lets the other start first; the trace's lookups cannot show that.
+    let (preferred, other): (Vec<IpAddr>, Vec<IpAddr>) =
+        kept.iter().partition(|ip| is_of(**ip, first));
+    let order: Vec<IpAddr> = (0..preferred.len().max(other.len()))
+        .flat_map(|i| [preferred.get(i), other.get(i)])
+        .flatten()
+        .copied()
+        .collect();
+    out.push(if order.is_empty() {
+        "nothing to dial (no address)".to_owned()
+    } else {
+        format!("dial {order:?} ({strategy})")
     });
 }
 
@@ -322,8 +348,8 @@ mod tests {
         let rules =
             "[[route.rules]]\nport = 4000\naction = \"route-options\"\nudp_timeout = \"1m\"\n";
         assert_eq!(
-            traced(Network::Udp, "192.0.2.1:4000", rules),
-            "rules[0] route-options udp_timeout=60s\nfinal: direct\n=> direct to 192.0.2.1:4000\n   send to 192.0.2.1:4000 (session timeout 60s)\n"
+            traced(Network::Udp, "1.1.1.1:4000", rules),
+            "rules[0] route-options udp_timeout=60s\nfinal: direct\n=> direct to 1.1.1.1:4000\n   send to 1.1.1.1:4000 (session timeout 60s)\n"
         );
         assert!(traced(Network::Udp, "10.0.0.1:4000", "").ends_with(
             "   block_private refuses 10.0.0.1\n   nothing to send to (no usable address)\n"
@@ -351,12 +377,20 @@ mod tests {
             traced(Network::Tcp, "a.test:80", "")
                 .ends_with("   AAAA: Failed\n   A: Failed\n   nothing to dial (no address)\n")
         );
-        assert!(
-            traced(Network::Tcp, "192.0.2.1:4000", "").ends_with("   dial [192.0.2.1] (as_is)\n")
-        );
+        assert!(traced(Network::Tcp, "1.1.1.1:4000", "").ends_with("   dial [1.1.1.1] (as_is)\n"));
     }
 
     fn sent(target: Target, found: &[&str], strategy: Strategy, dual_stack: bool) -> String {
+        described(Network::Udp, target, found, strategy, dual_stack)
+    }
+
+    fn described(
+        network: Network,
+        target: Target,
+        found: &[&str],
+        strategy: Strategy,
+        dual_stack: bool,
+    ) -> String {
         let config = Config::parse(
             "listen = [\"127.0.0.1:0\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
              psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"\n[dns]\nservers = [\"127.0.0.1:9\"]\n",
@@ -379,9 +413,50 @@ mod tests {
             .build()
             .unwrap();
         let mut out = Vec::new();
-        tokio::task::LocalSet::new()
-            .block_on(&runtime, describe_send(&live, &plan, dual_stack, &mut out));
+        tokio::task::LocalSet::new().block_on(
+            &runtime,
+            describe_plan(&live, &plan, network, dual_stack, &mut out),
+        );
         out.iter().flat_map(|line| ["   ", line, "\n"]).collect()
+    }
+
+    #[test]
+    fn tcp_dials_resolved_addresses_in_the_strategy_only() {
+        let dialed = |found: &[&str], strategy| {
+            described(
+                Network::Tcp,
+                Target::Domain("a.test".into(), 443),
+                found,
+                strategy,
+                true,
+            )
+        };
+        let both = ["2606:4700::1111", "1.1.1.1"];
+        assert_eq!(
+            dialed(&both, Strategy::Ipv4Only),
+            "   ipv4_only skips [2606:4700::1111]\n   dial [1.1.1.1] (ipv4_only)\n"
+        );
+        assert_eq!(
+            dialed(&both, Strategy::PreferIpv4),
+            "   dial [1.1.1.1, 2606:4700::1111] (prefer_ipv4)\n"
+        );
+        // Families alternate, as the attempts do.
+        assert_eq!(
+            dialed(
+                &["2606:4700::1111", "2606:4700::1001", "1.1.1.1"],
+                Strategy::PreferIpv4
+            ),
+            "   dial [1.1.1.1, 2606:4700::1111, 2606:4700::1001] (prefer_ipv4)\n"
+        );
+        assert_eq!(
+            dialed(&both[..1], Strategy::Ipv4Only),
+            "   ipv4_only skips [2606:4700::1111]\n   nothing to dial (no address)\n"
+        );
+        // The guard first, as when dialing: all refused is Forbidden.
+        assert_eq!(
+            dialed(&["fd00::1"], Strategy::Ipv4Only),
+            "   block_private refuses [fd00::1]\n   nothing to dial (Forbidden)\n"
+        );
     }
 
     #[test]
@@ -389,7 +464,7 @@ mod tests {
         let ip = |s: &str| Target::Ip(s.parse().unwrap());
         let domain = || Target::Domain("a.test".into(), 53);
         // An IP literal in the domain field: its own family's lookup finds it.
-        let literal = || Target::Domain("192.0.2.1".into(), 53);
+        let literal = || Target::Domain("1.1.1.1".into(), 53);
         let none = "   nothing to send to (no usable address)\n";
         let no_aaaa = "   no IPv6 on this host: AAAA not looked up\n";
         let cases = [
@@ -398,8 +473,8 @@ mod tests {
                 format!("   block_private refuses 10.0.0.1\n{none}"),
             ),
             (
-                sent(ip("[2001:db8::1]:53"), &[], Strategy::AsIs, false),
-                format!("   no IPv6 on this host for 2001:db8::1\n{none}"),
+                sent(ip("[2606:4700::1111]:53"), &[], Strategy::AsIs, false),
+                format!("   no IPv6 on this host for 2606:4700::1111\n{none}"),
             ),
             (
                 sent(ip("[fd00::1]:53"), &[], Strategy::AsIs, false),
@@ -409,12 +484,12 @@ mod tests {
             (
                 sent(
                     domain(),
-                    &["2001:db8::1", "10.0.0.1"],
+                    &["2606:4700::1111", "10.0.0.1"],
                     Strategy::AsIs,
                     false,
                 ),
                 format!(
-                    "   no IPv6 on this host for 2001:db8::1\n   block_private refuses 10.0.0.1\n{none}"
+                    "   no IPv6 on this host for 2606:4700::1111\n   block_private refuses 10.0.0.1\n{none}"
                 ),
             ),
             (
@@ -428,11 +503,11 @@ mod tests {
             ),
             (
                 sent(literal(), &[], Strategy::PreferIpv4, false),
-                "   send to 192.0.2.1:53 (session timeout 10s)\n".into(),
+                "   send to 1.1.1.1:53 (session timeout 10s)\n".into(),
             ),
             (
                 sent(literal(), &[], Strategy::AsIs, false),
-                format!("{no_aaaa}   send to 192.0.2.1:53 (session timeout 10s)\n"),
+                format!("{no_aaaa}   send to 1.1.1.1:53 (session timeout 10s)\n"),
             ),
             (
                 sent(domain(), &[], Strategy::Ipv4Only, false),
@@ -451,10 +526,10 @@ mod tests {
         for (got, want) in cases {
             assert_eq!(got, want);
         }
-        let out = sent(domain(), &["10.0.0.1", "192.0.2.1"], Strategy::AsIs, false);
+        let out = sent(domain(), &["10.0.0.1", "1.1.1.1"], Strategy::AsIs, false);
         assert!(
             out.starts_with(
-                "   block_private refuses 10.0.0.1\n   send to 192.0.2.1:53 (session timeout "
+                "   block_private refuses 10.0.0.1\n   send to 1.1.1.1:53 (session timeout "
             ),
             "{out}"
         );
@@ -476,7 +551,7 @@ mod tests {
                 network,
                 source: None,
                 sniff: Some(sniff.into()),
-                target: "192.0.2.1:443".into(),
+                target: "1.1.1.1:443".into(),
             };
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

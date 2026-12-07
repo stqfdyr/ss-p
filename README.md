@@ -10,7 +10,7 @@ Rust 实现的 Shadowsocks 2022（[SIP022](https://github.com/Shadowsocks-NET/sh
 - **协议**：`2022-blake3-aes-128-gcm` 与 `2022-blake3-aes-256-gcm`，单用户，TCP 与 UDP。时间戳、盐重放池、UDP 滑动窗口都按规范原文实现，整包校验通过之后才更新状态。
 - **抗探测**：握手失败时不回任何数据，连接保持到固定时长后 RST，从外部看不出失败在哪一步。
 - **分流**：路由规则与规则集兼容 sing-box 的格式，支持源格式 JSON 和二进制 `.srs`（v1–v5）。本地规则集文件改了自动重载；远程规则集定时更新，用 ETag 复验，下载失败时继续用缓存。动作有 `route`、`route-options`、`reject`、`resolve`、`sniff`，可嗅探 TLS、HTTP 和跨数据报的 QUIC。
-- **出站防护**：默认拒绝连回环、私网、链路本地等地址，域名解析出来的地址同样检查。本机自己的公网地址不在其列（同机托管的网站照常可达），只想本机访问的服务请绑在 `127.0.0.1`，不要只靠防火墙挡外部。
+- **出站防护**：默认拒绝连 IANA 特殊用途地址注册表里不在公网可达的地址（回环、私网、链路本地、CGNAT、文档与基准测试地址等），尚未分配的 IPv6 地址（`2000::/3` 之外），以及组播和内嵌这类 IPv4 地址的 IPv6 形式（IPv4 映射、NAT64 知名前缀、6to4、Teredo）；域名解析出来的地址同样检查。本机自己的公网地址不在其列（同机托管的网站照常可达），只想本机访问的服务请绑在 `127.0.0.1`，不要只靠防火墙挡外部。服务端主机若用 fake-ip 的 DNS（多在 198.18.0.0/15），请在 `[dns] servers` 里写不经它劫持的真实上游，不要为此关掉 `block_private`。
 - **DNS**：内置解析器与缓存，支持过期仍可用（stale）、负缓存，连接时用 Happy Eyeballs。
 - **运维**：SIGHUP 或 `ssp reload` 热重载，已有连接不断；控制 socket 提供计数、连接列表与关闭、规则集状态与立即更新、DNS 查询、临时日志级别；`ssp route trace` 显示一个目的地址依次命中哪些规则；`ssp config` 查改配置并保留注释，`ssp probe`、`ssp doctor` 像客户端一样自检；命令都可加 `--json`。附带 systemd 单元，含完整的沙箱加固。
 - **实现**：tokio 单线程运行时；协议核心（`ss2022`）与路由（`ssp-route`）是不做 IO 的独立 crate；`unsafe` 只出现在 `ssp-net`。测试包括 fuzz、proptest、从 shadowsocks-rust 抓下来的已知答案向量，以及与 shadowsocks-rust 的双向互通测试。
