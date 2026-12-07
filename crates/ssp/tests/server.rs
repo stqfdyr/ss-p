@@ -335,6 +335,50 @@ fn every_failed_handshake_looks_the_same() {
     });
 }
 
+/// Opens a connection, sends `bytes` and waits up to 4 s for the server to
+/// end it: how long that took from the connect, and how it ended.
+async fn held_for(
+    server: SocketAddr,
+    bytes: &[u8],
+) -> (Duration, Option<Result<usize, std::io::ErrorKind>>) {
+    let mut stream = TcpStream::connect(server).await.unwrap();
+    let opened = tokio::time::Instant::now();
+    stream.write_all(bytes).await.unwrap();
+    let mut buf = [0u8; 16];
+    let end = timeout(Duration::from_secs(4), stream.read(&mut buf)).await;
+    (opened.elapsed(), end.ok().map(|r| r.map_err(|e| e.kind())))
+}
+
+#[test]
+fn failed_handshakes_end_reject_hold_after_accept() {
+    run(async || {
+        let server = start();
+        let echo = tcp_echo().await;
+        let authenticated = request(echo, 36, b"x", &[]);
+        // reject_hold is 2 s and handshake_timeout 1 s: whether the
+        // handshake failed at once, timed out with nothing sent, or timed
+        // out after a fixed header that authenticated, the reset comes
+        // reject_hold after accept, not after the failure. Timed from the
+        // failure, the timeouts would end at 3 s or later.
+        let (garbage, silent, cut) = tokio::join!(
+            held_for(server.tcp, &[0x5a]),
+            held_for(server.tcp, &[]),
+            held_for(server.tcp, &authenticated[..=request_fixed_len(METHOD)]),
+        );
+        for (name, (took, end)) in [("garbage", garbage), ("silent", silent), ("cut", cut)] {
+            assert_eq!(
+                end,
+                Some(Err(std::io::ErrorKind::ConnectionReset)),
+                "{name}"
+            );
+            assert!(
+                (Duration::from_millis(1800)..Duration::from_millis(2950)).contains(&took),
+                "{name} ended after {took:?}"
+            );
+        }
+    });
+}
+
 #[test]
 fn held_probes_do_not_lock_out_users() {
     run(async || {
