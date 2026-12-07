@@ -37,29 +37,34 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// the query is asked again over TCP.
 const MAX_RESPONSE: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum LookupError {
     /// NXDOMAIN, no address of the family, or not a valid host name.
+    #[error("no address")]
     NotFound,
+    #[error("dns timed out")]
     Timeout,
     /// Every server failed (SERVFAIL, REFUSED, unreachable, malformed).
+    #[error("dns failed")]
     Failed,
     /// Too many lookups in flight.
+    #[error("too many dns lookups")]
     Busy,
     /// Every address is private and `route.block_private` is on.
+    #[error("private destination")]
     Forbidden,
 }
 
 impl From<LookupError> for io::Error {
     fn from(e: LookupError) -> Self {
-        let (kind, msg) = match e {
-            LookupError::NotFound => (io::ErrorKind::NotFound, "no address"),
-            LookupError::Timeout => (io::ErrorKind::TimedOut, "dns timed out"),
-            LookupError::Failed => (io::ErrorKind::Other, "dns failed"),
-            LookupError::Busy => (io::ErrorKind::ResourceBusy, "too many dns lookups"),
-            LookupError::Forbidden => (io::ErrorKind::PermissionDenied, "private destination"),
+        let kind = match e {
+            LookupError::NotFound => io::ErrorKind::NotFound,
+            LookupError::Timeout => io::ErrorKind::TimedOut,
+            LookupError::Failed => io::ErrorKind::Other,
+            LookupError::Busy => io::ErrorKind::ResourceBusy,
+            LookupError::Forbidden => io::ErrorKind::PermissionDenied,
         };
-        io::Error::new(kind, msg)
+        io::Error::new(kind, e)
     }
 }
 
@@ -196,7 +201,7 @@ impl Resolver {
                     }
                 }
                 Err(e) => {
-                    debug!(name = %key.0, ?e, "dns lookup failed");
+                    debug!(name = %key.0, error = %e, "dns lookup failed");
                     Err(e)
                 }
             };

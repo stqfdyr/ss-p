@@ -34,6 +34,7 @@ use crate::{
     keys::{self, Effective},
     logging,
     server::{AbortOnDrop, Live, Reloader, Server, now},
+    stats,
     trace::{TraceArgs, trace_live},
 };
 
@@ -332,6 +333,7 @@ fn rule_sets(live: &Live) -> Vec<RuleSetInfo> {
                 kind,
                 source,
                 rules: set.len(),
+                entries: set.entries(),
                 loaded_at: state.loaded_at,
                 checked_at: state.checked_at,
                 next_check_at: state.next_check_at,
@@ -393,12 +395,14 @@ async fn update_rule_sets(server: &Server, tags: &[String]) -> Result<RuleSetUpd
                     Some(format!("still running after {}s", UPDATE_TIMEOUT.as_secs())),
                 ),
             };
+        let set = live.router().rule_sets().get(index).cloned();
         results.push(RuleSetUpdate {
             tag,
             result,
             // The generation asked; after a reload, the index may be
             // another set's.
-            rules: live.router().rule_sets().get(index).map_or(0, |s| s.len()),
+            rules: set.as_ref().map_or(0, |s| s.len()),
+            entries: set.as_ref().map_or(0, |s| s.entries()),
             error,
         });
     }
@@ -446,7 +450,7 @@ fn status(server: &Server) -> Status {
         pid: std::process::id(),
         started_at: now().saturating_sub(uptime_secs),
         uptime_secs,
-        rss_bytes: rss_bytes(),
+        rss_bytes: stats::rss_bytes(),
         config: live.config.source.as_ref().map(|p| p.display().to_string()),
         reloads: server.reloads.borrow().clone(),
         log_level: server.log_level.get(),
@@ -481,6 +485,7 @@ fn status(server: &Server) -> Status {
             .map(|(tag, set)| RuleSetStatus {
                 tag: tag.clone(),
                 rules: set.len(),
+                entries: set.entries(),
             })
             .collect(),
     }
@@ -492,20 +497,6 @@ struct Envelope<'a> {
     v: u32,
     #[serde(flatten)]
     request: &'a Request,
-}
-
-/// This process's resident memory: `VmRSS` in /proc/self/status.
-fn rss_bytes() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let kib = status
-        .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))?
-        .trim()
-        .strip_suffix("kB")?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    kib.checked_mul(1024)
 }
 
 /// Why a request to a running server failed, and whether it may have been

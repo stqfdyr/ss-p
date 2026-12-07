@@ -23,7 +23,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     convert::Infallible,
-    io,
+    fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     rc::{Rc, Weak},
     task::{Context, Waker},
@@ -52,7 +52,8 @@ use crate::{
     control::{ConnInfo, Transport},
     dial::{families, is_of},
     dns::LookupError,
-    route::{self, Plan, Sniffed, Verdict},
+    logging::{self, access},
+    route::{self, Decided, Plan, Sniffed, Verdict},
     server::{AbortOnDrop, Live, Server, now as unix_time},
     stats::{Counted, Reject, add},
     target::{Target, for_socket, unmap},
@@ -140,13 +141,15 @@ impl Relay {
         }
     }
 
-    /// Ends the sessions `ends` picks; their replay windows stay in `closed`.
-    fn retire(&self, ends: impl Fn(&Session) -> bool) {
+    /// Ends the sessions `ends` picks, for `why`; their replay windows
+    /// stay in `closed`.
+    fn retire(&self, why: SessionEnd, ends: impl Fn(&Session) -> bool) {
         let mut closed = self.closed.borrow_mut();
         self.sessions.borrow_mut().retain(|&id, session| {
             if !ends(session) {
                 return true;
             }
+            session.end.set(why);
             closed.insert(
                 id,
                 Closed {
@@ -156,6 +159,11 @@ impl Relay {
             );
             false
         });
+    }
+
+    /// Ends every session, the server stopping.
+    pub(crate) fn stop(&self) {
+        self.retire(SessionEnd::Stopped, |_| true);
     }
 
     /// Whether `session` is still the one in the table for its client
@@ -168,29 +176,36 @@ impl Relay {
     }
 
     /// Removes the session whose client has been silent longest, if that is
-    /// past `SESSION_KEEP`, to make room for a new one.
-    fn evict(&self, now: Instant) -> Option<u64> {
+    /// past `SESSION_KEEP`, to make room for a new one; whether one went.
+    fn evict(&self, now: Instant) -> bool {
         if self.full_until.get().is_some_and(|until| now < until) {
-            return None;
+            return false;
         }
-        let (id, last_seen) = idlest(
+        let Some((id, last_seen)) = idlest(
             self.sessions
                 .borrow()
                 .values()
                 .map(|s| (s.client_id, s.last_seen.get())),
-        )?;
+        ) else {
+            return false;
+        };
         if client_recent(last_seen, now) {
             // Sessions enter with the present and `last_seen` only moves
             // forward, so none can be evicted sooner.
             self.full_until.set(Some(last_seen + SESSION_KEEP));
-            return None;
+            return false;
         }
-        self.sessions.borrow_mut().remove(&id);
-        Some(id)
+        let evicted = self.sessions.borrow_mut().remove(&id);
+        if let Some(session) = evicted {
+            session.end.set(SessionEnd::Evicted);
+        }
+        true
     }
 }
 
 struct Session {
+    /// The ID `ssp conns` and the log know it by.
+    id: u64,
     client_id: u64,
     key: SessionKey,
     window: RefCell<PacketWindow>,
@@ -213,8 +228,56 @@ struct Session {
     created: Instant,
     up: Cell<u64>,
     down: Cell<u64>,
+    /// Destinations routed, a destination again once it left `memo`.
+    routed: Cell<u64>,
+    end: Cell<SessionEnd>,
     server: Weak<Server>,
     _listed: Registration,
+}
+
+/// Why a session ended, as its access record says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEnd {
+    /// The server stopped.
+    Stopped,
+    /// The client stayed silent past `SESSION_KEEP` and the outbound socket
+    /// past its idle timeout.
+    Idle,
+    /// It made room for a new session at `max_udp_sessions`.
+    Evicted,
+    /// `ssp conns close`.
+    Closed,
+    /// A reload closed its listener.
+    Listener,
+}
+
+impl SessionEnd {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Idle => "idle",
+            Self::Evicted => "evicted",
+            Self::Closed => "closed",
+            Self::Listener => "listener",
+        }
+    }
+}
+
+/// The session's access record, logged when the last task holding it lets go.
+impl Drop for Session {
+    fn drop(&mut self) {
+        access!(
+            id = self.id,
+            peer = %unmap(self.client.get()),
+            session = %format_args!("{:016x}", self.client_id),
+            destinations = self.routed.get(),
+            up = self.up.get(),
+            down = self.down.get(),
+            duration_ms = logging::millis(self.created.elapsed()),
+            end = self.end.get().name(),
+            "udp closed"
+        );
+    }
 }
 
 impl Session {
@@ -228,7 +291,11 @@ impl Session {
         {
             *outbound = None;
         }
-        outbound.is_some() || client_recent(self.last_seen.get(), now)
+        let stays = outbound.is_some() || client_recent(self.last_seen.get(), now);
+        if !stays {
+            self.end.set(SessionEnd::Idle);
+        }
+        stays
     }
 
     /// Sends one datagram to a routed destination, opening the outbound
@@ -244,7 +311,7 @@ impl Session {
             empty @ None => match self.open_outbound(server, route.timeout) {
                 Ok(outbound) => empty.insert(outbound),
                 Err(e) => {
-                    debug!(error = %e, "udp outbound socket");
+                    debug!(id = self.id, error = %e, "udp outbound socket");
                     return;
                 }
             },
@@ -259,7 +326,7 @@ impl Session {
                 add(&self.up, payload.len());
                 outbound.last_active.set(Instant::now());
             }
-            Err(e) => debug!(error = %e, "udp send to {}", route.addr),
+            Err(e) => debug!(id = self.id, to = %route.addr, error = %e, "udp send failed"),
         }
     }
 
@@ -310,7 +377,9 @@ impl Conn for Session {
         if let Some(server) = self.server.upgrade() {
             // Only this session: one evicted while a route task held it may
             // share its client session ID with a newer one.
-            server.udp.retire(|s| std::ptr::eq(s, self));
+            server
+                .udp
+                .retire(SessionEnd::Closed, |s| std::ptr::eq(s, self));
         }
     }
 }
@@ -374,7 +443,7 @@ pub(crate) async fn serve(server: Rc<Server>, listener: Rc<UdpSocket>) {
         };
         if let Err(reason) = handle(&server, &listener, &mut buf[..n], from) {
             server.stats.udp_rejected.add(reason);
-            debug!("udp {from} rejected: {}", reason.name());
+            debug!(peer = %unmap(from), reason = reason.name(), "udp rejected");
         }
     }
 }
@@ -388,9 +457,9 @@ struct Closing {
 
 impl Drop for Closing {
     fn drop(&mut self) {
-        self.server
-            .udp
-            .retire(|s| std::ptr::eq(s.listener.borrow().as_ptr(), Rc::as_ptr(&self.listener)));
+        self.server.udp.retire(SessionEnd::Listener, |s| {
+            std::ptr::eq(s.listener.borrow().as_ptr(), Rc::as_ptr(&self.listener))
+        });
     }
 }
 
@@ -450,13 +519,15 @@ fn handle(
         // The table, not every session still alive: one retired while a
         // route task holds it has given up its place.
         if relay.sessions.borrow().len() >= live.config.limits.max_udp_sessions {
-            let evicted = relay.evict(now).ok_or(Reject::Limit)?;
+            if !relay.evict(now) {
+                return Err(Reject::Limit);
+            }
             server.stats.udp_rejected.add(Reject::Limit);
-            debug!("udp session {evicted:016x} evicted at the session limit");
         }
         relay.closed.borrow_mut().remove(&header.session_id);
         let id = server.next_id();
         let session = Rc::new_cyclic(|me: &Weak<Session>| Session {
+            id,
             client_id: header.session_id,
             key,
             window: RefCell::new(window),
@@ -473,14 +544,22 @@ fn handle(
             created: now,
             up: Cell::new(0),
             down: Cell::new(0),
+            routed: Cell::new(0),
+            end: Cell::new(SessionEnd::Stopped),
             server: Rc::downgrade(server),
             _listed: server.conns.add(id, me.clone()),
         });
+        add(&server.stats.udp_opened, 1);
         relay
             .sessions
             .borrow_mut()
             .insert(header.session_id, Rc::clone(&session));
-        debug!("udp session {:016x} from {from}", header.session_id);
+        debug!(
+            id,
+            peer = %unmap(from),
+            session = %format_args!("{:016x}", header.session_id),
+            "udp open"
+        );
         (session, request)
     };
     session.client.set(from);
@@ -516,10 +595,7 @@ fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, pay
     if matches!(target, Address::Domain(..))
         && let Some(full) = no_room(session, queued, payload.len())
     {
-        debug!(
-            "udp {:016x} to {destination}: {full}, dropped",
-            session.client_id
-        );
+        debug!(id = session.id, target = %destination, reason = full, "udp destination dropped");
         return;
     }
     let pending = Rc::new(Pending::new(destination, payload, Rc::clone(queued)));
@@ -539,10 +615,7 @@ fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, pay
         return;
     }
     if let Some(full) = no_room(session, queued, payload.len()) {
-        debug!(
-            "udp {:016x} to {}: {full}, dropped",
-            session.client_id, pending.target
-        );
+        debug!(id = session.id, target = %pending.target, reason = full, "udp destination dropped");
         return;
     }
     pending.hold();
@@ -568,7 +641,7 @@ fn fits(queued: &Cell<usize>, bytes: usize) -> bool {
 
 /// Routes a new destination, remembers the outcome and sends what queued for it.
 async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) {
-    let route = route_destination(&server, &session, &pending).await;
+    let (route, decided, unreachable) = route_destination(&server, &session, &pending).await;
     // A session retired meanwhile (closed, evicted, swept or its listener
     // gone) sends nothing more.
     if !server.udp.holds(&session) {
@@ -579,9 +652,18 @@ async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) 
         .borrow_mut()
         .retain(|p| !Rc::ptr_eq(p, &pending));
     let target = &pending.target;
-    if route.is_none() {
-        debug!("udp {:016x} to {target}: not sent", session.client_id);
-    }
+    session.routed.set(session.routed.get() + 1);
+    access!(
+        id = session.id,
+        target = %target,
+        protocol = decided.protocol(),
+        sniffed = decided.host(),
+        rule = %decided.rule,
+        action = decided.action,
+        remote = route.map(|r| display(r.addr)),
+        error = unreachable.map(display),
+        "udp routed"
+    );
     remember(&mut session.memo.borrow_mut(), target, route);
     if let Some(route) = route {
         for packet in &pending.queue.borrow().packets {
@@ -747,11 +829,34 @@ pub(crate) fn host_is_dual_stack() -> bool {
     ssp_net::udp_socket(ANY_V6).is_ok()
 }
 
-/// Runs the rules and picks the address to send to.
-async fn route_destination(server: &Server, session: &Session, pending: &Pending) -> Option<Route> {
+/// Why a destination the rules send `direct` (or to a failed `resolve`)
+/// gets nothing sent to it.
+#[derive(Debug, Clone, Copy)]
+enum Unreachable {
+    Lookup(LookupError),
+    /// Every address found is forbidden or of a family the socket lacks.
+    NoAddress,
+}
+
+impl fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lookup(e) => e.fmt(f),
+            Self::NoAddress => f.write_str("no usable address"),
+        }
+    }
+}
+
+/// Runs the rules and picks the address to send to: none when the rules
+/// refuse the destination, or it cannot be reached and why.
+async fn route_destination(
+    server: &Server,
+    session: &Session,
+    pending: &Pending,
+) -> (Option<Route>, Decided, Option<Unreachable>) {
     let live = server.live();
     let sniff = async |rule: &Sniff| Ok::<_, Infallible>(pending.sniff(rule).await);
-    let Ok(Verdict::Direct(plan)) = route::decide(
+    let Ok(decision) = route::decide(
         &live,
         Network::Udp,
         session.client.get(),
@@ -759,11 +864,24 @@ async fn route_destination(server: &Server, session: &Session, pending: &Pending
         sniff,
         None,
     )
-    .await
-    else {
-        return None;
+    .await;
+    let (verdict, decided) = decision.split();
+    let plan = match verdict {
+        Verdict::Direct(plan) => plan,
+        Verdict::Unresolved(e) => return (None, decided, Some(Unreachable::Lookup(e))),
+        Verdict::Block | Verdict::Reject(_) => return (None, decided, None),
     };
-    route_plan(&live, &plan, server.udp.dual_stack, |_| ()).await
+    let mut failed = None;
+    let route = route_plan(&live, &plan, server.udp.dual_stack, |skipped| {
+        if let Skipped::Lookup(_, e) = skipped {
+            failed = Some(e);
+        }
+    })
+    .await;
+    let unreachable = route
+        .is_none()
+        .then(|| failed.map_or(Unreachable::NoAddress, Unreachable::Lookup));
+    (route, decided, unreachable)
 }
 
 /// What `route_plan` passed over on the way, for `ssp route trace`.
@@ -902,14 +1020,14 @@ async fn replies(
                 Ok(received) => received,
                 Err(e) => {
                     if e.kind() != io::ErrorKind::WouldBlock {
-                        debug!(error = %e, "udp outbound receive");
+                        debug!(id = session.id, error = %e, "udp outbound receive");
                     }
                     break;
                 }
             };
             last_active.set(Instant::now());
             if n > MAX_REPLY_PAYLOAD {
-                debug!("udp reply from {from} over {MAX_REPLY_PAYLOAD} bytes: dropped");
+                debug!(id = session.id, from = %unmap(from), "udp reply too long: dropped");
                 continue;
             }
             let source = unmap(from);
@@ -943,7 +1061,7 @@ async fn replies(
                     add(&server.stats.bytes_down, n);
                     add(&session.down, n);
                 }
-                Err(e) => debug!(error = %e, "udp reply to {client}"),
+                Err(e) => debug!(id = session.id, error = %e, "udp reply failed"),
             }
         }
     }

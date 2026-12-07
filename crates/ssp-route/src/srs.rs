@@ -53,7 +53,11 @@ pub(crate) const ITEM_FINAL: u8 = 0xFF;
 pub(crate) const PREFIX_LABEL: u8 = b'\r';
 pub(crate) const ROOT_LABEL: u8 = b'\n';
 
-pub(crate) fn read(bytes: &[u8], client_only: &mut Vec<&'static str>) -> Result<Vec<Matcher>> {
+/// The rules, and the list entries they hold.
+pub(crate) fn read(
+    bytes: &[u8],
+    client_only: &mut Vec<&'static str>,
+) -> Result<(Vec<Matcher>, usize)> {
     let (_, body) = inflate(bytes)?;
     let mut r = Reader {
         buf: &body,
@@ -61,9 +65,10 @@ pub(crate) fn read(bytes: &[u8], client_only: &mut Vec<&'static str>) -> Result<
         budget: Budget::new(),
     };
     let count = r.count(2)?;
-    (0..count)
+    let rules = (0..count)
         .map(|i| r.rule(0).map_err(|e| e.at(format_args!("rules[{i}]"))))
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok((rules, r.budget.entries_spent()))
 }
 
 /// Recovers source-format rules, as sing-box `rule-set decompile` does:
@@ -773,7 +778,7 @@ mod tests {
     use super::*;
 
     fn read_ok(bytes: &[u8]) -> Result<Vec<Matcher>> {
-        read(bytes, &mut Vec::new())
+        read(bytes, &mut Vec::new()).map(|(rules, _)| rules)
     }
 
     fn zlib(body: &[u8]) -> Vec<u8> {

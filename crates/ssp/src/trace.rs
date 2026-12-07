@@ -117,10 +117,10 @@ pub(crate) async fn trace_live(
                 && route::sniffs(&rule.sniffers, *protocol)
         }))
     };
-    let Ok(verdict) =
+    let Ok(decision) =
         route::decide(live, args.network, source, &target, sniff, Some(&mut steps)).await;
     let mut lines = Vec::new();
-    let (outcome, verdict) = match verdict {
+    let (outcome, verdict) = match decision.verdict {
         Verdict::Block => (Outcome::Block, "block".to_owned()),
         Verdict::Reject(method) => (
             Outcome::Reject,

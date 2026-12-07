@@ -791,9 +791,12 @@ mod tests {
         assert_eq!(overlaid.config["log"]["level"].as_str(), Some("warn"));
         assert_eq!(
             Vec::from_iter(values.defaults.iter().filter(|k| k.starts_with("log"))),
-            ["log", "log.level"]
+            ["log", "log.access", "log.format", "log.level"]
         );
-        assert!(!overlaid.defaults.iter().any(|k| k.starts_with("log")));
+        assert_eq!(
+            Vec::from_iter(overlaid.defaults.iter().filter(|k| k.starts_with("log"))),
+            ["log.access", "log.format"]
+        );
         assert_eq!(overlaid.defaults.len(), values.defaults.len() - 2);
         overlaid.overlay(&["psk", "x"], 1.into());
         overlaid.overlay(&[], 1.into());

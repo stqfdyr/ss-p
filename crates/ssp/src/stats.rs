@@ -1,7 +1,7 @@
-//! Counters, and the periodic summary of rejected traffic.
+//! Counters, and what the periodic `stats` line reports of them.
 //!
 //! Probes and replays are routine on the open internet, so each one is only
-//! logged at debug level; operators see one summary line per interval.
+//! logged at debug level; operators see them counted in the `stats` line.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -141,13 +141,63 @@ pub(crate) struct Stats {
     pub(crate) tcp_rejected: Counter,
     /// Across all listeners; each session holds a [`Counted`].
     pub(crate) udp_sessions: Rc<Cell<usize>>,
+    /// Sessions opened since start.
+    pub(crate) udp_opened: Cell<u64>,
     pub(crate) udp_rejected: Counter,
     pub(crate) bytes_up: Cell<u64>,
     pub(crate) bytes_down: Cell<u64>,
 }
 
+impl Stats {
+    pub(crate) fn totals(&self) -> Totals {
+        Totals {
+            tcp: self.tcp_accepted.get(),
+            udp: self.udp_opened.get(),
+            up: self.bytes_up.get(),
+            down: self.bytes_down.get(),
+        }
+    }
+}
+
+/// Running totals since start, whose differences a `stats` line reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Totals {
+    /// TCP connections accepted, probes included.
+    pub(crate) tcp: u64,
+    /// UDP sessions opened.
+    pub(crate) udp: u64,
+    pub(crate) up: u64,
+    pub(crate) down: u64,
+}
+
+impl Totals {
+    /// What happened between `earlier` and these; the counters wrap.
+    pub(crate) const fn since(self, earlier: Self) -> Self {
+        Self {
+            tcp: self.tcp.wrapping_sub(earlier.tcp),
+            udp: self.udp.wrapping_sub(earlier.udp),
+            up: self.up.wrapping_sub(earlier.up),
+            down: self.down.wrapping_sub(earlier.down),
+        }
+    }
+}
+
 pub(crate) fn add(cell: &Cell<u64>, n: usize) {
     cell.set(cell.get().wrapping_add(n as u64));
+}
+
+/// This process's resident memory: `VmRSS` in /proc/self/status.
+pub(crate) fn rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    kib.checked_mul(1024)
 }
 
 #[cfg(test)]
@@ -195,6 +245,38 @@ mod tests {
         assert_eq!(counter.totals().to_string(), "malformed=1 auth=2 limit=1");
         assert_eq!(counter.totals().get("auth"), 2);
         assert_eq!(counter.totals().0.len(), Reject::ALL.len());
+    }
+
+    #[test]
+    fn totals_differ_across_a_wrap() {
+        let earlier = Totals {
+            tcp: u64::MAX,
+            udp: 3,
+            up: 10,
+            down: 0,
+        };
+        let later = Totals {
+            tcp: 1,
+            udp: 3,
+            up: 15,
+            down: 7,
+        };
+        let period = later.since(earlier);
+        assert_eq!(
+            period,
+            Totals {
+                tcp: 2,
+                udp: 0,
+                up: 5,
+                down: 7
+            }
+        );
+        assert_eq!(later.since(later), Totals::default());
+    }
+
+    #[test]
+    fn rss_is_read() {
+        assert!(rss_bytes().is_some_and(|b| b > 0));
     }
 
     #[test]

@@ -1,24 +1,54 @@
-//! Logging to stderr, with a level that reloads can change.
+//! Logging to stderr, one event per line: logfmt text or JSON. Level, format
+//! and the access records follow the configuration on every reload.
+//!
+//! Field names and values are an interface: `ssp log` reads them back, and
+//! so may anything else that parses the log.
 
 use std::{
-    fmt,
+    fmt::{self, Write as _},
     os::{fd::AsFd, unix::fs::MetadataExt as _},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
-use tracing::{Event, Level, Subscriber, level_filters::LevelFilter};
+use tracing::{
+    Event, Level, Subscriber,
+    field::{Field, Visit},
+    level_filters::LevelFilter,
+};
 use tracing_subscriber::{
     Registry,
-    fmt::{FmtContext, FormatEvent, FormatFields, format::Writer},
+    fmt::{
+        FmtContext, FormatEvent, FormatFields,
+        format::Writer,
+        time::{FormatTime as _, SystemTime},
+    },
     layer::SubscriberExt as _,
     registry::LookupSpan,
     reload,
     util::SubscriberInitExt as _,
 };
 
-use crate::config::LogLevel;
+use crate::config::{LogConfig, LogFormat, LogLevel};
 
 static LEVEL: OnceLock<reload::Handle<LevelFilter, Registry>> = OnceLock::new();
+static JSON: AtomicBool = AtomicBool::new(false);
+static ACCESS: AtomicBool = AtomicBool::new(false);
+
+/// Logs an access record: at info when `log.access` is on, else at debug.
+macro_rules! access {
+    ($($event:tt)+) => {
+        if $crate::logging::access_on() {
+            ::tracing::info!($($event)+)
+        } else {
+            ::tracing::debug!($($event)+)
+        }
+    };
+}
+pub(crate) use access;
 
 fn filter(level: LogLevel) -> LevelFilter {
     match level {
@@ -30,27 +60,29 @@ fn filter(level: LogLevel) -> LevelFilter {
     }
 }
 
-/// Installs the global subscriber. When stderr is the journal, lines carry
-/// no timestamp (journald adds its own) and no colour, and start with their
-/// syslog priority so `journalctl -p` can filter them.
-pub fn init(level: LogLevel) {
-    let (layer, handle) = reload::Layer::new(filter(level));
-    let format = tracing_subscriber::fmt::layer()
-        .with_target(false)
-        .with_writer(std::io::stderr);
-    let registry = tracing_subscriber::registry().with(layer);
-    if is_journal(std::io::stderr()) {
-        let plain = tracing_subscriber::fmt::format()
-            .with_target(false)
-            .without_time()
-            .with_ansi(false);
-        registry
-            .with(format.with_ansi(false).event_format(Journal(plain)))
-            .init();
-    } else {
-        registry.with(format).init();
-    }
+/// Installs the global subscriber. When stderr is the journal, text lines
+/// carry no timestamp (journald adds its own) and every line starts with its
+/// syslog priority, so `journalctl -p` can filter them.
+pub fn init(config: &LogConfig) {
+    let (level, handle) = reload::Layer::new(filter(config.level));
+    let lines = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .event_format(Line {
+            journal: is_journal(std::io::stderr()),
+        });
+    tracing_subscriber::registry()
+        .with(level)
+        .with(lines)
+        .init();
     let _ = LEVEL.set(handle);
+    apply(config);
+}
+
+/// Applies the format and the access switch; the level is the caller's,
+/// since `ssp log level` can hold it apart from the configuration.
+pub(crate) fn apply(config: &LogConfig) {
+    JSON.store(config.format == LogFormat::Json, Ordering::Relaxed);
+    ACCESS.store(config.access, Ordering::Relaxed);
 }
 
 /// Changes the level; does nothing when [`init`] was not called.
@@ -58,6 +90,16 @@ pub(crate) fn set_level(level: LogLevel) {
     if let Some(handle) = LEVEL.get() {
         let _ = handle.reload(filter(level));
     }
+}
+
+/// Whether access records are logged at info.
+pub(crate) fn access_on() -> bool {
+    ACCESS.load(Ordering::Relaxed)
+}
+
+/// Whole milliseconds, as durations are logged.
+pub(crate) fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Whether `stream` (stdout or stderr) is the stream systemd connected to the
@@ -102,29 +144,217 @@ const fn priority_prefix(level: Level) -> &'static str {
     }
 }
 
-/// Puts the priority prefix in front of every line of each event: journald
-/// stores each line as an entry of its own.
-struct Journal<F>(F);
+/// Formats an event as one line: logfmt text (`time LEVEL message
+/// key=value...`) or a JSON object (`time`, `level`, `msg`, then the
+/// fields). Only a text message can span lines; under journald each of its
+/// lines gets the priority prefix, since journald stores each as an entry.
+struct Line {
+    journal: bool,
+}
 
-impl<S, N, F> FormatEvent<S, N> for Journal<F>
+impl<S, N> FormatEvent<S, N> for Line
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
     N: for<'a> FormatFields<'a> + 'static,
-    F: FormatEvent<S, N>,
 {
     fn format_event(
         &self,
-        ctx: &FmtContext<'_, S, N>,
+        _: &FmtContext<'_, S, N>,
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        let mut lines = Prefixed {
-            inner: &mut writer,
-            prefix: priority_prefix(*event.metadata().level()),
-            line_start: true,
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let level = *event.metadata().level();
+        let json = JSON.load(Ordering::Relaxed);
+        // journald stamps text lines itself; JSON keeps its own for tools
+        // that read the message alone.
+        let mut time = String::new();
+        if json || !self.journal {
+            SystemTime.format_time(&mut Writer::new(&mut time))?;
+        }
+        let line = Record {
+            time: &time,
+            level,
+            fields: &fields,
         };
-        self.0.format_event(ctx, Writer::new(&mut lines), event)
+        if self.journal {
+            let mut lines = Prefixed {
+                inner: &mut writer,
+                prefix: priority_prefix(level),
+                line_start: true,
+            };
+            line.write(&mut lines, json)
+        } else {
+            line.write(&mut writer, json)
+        }
     }
+}
+
+/// One event, ready to write.
+struct Record<'a> {
+    /// Empty when the line carries no timestamp.
+    time: &'a str,
+    level: Level,
+    fields: &'a Fields,
+}
+
+impl Record<'_> {
+    fn write(&self, w: &mut impl fmt::Write, json: bool) -> fmt::Result {
+        if json {
+            self.write_json(w)
+        } else {
+            self.write_text(w)
+        }
+    }
+
+    fn write_text(&self, w: &mut impl fmt::Write) -> fmt::Result {
+        if !self.time.is_empty() {
+            write!(w, "{} ", self.time)?;
+        }
+        w.write_str(self.level.as_str())?;
+        if !self.fields.message.is_empty() {
+            write!(w, " {}", self.fields.message)?;
+        }
+        for (name, value) in &self.fields.values {
+            write!(w, " {name}=")?;
+            match value {
+                Value::Bare(s) => w.write_str(s)?,
+                Value::Text(s) => logfmt_value(w, s)?,
+            }
+        }
+        w.write_char('\n')
+    }
+
+    fn write_json(&self, w: &mut impl fmt::Write) -> fmt::Result {
+        w.write_str("{\"time\":")?;
+        json_string(w, self.time)?;
+        w.write_str(",\"level\":")?;
+        json_string(w, level_name(self.level))?;
+        w.write_str(",\"msg\":")?;
+        json_string(w, &self.fields.message)?;
+        for (name, value) in &self.fields.values {
+            w.write_char(',')?;
+            json_string(w, name)?;
+            w.write_char(':')?;
+            match value {
+                Value::Bare(s) => w.write_str(s)?,
+                Value::Text(s) => json_string(w, s)?,
+            }
+        }
+        w.write_str("}\n")
+    }
+}
+
+/// The level as the configuration names it.
+const fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::ERROR => "error",
+        Level::WARN => "warn",
+        Level::INFO => "info",
+        Level::DEBUG => "debug",
+        Level::TRACE => "trace",
+    }
+}
+
+/// An event's message and its other fields, in the order written.
+#[derive(Debug, Default)]
+struct Fields {
+    message: String,
+    values: Vec<(&'static str, Value)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Value {
+    /// A number or boolean: written as it is in both formats.
+    Bare(String),
+    Text(String),
+}
+
+impl Visit for Fields {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            let _ = write!(self.message, "{value:?}");
+        } else {
+            self.values
+                .push((field.name(), Value::Text(format!("{value:?}"))));
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message.push_str(value);
+        } else {
+            self.values
+                .push((field.name(), Value::Text(value.to_owned())));
+        }
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.values
+            .push((field.name(), Value::Bare(value.to_string())));
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.values
+            .push((field.name(), Value::Bare(value.to_string())));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.values
+            .push((field.name(), Value::Bare(value.to_string())));
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        // JSON has no NaN or infinity.
+        let value = if value.is_finite() {
+            Value::Bare(value.to_string())
+        } else {
+            Value::Text(value.to_string())
+        };
+        self.values.push((field.name(), value));
+    }
+}
+
+/// A logfmt value: bare when it is a run of printable characters other than
+/// `"` and `=`, else quoted with `\`, `"` and control characters escaped.
+fn logfmt_value(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
+    let bare = !s.is_empty()
+        && s.chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && c != '"' && c != '=');
+    if bare {
+        return w.write_str(s);
+    }
+    w.write_char('"')?;
+    for c in s.chars() {
+        match c {
+            '"' => w.write_str("\\\"")?,
+            '\\' => w.write_str("\\\\")?,
+            '\n' => w.write_str("\\n")?,
+            '\r' => w.write_str("\\r")?,
+            '\t' => w.write_str("\\t")?,
+            c if c.is_control() => write!(w, "\\u{{{:x}}}", u32::from(c))?,
+            c => w.write_char(c)?,
+        }
+    }
+    w.write_char('"')
+}
+
+/// A JSON string (RFC 8259 7).
+fn json_string(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
+    w.write_char('"')?;
+    for c in s.chars() {
+        match c {
+            '"' => w.write_str("\\\"")?,
+            '\\' => w.write_str("\\\\")?,
+            '\n' => w.write_str("\\n")?,
+            '\r' => w.write_str("\\r")?,
+            '\t' => w.write_str("\\t")?,
+            c if u32::from(c) < 0x20 => write!(w, "\\u{:04x}", u32::from(c))?,
+            c => w.write_char(c)?,
+        }
+    }
+    w.write_char('"')
 }
 
 /// Writes `prefix` at the start of every line passing through.
@@ -152,9 +382,77 @@ impl<W: fmt::Write> fmt::Write for Prefixed<'_, W> {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
-
     use super::*;
+
+    fn record(fields: &Fields, json: bool) -> String {
+        let mut out = String::new();
+        Record {
+            time: "2026-12-08T00:00:00.000000Z",
+            level: Level::INFO,
+            fields,
+        }
+        .write(&mut out, json)
+        .unwrap();
+        out
+    }
+
+    fn sample() -> Fields {
+        Fields {
+            message: "tcp closed".to_owned(),
+            values: vec![
+                ("id", Value::Bare("7".to_owned())),
+                ("target", Value::Text("example.com:443".to_owned())),
+                ("error", Value::Text("reset by \"peer\"\n=\\".to_owned())),
+                ("empty", Value::Text(String::new())),
+            ],
+        }
+    }
+
+    #[test]
+    fn text_is_logfmt_with_values_quoted_only_when_needed() {
+        assert_eq!(
+            record(&sample(), false),
+            "2026-12-08T00:00:00.000000Z INFO tcp closed id=7 target=example.com:443 \
+             error=\"reset by \\\"peer\\\"\\n=\\\\\" empty=\"\"\n"
+        );
+    }
+
+    #[test]
+    fn json_is_one_object_per_line_with_numbers_bare() {
+        let line = record(&sample(), true);
+        assert_eq!(line.matches('\n').count(), 1);
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["level"], "info");
+        assert_eq!(value["msg"], "tcp closed");
+        assert_eq!(value["id"], 7);
+        assert_eq!(value["error"], "reset by \"peer\"\n=\\");
+        assert_eq!(value["empty"], "");
+    }
+
+    #[test]
+    fn json_escapes_every_control_character() {
+        let all: String = (0u8..0x20).map(char::from).collect();
+        let mut out = String::new();
+        json_string(&mut out, &all).unwrap();
+        assert_eq!(serde_json::from_str::<String>(&out).unwrap(), all);
+    }
+
+    #[test]
+    fn text_without_a_time_starts_with_the_level() {
+        let fields = Fields {
+            message: "serving".to_owned(),
+            values: Vec::new(),
+        };
+        let mut out = String::new();
+        Record {
+            time: "",
+            level: Level::WARN,
+            fields: &fields,
+        }
+        .write(&mut out, false)
+        .unwrap();
+        assert_eq!(out, "WARN serving\n");
+    }
 
     #[test]
     fn every_line_gets_the_prefix_however_it_is_split() {

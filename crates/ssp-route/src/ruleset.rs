@@ -117,6 +117,10 @@ impl Budget {
         spend(&mut self.entries, n, MAX_ENTRIES, "list entries")
     }
 
+    pub(crate) const fn entries_spent(&self) -> usize {
+        MAX_ENTRIES - self.entries
+    }
+
     pub(crate) fn entry_bytes(&mut self, n: usize) -> Result<()> {
         spend(
             &mut self.entry_bytes,
@@ -196,6 +200,7 @@ fn spend(left: &mut usize, n: usize, max: usize, what: &str) -> Result<()> {
 #[derive(Debug, Default)]
 pub struct RuleSet {
     rules: Box<[Matcher]>,
+    entries: usize,
     client_only: Vec<&'static str>,
 }
 
@@ -221,7 +226,7 @@ impl RuleSet {
                     .map_err(|e| e.at(format_args!("rules[{i}]")))
             })
             .collect::<Result<_>>()?;
-        Ok(Self::new(rules, client_only))
+        Ok(Self::new(rules, budget.entries_spent(), client_only))
     }
 
     /// Parses a source-format (JSON) rule-set.
@@ -239,15 +244,17 @@ impl RuleSet {
     /// Malformed, truncated or oversized data, or an invalid rule.
     pub fn from_binary(bytes: &[u8]) -> Result<Self> {
         let mut client_only = Vec::new();
-        let rules = srs::read(bytes, &mut client_only).map_err(|e| e.at("rule-set binary"))?;
-        Ok(Self::new(rules, client_only))
+        let (rules, entries) =
+            srs::read(bytes, &mut client_only).map_err(|e| e.at("rule-set binary"))?;
+        Ok(Self::new(rules, entries, client_only))
     }
 
-    fn new(rules: Vec<Matcher>, mut client_only: Vec<&'static str>) -> Self {
+    fn new(rules: Vec<Matcher>, entries: usize, mut client_only: Vec<&'static str>) -> Self {
         client_only.sort_unstable();
         client_only.dedup();
         Self {
             rules: rules.into_boxed_slice(),
+            entries,
             client_only,
         }
     }
@@ -259,9 +266,17 @@ impl RuleSet {
         &self.client_only
     }
 
+    /// Top-level rules. Published sets are mostly one rule holding every entry.
     #[must_use]
     pub fn len(&self) -> usize {
         self.rules.len()
+    }
+
+    /// List entries in every rule: names, keywords, patterns, CIDRs, ports...
+    /// What a set holds, where [`RuleSet::len`] says little.
+    #[must_use]
+    pub fn entries(&self) -> usize {
+        self.entries
     }
 
     #[must_use]

@@ -299,7 +299,7 @@ fn generate_psk(out: Out, method: &str) -> Result<(), Failure> {
 
 fn run(path: &Path) -> Result<(), Failure> {
     let config = load(path)?;
-    logging::init(config.log.level);
+    logging::init(&config.log);
     for warning in &config.route.warnings {
         warn!("{warning}");
     }

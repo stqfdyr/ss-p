@@ -4,6 +4,7 @@
 use std::{
     cell::RefCell,
     collections::VecDeque,
+    fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
@@ -36,6 +37,72 @@ pub(crate) enum Verdict {
     Reject(RejectMethod),
     /// A `resolve` rule failed: the destination is unusable.
     Unresolved(LookupError),
+}
+
+impl Verdict {
+    /// The `action` access records report.
+    pub(crate) const fn name(&self) -> &'static str {
+        match self {
+            Self::Direct(_) => "direct",
+            Self::Block => "block",
+            Self::Reject(RejectMethod::Default) => "reject",
+            Self::Reject(RejectMethod::Drop) => "drop",
+            Self::Unresolved(_) => "unresolved",
+        }
+    }
+}
+
+/// What the rules made of one destination, and what decided it.
+#[derive(Debug)]
+pub(crate) struct Decision {
+    pub(crate) verdict: Verdict,
+    pub(crate) rule: Decider,
+    pub(crate) sniffed: Option<Sniffed>,
+}
+
+/// The rule whose action ended a decision: an index into `route.rules`, or
+/// `final`, as `ssp route trace` numbers them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Decider(pub(crate) Option<usize>);
+
+impl fmt::Display for Decider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(index) => index.fmt(f),
+            None => f.write_str("final"),
+        }
+    }
+}
+
+/// What a decision reports in an access record: the rule and its action,
+/// with the protocol and host a sniff found.
+#[derive(Debug, Clone)]
+pub(crate) struct Decided {
+    pub(crate) rule: Decider,
+    pub(crate) action: &'static str,
+    pub(crate) sniffed: Option<Sniffed>,
+}
+
+impl Decided {
+    pub(crate) fn protocol(&self) -> Option<&'static str> {
+        self.sniffed.as_ref().map(|(p, _)| p.name())
+    }
+
+    pub(crate) fn host(&self) -> Option<&str> {
+        self.sniffed.as_ref().and_then(|(_, h)| h.as_deref())
+    }
+}
+
+impl Decision {
+    /// The verdict, and what an access record reports about it.
+    pub(crate) fn split(self) -> (Verdict, Decided) {
+        let decided = Decided {
+            rule: self.rule,
+            action: self.verdict.name(),
+            sniffed: self.sniffed,
+        };
+        (self.verdict, decided)
+    }
 }
 
 /// How to reach the destination.
@@ -104,7 +171,7 @@ pub(crate) async fn decide<E>(
     target: &Target,
     mut sniff: impl AsyncFnMut(&Sniff) -> Result<Option<Sniffed>, E>,
     mut trace: Option<&mut Vec<String>>,
-) -> Result<Verdict, E> {
+) -> Result<Decision, E> {
     let route = &live.config.route;
     let router = live.router();
     let mut buf = [0u8; MAX_DOMAIN_LEN];
@@ -114,87 +181,92 @@ pub(crate) async fn decide<E>(
     let mut strategy = live.config.dns.strategy.0;
     let mut sniffed: Option<Sniffed> = None;
     let mut from = 0;
-    let outbound = loop {
-        let destination = match &target {
-            Target::Ip(addr) => Destination::Ip(*addr),
-            Target::Domain(host, port) => {
-                Destination::Domain(normalize_domain(host, &mut buf).unwrap_or(host), *port)
-            }
-        };
-        let md = Metadata {
-            network,
-            source: unmap(source),
-            destination,
-            sniffed_domain: sniffed.as_ref().and_then(|(_, d)| d.as_deref()),
-            protocol: sniffed.as_ref().map(|(p, _)| *p),
-            resolved: resolved.as_deref().unwrap_or(&[]),
-        };
-        let Some((index, action)) = router.first_match(from, &md) else {
+    let (verdict, rule) = 'decided: {
+        let (outbound, rule) = loop {
+            let destination = match &target {
+                Target::Ip(addr) => Destination::Ip(*addr),
+                Target::Domain(host, port) => {
+                    Destination::Domain(normalize_domain(host, &mut buf).unwrap_or(host), *port)
+                }
+            };
+            let md = Metadata {
+                network,
+                source: unmap(source),
+                destination,
+                sniffed_domain: sniffed.as_ref().and_then(|(_, d)| d.as_deref()),
+                protocol: sniffed.as_ref().map(|(p, _)| *p),
+                resolved: resolved.as_deref().unwrap_or(&[]),
+            };
+            let Some((index, action)) = router.first_match(from, &md) else {
+                note(&mut trace, || {
+                    format!("final: {}", OUTBOUNDS[route.final_outbound])
+                });
+                break (route.final_outbound, None);
+            };
             note(&mut trace, || {
-                format!("final: {}", OUTBOUNDS[route.final_outbound])
+                format!("rules[{index}] {}", describe(action))
             });
-            break route.final_outbound;
-        };
-        note(&mut trace, || {
-            format!("rules[{index}] {}", describe(action))
-        });
-        from = index + 1;
-        match action {
-            Action::Route {
-                outbound,
-                options: o,
-            } => {
-                apply(o, &mut target, &mut resolved, &mut options);
-                break *outbound;
-            }
-            Action::RouteOptions(o) => apply(o, &mut target, &mut resolved, &mut options),
-            Action::Reject(r) => {
-                return Ok(Verdict::Reject(reject_method(live, index, *r, &mut trace)));
-            }
-            Action::Resolve(r) => {
-                if let Destination::Domain(name, _) = destination {
-                    strategy = r.strategy;
-                    match resolve(live, name, r).await {
-                        Ok(addrs) => {
-                            note(&mut trace, || format!("  resolved: {addrs:?}"));
-                            resolved = Some(addrs);
+            from = index + 1;
+            match action {
+                Action::Route {
+                    outbound,
+                    options: o,
+                } => {
+                    apply(o, &mut target, &mut resolved, &mut options);
+                    break (*outbound, Some(index));
+                }
+                Action::RouteOptions(o) => apply(o, &mut target, &mut resolved, &mut options),
+                Action::Reject(r) => {
+                    let method = reject_method(live, index, *r, &mut trace);
+                    break 'decided (Verdict::Reject(method), Some(index));
+                }
+                Action::Resolve(r) => {
+                    if let Destination::Domain(name, _) = destination {
+                        strategy = r.strategy;
+                        match resolve(live, name, r).await {
+                            Ok(addrs) => {
+                                note(&mut trace, || format!("  resolved: {addrs:?}"));
+                                resolved = Some(addrs);
+                            }
+                            Err(e) => break 'decided (Verdict::Unresolved(e), Some(index)),
                         }
-                        Err(e) => return Ok(Verdict::Unresolved(e)),
+                    } else {
+                        note(&mut trace, || {
+                            "  not a domain: nothing to resolve".to_owned()
+                        });
                     }
-                } else {
-                    note(&mut trace, || {
-                        "  not a domain: nothing to resolve".to_owned()
-                    });
+                }
+                Action::Sniff(s) => {
+                    if sniffed.is_some() {
+                        note(&mut trace, || "  already sniffed".to_owned());
+                    } else if network == Network::Tcp && server_speaks_first(target.port()) {
+                        note(&mut trace, || {
+                            "  not sniffed: the server speaks first on this port".to_owned()
+                        });
+                    } else {
+                        sniffed = sniff(s).await?;
+                        note(&mut trace, || describe_sniffed(sniffed.as_ref()));
+                    }
                 }
             }
-            Action::Sniff(s) => {
-                if sniffed.is_some() {
-                    note(&mut trace, || "  already sniffed".to_owned());
-                } else if network == Network::Tcp && server_speaks_first(target.port()) {
-                    note(&mut trace, || {
-                        "  not sniffed: the server speaks first on this port".to_owned()
-                    });
-                } else {
-                    sniffed = sniff(s).await?;
-                    note(&mut trace, || match &sniffed {
-                        Some((p, Some(d))) => format!("  sniffed: {} {d}", p.name()),
-                        Some((p, None)) => format!("  sniffed: {}, no domain", p.name()),
-                        None => "  sniffed: nothing".to_owned(),
-                    });
-                }
-            }
+        };
+        if outbound == OUTBOUND_BLOCK {
+            break 'decided (Verdict::Block, rule);
         }
+        let plan = Plan {
+            target,
+            resolved,
+            strategy,
+            fallback_delay: options.fallback_delay,
+            udp_timeout: options.udp_timeout,
+        };
+        (Verdict::Direct(plan), rule)
     };
-    if outbound == OUTBOUND_BLOCK {
-        return Ok(Verdict::Block);
-    }
-    Ok(Verdict::Direct(Plan {
-        target,
-        resolved,
-        strategy,
-        fallback_delay: options.fallback_delay,
-        udp_timeout: options.udp_timeout,
-    }))
+    Ok(Decision {
+        verdict,
+        rule: Decider(rule),
+        sniffed,
+    })
 }
 
 /// Applies a matched rule's route options: the overrides to the target at
@@ -255,6 +327,15 @@ fn degrade(r: ssp_route::Reject, flooded: impl FnOnce() -> bool) -> RejectMethod
 fn note(trace: &mut Option<&mut Vec<String>>, line: impl FnOnce() -> String) {
     if let Some(trace) = trace {
         trace.push(line());
+    }
+}
+
+/// What a sniff found, as `ssp route trace` shows it.
+fn describe_sniffed(sniffed: Option<&Sniffed>) -> String {
+    match sniffed {
+        Some((p, Some(d))) => format!("  sniffed: {} {d}", p.name()),
+        Some((p, None)) => format!("  sniffed: {}, no domain", p.name()),
+        None => "  sniffed: nothing".to_owned(),
     }
 }
 
