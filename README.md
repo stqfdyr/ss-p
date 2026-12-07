@@ -12,7 +12,7 @@ Rust 实现的 Shadowsocks 2022（[SIP022](https://github.com/Shadowsocks-NET/sh
 - **分流**：路由规则与规则集兼容 sing-box 的格式，支持源格式 JSON 和二进制 `.srs`（v1–v5）。本地规则集文件改了自动重载；远程规则集定时更新，用 ETag 复验，下载失败时继续用缓存。动作有 `route`、`route-options`、`reject`、`resolve`、`sniff`，可嗅探 TLS、HTTP 和跨数据报的 QUIC。
 - **出站防护**：默认拒绝连回环、私网、链路本地等地址，域名解析出来的地址同样检查。本机自己的公网地址不在其列（同机托管的网站照常可达），只想本机访问的服务请绑在 `127.0.0.1`，不要只靠防火墙挡外部。
 - **DNS**：内置解析器与缓存，支持过期仍可用（stale）、负缓存，连接时用 Happy Eyeballs。
-- **运维**：SIGHUP 或 `ssp reload` 热重载，已有连接不断；控制 socket 提供计数、连接列表、按 ID 关闭连接；`ssp route trace` 显示一个目的地址依次命中哪些规则；附带 systemd 单元，含完整的沙箱加固。
+- **运维**：SIGHUP 或 `ssp reload` 热重载，已有连接不断；控制 socket 提供计数、连接列表与关闭、规则集状态与立即更新、DNS 查询、临时日志级别；`ssp route trace` 显示一个目的地址依次命中哪些规则；`ssp config` 查改配置并保留注释，`ssp probe`、`ssp doctor` 像客户端一样自检；命令都可加 `--json`。附带 systemd 单元，含完整的沙箱加固。
 - **实现**：tokio 单线程运行时；协议核心（`ss2022`）与路由（`ssp-route`）是不做 IO 的独立 crate；`unsafe` 只出现在 `ssp-net`。测试包括 fuzz、proptest、从 shadowsocks-rust 抓下来的已知答案向量，以及与 shadowsocks-rust 的双向互通测试。
 
 不做：chacha20 方法、SIP023 多用户、UDP over TCP、多路复用、代理出站。
@@ -80,7 +80,7 @@ install -m 644 ssp.service /etc/systemd/system/ssp.service
 systemctl daemon-reload && systemctl enable --now ssp
 ```
 
-单元用 `MemoryMax=50%` 给整个服务设了内存上限，超出时只杀 ssp 并由 systemd 重启，不波及同机的其他服务；机器只跑 ssp 时可以用 drop-in 调高。
+单元用 `MemoryMax=50%` 给整个服务设了内存上限，超出时只杀 ssp 并由 systemd 重启，不波及同机的其他服务；机器只跑 ssp 时可以用 drop-in 调高。每条 TCP 连接的用户态缓冲最多约 147 KB，`limits.max_connections` 默认的 4096 条全部满载约 600 MB，另有内核的 socket 缓冲，内存小的机器按内存调低 `max_connections`。
 
 `systemctl reload ssp` 重读配置；配置有错时 reload 失败，原因在 journal 里，运行中的服务不受影响。
 
@@ -137,12 +137,12 @@ ssp version
 ssp commands                  列出全部命令与参数
 ```
 
-- 配置文件用 `-c` 指定，默认取环境变量 `SSP_CONFIG`（为空同未设），再默认 `/etc/ssp/config.toml`。`reload`、`status`、`conns` 也可以用 `-s <socket>` 直接指定控制 socket，它优先于配置文件。
+- 配置文件用 `-c` 指定，默认取环境变量 `SSP_CONFIG`（为空同未设），再默认 `/etc/ssp/config.toml`。连运行中服务的命令也可以用 `-s <socket>` 直接指定控制 socket，它优先于配置文件。
 - `ssp help <命令>` 看单个命令的说明；`ssp commands --json` 给出全部命令、参数、默认值与可选值，供脚本使用。
 - 加 `--json` 时结果是 stdout 上的一个 JSON 对象，出错时也是：`{"error":{"kind":"…","message":"…"}}`；`conns close` 部分失败时错误里另有 `closed`、`unknown`。帮助只出文本。
 - 退出码：0 成功，1 失败，2 用法错误，3 连不上运行中的服务。
 
-`status`、`reload`、`conns` 需要在配置里开启控制 socket：
+连运行中服务的命令（`reload`、`status`、`conns`、`rule-set status|update`、`dns`、`log level`、`config diff`、`config show|get --live`、`route trace --live`）需要在配置里开启控制 socket，没有它时 `doctor` 的服务一项记 warn：
 
 ```toml
 [control]

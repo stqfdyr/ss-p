@@ -41,8 +41,8 @@ Dependabot 只管 crate 和 action 的版本。下面这些钉在文件里，需
 
 ## 提交
 
-- 提交信息用英文，首行 `<crate 或范围>: <祈使句>`，例如 `ss2022: reject truncated UDP packets`。
-- 一个 PR 做一件事；行为变了，测试和文档一起改。
+- PR 以 squash 合并，PR 标题就是 main 上的提交信息：一句话写清改了什么，例如「DNS 应答按 RFC 判名字长度与 TTL」。分支里的提交信息随意。
+- 一个 PR 做一件事；行为变了，测试和文档（README、`dist/` 里的注释）一起改。
 
 ## 许可证
 
