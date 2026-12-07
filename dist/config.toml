@@ -14,9 +14,10 @@ level = "info"
 [route]
 # Destinations the IANA special-purpose registries mark not globally
 # reachable (loopback, private, link local, CGNAT, documentation,
-# benchmarking, ...), multicast, and IPv6 forms embedding such IPv4
-# addresses are refused, whatever the rules say. A fake-IP DNS on this host
-# (often 198.18.0.0/15) needs it off.
+# benchmarking, ...), unallocated IPv6, multicast, and IPv6 forms embedding
+# such IPv4 addresses are refused, whatever the rules say. If this host runs
+# a fake-IP DNS (often 198.18.0.0/15), point [dns] servers at a real
+# resolver rather than turning this off.
 block_private = true
 cache_dir = "/var/lib/ssp/rule-sets"
 

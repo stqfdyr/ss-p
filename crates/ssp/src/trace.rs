@@ -164,8 +164,8 @@ async fn describe_plan(
     }
     let block_private = live.config.route.block_private;
     let (first, second) = families(plan.strategy);
-    // Addresses a `resolve` rule found are dialed only in the families the
-    // strategy allows, after the guard, as `dial_addrs` does.
+    // Addresses a `resolve` rule found pass the guard (`tcp::connect`), then
+    // only the strategy's families are dialed (`dial_addrs`).
     let mut by_family = false;
     let addrs: Vec<IpAddr> = match (&plan.target, &plan.resolved) {
         (Target::Ip(addr), _) => vec![addr.ip()],
@@ -206,6 +206,8 @@ async fn describe_plan(
         out.push(format!("{strategy} skips {skipped:?}"));
     }
     // Attempt order, as `race` makes it: families alternate, preferred first.
+    // When looking up, a preferred family that answers over 50 ms after the
+    // other lets the other start first; the trace's lookups cannot show that.
     let (preferred, other): (Vec<IpAddr>, Vec<IpAddr>) =
         kept.iter().partition(|ip| is_of(**ip, first));
     let order: Vec<IpAddr> = (0..preferred.len().max(other.len()))
