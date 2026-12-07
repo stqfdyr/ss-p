@@ -655,6 +655,7 @@ async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) 
     session.routed.set(session.routed.get() + 1);
     access!(
         id = session.id,
+        peer = %unmap(session.client.get()),
         target = %target,
         protocol = decided.protocol(),
         sniffed = decided.host(),

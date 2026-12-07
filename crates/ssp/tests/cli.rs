@@ -1260,6 +1260,10 @@ fn access_records_tell_what_became_of_each_destination() {
     assert!(tcp.get("error").is_none(), "{tcp}");
 
     let routed = &records(&log, "udp routed")[0];
+    assert_eq!(
+        routed["peer"].as_str().unwrap().split(':').next(),
+        Some("127.0.0.1")
+    );
     for (key, want) in [
         ("target", dns.as_str()),
         ("rule", "final"),

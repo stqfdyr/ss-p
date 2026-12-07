@@ -226,7 +226,7 @@ update_interval = "24h"
 | `end` | `eof` 两个方向都正常结束；`idle` 空闲或半关闭超时；`rule` 被规则拦下；`dial` 目的地不可达（DNS 或连接失败）；`error` 中继中出错；`aborted` 被关闭或停机 |
 | `error` | `dial`、`error` 时的原因 |
 
-`udp routed`：UDP 会话第一次发往一个目的地时一行（会话只记住最近的 8 个目的地，被挤出的再发时重记）。字段 `id`、`target`、`protocol`、`sniffed`（`quic`）、`rule`、`action`、`remote`；去向是 `direct` 却发不出去时，`error` 给出原因。
+`udp routed`：UDP 会话第一次发往一个目的地时一行（会话只记住最近的 8 个目的地，被挤出的再发时重记）。字段 `id`、`peer`、`target`、`protocol`、`sniffed`（`quic`）、`rule`、`action`、`remote`；去向是 `direct` 却发不出去时，`error` 给出原因。
 
 `udp closed`：UDP 会话结束时一行。字段 `id`、`peer`（客户端最后使用的地址）、`session`（客户端会话 ID）、`destinations`（`udp routed` 的次数）、`up`、`down`、`duration_ms`、`end`：`idle`（客户端沉默超过 61 秒且出站 socket 空闲）、`evicted`（达到 `max_udp_sessions` 时让位）、`closed`（`ssp conns close`）、`listener`（重载关闭了它的监听地址）、`stopped`。
 
