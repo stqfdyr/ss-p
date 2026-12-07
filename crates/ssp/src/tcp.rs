@@ -81,14 +81,11 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
         if let Err(e) = ssp_net::configure_tcp(&stream, &live.tcp_options) {
             debug!(error = %e, "socket options on accepted connection");
         }
-        let congestion = ssp_net::tcp_congestion(&stream)
-            .inspect_err(|e| debug!(error = %e, "congestion control of accepted connection"))
-            .ok();
         // Counted here, not in the task: a backlog drained in one go would
         // otherwise see none of its own connections.
         let open = OpenGuard::new(Rc::clone(&server));
         let key = server.tcp_pending.reserve();
-        let conn = Rc::new(TcpConn::new(peer, congestion));
+        let conn = Rc::new(TcpConn::new(peer));
         let task = tokio::task::spawn_local({
             let server = Rc::clone(&server);
             let conn = Rc::clone(&conn);
@@ -245,6 +242,11 @@ async fn serve(
             }
             debug!("[{id}] {peer} -> {}", accepted.target);
             conn.set_target(accepted.target.clone());
+            // Only for listed connections: probes never authenticate.
+            match ssp_net::tcp_congestion(&stream) {
+                Ok(congestion) => conn.set_congestion(congestion),
+                Err(e) => debug!(error = %e, "[{id}] congestion control"),
+            }
             let weak: Weak<TcpConn> = Rc::downgrade(conn);
             let _listed = server.conns.add(id, weak);
             match relay(server, live, conn, stream, peer, accepted).await {

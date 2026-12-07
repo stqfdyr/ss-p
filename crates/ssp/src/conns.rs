@@ -95,8 +95,8 @@ impl Drop for Registration {
 /// A TCP connection being relayed.
 pub(crate) struct TcpConn {
     peer: SocketAddr,
-    /// Read once at accept: ssp never changes it.
-    congestion: Option<Congestion>,
+    /// Read once on authentication: ssp never changes it.
+    congestion: OnceCell<Congestion>,
     started: Instant,
     target: OnceCell<Target>,
     pub(crate) up: Cell<u64>,
@@ -106,10 +106,10 @@ pub(crate) struct TcpConn {
 }
 
 impl TcpConn {
-    pub(crate) fn new(peer: SocketAddr, congestion: Option<Congestion>) -> Self {
+    pub(crate) fn new(peer: SocketAddr) -> Self {
         Self {
             peer,
-            congestion,
+            congestion: OnceCell::new(),
             started: Instant::now(),
             target: OnceCell::new(),
             up: Cell::new(0),
@@ -120,6 +120,10 @@ impl TcpConn {
 
     pub(crate) fn set_target(&self, target: Target) {
         let _ = self.target.set(target);
+    }
+
+    pub(crate) fn set_congestion(&self, congestion: Congestion) {
+        let _ = self.congestion.set(congestion);
     }
 }
 
@@ -135,7 +139,7 @@ impl Conn for TcpConn {
             up: self.up.get(),
             down: self.down.get(),
             session: None,
-            congestion: self.congestion.map(|c| c.to_string()),
+            congestion: self.congestion.get().map(ToString::to_string),
         }
     }
 
@@ -146,7 +150,7 @@ impl Conn for TcpConn {
     }
 
     fn congestion(&self) -> Option<Congestion> {
-        self.congestion
+        self.congestion.get().copied()
     }
 }
 
