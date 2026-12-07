@@ -593,15 +593,10 @@ pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ssp-test-control-unit-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> Scratch {
+        Scratch::new(&format!("control-unit-{name}"))
     }
 
     #[test]
@@ -612,7 +607,6 @@ mod tests {
         let err = bind(&path).unwrap_err();
         assert!(err.to_string().contains("not a socket"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -626,7 +620,6 @@ mod tests {
         let err = bind(&path).unwrap_err();
         assert!(err.to_string().contains("another process"), "{err}");
         drop(listener);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -646,7 +639,6 @@ mod tests {
             "{err:?}"
         );
         server.join().unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

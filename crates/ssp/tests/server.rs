@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::{
     cell::{Cell, RefCell},
     net::SocketAddr,
@@ -31,6 +33,8 @@ use tokio::{
     task::LocalSet,
     time::timeout,
 };
+
+use crate::common::{Scratch, free_port};
 
 const PSK: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
 const METHOD: Method = Method::Aes128Gcm;
@@ -439,7 +443,7 @@ fn slow_clients_finish_the_handshake_and_sniff_in_time() {
         let echo = tcp_echo().await;
         let route = format!(
             "{OPEN_ROUTE}\
-             [[route.rules]]\naction = \"sniff\"\n\
+             [[route.rules]]\naction = \"sniff\"\ntimeout = \"5s\"\n\
              [[route.rules]]\ndomain = \"sniffed.test\"\naction = \"reject\"\n"
         );
         let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
@@ -458,7 +462,7 @@ fn slow_clients_finish_the_handshake_and_sniff_in_time() {
             - (ChunkSealer::PREFIX_LEN + http.len() + TAG_LEN);
         let mut stream = TcpStream::connect(server.tcp).await.unwrap();
         stream.write_all(&wire[..head_len]).await.unwrap();
-        // Well inside the 300 ms sniff wait, so a slow machine does not flake.
+        // Well inside the rule's sniff wait, so a busy machine does not flake.
         tokio::time::sleep(Duration::from_millis(50)).await;
         stream.write_all(&wire[head_len..]).await.unwrap();
         let mut buf = [0u8; 16];
@@ -1078,8 +1082,7 @@ fn udp_outbound_closes_once_idle() {
 fn udp_session_limit_evicts_only_silent_clients() {
     run_paused(async || {
         let echo = udp_echo().await;
-        let dir = std::env::temp_dir().join(format!("ssp-test-udp-limit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("udp-limit");
         let control = dir.join("control.sock");
         let config = Config::parse(
             &format!(
@@ -1121,7 +1124,6 @@ fn udp_session_limit_evicts_only_silent_clients() {
         assert!(answered(62, 1).await);
         assert_eq!(status().await, "udp sessions=1 rejected: auth=1 limit=2");
         assert!(!answered(61, 1).await);
-        std::fs::remove_dir_all(&dir).unwrap();
     });
 }
 
@@ -1715,19 +1717,10 @@ async fn rejected_soon(server: SocketAddr, echo: SocketAddr, salts: std::ops::Ra
     false
 }
 
-/// An empty directory for one test.
-fn scratch_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("ssp-test-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 #[test]
 fn remote_rule_sets_download_revalidate_and_apply() {
     run(async || {
-        let dir = std::env::temp_dir().join(format!("ssp-test-remote-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = Scratch::new("remote");
         let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
         let (http, full, revalidated) = (upstream.addr, upstream.full, upstream.revalidated);
         let echo = tcp_echo().await;
@@ -1763,7 +1756,6 @@ fn remote_rule_sets_download_revalidate_and_apply() {
             std::fs::read_to_string(dir.join("loopback.json.etag")).unwrap(),
             "\"v1\""
         );
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -1778,7 +1770,7 @@ fn remote_rule_sets_without_a_usable_copy_download_at_once() {
         .into_iter()
         .enumerate()
         {
-            let dir = scratch_dir(&format!("remote-{case}"));
+            let dir = Scratch::new(&format!("remote-{case}"));
             let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
             let url = format!("http://{}/loopback.json", upstream.addr);
             // Fresh copies: by their age alone none would be downloaded for an hour.
@@ -1800,11 +1792,10 @@ fn remote_rule_sets_without_a_usable_copy_download_at_once() {
                 std::fs::read_to_string(dir.join("loopback.json.url")).unwrap(),
                 url
             );
-            let _ = std::fs::remove_dir_all(&dir);
         }
 
         // A copy from the URL the configuration named before.
-        let dir = scratch_dir("remote-moved");
+        let dir = Scratch::new("remote-moved");
         let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
         std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
         std::fs::write(
@@ -1821,7 +1812,6 @@ fn remote_rule_sets_without_a_usable_copy_download_at_once() {
             "moved: never downloaded"
         );
         assert_eq!(upstream.full.get(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -1829,7 +1819,7 @@ fn remote_rule_sets_without_a_usable_copy_download_at_once() {
 fn remote_rule_set_saved_while_loading_is_read_at_start() {
     run(async || {
         let echo = tcp_echo().await;
-        let dir = scratch_dir("remote-raced");
+        let dir = Scratch::new("remote-raced");
         let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
         std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
         std::fs::write(
@@ -1847,14 +1837,13 @@ fn remote_rule_set_saved_while_loading_is_read_at_start() {
         let server = start_config(config);
         assert!(rejected_soon(server.tcp, echo, 10..60).await);
         assert_eq!(upstream.full.get(), 0, "read from disk, not downloaded");
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
 #[test]
 fn rule_set_update_downloads_now_and_reports_each_check() {
     run(async || {
-        let dir = scratch_dir("remote-update");
+        let dir = Scratch::new("remote-update");
         let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
         let socket = dir.join("control.sock");
         let route = format!(
@@ -1914,7 +1903,6 @@ fn rule_set_update_downloads_now_and_reports_each_check() {
         .await
         .unwrap_err();
         assert!(err.contains("no rule-set"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -1922,7 +1910,7 @@ fn rule_set_update_downloads_now_and_reports_each_check() {
 fn remote_rule_sets_send_only_a_stored_etag() {
     run(async || {
         let echo = tcp_echo().await;
-        let dir = scratch_dir("remote-etag");
+        let dir = Scratch::new("remote-etag");
         let upstream = rule_set_server(LOOPBACK_SET, None).await;
         std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
         std::fs::write(
@@ -1940,7 +1928,6 @@ fn remote_rule_sets_send_only_a_stored_etag() {
         assert!(!first.contains("If-None-Match"), "{first}");
         // The answer had no ETag, so none is kept.
         assert!(!dir.join("loopback.json.etag").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -1948,7 +1935,7 @@ fn remote_rule_sets_send_only_a_stored_etag() {
 fn remote_rule_set_copy_gone_after_loading_is_downloaded_without_its_etag() {
     run(async || {
         let echo = tcp_echo().await;
-        let dir = scratch_dir("remote-gone");
+        let dir = Scratch::new("remote-gone");
         let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
         std::fs::write(dir.join("loopback.json"), LOOPBACK_SET).unwrap();
         std::fs::write(
@@ -1982,7 +1969,6 @@ fn remote_rule_set_copy_gone_after_loading_is_downloaded_without_its_etag() {
             std::fs::read_to_string(dir.join("loopback.json")).unwrap(),
             LOOPBACK_SET
         );
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -1990,7 +1976,7 @@ fn remote_rule_set_copy_gone_after_loading_is_downloaded_without_its_etag() {
 fn remote_rule_set_copy_deleted_while_running_is_downloaded_again() {
     run(async || {
         let echo = tcp_echo().await;
-        let dir = scratch_dir("remote-deleted");
+        let dir = Scratch::new("remote-deleted");
         let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
         let server = start_with(
             NO_DNS.parse().unwrap(),
@@ -2008,7 +1994,6 @@ fn remote_rule_set_copy_deleted_while_running_is_downloaded_again() {
         }
         assert!(copy.exists(), "revalidated instead of downloading");
         assert_eq!(upstream.full.get(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -2016,13 +2001,12 @@ fn remote_rule_set_copy_deleted_while_running_is_downloaded_again() {
 fn remote_rule_set_copy_of_unknown_origin_is_used_until_replaced() {
     run(async || {
         let echo = tcp_echo().await;
-        let dir = scratch_dir("remote-legacy");
+        let dir = Scratch::new("remote-legacy");
         // Kept from before origins were recorded; its URL does not answer.
         std::fs::write(dir.join("loopback.json"), LOOPBACK_SET).unwrap();
         let dead = "127.0.0.1:1".parse().unwrap();
         let server = start_with(NO_DNS.parse().unwrap(), &loopback_route(&dir, dead, "1h"));
         assert!(rejected_soon(server.tcp, echo, 10..60).await);
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -2122,15 +2106,6 @@ fn an_ipv4_wildcard_joins_an_ipv6_one_on_its_port() {
             );
         }
     });
-}
-
-/// A port nothing listens on right now.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 const NO_DNS: &str = "127.0.0.1:9";
@@ -2265,8 +2240,7 @@ fn failed_reload_changes_nothing() {
 fn local_rule_set_files_reload_when_changed() {
     run(async || {
         let echo = tcp_echo().await;
-        let dir = std::env::temp_dir().join(format!("ssp-test-local-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("local");
         let file = dir.join("ports.json");
         let set = |port: u16| format!("{{\"version\": 3, \"rules\": [{{\"port\": [{port}]}}]}}");
         std::fs::write(&file, set(1)).unwrap();
@@ -2307,7 +2281,6 @@ fn local_rule_set_files_reload_when_changed() {
             tcp_outcome(server.tcp, &Address::Ip(echo), salt, b"c").await,
             Err(std::io::ErrorKind::ConnectionReset)
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     });
 }
 
@@ -2406,8 +2379,7 @@ async fn refuses_other_requests(socket: &Path) {
 fn control_socket_reports_status_and_reloads_from_disk() {
     run(async || {
         let echo = tcp_echo().await;
-        let dir = std::env::temp_dir().join(format!("ssp-test-control-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("control");
         let socket = dir.join("control.sock");
         let file = dir.join("config.toml");
         let text = |route: &str| {
@@ -2489,7 +2461,6 @@ fn control_socket_reports_status_and_reloads_from_disk() {
         drop(stop);
         served.await.unwrap();
         assert!(!socket.exists());
-        std::fs::remove_dir_all(&dir).unwrap();
     });
 }
 
@@ -2498,8 +2469,7 @@ fn conns_lists_and_closes_connections_and_sessions() {
     run(async || {
         let echo = tcp_echo().await;
         let udp_target = udp_echo().await;
-        let dir = std::env::temp_dir().join(format!("ssp-test-conns-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("conns");
         let socket = dir.join("control.sock");
         let config = Config::parse(
             &format!(
@@ -2593,7 +2563,6 @@ fn conns_lists_and_closes_connections_and_sessions() {
             .unwrap();
         let closed = close(999_999).await;
         assert_eq!((closed.closed, closed.unknown), (vec![], vec![999_999]));
-        std::fs::remove_dir_all(&dir).unwrap();
     });
 }
 

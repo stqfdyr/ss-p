@@ -987,8 +987,9 @@ impl Config {
         check_listen(&raw.listen).map_err(invalid)?;
         let Some(method) = Method::from_name(&raw.method) else {
             return Err(invalid(format!(
-                "method {:?}: use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm",
-                raw.method
+                "method {:?}: use {}",
+                raw.method,
+                Method::ALL.map(Method::name).join(" or ")
             )));
         };
         let mut unread = None;
@@ -1098,6 +1099,7 @@ fn read(path: &Path) -> Result<String, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     const PSK16: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
 
@@ -1210,6 +1212,20 @@ mod tests {
         assert!(matches!(err, ConfigError::Invalid(_)), "{err}");
     }
 
+    #[test]
+    fn unknown_method_lists_supported_ones() {
+        let err = parse(&format!(
+            "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-chacha20-poly1305\"\npsk = \"{PSK16}\"\n"
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "method \"2022-blake3-chacha20-poly1305\": use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm"
+            ),
+            "{err}"
+        );
+    }
+
     /// A minimal valid configuration followed by `extra`.
     fn with(extra: &str) -> Result<Config, ConfigError> {
         parse(&format!(
@@ -1224,13 +1240,8 @@ mod tests {
         }
     }
 
-    /// An empty directory for one test.
-    fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("ssp-test-config-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> Scratch {
+        Scratch::new(&format!("config-{name}"))
     }
 
     #[test]
@@ -1294,7 +1305,6 @@ mod tests {
                 .to_string()
                 .contains("exactly one")
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1495,7 +1505,6 @@ mod tests {
         std::fs::write(dir.join("t.srs.url"), format!("{url}\n")).unwrap();
         assert_eq!(remote.origin(), Origin::Url);
         assert!(remote.load_cache().is_ok());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1513,7 +1522,6 @@ mod tests {
         assert!(remote.load_cache().is_ok());
         std::fs::write(dir.join("t.srs.url"), "https://[::1]/a%20b.srs").unwrap();
         assert_eq!(remote.origin(), Origin::Url);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

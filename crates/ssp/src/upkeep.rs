@@ -414,9 +414,7 @@ mod tests {
 
     #[test]
     fn a_failed_store_keeps_an_origin_naming_this_url_and_drops_the_etag() {
-        let dir = std::env::temp_dir().join(format!("ssp-test-store-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("store");
         let url = "https://h/t.srs";
         let remote = remote_in(&dir, url);
         std::fs::write(&remote.origin, url).unwrap();
@@ -435,7 +433,6 @@ mod tests {
         assert_eq!(std::fs::read(&remote.cache).unwrap(), b"new");
         assert_eq!(remote.origin(), Origin::Url);
         assert_eq!(std::fs::read_to_string(&remote.etag).unwrap(), "\"v2\"");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

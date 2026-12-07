@@ -2,7 +2,10 @@
 
 use std::{path::PathBuf, sync::OnceLock};
 
-use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
+use clap::{
+    Args, CommandFactory as _, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser,
+};
+use ss2022::Method;
 
 /// Where systemd and `dist/ssp.service` keep the configuration.
 pub(crate) const DEFAULT_CONFIG: &str = "/etc/ssp/config.toml";
@@ -429,8 +432,8 @@ pub(crate) enum GenerateCommand {
     Psk {
         /// Method the key is for; its length follows
         #[arg(
-            default_value = "2022-blake3-aes-128-gcm",
-            value_parser = ["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm"]
+            default_value = Method::Aes128Gcm.name(),
+            value_parser = PossibleValuesParser::new(Method::ALL.map(Method::name))
         )]
         method: String,
     },

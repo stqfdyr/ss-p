@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::{
     fs,
     io::Write as _,
@@ -10,7 +12,6 @@ use std::{
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -19,6 +20,8 @@ use ss2022::{
     client::seal_client_packet,
     udp::{HeaderKey, SeparateHeader, SessionKey},
 };
+
+use crate::common::{Scratch, free_port};
 
 const PSK: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
 const AES_128: &str = "2022-blake3-aes-128-gcm";
@@ -65,28 +68,8 @@ fn exits(args: &[&str], code: i32, error: &str) {
     assert_eq!(stdout(&out), "", "{args:?}");
 }
 
-/// An empty directory for one test.
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ssp-test-cli-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// A port free for both TCP and UDP right now (the server binds both), and
-/// not handed to another test in this process, whose server may not have
-/// bound it yet.
-fn free_port() -> u16 {
-    static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    loop {
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        let mut given = GIVEN.lock().unwrap();
-        if !given.contains(&port) && UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            given.push(port);
-            return port;
-        }
-    }
+fn scratch(name: &str) -> Scratch {
+    Scratch::new(&format!("cli-{name}"))
 }
 
 fn config(port: u16, level: &str, extra: &str) -> String {
@@ -182,7 +165,12 @@ fn generate_prints_a_fresh_key_for_the_method() {
     Psk::from_base64(Method::Aes256Gcm, out["psk"].as_str().unwrap()).unwrap();
     misused(&["generate"], "Usage: ssp generate");
     misused(&["generate", "key"], "unrecognized subcommand 'key'");
-    misused(&["generate", "psk", "aes"], "invalid value 'aes'");
+    let bad = ssp(&["generate", "psk", "aes"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert_eq!(stdout(&bad), "");
+    let err = stderr(&bad);
+    assert!(err.contains("invalid value 'aes'"), "{err}");
+    assert!(err.contains(AES_128) && err.contains(AES_256), "{err}");
     misused(
         &["generate", "psk", AES_128, AES_256],
         "unexpected argument",
@@ -283,7 +271,6 @@ fn errors_name_their_kind() {
     let out = ssp(&["check", "-c", file.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(!stderr(&out).contains("SSP_CONFIG"), "{}", stderr(&out));
-    fs::remove_dir_all(dir).unwrap();
     // -s overrides the configuration, given or from the environment.
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
         .args(["status", "-c", missing, "-s", "/nonexistent/control.sock"])
@@ -471,7 +458,6 @@ fn conns_close_names_what_earlier_batches_did() {
         "{error}"
     );
     server.join().unwrap();
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -527,7 +513,6 @@ fn route_trace_arguments() {
     assert_eq!(traced["steps"], serde_json::json!(["final: direct"]));
     assert_eq!(traced["warnings"], serde_json::json!([]));
     assert_eq!(traced["plan"][0], "dial [192.0.2.1] (as_is)");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -564,7 +549,6 @@ fn check_prints_warnings_and_rejects_invalid_files() {
     assert!(stdout(&out).ends_with("ok\n"), "{}", stderr(&out));
     fs::write(&file, "listen = [").unwrap();
     fails(&["check", "-c", path], "parse");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Datagrams the server sends to `NOTIFY_SOCKET`, in order.
@@ -575,8 +559,15 @@ fn notifications(socket: &std::os::unix::net::UnixDatagram, count: usize) -> Vec
     let mut buf = [0u8; 256];
     (0..count)
         .map(|_| {
-            let n = socket.recv(&mut buf).unwrap();
-            String::from_utf8(buf[..n].to_vec()).unwrap()
+            loop {
+                // A signal to this process (the test's own SIGHUP to the child
+                // does not count, but others may) interrupts the wait.
+                match socket.recv(&mut buf) {
+                    Ok(n) => break String::from_utf8(buf[..n].to_vec()).unwrap(),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
         })
         .collect()
 }
@@ -620,7 +611,6 @@ fn systemd_hears_ready_reloading_and_stopping_and_sighup_reloads() {
     }
     let log = read(&log);
     assert_eq!(log.matches("configuration reloaded").count(), 2, "{log}");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -683,7 +673,6 @@ fn format_prints_or_rewrites_in_place() {
     assert_eq!(read(&file), tidy);
     let written = json(&ssp(&["format", "-w", "-c", path, "--json"]));
     assert_eq!(written["changed"], false);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -791,7 +780,6 @@ fn config_reads_and_edits_the_file() {
         stdout(&run(&["config", "unset", "dns.timeout"])),
         "dns.timeout is not in the file\n"
     );
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Edits that are refused before the file is touched, and values from stdin.
@@ -864,8 +852,6 @@ fn config_edits_guard_the_file() {
         &["config", "unset", "psk_file", "-c", cfg],
         "set exactly one of psk and psk_file",
     );
-
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A path JSON cannot hold as it is: the result says what was written.
@@ -884,7 +870,6 @@ fn config_edit_reports_a_non_utf8_path() {
     let edited = json(&out);
     assert_eq!(edited["path"], file.to_string_lossy().as_ref());
     assert_eq!(edited["changed"], true);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// What a reload would change, and edits that reload.
@@ -988,7 +973,6 @@ fn config_compares_with_and_reloads_the_running_server() {
         stdout(&out)
     );
     assert!(read(&file).contains("level = \"warn\""));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A DNS server on 127.0.0.1, TCP and UDP on one port, answering every
@@ -1164,7 +1148,6 @@ fn probe_and_doctor_go_through_the_running_server() {
     let out = ssp(&["doctor", "-c", cfg, "--no-probe"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stdout(&out).contains("FAIL  server"), "{}", stdout(&out));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1228,7 +1211,6 @@ fn doctor_checks_who_can_open_the_psk() {
         "{report}"
     );
     assert_eq!(check_status(&report, "psk").as_deref(), Some("skip"));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1294,7 +1276,6 @@ fn probe_explains_a_silent_or_closing_server() {
         said.starts_with("the server closed the connection without a reply"),
         "{said}"
     );
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1354,7 +1335,6 @@ fn share_prints_a_sip002_link() {
         format!("ss://{AES_128}:MDEyMzQ1Njc4OWFiY2RlZg%3D%3D@[2001:db8::1]:443#a%20b")
     );
     assert_eq!(shared["revealed"], true);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Opens a UDP session with client session ID `session` to 127.0.0.1:9;
@@ -1593,7 +1573,6 @@ fn runtime_commands_ask_the_running_server() {
         "cannot be used with",
     );
     server.terminate();
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1676,7 +1655,6 @@ fn run_serves_reloads_and_stops_on_sigterm() {
     server.terminate();
     assert!(read(&log).contains("stopped"));
     assert!(!Path::new(socket).exists());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1758,7 +1736,6 @@ fn under_journald_lines_carry_their_priority() {
             "{stream}: {text}"
         );
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1855,5 +1832,4 @@ fn rule_set_tools() {
         ],
         "missing.json",
     );
-    fs::remove_dir_all(&dir).unwrap();
 }
