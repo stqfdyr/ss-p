@@ -17,7 +17,7 @@ level = "info"
 # benchmarking, ...), unallocated IPv6, multicast, and IPv6 forms embedding
 # such IPv4 addresses are refused, whatever the rules say. If this host runs
 # a fake-IP DNS (often 198.18.0.0/15), point [dns] servers at a real
-# resolver rather than turning this off.
+# resolver it does not intercept rather than turning this off.
 block_private = true
 cache_dir = "/var/lib/ssp/rule-sets"
 
