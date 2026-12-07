@@ -18,7 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use ssp_dns::Family;
-use ssp_route::{MAX_DOMAIN_LEN, Network, Protocol, RejectMethod, normalize_domain};
+use ssp_route::{Network, Protocol, RejectMethod, dns_name};
 
 use crate::{
     config::Config,
@@ -277,7 +277,7 @@ pub fn check_target(text: &str) -> Result<(), String> {
 /// Checks a sniff result as [`trace`] parses it, for the command line.
 ///
 /// # Errors
-/// Not `tls`, `http` or `quic`, or the domain is too long.
+/// Not `tls`, `http` or `quic`.
 pub fn check_sniff(text: &str) -> Result<(), String> {
     parse_sniff(text).map(|_| ())
 }
@@ -303,14 +303,11 @@ fn parse_sniff(text: &str) -> Result<Sniffed, String> {
     let protocol = Protocol::from_name(name)
         .filter(|p| matches!(p, Protocol::Tls | Protocol::Http | Protocol::Quic))
         .ok_or_else(|| format!("sniff {name:?}: use tls, http or quic"))?;
-    let mut buf = [0u8; MAX_DOMAIN_LEN];
+    // As the server takes a sniffed name: one that is not a DNS name leaves
+    // the protocol without a domain.
     let domain = domain
-        .map(|d| {
-            normalize_domain(d, &mut buf)
-                .map(Box::from)
-                .ok_or_else(|| format!("sniff domain {d:?} is too long"))
-        })
-        .transpose()?;
+        .and_then(dns_name)
+        .map(|d| d.to_ascii_lowercase().into_boxed_str());
     Ok((protocol, domain))
 }
 
@@ -642,6 +639,17 @@ mod tests {
             parse_sniff("tls:WWW.Example.com").unwrap(),
             (Protocol::Tls, Some("www.example.com".into()))
         );
+        assert_eq!(
+            parse_sniff("http:a.test.").unwrap(),
+            (Protocol::Http, Some("a.test".into()))
+        );
+        for unnamed in ["tls:", "tls:a..b", "tls:127.1", "tls:a.test..", "tls:[::1]"] {
+            assert_eq!(
+                parse_sniff(unnamed).unwrap(),
+                (Protocol::Tls, None),
+                "{unnamed}"
+            );
+        }
         assert_eq!(parse_sniff("quic").unwrap(), (Protocol::Quic, None));
         assert!(parse_sniff("ssh").is_err());
     }
