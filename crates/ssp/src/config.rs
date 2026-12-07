@@ -996,17 +996,23 @@ impl Config {
         let mut unread = None;
         let encoded = match (raw.psk, raw.psk_file) {
             (Some(psk), None) => psk,
-            (None, Some(file)) => match read_psk_file(&base.join(file)) {
-                Ok(encoded) => encoded,
-                Err(e) if lenient => {
-                    unread = Some(format!("psk_file: {e}; the key is not checked"));
-                    base64::Engine::encode(
-                        &base64::engine::general_purpose::STANDARD,
-                        vec![0; method.key_len()],
-                    )
+            (None, Some(file)) => {
+                let path = base.join(file);
+                match read_psk_file(&path).map_err(|source| ConfigError::Read {
+                    path: path.display().to_string(),
+                    source,
+                }) {
+                    Ok(encoded) => encoded,
+                    Err(e) if lenient => {
+                        unread = Some(format!("psk_file: {e}; the key is not checked"));
+                        base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            vec![0; method.key_len()],
+                        )
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
-            },
+            }
             _ => return Err(invalid("set exactly one of psk and psk_file".into())),
         };
         let psk =
@@ -1097,29 +1103,26 @@ const MAX_PSK_FILE: usize = 4096;
 /// writer, and a device such as /dev/zero never ends.
 ///
 /// # Errors
-/// The file cannot be read, is not a regular file, or is longer than 4 KiB.
-pub fn read_psk_file(path: &Path) -> Result<String, ConfigError> {
-    let failed = |source| ConfigError::Read {
-        path: path.display().to_string(),
-        source,
-    };
-    if !std::fs::metadata(path).map_err(failed)?.is_file() {
-        return Err(failed(std::io::Error::new(
+/// The file cannot be read, is not a regular file, is longer than 4 KiB, or
+/// is not valid UTF-8.
+pub fn read_psk_file(path: &Path) -> std::io::Result<String> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
-        )));
+        ));
     }
-    let mut text = String::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_PSK_FILE as u64 + 1).read_to_string(&mut text))
-        .map_err(failed)?;
-    if text.len() > MAX_PSK_FILE {
-        return Err(failed(std::io::Error::new(
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_PSK_FILE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_PSK_FILE {
+        return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("longer than {MAX_PSK_FILE} bytes"),
-        )));
+        ));
     }
-    Ok(text)
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn read(path: &Path) -> Result<String, ConfigError> {
@@ -1305,27 +1308,45 @@ mod tests {
 
     #[test]
     fn a_psk_file_must_be_a_short_regular_file() {
-        let dir = std::env::temp_dir().join(format!("ssp-test-psk-kinds-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("psk-kinds");
         let fifo = dir.join("fifo");
         let made = std::process::Command::new("mkfifo")
             .arg(&fifo)
             .status()
             .unwrap();
         assert!(made.success());
+        let fifo_link = dir.join("fifo-link");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
         // Opening the FIFO would wait for a writer forever.
-        for path in [fifo.as_path(), Path::new("/dev/zero"), dir.as_path()] {
+        for path in [
+            fifo.as_path(),
+            fifo_link.as_path(),
+            Path::new("/dev/zero"),
+            dir.as_ref(),
+        ] {
             let e = read_psk_file(path).unwrap_err().to_string();
             assert!(e.contains("not a regular file"), "{e}");
         }
         let long = dir.join("long");
         std::fs::write(&long, vec![b'A'; MAX_PSK_FILE]).unwrap();
         assert_eq!(read_psk_file(&long).unwrap().len(), MAX_PSK_FILE);
+        let file_link = dir.join("file-link");
+        std::os::unix::fs::symlink(&long, &file_link).unwrap();
+        assert_eq!(read_psk_file(&file_link).unwrap().len(), MAX_PSK_FILE);
         std::fs::write(&long, vec![b'A'; MAX_PSK_FILE + 1]).unwrap();
         let e = read_psk_file(&long).unwrap_err().to_string();
         assert!(e.contains("longer than 4096 bytes"), "{e}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        // A multi-byte UTF-8 character straddling the cap still reports
+        // overlong rather than invalid UTF-8.
+        let mut utf8 = vec![b'A'; MAX_PSK_FILE - 1];
+        utf8.extend_from_slice("中".as_bytes());
+        std::fs::write(&long, utf8).unwrap();
+        let e = read_psk_file(&long).unwrap_err().to_string();
+        assert!(e.contains("longer than 4096 bytes"), "{e}");
+        std::fs::write(&long, [0xff, 0xfe]).unwrap();
+        let e = read_psk_file(&long).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!e.to_string().contains("longer than"), "{e}");
     }
 
     #[test]

@@ -141,14 +141,14 @@ async fn handle(server: Rc<Server>, mut stream: UnixStream, reloader: Reloader) 
 
 /// Writes the reply and closes the connection. A client that stops
 /// reading has [`REQUEST_TIMEOUT`] to take it, so it cannot hold the task.
-async fn send(stream: &mut UnixStream, reply: &[u8]) -> std::io::Result<()> {
+async fn send(stream: &mut UnixStream, reply: &[u8]) -> io::Result<()> {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     timeout_at(deadline, async {
         stream.write_all(reply).await?;
         stream.shutdown().await
     })
     .await
-    .map_err(|_| std::io::ErrorKind::TimedOut)?
+    .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
 /// What [`read_request`] found.

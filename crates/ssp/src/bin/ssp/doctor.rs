@@ -1,11 +1,15 @@
 //! `ssp doctor`: every check an operator would run by hand, each passed,
 //! warned or failed with what to do about it.
 
-use std::{fmt::Write as _, os::unix::fs::MetadataExt as _, path::Path};
+use std::{
+    fmt::Write as _,
+    os::unix::fs::MetadataExt as _,
+    path::{Component, Path},
+};
 
 use serde::Serialize;
 use ssp::{
-    config::{self, Checked, Config, ConfigError},
+    config::{self, Checked, Config},
     control::{
         self, DnsAnswer, LogLevels, Request, RuleSetKind, RuleSets, Status as ServerStatus,
         UpdateResult,
@@ -172,7 +176,8 @@ fn leg_status(leg: &probe::Leg) -> Status {
     }
 }
 
-/// Who can get at the key: group and others should have no access at all.
+/// Who can get at the key: group and others should have no access at all,
+/// except systemd credentials whose directory already isolates them.
 fn psk(report: &mut Report, checked: &Checked, path: &Path) {
     let text: Option<toml::Table> = checked.config.text.as_str().parse().ok();
     let file = text
@@ -206,19 +211,21 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
         // A lack of permission may be this process's alone, and systemd
         // credentials exist only while the unit runs; anything else stops
         // the server from loading the file too.
-        let read = config::read_psk_file(&file).map_err(|e| match e {
-            ConfigError::Read { source, .. } => source,
-            other => std::io::Error::other(other.to_string()),
-        });
-        let (status, hint) = match read {
+        let (status, hint) = match config::read_psk_file(&file) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
                 Status::Warn,
                 format!("{e}: run as root, or check it as the service user"),
             ),
-            Err(e) if is_credential(&file) && file.parent().is_some_and(|dir| !dir.exists()) => (
-                Status::Skip,
-                format!("{e}: systemd provides it only while the unit runs"),
-            ),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && is_credential(&file)
+                    && file.parent().is_some_and(|dir| !dir.exists()) =>
+            {
+                (
+                    Status::Skip,
+                    format!("{e}: systemd provides it only while the unit runs"),
+                )
+            }
             Err(e) => (Status::Fail, e.to_string()),
             Ok(_) => (
                 Status::Fail,
@@ -228,43 +235,69 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
         report.add("psk", status, format!("{}: {hint}", file.display()));
         return;
     }
-    let credential = is_credential(&file);
-    let (open, who) = if credential {
-        (0o007, "others")
-    } else {
-        (0o077, "group or others")
-    };
+    let credential = std::fs::canonicalize(&file).is_ok_and(|p| is_credential(&p));
     match std::fs::metadata(&file) {
-        Ok(meta) if meta.mode() & open != 0 => report.add(
-            "psk",
-            Status::Warn,
-            format!(
-                "{} is open to {who} (mode {:o}): make it 0600",
-                file.display(),
-                meta.mode() & 0o777
-            ),
-        ),
-        Ok(_) if credential => report.add(
-            "psk",
-            Status::Pass,
-            format!(
-                "{} is a systemd credential closed to others",
-                file.display()
-            ),
-        ),
-        Ok(_) => report.add(
-            "psk",
-            Status::Pass,
-            format!("{} can be opened only by its owner", file.display()),
-        ),
+        Ok(meta) => {
+            let (status, detail) = psk_mode(&file, credential, meta.mode());
+            report.add("psk", status, detail);
+        }
         Err(e) => report.add("psk", Status::Warn, format!("{}: {e}", file.display())),
     }
 }
 
-/// A systemd credential: systemd gives it mode 0440 in a directory only the
-/// unit's user can enter, so its group bits say nothing.
+/// Evaluates the mode of a `psk_file`. Systemd credentials live in a unit
+/// directory only the unit's user can enter and are created 0440, so only
+/// their others bits matter.
+fn psk_mode(file: &Path, credential: bool, mode: u32) -> (Status, String) {
+    let open = if credential { 0o007 } else { 0o077 };
+    if mode & open != 0 {
+        let detail = if credential {
+            format!(
+                "{} is open to others (mode {:o})",
+                file.display(),
+                mode & 0o777
+            )
+        } else {
+            format!(
+                "{} is open to group or others (mode {:o}): make it 0600",
+                file.display(),
+                mode & 0o777
+            )
+        };
+        return (Status::Warn, detail);
+    }
+    let detail = if credential {
+        format!(
+            "{} is a systemd credential closed to others",
+            file.display()
+        )
+    } else {
+        format!("{} can be opened only by its owner", file.display())
+    };
+    (Status::Pass, detail)
+}
+
+/// A systemd credential path (`/run/credentials/<unit>/<name>`): systemd
+/// gives it mode 0440 in a directory only the unit's user can enter, so its
+/// group bits say nothing.
 fn is_credential(file: &Path) -> bool {
-    file.starts_with("/run/credentials")
+    let mut parts = file.components();
+    matches!(
+        (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ),
+        (
+            Some(Component::RootDir),
+            Some(Component::Normal(run)),
+            Some(Component::Normal(creds)),
+            Some(Component::Normal(_)),
+            Some(Component::Normal(_)),
+        ) if run == "run" && creds == "credentials"
+    ) && parts.next().is_none()
 }
 
 /// The CA bundle, when a rule-set is downloaded over HTTPS.
@@ -501,5 +534,58 @@ mod tests {
             Status::Warn
         );
         assert_eq!(leg_status(&leg(false, None)), Status::Fail);
+    }
+
+    #[test]
+    fn credential_paths_are_under_a_unit_directory() {
+        for yes in [
+            "/run/credentials/ssp.service/psk",
+            "/run/credentials/ssp.service/./psk",
+        ] {
+            assert!(is_credential(Path::new(yes)), "{yes}");
+        }
+        for no in [
+            "/run/credentials",
+            "/run/credentials/psk",
+            "/run/credentials/ssp.service/sub/psk",
+            "/run/credentials/../etc/ssp/psk",
+            "/run/credentials/ssp.service/../psk",
+            "/run/credentials/ssp.service/psk/..",
+            "/run/credentials-other/ssp.service/psk",
+            "run/credentials/ssp.service/psk",
+        ] {
+            assert!(!is_credential(Path::new(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn credential_mode_checks_only_others() {
+        let cred = Path::new("/run/credentials/ssp.service/psk");
+        for mode in [0o100_440, 0o100_400] {
+            let (status, detail) = psk_mode(cred, true, mode);
+            assert_eq!(status, Status::Pass, "{mode:o}");
+            assert!(detail.contains("systemd credential"), "{detail}");
+        }
+        for (mode, shown) in [(0o100_444, "mode 444"), (0o100_401, "mode 401")] {
+            let (status, detail) = psk_mode(cred, true, mode);
+            assert_eq!(status, Status::Warn, "{mode:o}");
+            assert!(detail.contains("open to others"), "{detail}");
+            assert!(detail.contains(shown), "{detail}");
+            assert!(!detail.contains("0600"), "{detail}");
+        }
+        let regular = Path::new("/etc/ssp/psk");
+        assert_eq!(psk_mode(regular, false, 0o100_600).0, Status::Pass);
+        assert_eq!(psk_mode(regular, false, 0o100_400).0, Status::Pass);
+        for (mode, shown) in [
+            (0o100_440, "mode 440"),
+            (0o100_640, "mode 640"),
+            (0o100_604, "mode 604"),
+        ] {
+            let (status, detail) = psk_mode(regular, false, mode);
+            assert_eq!(status, Status::Warn, "{mode:o}");
+            assert!(detail.contains("group or others"), "{detail}");
+            assert!(detail.contains(shown), "{detail}");
+            assert!(detail.contains("make it 0600"), "{detail}");
+        }
     }
 }

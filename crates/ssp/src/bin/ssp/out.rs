@@ -1,6 +1,6 @@
 //! Results on stdout, errors on stderr, exit codes; JSON with `--json`.
 
-use std::{io::Write, process::ExitCode};
+use std::{io::Write as _, process::ExitCode};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -109,7 +109,11 @@ pub(crate) fn print(text: &str) {
         if e.kind() == std::io::ErrorKind::BrokenPipe {
             std::process::exit(BROKEN_PIPE);
         }
-        eprintln!("ssp: writing the result: {e}");
+        let prefix = logging::line_prefix(std::io::stderr(), Level::ERROR);
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{prefix}ssp: writing the result: {e}"
+        );
         std::process::exit(1);
     }
 }
@@ -159,8 +163,9 @@ impl Out {
                 Failure::Usage(_) => message.trim_end().to_owned(),
                 _ => format!("ssp: {message}"),
             };
+            let mut stderr = std::io::stderr().lock();
             for line in text.lines() {
-                eprintln!("{prefix}{line}");
+                let _ = writeln!(stderr, "{prefix}{line}");
             }
         }
         ExitCode::from(failure.code())

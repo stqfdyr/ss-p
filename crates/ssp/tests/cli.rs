@@ -151,16 +151,45 @@ fn log_file(dir: &Path) -> (PathBuf, String) {
 #[test]
 fn a_reader_that_goes_away_ends_the_command_quietly() {
     // The read end is closed before ssp writes, so every write fails.
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
+    for args in [&["--help"][..], &["version"][..]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+            .args(args)
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(141), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+    }
+    // Any other stdout write error ends with 1 and says why on stderr.
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
-        .arg("--help")
-        .stdout(writer)
+        .arg("version")
+        .stdout(full)
         .stderr(std::process::Stdio::piped())
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(141));
-    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("writing the result"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // A closed stderr pipe when reporting an error does not panic.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .arg("no-such-command")
+        .stdout(std::process::Stdio::piped())
+        .stderr(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]
@@ -1211,11 +1240,42 @@ fn doctor_checks_who_can_open_the_psk() {
         Some("skip"),
         "{report}"
     );
+    // A non-regular psk_file (such as a FIFO) fails without hanging.
+    let fifo = dir.join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        &file,
+        config(free_port(), "info", "").replace(&format!("psk = \"{PSK}\""), "psk_file = \"fifo\""),
+    )
+    .unwrap();
+    let out = ssp(&["doctor", "-c", cfg, "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let report = json(&out);
+    assert_eq!(
+        check_status(&report, "psk").as_deref(),
+        Some("fail"),
+        "{report}"
+    );
+    assert!(
+        report.to_string().contains("not a regular file"),
+        "{report}"
+    );
+    assert_eq!(
+        check_status(&report, "probe").as_deref(),
+        Some("skip"),
+        "{report}"
+    );
     let credential = "/run/credentials/ssp-test-none.service/psk";
     fs::write(
         &file,
         read(&file).replace(
-            "psk_file = \"psk\"",
+            "psk_file = \"fifo\"",
             &format!("psk_file = \"{credential}\""),
         ),
     )

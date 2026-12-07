@@ -1,6 +1,5 @@
 //! `ssp` command line.
 #![forbid(unsafe_code)]
-#![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod cli;
 mod commands;
