@@ -1206,6 +1206,27 @@ fn records(log: &Path, msg: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Changes the level and back under JSON: the line saying so is a warn
+/// whatever the new level, and no line has `time`, `level` or `msg`
+/// twice (a field of that name would add a second).
+fn levels_change_without_a_second_level(server: &mut Server, log: &Path, socket: &str) {
+    for level in ["debug", "info"] {
+        let set = ssp(&["log", "level", level, "-s", socket]);
+        assert!(set.status.success(), "{}", stderr(&set));
+    }
+    server.wait_until("the level changes", || {
+        records(log, "log level changed").len() == 2
+    });
+    let changed = &records(log, "log level changed")[0];
+    assert_eq!(changed["level"], "warn", "{changed}");
+    assert_eq!(changed["to"], "debug", "{changed}");
+    for line in read(log).lines() {
+        for key in ["\"time\":", "\"level\":", "\"msg\":"] {
+            assert_eq!(line.matches(key).count(), 1, "{line}");
+        }
+    }
+}
+
 #[test]
 fn access_records_tell_what_became_of_each_destination() {
     let dir = scratch("access");
@@ -1285,6 +1306,8 @@ fn access_records_tell_what_became_of_each_destination() {
         udp["session"].as_str().is_some_and(|s| s.len() == 16),
         "{udp}"
     );
+
+    levels_change_without_a_second_level(&mut server, &log, socket);
 
     // Back to text, access off: records drop to debug, lines are logfmt.
     fs::write(&file, &text).unwrap();

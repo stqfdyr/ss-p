@@ -193,11 +193,11 @@ update_interval = "24h"
 
 ## 日志
 
-日志写到 stderr，每个事件一行。`format = "text"`（默认）是 logfmt：`时间 级别 消息 键=值...`，值含空格、引号、`=` 或不可见字符时加双引号并转义；消息与值里的控制字符、零宽与双向控制字符写成 `\n`、`\u{202e}` 这样的转义，一个事件不会跨行，也不会显示成别的样子；`format = "json"` 每行一个对象，键为 `time`、`level`、`msg` 加各字段，数字不加引号。在 systemd 下（stderr 是 journal）文本行不带时间，每行带 syslog 优先级，`journalctl -p warning` 可按级别筛；JSON 行保留 `time`。级别、格式、访问记录随重载生效。
+日志写到 stderr，每个事件一行。`format = "text"`（默认）是 logfmt：`时间 级别 消息 键=值...`，值含空格、引号、`=` 或不可见字符时加双引号并转义；消息以引号开头或含 `=`、不可见字符时同样加引号；控制字符、零宽与双向控制等格式字符写成 `\n`、`\u{202e}` 这样的转义，一个事件不会跨行，也不会显示成别的样子；`format = "json"` 每行一个对象，键为 `time`、`level`、`msg` 加各字段，数字不加引号。在 systemd 下（stderr 是 journal）文本行不带时间，每行带 syslog 优先级，`journalctl -p warning` 可按级别筛；JSON 行保留 `time`。级别、格式、访问记录随重载生效。
 
 字段名与取值是稳定接口。时长以毫秒计（`_ms`），流量以字节计，`up` 是客户端发往目的地的载荷，`down` 是回程。
 
-**统计**：每 10 分钟一行 `stats`（info），什么都没开着、什么都没发生时不打。
+**统计**：每 10 分钟一行 `stats`（info），什么都没开着、什么都没发生时不打；停机时最后不满 10 分钟的那段不打。
 
 | 字段 | 含义 |
 |---|---|
@@ -221,7 +221,7 @@ update_interval = "24h"
 | `rule` | 决定去向的规则在 `route.rules` 中的下标，或 `final`，与 `ssp route trace` 一致；JSON 中是字符串 |
 | `action` | `direct`、`block`、`reject`、`drop`，`resolve` 失败时为 `unresolved` |
 | `remote` | 实际连上的地址 |
-| `connect_ms` | 连接目的地用时，含 DNS |
+| `connect_ms` | 从路由定下到连上目的地（或放弃）的用时；含连接时的 DNS，不含 `resolve` 规则的查询 |
 | `up`、`down`、`duration_ms` | 流量与时长（自接入起） |
 | `end` | `eof` 两个方向都正常结束；`idle` 空闲或半关闭超时；`rule` 被规则拦下；`dial` 目的地不可达（DNS 或连接失败）；`error` 中继中出错；`aborted` 被关闭或停机 |
 | `error` | `dial`、`error` 时的原因 |

@@ -255,7 +255,7 @@ async fn answer(server: &Server, reloader: &Reloader, request: Request) -> Resul
                 // going quieter is recorded too.
                 let configured = server.live().config.log.level;
                 let said = || {
-                    warn!(%level, %configured, "log level changed");
+                    warn!(to = %level, %configured, "log level changed");
                 };
                 if level < current {
                     said();

@@ -207,11 +207,7 @@ impl Record<'_> {
         w.write_str(self.level.as_str())?;
         if !self.fields.message.is_empty() {
             w.write_char(' ')?;
-            for c in self.fields.message.chars() {
-                if !escape(w, c)? {
-                    w.write_char(c)?;
-                }
-            }
+            logfmt_message(w, &self.fields.message)?;
         }
         for (name, value) in &self.fields.values {
             write!(w, " {name}=")?;
@@ -321,42 +317,62 @@ fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{061c}'
+            // Unicode format characters (Cf), line and paragraph
+            // separators, and the fillers that render blank.
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061c}'
+                | '\u{06dd}'
+                | '\u{070f}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08e2}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{180e}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
                 | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
         )
 }
 
-/// Writes `c` as an escape when it is [`hidden`]; whether it did.
-fn escape(w: &mut impl fmt::Write, c: char) -> Result<bool, fmt::Error> {
-    match c {
-        '\n' => w.write_str("\\n")?,
-        '\r' => w.write_str("\\r")?,
-        '\t' => w.write_str("\\t")?,
-        c if hidden(c) => write!(w, "\\u{{{:x}}}", u32::from(c))?,
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
 /// A logfmt value: bare when it is a run of shown characters other than
-/// whitespace, `"` and `=`, else quoted with `\`, `"` and [`hidden`]
-/// characters escaped.
+/// whitespace, `"` and `=`, else quoted.
 fn logfmt_value(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
     let bare = !s.is_empty()
         && s.chars()
             .all(|c| !c.is_whitespace() && !hidden(c) && c != '"' && c != '=');
-    if bare {
-        return w.write_str(s);
-    }
+    if bare { w.write_str(s) } else { quoted(w, s) }
+}
+
+/// The message: bare unless it starts with `"` or holds `=` or a
+/// [`hidden`] character, so a reader can tell where it ends and the fields
+/// begin; else quoted.
+fn logfmt_message(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
+    let bare = !s.starts_with('"') && s.chars().all(|c| !hidden(c) && c != '=');
+    if bare { w.write_str(s) } else { quoted(w, s) }
+}
+
+/// `s` in quotes, with `\`, `"` and [`hidden`] characters escaped.
+fn quoted(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
     w.write_char('"')?;
     for c in s.chars() {
         match c {
             '"' => w.write_str("\\\"")?,
             '\\' => w.write_str("\\\\")?,
-            c if escape(w, c)? => {}
+            '\n' => w.write_str("\\n")?,
+            '\r' => w.write_str("\\r")?,
+            '\t' => w.write_str("\\t")?,
+            c if hidden(c) => write!(w, "\\u{{{:x}}}", u32::from(c))?,
             c => w.write_char(c)?,
         }
     }
@@ -462,8 +478,33 @@ mod tests {
         };
         assert_eq!(
             record(&fields, false),
-            "2026-12-08T00:00:00.000000Z INFO reload failed:\\n1 | listen = [\\r\\t\n"
+            "2026-12-08T00:00:00.000000Z INFO \"reload failed:\\n1 | listen = [\\r\\t\"\n"
         );
+    }
+
+    #[test]
+    fn a_message_is_quoted_only_when_it_could_pass_for_fields() {
+        let line = |message: &str| {
+            let fields = Fields {
+                message: message.to_owned(),
+                values: vec![("id", Value::Bare("1".to_owned()))],
+            };
+            record(&fields, false)
+        };
+        let start = "2026-12-08T00:00:00.000000Z INFO ";
+        assert_eq!(
+            line("rule-set \"x\": no TLS"),
+            format!("{start}rule-set \"x\": no TLS id=1\n")
+        );
+        assert_eq!(
+            line("rule-set \"a b=c\": no TLS"),
+            format!("{start}\"rule-set \\\"a b=c\\\": no TLS\" id=1\n")
+        );
+        assert_eq!(
+            line("\"x\" gone"),
+            format!("{start}\"\\\"x\\\" gone\" id=1\n")
+        );
+        assert_eq!(line("a\\nb"), format!("{start}a\\nb id=1\n"));
     }
 
     #[test]
@@ -472,14 +513,17 @@ mod tests {
             message: "a\u{202e}b".to_owned(),
             values: vec![
                 ("target", Value::Text("\u{202e}moc.elpmaxe:443".to_owned())),
-                ("zero", Value::Text("a\u{200b}b\u{2028}\u{7f}".to_owned())),
+                (
+                    "zero",
+                    Value::Text("a\u{200b}b\u{2028}\u{7f}\u{e0041}".to_owned()),
+                ),
                 ("name", Value::Text("例子.测试".to_owned())),
             ],
         };
         assert_eq!(
             record(&fields, false),
-            "2026-12-08T00:00:00.000000Z INFO a\\u{202e}b \
-             target=\"\\u{202e}moc.elpmaxe:443\" zero=\"a\\u{200b}b\\u{2028}\\u{7f}\" \
+            "2026-12-08T00:00:00.000000Z INFO \"a\\u{202e}b\" \
+             target=\"\\u{202e}moc.elpmaxe:443\" zero=\"a\\u{200b}b\\u{2028}\\u{7f}\\u{e0041}\" \
              name=例子.测试\n"
         );
     }

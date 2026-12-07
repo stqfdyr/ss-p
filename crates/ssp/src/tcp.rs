@@ -368,7 +368,6 @@ async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
             .await?
         }
     };
-    ssp_net::configure_tcp(&stream, &live.tcp_options)?;
     Ok(stream)
 }
 
@@ -381,7 +380,8 @@ struct Record<'a> {
     decided: Option<Decided>,
     /// The destination's address, once connected.
     remote: Option<SocketAddr>,
-    /// How long connecting took, DNS included.
+    /// From the route being decided to connected or given up: the lookup
+    /// `connect` makes counts, a `resolve` rule's does not.
     connect: Option<Duration>,
     end: End,
 }
@@ -498,12 +498,14 @@ async fn relay(
         Verdict::Unresolved(e) => return Ok(End::Dial(e.into())),
     };
     let dialing = Instant::now();
-    let mut remote = match connect(&live, &plan).await {
+    let connected = connect(&live, &plan).await;
+    record.connect = Some(dialing.elapsed());
+    let mut remote = match connected {
         Ok(remote) => remote,
         Err(e) => return Ok(End::Dial(e)),
     };
-    record.connect = Some(dialing.elapsed());
     record.remote = remote.peer_addr().ok().map(unmap);
+    ssp_net::configure_tcp(&remote, &live.tcp_options)?;
     let first = peeked.as_deref().unwrap_or(&upstream.buf[initial_payload]);
     if !first.is_empty() {
         remote.write_all(first).await?;

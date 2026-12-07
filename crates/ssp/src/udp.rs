@@ -23,7 +23,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     convert::Infallible,
-    fmt, io,
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     rc::{Rc, Weak},
     task::{Context, Waker},
@@ -641,7 +641,11 @@ fn fits(queued: &Cell<usize>, bytes: usize) -> bool {
 
 /// Routes a new destination, remembers the outcome and sends what queued for it.
 async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) {
-    let (route, decided, unreachable) = route_destination(&server, &session, &pending).await;
+    let (decided, routed) = route_destination(&server, &session, &pending).await;
+    let (route, unreachable) = match routed {
+        Ok(route) => (route, None),
+        Err(e) => (None, Some(e)),
+    };
     // A session retired meanwhile (closed, evicted, swept or its listener
     // gone) sends nothing more.
     if !server.udp.holds(&session) {
@@ -832,29 +836,48 @@ pub(crate) fn host_is_dual_stack() -> bool {
 
 /// Why a destination the rules send `direct` (or to a failed `resolve`)
 /// gets nothing sent to it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 enum Unreachable {
+    #[error(transparent)]
     Lookup(LookupError),
     /// Every address found is forbidden or of a family the socket lacks.
+    #[error("no usable address")]
     NoAddress,
 }
 
-impl fmt::Display for Unreachable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Lookup(e) => e.fmt(f),
-            Self::NoAddress => f.write_str("no usable address"),
+/// What `route_plan` passed over, kept to say why nothing was sent: an
+/// address found but unusable explains more than a family whose lookup
+/// failed.
+#[derive(Debug, Default)]
+struct Passed {
+    lookup: Option<LookupError>,
+    unusable: bool,
+}
+
+impl Passed {
+    const fn hear(&mut self, skipped: Skipped) {
+        match skipped {
+            Skipped::Lookup(_, e) => self.lookup = Some(e),
+            Skipped::Unusable(_) => self.unusable = true,
+            Skipped::Strategy(_) => {}
+        }
+    }
+
+    const fn why(&self) -> Unreachable {
+        match self.lookup {
+            Some(e) if !self.unusable => Unreachable::Lookup(e),
+            _ => Unreachable::NoAddress,
         }
     }
 }
 
 /// Runs the rules and picks the address to send to: none when the rules
-/// refuse the destination, or it cannot be reached and why.
+/// refuse the destination, an error when it cannot be reached.
 async fn route_destination(
     server: &Server,
     session: &Session,
     pending: &Pending,
-) -> (Option<Route>, Decided, Option<Unreachable>) {
+) -> (Decided, Result<Option<Route>, Unreachable>) {
     let live = server.live();
     let sniff = async |rule: &Sniff| Ok::<_, Infallible>(pending.sniff(rule).await);
     let Ok(decision) = route::decide(
@@ -869,20 +892,15 @@ async fn route_destination(
     let (verdict, decided) = decision.split();
     let plan = match verdict {
         Verdict::Direct(plan) => plan,
-        Verdict::Unresolved(e) => return (None, decided, Some(Unreachable::Lookup(e))),
-        Verdict::Block | Verdict::Reject(_) => return (None, decided, None),
+        Verdict::Unresolved(e) => return (decided, Err(Unreachable::Lookup(e))),
+        Verdict::Block | Verdict::Reject(_) => return (decided, Ok(None)),
     };
-    let mut failed = None;
+    let mut passed = Passed::default();
     let route = route_plan(&live, &plan, server.udp.dual_stack, |skipped| {
-        if let Skipped::Lookup(_, e) = skipped {
-            failed = Some(e);
-        }
+        passed.hear(skipped);
     })
     .await;
-    let unreachable = route
-        .is_none()
-        .then(|| failed.map_or(Unreachable::NoAddress, Unreachable::Lookup));
-    (route, decided, unreachable)
+    (decided, route.map(Some).ok_or_else(|| passed.why()))
 }
 
 /// What `route_plan` passed over on the way, for `ssp route trace`.
@@ -1071,6 +1089,17 @@ async fn replies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unusable_address_explains_more_than_a_failed_lookup() {
+        let mut passed = Passed::default();
+        assert_eq!(passed.why(), Unreachable::NoAddress);
+        passed.hear(Skipped::Strategy(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        passed.hear(Skipped::Lookup(Family::V6, LookupError::NotFound));
+        assert_eq!(passed.why(), Unreachable::Lookup(LookupError::NotFound));
+        passed.hear(Skipped::Unusable(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert_eq!(passed.why(), Unreachable::NoAddress);
+    }
 
     /// A pending route that waits, its first datagram charged if it fits.
     fn held(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Option<Pending> {

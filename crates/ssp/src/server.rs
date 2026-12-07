@@ -467,10 +467,13 @@ impl Running {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        for warning in &config.route.warnings {
+        let warnings = config.route.warnings.clone();
+        self.reload(config)?;
+        // In the format the reload may have just switched to.
+        for warning in &warnings {
             warn!("{warning}");
         }
-        self.reload(config)
+        Ok(())
     }
 
     /// Everything that can fail (DNS servers, TLS roots, binding new
