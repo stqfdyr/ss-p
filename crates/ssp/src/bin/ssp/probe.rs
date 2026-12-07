@@ -29,8 +29,8 @@ use crate::{
 const FALLBACK_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
 
 /// A request names an IPv6 target without its scope (SIP022 address
-/// types), so the server cannot reach a link-local one; on any other
-/// address the scope has no effect.
+/// types), so the server cannot reach a link-local one; on a global
+/// unicast address the scope has no effect.
 fn nameable(target: SocketAddr) -> bool {
     !matches!(target, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local())
 }
@@ -148,12 +148,12 @@ impl Leg {
 
 /// `ssp probe`: the configuration's defaults, overridden by the arguments.
 pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
-    let config = crate::load(&args.config.config)?;
     if let Some(target) = args.target.filter(|t| !nameable(*t)) {
         return Err(Failure::Usage(format!(
             "--target {target}: a request cannot carry the interface a link-local address needs"
         )));
     }
+    let config = crate::load(&args.config.config)?;
     let mut options = Options::from_config(&config, args.server).map_err(Failure::Usage)?;
     if args.tcp || args.udp {
         options.tcp = args.tcp;
