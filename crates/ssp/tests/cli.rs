@@ -1383,6 +1383,17 @@ fn share_prints_a_sip002_link() {
         "--port",
     );
     misused(&["probe", "-c", cfg, "--name", "a b"], "not a host name");
+    misused(
+        // Checked before the configuration is read.
+        &[
+            "probe",
+            "-c",
+            "/nonexistent/ssp.toml",
+            "--target",
+            "[fe80::1%2]:53",
+        ],
+        "cannot carry the interface",
+    );
     let hidden = stdout(&ssp(&["share", "-c", cfg, "--host", "203.0.113.5"]));
     assert!(
         hidden.starts_with(&format!("ss://{AES_128}:<hidden sha256:")),

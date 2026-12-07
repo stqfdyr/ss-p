@@ -185,7 +185,7 @@ pub(crate) struct ProbeArgs {
     /// Server to probe; default: the first listen address, loopback for a wildcard
     #[arg(long, value_name = "IP:PORT")]
     pub(crate) server: Option<std::net::SocketAddr>,
-    /// DNS server the query goes to; default: the first in dns.servers the server may reach, else 1.1.1.1:53
+    /// DNS server the query goes to; default: the first in dns.servers the server may reach that is not link-local, else 1.1.1.1:53
     #[arg(long, value_name = "IP:PORT")]
     pub(crate) target: Option<std::net::SocketAddr>,
     /// Name to look up

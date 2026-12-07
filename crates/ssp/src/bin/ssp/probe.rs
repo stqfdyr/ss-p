@@ -28,6 +28,13 @@ use crate::{
 /// Queried when the configuration names no DNS server a probe may reach.
 const FALLBACK_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
 
+/// A request names an IPv6 target without its scope (SIP022 address
+/// types), so the server cannot reach a link-local one; on a global
+/// unicast address the scope has no effect.
+fn nameable(target: SocketAddr) -> bool {
+    !matches!(target, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local())
+}
+
 /// Where a client on this host reaches the server: the first listen
 /// address, the loopback address of its family for a wildcard.
 fn local_server(config: &Config) -> Result<SocketAddr, String> {
@@ -63,7 +70,7 @@ pub(crate) struct Options {
 impl Options {
     /// Defaults from the configuration: its first listen address (loopback
     /// for a wildcard), and the first DNS server it names that the server
-    /// may connect to, else 1.1.1.1:53.
+    /// may connect to and that is not link-local, else 1.1.1.1:53.
     pub(crate) fn from_config(config: &Config, server: Option<SocketAddr>) -> Result<Self, String> {
         let server = match server {
             Some(server) => server,
@@ -74,7 +81,7 @@ impl Options {
             .servers
             .iter()
             .map(|s| s.0)
-            .find(|s| !config.route.block_private || !ssp::is_forbidden(s.ip()))
+            .find(|s| nameable(*s) && (!config.route.block_private || !ssp::is_forbidden(s.ip())))
             .unwrap_or(FALLBACK_TARGET);
         Ok(Self {
             server,
@@ -141,6 +148,11 @@ impl Leg {
 
 /// `ssp probe`: the configuration's defaults, overridden by the arguments.
 pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
+    if let Some(target) = args.target.filter(|t| !nameable(*t)) {
+        return Err(Failure::Usage(format!(
+            "--target {target}: a request cannot carry the interface a link-local address needs"
+        )));
+    }
     let config = crate::load(&args.config.config)?;
     let mut options = Options::from_config(&config, args.server).map_err(Failure::Usage)?;
     if args.tcp || args.udp {
@@ -420,5 +432,48 @@ fn udp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
             Err(ResponseError::Mismatch) => {}
             answer => return Ok((start.elapsed(), answer)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn the_default_target_is_never_link_local() {
+        let config = |servers: &str, block_private: bool| {
+            Config::parse(
+                &format!(
+                    "listen = [\"127.0.0.1:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
+                     psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"\n[dns]\nservers = [{servers}]\n\
+                     [route]\nblock_private = {block_private}\n"
+                ),
+                Path::new("/"),
+            )
+            .unwrap()
+        };
+        let target = |servers: &str| {
+            Options::from_config(&config(servers, false), None)
+                .unwrap()
+                .target
+        };
+        assert_eq!(
+            target(r#""[fe80::1%2]:53", "[2001:db8::2]:5353""#),
+            "[2001:db8::2]:5353".parse().unwrap()
+        );
+        // The scope of a global address does not matter.
+        assert_eq!(
+            target(r#""[2001:db8::3%2]:53""#),
+            "[2001:db8::3%2]:53".parse().unwrap()
+        );
+        assert_eq!(target("\"[fe80::1%2]:53\""), FALLBACK_TARGET);
+        // With block_private on, the first server it may connect to.
+        let guarded = config(r#""127.0.0.1:53", "9.9.9.9:53""#, true);
+        assert_eq!(
+            Options::from_config(&guarded, None).unwrap().target,
+            "9.9.9.9:53".parse().unwrap()
+        );
     }
 }
