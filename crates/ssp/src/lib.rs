@@ -12,6 +12,8 @@ pub mod keys;
 pub mod logging;
 pub mod notify;
 mod route;
+#[cfg(test)]
+mod scratch;
 mod server;
 mod stats;
 mod target;

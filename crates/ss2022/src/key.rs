@@ -12,6 +12,9 @@ pub enum Method {
 }
 
 impl Method {
+    /// Every method, in the order names are listed to users.
+    pub const ALL: [Self; 2] = [Self::Aes128Gcm, Self::Aes256Gcm];
+
     /// Name as used in configuration and by clients.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -23,11 +26,7 @@ impl Method {
 
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "2022-blake3-aes-128-gcm" => Some(Self::Aes128Gcm),
-            "2022-blake3-aes-256-gcm" => Some(Self::Aes256Gcm),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|m| m.name() == name)
     }
 
     #[must_use]
