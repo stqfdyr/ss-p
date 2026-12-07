@@ -68,6 +68,11 @@ const MAX_PENDING_ROUTES: usize = 4;
 /// Datagrams held for one destination while its route is decided, beyond
 /// the first. Real QUIC `ClientHello`s span at most three.
 const MAX_QUEUED_PACKETS: usize = 8;
+/// Routing outcomes one session remembers. A session alternating between a
+/// few destinations (DNS to two resolvers, a peer-to-peer socket's peers)
+/// would otherwise route every packet anew, which costs about as much as
+/// relaying it; a longer list makes each miss scan further.
+const MEMO_TARGETS: usize = 8;
 const MAX_QUEUED_BYTES: usize = 16 * 1024;
 /// Datagram bytes held across all sessions for routes that wait, first
 /// packets included. Beyond it such destinations and later datagrams are
@@ -194,7 +199,8 @@ struct Session {
     outbound: RefCell<Option<Outbound>>,
     /// Destinations waiting on their route, at most `MAX_PENDING_ROUTES`.
     pending: RefCell<Vec<Rc<Pending>>>,
-    memo: RefCell<Option<Memo>>,
+    /// Latest routing outcomes, newest first, at most `MEMO_TARGETS`.
+    memo: RefCell<Vec<Memo>>,
     _counted: Counted,
     created: Instant,
     up: Cell<u64>,
@@ -282,7 +288,7 @@ impl Conn for Session {
             id,
             transport: Transport::Udp,
             peer: self.client.get(),
-            target: self.memo.borrow().as_ref().map(|m| m.target.to_string()),
+            target: self.memo.borrow().first().map(|m| m.target.to_string()),
             age_secs: now.duration_since(self.created).as_secs(),
             idle_secs: Some(now.duration_since(self.last_seen.get()).as_secs()),
             up: self.up.get(),
@@ -445,7 +451,7 @@ fn handle(
             last_seen: Cell::new(now),
             outbound: RefCell::new(None),
             pending: RefCell::default(),
-            memo: RefCell::new(None),
+            memo: RefCell::new(Vec::with_capacity(MEMO_TARGETS)),
             _counted: Counted::new(&server.stats.udp_sessions),
             created: now,
             up: Cell::new(0),
@@ -470,9 +476,7 @@ fn handle(
 }
 
 fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, payload: &[u8]) {
-    if let Some(memo) = session.memo.borrow().as_ref()
-        && is_for(&memo.target, target)
-    {
+    if let Some(memo) = recall(&session.memo.borrow(), target) {
         if let Some(route) = memo.route {
             session.send(server, route, payload);
         }
@@ -561,10 +565,7 @@ async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) 
     if route.is_none() {
         debug!("udp {:016x} to {target}: not sent", session.client_id);
     }
-    *session.memo.borrow_mut() = Some(Memo {
-        target: target.clone(),
-        route,
-    });
+    remember(&mut session.memo.borrow_mut(), target, route);
     if let Some(route) = route {
         for packet in &pending.queue.borrow().packets {
             session.send(&server, route, packet);
@@ -580,7 +581,26 @@ fn is_for(target: &Target, address: &Address<'_>) -> bool {
     }
 }
 
-/// The routing outcome for a session's latest new destination, so packets to
+/// The remembered outcome for `target`, if any.
+fn recall<'a>(memo: &'a [Memo], target: &Address<'_>) -> Option<&'a Memo> {
+    memo.iter().find(|m| is_for(&m.target, target))
+}
+
+/// Puts the outcome for `target` first, forgetting the oldest past
+/// `MEMO_TARGETS`.
+fn remember(memo: &mut Vec<Memo>, target: &Target, route: Option<Route>) {
+    memo.retain(|m| m.target != *target);
+    memo.truncate(MEMO_TARGETS - 1);
+    memo.insert(
+        0,
+        Memo {
+            target: target.clone(),
+            route,
+        },
+    );
+}
+
+/// The routing outcome for a destination a session sent to, so packets to
 /// the same place skip the rules and the resolver.
 struct Memo {
     target: Target,
@@ -588,7 +608,7 @@ struct Memo {
     route: Option<Route>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Route {
     pub(crate) addr: SocketAddr,
     /// Idle timeout this destination asks of the outbound socket.
@@ -1008,6 +1028,36 @@ mod tests {
         assert_eq!(REPLY_PREFIX_MAX, 54);
         assert_eq!(MAX_REPLY_PAYLOAD, 65_437);
         assert_eq!(MAX_QUEUED_TOTAL, 8 << 20);
+    }
+
+    #[test]
+    fn the_latest_destinations_are_remembered() {
+        let ip = |port| Target::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
+        let addr = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
+        let route = |port| {
+            Some(Route {
+                addr: SocketAddr::from(([192, 0, 2, 1], port)),
+                timeout: Duration::from_secs(60),
+            })
+        };
+        let mut memo = Vec::new();
+        let ports = 1..=u16::try_from(MEMO_TARGETS).unwrap() + 1;
+        for port in ports.clone() {
+            remember(&mut memo, &ip(port), route(port));
+        }
+        assert_eq!(memo.len(), MEMO_TARGETS);
+        // The oldest is forgotten; the rest answer with their own route.
+        assert!(recall(&memo, &addr(1)).is_none());
+        for port in ports.skip(1) {
+            let got = recall(&memo, &addr(port)).unwrap().route.unwrap();
+            assert_eq!(got.addr.port(), port);
+        }
+        // Again: moves to the front, without a duplicate, and may change.
+        remember(&mut memo, &ip(5), None);
+        assert_eq!(memo.len(), MEMO_TARGETS);
+        assert_eq!(memo[0].target, ip(5));
+        assert_eq!(recall(&memo, &addr(5)).unwrap().route, None);
+        assert_eq!(memo.iter().filter(|m| m.target == ip(5)).count(), 1);
     }
 
     #[test]
