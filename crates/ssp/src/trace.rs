@@ -205,10 +205,18 @@ async fn describe_plan(
     if !skipped.is_empty() {
         out.push(format!("{strategy} skips {skipped:?}"));
     }
-    out.push(if kept.is_empty() {
+    // Attempt order, as `race` makes it: families alternate, preferred first.
+    let (preferred, other): (Vec<IpAddr>, Vec<IpAddr>) =
+        kept.iter().partition(|ip| is_of(**ip, first));
+    let order: Vec<IpAddr> = (0..preferred.len().max(other.len()))
+        .flat_map(|i| [preferred.get(i), other.get(i)])
+        .flatten()
+        .copied()
+        .collect();
+    out.push(if order.is_empty() {
         "nothing to dial (no address)".to_owned()
     } else {
-        format!("dial {kept:?} ({strategy})")
+        format!("dial {order:?} ({strategy})")
     });
 }
 
@@ -428,7 +436,15 @@ mod tests {
         );
         assert_eq!(
             dialed(&both, Strategy::PreferIpv4),
-            "   dial [2606:4700::1111, 1.1.1.1] (prefer_ipv4)\n"
+            "   dial [1.1.1.1, 2606:4700::1111] (prefer_ipv4)\n"
+        );
+        // Families alternate, as the attempts do.
+        assert_eq!(
+            dialed(
+                &["2606:4700::1111", "2606:4700::1001", "1.1.1.1"],
+                Strategy::PreferIpv4
+            ),
+            "   dial [1.1.1.1, 2606:4700::1111, 2606:4700::1001] (prefer_ipv4)\n"
         );
         assert_eq!(
             dialed(&both[..1], Strategy::Ipv4Only),

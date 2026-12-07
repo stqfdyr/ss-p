@@ -353,8 +353,9 @@ async fn resolve(live: &Live, name: &str, r: &Resolve) -> Result<Addrs, LookupEr
 /// special-purpose registries (RFC 6890) mark not globally reachable, as of
 /// December 2026, plus multicast and the deprecated site-local `fec0::/10`
 /// (RFC 3879) that old stacks still route internally. Forms that carry an
-/// IPv4 address (IPv4-mapped, NAT64 `64:ff9b::/96`, 6to4, Teredo) are judged
-/// by it, since a host with such a tunnel delivers to that address.
+/// IPv4 address (IPv4-mapped, NAT64 `64:ff9b::/96`, 6to4) are judged by it,
+/// since a host with such a tunnel delivers to that address; Teredo by both
+/// of its own, since bubbles go to the server and data to the client.
 #[must_use]
 pub fn is_forbidden(ip: IpAddr) -> bool {
     match ip {
