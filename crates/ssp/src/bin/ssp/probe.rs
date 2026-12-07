@@ -29,8 +29,7 @@ use crate::{
 const FALLBACK_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
 
 /// Where a client on this host reaches the server: the first listen
-/// address, 127.0.0.1 for a wildcard. An IPv6 wildcard is bound dual-stack,
-/// and IPv4 loopback is there even where IPv6 is off on `lo`.
+/// address, the loopback address of its family for a wildcard.
 fn local_server(config: &Config) -> Result<SocketAddr, String> {
     let mut listen = *config.listen.first().ok_or("no listen address")?;
     if listen.port() == 0 {
@@ -38,8 +37,13 @@ fn local_server(config: &Config) -> Result<SocketAddr, String> {
             "listen {listen} has no fixed port: ssp probe --server names the address"
         ));
     }
-    if listen.ip().to_canonical().is_unspecified() {
-        listen = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), listen.port());
+    if listen.ip().is_unspecified() {
+        let loopback: IpAddr = if listen.is_ipv6() {
+            Ipv6Addr::LOCALHOST.into()
+        } else {
+            Ipv4Addr::LOCALHOST.into()
+        };
+        listen = SocketAddr::new(loopback, listen.port());
     }
     Ok(listen)
 }

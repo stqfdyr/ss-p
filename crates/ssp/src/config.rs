@@ -1031,17 +1031,26 @@ impl Config {
 }
 
 /// Addresses that can all be bound at once: distinct, and no two on one port
-/// where one is unspecified and takes the other's traffic. An unspecified
-/// IPv6 listener accepts IPv4 too (see `ssp_net`), and an IPv4-mapped IPv6
-/// address binds its IPv4 address. A wildcard on port 0 binds a free port,
-/// so it overlaps nothing; one address listed twice is refused all the same.
+/// where one is unspecified and takes the other's traffic. An IPv6 listener
+/// serves IPv6 only (see `ssp_net`), so IPv4-mapped addresses, which only an
+/// IPv4 socket could serve, are written as IPv4. A wildcard on port 0 binds a
+/// free port, so it overlaps nothing; one address listed twice is refused all
+/// the same.
 fn check_listen(listen: &[SocketAddr]) -> Result<(), String> {
     if listen.is_empty() {
         return Err("listen: at least one address".into());
     }
     for (i, addr) in listen.iter().enumerate() {
+        if let IpAddr::V6(v6) = addr.ip()
+            && let Some(v4) = v6.to_ipv4_mapped()
+        {
+            return Err(format!(
+                "listen: {addr} is IPv4-mapped; write {}",
+                SocketAddr::new(v4.into(), addr.port())
+            ));
+        }
         for earlier in &listen[..i] {
-            if canonical(*addr) == canonical(*earlier) {
+            if addr == earlier {
                 return Err(format!("listen: {earlier} and {addr} are the same address"));
             }
             if let Some((wide, other)) = clash(*earlier, *addr) {
@@ -1054,25 +1063,17 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), String> {
     Ok(())
 }
 
-/// The address a listener on `addr` binds: an IPv4-mapped IPv6 address is
-/// its IPv4 address.
-#[must_use]
-pub fn canonical(addr: SocketAddr) -> SocketAddr {
-    SocketAddr::new(addr.ip().to_canonical(), addr.port())
-}
-
 /// Two different listen addresses that cannot both be bound, as (wide,
-/// other): one port other than 0, and `wide` is unspecified and covers
+/// other): one port other than 0, and `wide` is the unspecified address of
 /// `other`'s family.
 #[must_use]
 pub fn clash(a: SocketAddr, b: SocketAddr) -> Option<(SocketAddr, SocketAddr)> {
-    let covers = |wide: SocketAddr, other: SocketAddr| {
-        let (w, o) = (canonical(wide), canonical(other));
+    let covers = |w: SocketAddr, o: SocketAddr| {
         w != o
             && w.port() != 0
             && w.port() == o.port()
             && w.ip().is_unspecified()
-            && (w.is_ipv6() || o.is_ipv4())
+            && w.is_ipv6() == o.is_ipv6()
     };
     if covers(a, b) {
         Some((a, b))
@@ -1340,23 +1341,23 @@ mod tests {
             check_listen(&addrs.iter().map(|a| a.parse().unwrap()).collect::<Vec<_>>())
         };
         assert!(listen(&[]).is_err());
-        for same in [
-            ["[::]:1", "[::]:1"],
-            ["127.0.0.1:1", "[::ffff:127.0.0.1]:1"],
-        ] {
+        assert!(
+            listen(&["[::]:1", "[::]:1"])
+                .unwrap_err()
+                .contains("same address")
+        );
+        for mapped in ["[::ffff:127.0.0.1]:1", "[::ffff:0.0.0.0]:1"] {
             assert!(
-                listen(&same).unwrap_err().contains("same address"),
-                "{same:?}"
+                listen(&["[::]:2", mapped])
+                    .unwrap_err()
+                    .contains("IPv4-mapped; write "),
+                "{mapped}"
             );
         }
         for clash in [
-            ["[::]:1", "0.0.0.0:1"],
-            ["0.0.0.0:1", "[::]:1"],
-            ["127.0.0.1:1", "[::]:1"],
             ["[::]:1", "[::1]:1"],
+            ["[::1]:1", "[::]:1"],
             ["0.0.0.0:1", "127.0.0.1:1"],
-            ["0.0.0.0:1", "[::ffff:127.0.0.1]:1"],
-            ["[::ffff:0.0.0.0]:1", "127.0.0.1:1"],
         ] {
             assert!(
                 listen(&clash).unwrap_err().contains("already accepts"),
@@ -1364,25 +1365,15 @@ mod tests {
             );
         }
         for fine in [
-            ["[::]:1", "0.0.0.0:2"],
+            // Each wildcard serves its own family only.
+            ["[::]:1", "0.0.0.0:1"],
+            ["127.0.0.1:1", "[::]:1"],
             ["0.0.0.0:1", "[::1]:1"],
             ["127.0.0.1:1", "[::1]:1"],
-            ["[::]:0", "0.0.0.0:0"],
-            ["[::ffff:0.0.0.0]:1", "[::1]:1"],
+            ["[::]:0", "[::1]:0"],
         ] {
             listen(&fine).unwrap();
         }
-    }
-
-    #[test]
-    fn clash_compares_ipv4_mapped_addresses_as_ipv4() {
-        let clashes = |a: &str, b: &str| clash(a.parse().unwrap(), b.parse().unwrap()).is_some();
-        assert!(clashes("[::ffff:0.0.0.0]:1", "127.0.0.1:1"));
-        assert!(clashes("[::]:1", "127.0.0.1:1"));
-        assert!(!clashes("127.0.0.1:1", "[::ffff:127.0.0.1]:1"));
-        assert!(!clashes("0.0.0.0:1", "[::ffff:0.0.0.0]:1"));
-        assert!(!clashes("[::]:0", "127.0.0.1:0"));
-        assert!(!clashes("0.0.0.0:1", "[::1]:1"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 # Example configuration; `ssp check -c config.toml` validates it.
 
+# An IPv6 address serves IPv6 only; add "0.0.0.0:8388" to serve IPv4 too.
 listen = ["[::]:8388"]
 method = "2022-blake3-aes-128-gcm"
 # `ssp generate psk` makes one. Under systemd see ssp.service.
