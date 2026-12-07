@@ -589,10 +589,13 @@ mod tests {
             (b"GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n", None),
             (b"GET / HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n", None),
             (b"GET / HTTP/1.1\r\nHost: h.test:http\r\n\r\n", None),
-            // Names by RFC 1123 labels; a final dot is dropped.
+            // Names by DNS label structure; a final dot is dropped.
             (b"GET / HTTP/1.1\r\nHost: a..b\r\n\r\n", None),
             (b"GET / HTTP/1.1\r\nHost: 127.1\r\n\r\n", None),
-            (b"GET / HTTP/1.1\r\nHost: -a.test\r\n\r\n", None),
+            (
+                b"GET / HTTP/1.1\r\nHost: foo-.blogspot.test\r\n\r\n",
+                Some("foo-.blogspot.test"),
+            ),
             (b"GET / HTTP/1.1\r\nHost: .\r\n\r\n", None),
             (
                 b"GET / HTTP/1.1\r\nHost: Dot.Test.:80\r\n\r\n",

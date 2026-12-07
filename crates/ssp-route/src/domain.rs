@@ -162,17 +162,15 @@ fn regex_error(patterns: &[impl AsRef<str>], e: &regex::Error) -> Error {
 
 /// A DNS host name as the server takes one from a sniffed handshake or the
 /// configuration: labels of 1 to 63 letters, digits, `-` and `_` (`_` as
-/// in service names), none starting or ending with `-` (RFC 1123 2.1), at
-/// most 253 bytes without the optional final dot, and a last label that is
-/// not all digits (RFC 3696 2: such a name reads as an IPv4 address, as
+/// in service names; `-` also first or last, as names in use have it and
+/// DNS allows, RFC 2181 11), at most 253 bytes without the optional final
+/// dot, and a last label that is not all digits (RFC 3696 2: such a name reads as an IPv4 address, as
 /// `127.1` and `10.0.0.01` do). Returns the name without the final dot.
 #[must_use]
 pub fn dns_name(text: &str) -> Option<&str> {
     let name = text.strip_suffix('.').unwrap_or(text);
     let label = |label: &str| {
         (1..=63).contains(&label.len())
-            && !label.starts_with('-')
-            && !label.ends_with('-')
             && label
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -213,6 +211,7 @@ mod tests {
             ("a.test.", "a.test"),
             ("_srv._tcp.a-b.test", "_srv._tcp.a-b.test"),
             ("1a.2b", "1a.2b"),
+            ("-a.b-.c--d", "-a.b-.c--d"),
             (&*long_label, &*long_label),
             (&*long_name, &*long_name),
             (&*format!("{long_name}."), &*long_name),
@@ -225,9 +224,6 @@ mod tests {
             "a..b",
             ".a",
             "a..",
-            "-a",
-            "a-",
-            "a.-b.c",
             "a b",
             "a*b",
             "127.1",

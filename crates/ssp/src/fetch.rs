@@ -873,8 +873,6 @@ mod tests {
             "http://[::1]x/",
             "http://./",
             "http://a..b/",
-            "http://-h-/",
-            "http://h-.test/",
             "http://999.1.1.1/",
             "http://127.1/",
             "http://10.0.0.01/",
