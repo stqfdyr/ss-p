@@ -971,11 +971,11 @@ fn udp_session_limit_evicts_across_listeners() {
         let first = tokio::time::Instant::now();
         assert!(answered(a, 71, 0).await);
         assert!(!answered(b, 72, 0).await);
-        tokio::time::sleep_until(first + Duration::from_secs(59)).await;
-        assert!(!answered(b, 72, 1).await);
-        // Silent for exactly the minute it must be kept, the session on the
-        // first listener gives way to one on the second.
         tokio::time::sleep_until(first + Duration::from_secs(60)).await;
+        assert!(!answered(b, 72, 1).await);
+        // Silent for exactly the 61 s it is kept, the session on the first
+        // listener gives way to one on the second.
+        tokio::time::sleep_until(first + Duration::from_secs(61)).await;
         assert!(answered(b, 72, 2).await);
     });
 }

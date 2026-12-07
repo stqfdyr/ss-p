@@ -7,9 +7,9 @@
 //! listen address meets the same replay window, and replies leave through
 //! the listener the client last sent to. Two timeouts apply: the outbound
 //! socket closes after the protocol's idle timeout, while the session and
-//! its replay window stay at least 60 seconds after the last client packet.
+//! its replay window stay 61 seconds after the last client packet.
 //! At `max_udp_sessions` a new session evicts the one whose client has been
-//! silent longest, once that silence reaches those 60 seconds: replies alone,
+//! silent longest, once that silence reaches those 61 seconds: replies alone,
 //! which anyone can send to an outbound port, never hold a slot against a
 //! new client.
 //!
@@ -31,7 +31,7 @@ use std::{
 };
 
 use ss2022::{
-    Address, TAG_LEN,
+    Address, MAX_TIME_DIFF, TAG_LEN,
     replay::PacketWindow,
     udp::{
         SeparateHeader, ServerPacketHeader, SessionKey, open_client_packet, open_separate_header,
@@ -58,8 +58,12 @@ use crate::{
     target::{Target, for_socket, unmap},
 };
 
-/// SIP022 3.2.4: sessions are remembered at least this long after the last client packet.
-const SESSION_KEEP: Duration = Duration::from_secs(60);
+/// How long a session is remembered after its last client packet. SIP022
+/// 3.2.4 asks for at least 60 s, twice the timestamp tolerance, so that a
+/// replay of any packet still within that tolerance meets its window. Wall
+/// time is read in whole seconds: a packet stamped 30 s ahead that arrived
+/// late in its second still passes 60 s later, hence one more.
+const SESSION_KEEP: Duration = Duration::from_secs(2 * MAX_TIME_DIFF + 1);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// Destinations one session may have waiting on a lookup or a sniff at once;
 /// packets to further destinations that would wait are dropped, as a
@@ -1032,6 +1036,22 @@ mod tests {
     }
 
     #[test]
+    fn a_forgotten_session_has_no_packet_left_to_replay() {
+        // The last packet arrived `fraction` into wall-clock second `second`,
+        // stamped as far ahead as the check allows. Once the session may be
+        // forgotten, the whole-second wall clock must reject that stamp.
+        let second = 1_000_000;
+        let stamped = second + MAX_TIME_DIFF;
+        for millis in [0, 500, 999] {
+            let reading = second + (Duration::from_millis(millis) + SESSION_KEEP).as_secs();
+            assert!(
+                reading.abs_diff(stamped) > MAX_TIME_DIFF,
+                "a packet arriving {millis} ms into its second replays at {reading}"
+            );
+        }
+    }
+
+    #[test]
     fn the_latest_destinations_are_remembered() {
         let ip = |port| Target::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
         let addr = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
@@ -1109,8 +1129,8 @@ mod tests {
     fn sessions_stay_while_recent_and_the_silent_longest_goes_first() {
         let now = Instant::now() + Duration::from_secs(100);
         let ago = |s| now - Duration::from_secs(s);
-        assert!(client_recent(ago(59), now));
-        assert!(!client_recent(ago(60), now));
+        assert!(client_recent(ago(60), now));
+        assert!(!client_recent(ago(61), now));
         let timeout = Duration::from_secs(10);
         assert!(!outbound_idle(ago(10), timeout, now));
         assert!(outbound_idle(ago(11), timeout, now));
