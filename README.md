@@ -55,7 +55,7 @@ ssp generate psk > psk && chmod 600 psk   # 默认 2022-blake3-aes-128-gcm
 `config.toml`：
 
 ```toml
-listen = ["[::]:8388"]           # 每个地址同时服务 TCP 与 UDP
+listen = ["[::]:8388"]           # 每个地址同时服务 TCP 与 UDP；IPv6 地址只收 IPv6，要 IPv4 另写 "0.0.0.0:8388"
 method = "2022-blake3-aes-128-gcm"
 psk_file = "psk"                 # 或 psk = "<base64>"；相对路径相对于配置文件
 ```

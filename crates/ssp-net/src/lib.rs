@@ -28,7 +28,8 @@ pub struct TcpOptions {
     pub keepalive_retries: u32,
 }
 
-/// Binds a TCP listener. An unspecified IPv6 address also accepts IPv4.
+/// Binds a TCP listener. An IPv6 address accepts IPv6 only; IPv4 needs a
+/// listener of its own.
 ///
 /// `fast_open` is the TCP Fast Open queue length; 0 leaves TFO off. The
 /// kernel also needs `net.ipv4.tcp_fastopen` bit 2 for server-side TFO.
@@ -39,7 +40,7 @@ pub fn tcp_listener(addr: SocketAddr, fast_open: u32) -> io::Result<TcpListener>
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
     if addr.is_ipv6() {
-        socket.set_only_v6(false)?;
+        socket.set_only_v6(true)?;
     }
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
@@ -75,14 +76,28 @@ pub fn set_fast_open(socket: &impl AsFd, queue: u32) -> io::Result<()> {
     }
 }
 
-/// Binds a UDP socket. An unspecified IPv6 address also receives IPv4.
+/// Binds a UDP listener. An IPv6 address receives IPv6 only, as
+/// [`tcp_listener`].
+///
+/// # Errors
+/// Socket creation or bind failed.
+pub fn udp_listener(addr: SocketAddr) -> io::Result<UdpSocket> {
+    udp_bind(addr, true)
+}
+
+/// Binds an outbound UDP socket. An IPv6 address is dual-stack, so it
+/// also sends to IPv4 in IPv4-mapped form.
 ///
 /// # Errors
 /// Socket creation or bind failed.
 pub fn udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
+    udp_bind(addr, false)
+}
+
+fn udp_bind(addr: SocketAddr, only_v6: bool) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
-        socket.set_only_v6(false)?;
+        socket.set_only_v6(only_v6)?;
     }
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
@@ -175,17 +190,41 @@ mod tests {
         value
     }
 
+    /// Binds `bind` on `[::]` and then on `0.0.0.0` at the same port; None
+    /// when the first IPv6 bind fails (no IPv6 on this host). An IPv6-only
+    /// bind may draw a port some IPv4 socket holds, so a taken port is
+    /// retried a bounded number of times.
+    fn v6_then_v4<T: AsFd>(bind: impl Fn(SocketAddr) -> io::Result<T>) -> Option<(T, T)> {
+        let any6 = "[::]:0".parse().unwrap();
+        let mut v6 = bind(any6).ok()?;
+        for _ in 0..16 {
+            let port = SockRef::from(&v6)
+                .local_addr()
+                .unwrap()
+                .as_socket()
+                .unwrap()
+                .port();
+            match bind(SocketAddr::from(([0, 0, 0, 0], port))) {
+                Ok(v4) => return Some((v6, v4)),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+                Err(e) => panic!("0.0.0.0:{port}: {e}"),
+            }
+            v6 = bind(any6).unwrap();
+        }
+        panic!("0.0.0.0 never bound beside [::] on the same port");
+    }
+
     #[test]
-    fn dual_stack_listener_accepts_ipv4() {
-        let Ok(listener) = tcp_listener("[::]:0".parse().unwrap(), 0) else {
+    fn ipv6_listeners_leave_ipv4_to_their_own() {
+        let Some((tcp, _tcp4)) = v6_then_v4(|a| tcp_listener(a, 0)) else {
             return; // No IPv6 on this host.
         };
-        assert!(!SockRef::from(&listener).only_v6().unwrap());
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(false).unwrap();
-        let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let (_, peer) = listener.accept().unwrap();
-        assert!(peer.ip().to_canonical().is_loopback(), "{peer}");
+        assert!(SockRef::from(&tcp).only_v6().unwrap());
+        let (udp, _udp4) = v6_then_v4(udp_listener).unwrap();
+        assert!(SockRef::from(&udp).only_v6().unwrap());
+        // Outbound sockets stay dual-stack.
+        let out = udp_socket("[::]:0".parse().unwrap()).unwrap();
+        assert!(!SockRef::from(&out).only_v6().unwrap());
     }
 
     #[test]

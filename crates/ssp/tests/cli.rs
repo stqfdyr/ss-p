@@ -1276,8 +1276,7 @@ fn probe_explains_a_silent_or_closing_server() {
     // A wildcard listen address is probed on loopback.
     for (listen, server) in [
         ("0.0.0.0:7", "127.0.0.1:7"),
-        ("[::]:7", "127.0.0.1:7"),
-        ("[::ffff:0.0.0.0]:7", "127.0.0.1:7"),
+        ("[::]:7", "[::1]:7"),
         ("192.0.2.7:7", "192.0.2.7:7"),
     ] {
         let listened = dir.join("listen.toml");

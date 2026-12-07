@@ -2027,28 +2027,6 @@ fn remote_rule_set_copy_of_unknown_origin_is_used_until_replaced() {
 }
 
 #[test]
-fn reload_keeps_a_listener_written_another_way() {
-    run(async || {
-        let port = free_port();
-        let v4 = format!("127.0.0.1:{port}");
-        let server = start_config(config_with(&[&v4], NO_DNS.parse().unwrap(), OPEN_ROUTE));
-        let mapped = format!("[::ffff:127.0.0.1]:{port}");
-        server
-            .reloader
-            .reload(config_with(&[&mapped], NO_DNS.parse().unwrap(), OPEN_ROUTE))
-            .await
-            .unwrap();
-        let echo = tcp_echo().await;
-        assert_eq!(
-            tcp_outcome(v4.parse().unwrap(), &Address::Ip(echo), 91, b"x")
-                .await
-                .unwrap(),
-            b"x"
-        );
-    });
-}
-
-#[test]
 fn reload_keeps_the_dns_cache_unless_dns_changes() {
     run(async || {
         let (dns, queries) = fake_dns().await;
@@ -2089,10 +2067,14 @@ fn reload_names_a_closing_listener_it_clashes_with() {
         let port = free_port();
         let v4 = format!("0.0.0.0:{port}");
         let server = start_config(config_with(&[&v4], NO_DNS.parse().unwrap(), OPEN_ROUTE));
-        let v6 = format!("[::]:{port}");
+        let narrower = format!("127.0.0.1:{port}");
         let err = server
             .reloader
-            .reload(config_with(&[&v6], NO_DNS.parse().unwrap(), OPEN_ROUTE))
+            .reload(config_with(
+                &[&narrower],
+                NO_DNS.parse().unwrap(),
+                OPEN_ROUTE,
+            ))
             .await
             .unwrap_err();
         assert!(err.contains(&format!("clashes with {v4}")), "{err}");
@@ -2105,6 +2087,40 @@ fn reload_names_a_closing_listener_it_clashes_with() {
                 .unwrap(),
             b"x"
         );
+    });
+}
+
+#[test]
+fn an_ipv4_wildcard_joins_an_ipv6_one_on_its_port() {
+    run(async || {
+        let port = free_port();
+        let v6 = format!("[::]:{port}");
+        let server = start_config(config_with(&[&v6], NO_DNS.parse().unwrap(), OPEN_ROUTE));
+        // The IPv6 wildcard serves IPv6 only.
+        let local4: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        assert!(TcpStream::connect(local4).await.is_err());
+        // TCP and UDP both bind the IPv4 wildcard beside it.
+        let v4 = format!("0.0.0.0:{port}");
+        server
+            .reloader
+            .reload(config_with(
+                &[&v6, &v4],
+                NO_DNS.parse().unwrap(),
+                OPEN_ROUTE,
+            ))
+            .await
+            .unwrap();
+        let echo = tcp_echo().await;
+        let local6 = format!("[::1]:{port}").parse().unwrap();
+        for (local, salt) in [(local6, 92), (local4, 93)] {
+            assert_eq!(
+                tcp_outcome(local, &Address::Ip(echo), salt, b"x")
+                    .await
+                    .unwrap(),
+                b"x",
+                "{local}"
+            );
+        }
     });
 }
 
