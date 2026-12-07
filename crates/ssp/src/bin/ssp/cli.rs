@@ -1,11 +1,12 @@
 //! The command line: every command, argument and help text.
 
-use std::{path::PathBuf, sync::OnceLock};
+use std::{path::PathBuf, sync::OnceLock, time::Duration};
 
 use clap::{
     Args, CommandFactory as _, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser,
 };
 use ss2022::Method;
+use ssp::{config::Span, logging::read};
 
 /// Where systemd and `dist/ssp.service` keep the configuration.
 pub(crate) const DEFAULT_CONFIG: &str = "/etc/ssp/config.toml";
@@ -76,7 +77,7 @@ pub(crate) enum Command {
     /// The running server's resolver and cache
     #[command(subcommand)]
     Dns(DnsCommand),
-    /// The running server's log
+    /// The running server's log level, and what its log says
     #[command(subcommand)]
     Log(LogCommand),
     /// Routing rules
@@ -359,6 +360,134 @@ pub(crate) enum LogCommand {
         #[arg(value_parser = ["error", "warn", "info", "debug", "trace"])]
         level: Option<String>,
     },
+    /// Traffic over time from the stats lines: connections, bytes, rejections, restarts
+    Stats {
+        #[command(flatten)]
+        source: LogSource,
+        /// Width of each row
+        #[arg(long, value_name = "SPAN", default_value = "1h", value_parser = span)]
+        every: Duration,
+    },
+    /// The busiest or most failing destinations, clients, rules or errors, from access records
+    Top {
+        #[command(flatten)]
+        source: LogSource,
+        /// What to group by; host is the sniffed name, else the requested one
+        #[arg(long, value_enum, default_value_t = TopBy::Host)]
+        by: TopBy,
+        /// What to rank by
+        #[arg(long, value_enum, default_value_t = TopSort::Count)]
+        sort: TopSort,
+        /// UDP destinations (udp routed) instead of TCP connections (tcp closed)
+        #[arg(long)]
+        udp: bool,
+        /// Rows to show
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Access records that match, oldest first
+    Conns {
+        #[command(flatten)]
+        source: LogSource,
+        #[command(flatten)]
+        filter: RecordFilter,
+        /// UDP destinations (udp routed) instead of TCP connections (tcp closed)
+        #[arg(long)]
+        udp: bool,
+        /// The last this many
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Warnings and errors, grouped by message, the most frequent first
+    Errors {
+        #[command(flatten)]
+        source: LogSource,
+    },
+}
+
+/// Where `ssp log` reads from, and which part.
+#[derive(Debug, Args)]
+pub(crate) struct LogSource {
+    /// Read a file (- for stdin) instead of the journal: ssp's lines, or `journalctl --output json --all`
+    #[arg(long, value_name = "PATH")]
+    pub(crate) file: Option<PathBuf>,
+    /// The systemd unit whose journal to read
+    #[arg(long, default_value = "ssp", conflicts_with = "file")]
+    pub(crate) unit: String,
+    /// From this long ago (30m, 24h) or this UTC time (2026-12-08T01:00)
+    #[arg(long, value_name = "WHEN", value_parser = when, allow_hyphen_values = true)]
+    pub(crate) since: Option<u64>,
+    /// Until this long ago or this UTC time
+    #[arg(long, value_name = "WHEN", value_parser = when, allow_hyphen_values = true)]
+    pub(crate) until: Option<u64>,
+}
+
+/// Which access records `ssp log conns` shows.
+#[derive(Debug, Args)]
+pub(crate) struct RecordFilter {
+    /// Requested (without its port) or sniffed host name containing this, any case
+    #[arg(long)]
+    pub(crate) host: Option<String>,
+    /// From this client IP
+    #[arg(long, value_name = "IP")]
+    pub(crate) peer: Option<std::net::IpAddr>,
+    /// Decided by this rule: its index, or final
+    #[arg(long)]
+    pub(crate) rule: Option<String>,
+    /// TCP: ended this way (eof, idle, rule, dial, error, aborted); repeat or comma-separate
+    #[arg(long, value_delimiter = ',', conflicts_with = "failed")]
+    pub(crate) end: Vec<String>,
+    /// Only those that failed: TCP ended in dial or error; UDP not sent
+    #[arg(long)]
+    pub(crate) failed: bool,
+    /// The connection or session with this ID
+    #[arg(long)]
+    pub(crate) id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum TopBy {
+    Host,
+    Target,
+    Peer,
+    Rule,
+    Action,
+    Remote,
+    End,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum TopSort {
+    Count,
+    Bytes,
+    Failed,
+}
+
+/// A Go-style duration of whole seconds: `30m`, `1h`, `24h`; rows start on
+/// whole seconds.
+fn span(text: &str) -> Result<Duration, String> {
+    let span: Span = text.parse()?;
+    let span = span.get();
+    if span.is_zero() || span.subsec_nanos() != 0 {
+        return Err("must be a positive whole number of seconds".to_owned());
+    }
+    Ok(span)
+}
+
+/// Unix microseconds: a duration before now, or a UTC time.
+fn when(text: &str) -> Result<u64, String> {
+    if let Ok(ago) = text.parse::<Span>() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        let at = now.saturating_sub(ago.get());
+        return Ok(u64::try_from(at.as_micros()).unwrap_or(u64::MAX));
+    }
+    read::parse_time(text).ok_or_else(|| {
+        "use a duration before now (30m, 24h) or a UTC time (2026-12-08T01:00, 2026-12-08 01:00:00)"
+            .to_owned()
+    })
 }
 
 #[derive(Debug, Subcommand)]

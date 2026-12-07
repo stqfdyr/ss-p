@@ -4,6 +4,7 @@
 //! Field names and values are an interface for anything that parses the log.
 
 use std::{
+    borrow::Cow,
     fmt::{self, Write as _},
     os::{fd::AsFd, unix::fs::MetadataExt as _},
     sync::{
@@ -32,6 +33,8 @@ use tracing_subscriber::{
 };
 
 use crate::config::{LogConfig, LogFormat, LogLevel};
+
+pub mod read;
 
 static LEVEL: OnceLock<reload::Handle<LevelFilter, Registry>> = OnceLock::new();
 static JSON: AtomicBool = AtomicBool::new(false);
@@ -362,6 +365,31 @@ fn logfmt_message(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
     if bare { w.write_str(s) } else { quoted(w, s) }
 }
 
+/// `s` for a terminal: `\` and [`hidden`] characters as the escapes a
+/// text line uses, so text read back from a log cannot move the cursor or reorder
+/// what is shown around it.
+#[must_use]
+pub fn visible(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(|c| c == '\\' || hidden(c)) {
+        return Cow::Borrowed(s);
+    }
+    let mut shown = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            // Else a literal `\u{202e}` would read as an escaped one.
+            '\\' => shown.push_str("\\\\"),
+            '\n' => shown.push_str("\\n"),
+            '\r' => shown.push_str("\\r"),
+            '\t' => shown.push_str("\\t"),
+            c if hidden(c) => {
+                let _ = write!(shown, "\\u{{{:x}}}", u32::from(c));
+            }
+            c => shown.push(c),
+        }
+    }
+    Cow::Owned(shown)
+}
+
 /// `s` in quotes, with `\`, `"` and [`hidden`] characters escaped.
 fn quoted(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
     w.write_char('"')?;
@@ -443,6 +471,26 @@ mod tests {
         assert_eq!(value["id"], 7);
         assert_eq!(value["error"], "reset by \"peer\"\n=\\");
         assert_eq!(value["empty"], "");
+    }
+
+    #[test]
+    fn what_is_written_reads_back() {
+        let mut quoted = sample();
+        quoted.message = "rule-set \"a b=c\": \u{202e}gone\n".to_owned();
+        for (fields, json) in [(sample(), false), (sample(), true), (quoted, false)] {
+            let entry = read::parse(&record(&fields, json)).unwrap();
+            assert_eq!(entry.msg, fields.message, "json: {json}");
+            assert_eq!(entry.level, LogLevel::Info);
+            assert!(entry.time.is_some());
+            let want: Vec<(String, String)> = fields
+                .values
+                .iter()
+                .map(|(k, v)| match v {
+                    Value::Bare(s) | Value::Text(s) => ((*k).to_owned(), s.clone()),
+                })
+                .collect();
+            assert_eq!(entry.fields, want, "json: {json}");
+        }
     }
 
     #[test]
