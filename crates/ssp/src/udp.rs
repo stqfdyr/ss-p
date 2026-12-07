@@ -7,7 +7,7 @@
 //! listen address meets the same replay window, and replies leave through
 //! the listener the client last sent to. Two timeouts apply: the outbound
 //! socket closes after the protocol's idle timeout, while the session and
-//! its replay window stay 61 seconds after the last client packet.
+//! its replay window stay at least 61 seconds after the last client packet.
 //! At `max_udp_sessions` a new session evicts the one whose client has been
 //! silent longest, once that silence reaches those 61 seconds: replies alone,
 //! which anyone can send to an outbound port, never hold a slot against a
@@ -62,7 +62,9 @@ use crate::{
 /// 3.2.4 asks for at least 60 s, twice the timestamp tolerance, so that a
 /// replay of any packet still within that tolerance meets its window. Wall
 /// time is read in whole seconds: a packet stamped 30 s ahead that arrived
-/// late in its second still passes 60 s later, hence one more.
+/// late in its second still passes 60 s later, hence one more. That second
+/// holds only if `last_seen` is read no earlier than the wall clock the
+/// timestamp check used.
 const SESSION_KEEP: Duration = Duration::from_secs(2 * MAX_TIME_DIFF + 1);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// Destinations one session may have waiting on a lookup or a sniff at once;
@@ -407,6 +409,9 @@ fn handle(
 ) -> Result<(), Reject> {
     let relay = &server.udp;
     let live = server.live();
+    // Wall clock first: `last_seen` must not predate the reading the
+    // timestamp is checked against (see `SESSION_KEEP`).
+    let wall = unix_time();
     let now = Instant::now();
     let header = open_separate_header(&live.header_key, packet)?;
     let existing = relay.sessions.borrow().get(&header.session_id).cloned();
@@ -414,14 +419,14 @@ fn handle(
         if !session.window.borrow().check(header.packet_id) {
             return Err(Reject::Replay);
         }
-        let request = open_client_packet(&session.key, packet, unix_time())?;
+        let request = open_client_packet(&session.key, packet, wall)?;
         if !session.window.borrow_mut().commit(header.packet_id) {
             return Err(Reject::Replay);
         }
         (session, request)
     } else {
         let key = SessionKey::new(&live.config.psk, header.session_id);
-        let request = open_client_packet(&key, packet, unix_time())?;
+        let request = open_client_packet(&key, packet, wall)?;
         // A session ended early continues its old window.
         let window = match relay.closed.borrow().get(&header.session_id) {
             Some(closed) => {
@@ -1037,13 +1042,22 @@ mod tests {
 
     #[test]
     fn a_forgotten_session_has_no_packet_left_to_replay() {
-        // The last packet arrived `fraction` into wall-clock second `second`,
-        // stamped as far ahead as the check allows. Once the session may be
-        // forgotten, the whole-second wall clock must reject that stamp.
+        // The last packet's timestamp was checked `millis` into wall-clock
+        // second `second`, stamped as far ahead as the check allows, and
+        // `last_seen` read at that moment (no earlier, as `handle` does).
+        // Once `client_recent` lets the session go, the whole-second wall
+        // clock must reject that stamp.
+        let last_seen = Instant::now();
+        let forgotten = SESSION_KEEP;
+        assert!(client_recent(
+            last_seen,
+            last_seen + forgotten - Duration::from_millis(1)
+        ));
+        assert!(!client_recent(last_seen, last_seen + forgotten));
         let second = 1_000_000;
         let stamped = second + MAX_TIME_DIFF;
         for millis in [0, 500, 999] {
-            let reading = second + (Duration::from_millis(millis) + SESSION_KEEP).as_secs();
+            let reading = second + (Duration::from_millis(millis) + forgotten).as_secs();
             assert!(
                 reading.abs_diff(stamped) > MAX_TIME_DIFF,
                 "a packet arriving {millis} ms into its second replays at {reading}"
