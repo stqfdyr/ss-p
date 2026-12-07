@@ -1344,7 +1344,12 @@ fn log_reads_back(log: &Path, tcp: &serde_json::Value, routed: &serde_json::Valu
     let udp_back = json(&ssp(&["log", "conns", "--udp", "--file", log, "--json"]));
     assert_eq!(udp_back["records"][0]["id"], routed["id"], "{udp_back}");
     let errors = json(&ssp(&["log", "errors", "--file", log, "--json"]));
-    assert_eq!(errors["problems"], serde_json::json!([]), "{errors}");
+    // Level changes are logged at warn so that going quieter shows too.
+    let problems = errors["problems"].as_array().unwrap();
+    assert!(
+        problems.iter().all(|p| p["msg"] == "log level changed"),
+        "{errors}"
+    );
 }
 
 /// A log in both formats, as a server that changed `[log] format` leaves it.

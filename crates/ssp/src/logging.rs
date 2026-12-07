@@ -449,8 +449,9 @@ mod tests {
 
     #[test]
     fn what_is_written_reads_back() {
-        let fields = sample();
-        for json in [false, true] {
+        let mut quoted = sample();
+        quoted.message = "rule-set \"a b=c\": \u{202e}gone\n".to_owned();
+        for (fields, json) in [(sample(), false), (sample(), true), (quoted, false)] {
             let entry = read::parse(&record(&fields, json)).unwrap();
             assert_eq!(entry.msg, fields.message, "json: {json}");
             assert_eq!(entry.level, LogLevel::Info);

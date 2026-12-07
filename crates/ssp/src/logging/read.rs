@@ -124,17 +124,23 @@ fn parse_text(line: &str) -> Option<Entry> {
         "TRACE" => LogLevel::Trace,
         _ => return None,
     };
-    let start = fields_start(rest);
+    let (msg, fields) = if let Some(quoted) = rest.strip_prefix('"') {
+        let (msg, after) = unquote(quoted)?;
+        (msg, after)
+    } else {
+        let start = fields_start(rest);
+        (rest[..start].trim_end().to_owned(), &rest[start..])
+    };
     Some(Entry {
         time,
         level,
-        msg: rest[..start].trim_end().to_owned(),
-        fields: parse_fields(&rest[start..]),
+        msg,
+        fields: parse_fields(fields),
     })
 }
 
-/// Where the fields begin: the first word that is `key=`. A message is
-/// free text, but the ones ssp writes never hold such a word.
+/// Where the fields begin: the first word that is `key=`. A bare message
+/// holds no `=`; one that would is quoted.
 fn fields_start(rest: &str) -> usize {
     let mut at = 0;
     for word in rest.split(' ') {
