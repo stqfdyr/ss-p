@@ -190,19 +190,35 @@ mod tests {
         value
     }
 
+    /// Binds `bind` on `[::]` and then on `0.0.0.0` at the same port. An
+    /// IPv6-only bind may draw a port some IPv4 socket holds, so a taken
+    /// port is retried a bounded number of times.
+    fn v6_then_v4<T: AsFd>(bind: impl Fn(SocketAddr) -> io::Result<T>) -> Option<(T, T)> {
+        for _ in 0..16 {
+            let v6 = bind("[::]:0".parse().unwrap()).ok()?; // None: no IPv6 on this host.
+            let port = SockRef::from(&v6)
+                .local_addr()
+                .unwrap()
+                .as_socket()
+                .unwrap()
+                .port();
+            match bind(SocketAddr::from(([0, 0, 0, 0], port))) {
+                Ok(v4) => return Some((v6, v4)),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+                Err(e) => panic!("0.0.0.0:{port}: {e}"),
+            }
+        }
+        panic!("0.0.0.0 never bound beside [::] on the same port");
+    }
+
     #[test]
     fn ipv6_listeners_leave_ipv4_to_their_own() {
-        let Ok(tcp) = tcp_listener("[::]:0".parse().unwrap(), 0) else {
+        let Some((tcp, _tcp4)) = v6_then_v4(|a| tcp_listener(a, 0)) else {
             return; // No IPv6 on this host.
         };
         assert!(SockRef::from(&tcp).only_v6().unwrap());
-        let port = tcp.local_addr().unwrap().port();
-        // The IPv4 wildcard on the same port binds beside it.
-        let _tcp4 = tcp_listener(SocketAddr::from(([0, 0, 0, 0], port)), 0).unwrap();
-        let udp = udp_listener("[::]:0".parse().unwrap()).unwrap();
+        let (udp, _udp4) = v6_then_v4(udp_listener).unwrap();
         assert!(SockRef::from(&udp).only_v6().unwrap());
-        let port = udp.local_addr().unwrap().port();
-        let _udp4 = udp_listener(SocketAddr::from(([0, 0, 0, 0], port))).unwrap();
         // Outbound sockets stay dual-stack.
         let out = udp_socket("[::]:0".parse().unwrap()).unwrap();
         assert!(!SockRef::from(&out).only_v6().unwrap());
