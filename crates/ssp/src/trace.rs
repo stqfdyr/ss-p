@@ -18,7 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use ssp_dns::Family;
-use ssp_route::{MAX_DOMAIN_LEN, Network, Protocol, RejectMethod, normalize_domain};
+use ssp_route::{Network, Protocol, RejectMethod, dns_name};
 
 use crate::{
     config::Config,
@@ -277,7 +277,7 @@ pub fn check_target(text: &str) -> Result<(), String> {
 /// Checks a sniff result as [`trace`] parses it, for the command line.
 ///
 /// # Errors
-/// Not `tls`, `http` or `quic`, or the domain is too long.
+/// Not `tls`, `http` or `quic`.
 pub fn check_sniff(text: &str) -> Result<(), String> {
     parse_sniff(text).map(|_| ())
 }
@@ -303,14 +303,11 @@ fn parse_sniff(text: &str) -> Result<Sniffed, String> {
     let protocol = Protocol::from_name(name)
         .filter(|p| matches!(p, Protocol::Tls | Protocol::Http | Protocol::Quic))
         .ok_or_else(|| format!("sniff {name:?}: use tls, http or quic"))?;
-    let mut buf = [0u8; MAX_DOMAIN_LEN];
+    // As the server takes a sniffed name: one that is not a DNS name leaves
+    // the protocol without a domain.
     let domain = domain
-        .map(|d| {
-            normalize_domain(d, &mut buf)
-                .map(Box::from)
-                .ok_or_else(|| format!("sniff domain {d:?} is too long"))
-        })
-        .transpose()?;
+        .and_then(dns_name)
+        .map(|d| d.to_ascii_lowercase().into_boxed_str());
     Ok((protocol, domain))
 }
 
@@ -574,8 +571,7 @@ mod tests {
 
     #[test]
     fn sniffs_find_only_what_the_rule_and_network_allow() {
-        let sniffed = |network, sniff: &str, sniffers: &str| {
-            let rules = format!("[[route.rules]]\naction = \"sniff\"\n{sniffers}");
+        let run = |network, target: &str, sniff: &str, rules: &str| {
             let config = Config::parse(
                 &format!(
                     "listen = [\"127.0.0.1:0\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
@@ -588,21 +584,32 @@ mod tests {
                 network,
                 source: None,
                 sniff: Some(sniff.into()),
-                target: "1.1.1.1:443".into(),
+                target: target.into(),
             };
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            let out = tokio::task::LocalSet::new()
+            tokio::task::LocalSet::new()
                 .block_on(&runtime, trace(config, &args))
                 .unwrap()
-                .to_string();
-            out.lines().take(2).collect::<Vec<_>>().join("\n")
+                .to_string()
+        };
+        let sniffed = |network, sniff: &str, sniffers: &str| {
+            let rules = format!("[[route.rules]]\naction = \"sniff\"\n{sniffers}");
+            run(network, "1.1.1.1:443", sniff, &rules)
+                .lines()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join("\n")
         };
         assert_eq!(
             sniffed(Network::Tcp, "tls:a.test", ""),
             "rules[0] sniff\n  sniffed: tls a.test"
+        );
+        assert_eq!(
+            sniffed(Network::Tcp, "tls:a.test..", ""),
+            "rules[0] sniff\n  sniffed: tls, no domain"
         );
         assert_eq!(
             sniffed(Network::Tcp, "http", "sniffer = [\"tls\", \"http\"]"),
@@ -624,6 +631,17 @@ mod tests {
             sniffed(Network::Udp, "tls:a.test", ""),
             "rules[0] sniff\n  sniffed: nothing"
         );
+        // A sniffed name that is not a DNS name leaves no domain and does
+        // not mask the target's domain.
+        let rules = "[[route.rules]]\naction = \"sniff\"\n\
+                     [[route.rules]]\ndomain = \"keep.test\"\naction = \"reject\"\n";
+        for bad in ["tls:", "tls:a.test.."] {
+            let out = run(Network::Tcp, "keep.test:443", bad, rules);
+            assert!(
+                out.starts_with("rules[0] sniff\n  sniffed: tls, no domain\nrules[1] reject"),
+                "{bad}: {out}"
+            );
+        }
     }
 
     #[test]
@@ -642,6 +660,29 @@ mod tests {
             parse_sniff("tls:WWW.Example.com").unwrap(),
             (Protocol::Tls, Some("www.example.com".into()))
         );
+        assert_eq!(
+            parse_sniff("http:a.test.").unwrap(),
+            (Protocol::Http, Some("a.test".into()))
+        );
+        let label = "a".repeat(63);
+        let over_253 = format!("tls:{label}.{label}.{label}.{}", "a".repeat(62));
+        let over_255 = format!("tls:{}", "a".repeat(256));
+        for unnamed in [
+            "tls:",
+            "tls:a..b",
+            "tls:127.1",
+            "tls:a.test..",
+            "tls:[::1]",
+            &over_253,
+            &over_255,
+        ] {
+            assert_eq!(
+                parse_sniff(unnamed).unwrap(),
+                (Protocol::Tls, None),
+                "{unnamed}"
+            );
+        }
+        assert!(check_sniff(&over_255).is_ok());
         assert_eq!(parse_sniff("quic").unwrap(), (Protocol::Quic, None));
         assert!(parse_sniff("ssh").is_err());
     }
