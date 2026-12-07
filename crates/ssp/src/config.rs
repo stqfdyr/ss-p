@@ -96,6 +96,16 @@ pub struct Remote {
     pub loaded: Option<Stamp>,
 }
 
+/// Why a remote rule-set's kept copy was not loaded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CacheError {
+    /// Nothing downloaded yet: the download starts at once.
+    #[error("not downloaded yet")]
+    Missing,
+    #[error("{0}")]
+    Unusable(String),
+}
+
 /// Where the cached copy of a remote rule-set came from, by its `origin` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -118,19 +128,21 @@ impl Remote {
     ///
     /// # Errors
     /// No copy, one this set cannot use, or one that does not parse.
-    pub fn load_cache(&mut self) -> Result<RuleSet, String> {
+    pub fn load_cache(&mut self) -> Result<RuleSet, CacheError> {
         self.loaded = None;
         let origin = self.origin();
         let stamp = Stamp::of(&self.cache);
         let bytes = read_capped(&self.cache).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "not downloaded yet".to_owned(),
-            _ => e.to_string(),
+            std::io::ErrorKind::NotFound => CacheError::Missing,
+            _ => CacheError::Unusable(e.to_string()),
         })?;
         if origin == Origin::Other || self.origin() != origin {
-            return Err("cached copy is not from this url".to_owned());
+            return Err(CacheError::Unusable(
+                "cached copy is not from this url".to_owned(),
+            ));
         }
-        let set =
-            parse_set(&bytes, self.binary).map_err(|e| format!("cached copy unusable ({e})"))?;
+        let set = parse_set(&bytes, self.binary)
+            .map_err(|e| CacheError::Unusable(format!("cached copy unusable ({e})")))?;
         self.loaded = stamp;
         Ok(set)
     }
@@ -279,15 +291,19 @@ impl RawRoute {
             let set = match raw.kind {
                 SetKind::Remote => {
                     let mut remote = raw.remote(index, cache_dir.as_deref()).map_err(context)?;
-                    let set = remote
-                        .load_cache()
-                        .map_err(|why| {
+                    // A missing copy is not worth a warning: the download
+                    // starts with the server, and fails loudly if it fails.
+                    let set = match remote.load_cache() {
+                        Ok(set) => Some(set),
+                        Err(CacheError::Missing) => None,
+                        Err(why) => {
                             warnings.push(format!(
                                 "rule-set {:?}: {why}; matching nothing until downloaded",
                                 raw.tag
                             ));
-                        })
-                        .ok();
+                            None
+                        }
+                    };
                     if !remote.url.https {
                         warnings.push(format!(
                             "rule-set {:?}: downloaded without TLS, anyone on the path can change it",
@@ -730,14 +746,29 @@ impl Limits {
 #[serde(deny_unknown_fields, default)]
 pub struct LogConfig {
     pub level: LogLevel,
+    pub format: LogFormat,
+    /// One record per TCP connection, UDP session and UDP destination at
+    /// info; off, they are logged at debug.
+    pub access: bool,
 }
 
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
             level: LogLevel::Info,
+            format: LogFormat::Text,
+            access: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// logfmt: `LEVEL message key=value...`.
+    Text,
+    /// One JSON object per line.
+    Json,
 }
 
 /// Ordered quietest first.
@@ -1623,6 +1654,7 @@ mod tests {
         ))
         .remote(0, Some(&dir))
         .unwrap();
+        assert_eq!(remote.load_cache().unwrap_err(), CacheError::Missing);
         let set = br#"{"version":3,"rules":[{"domain":"a.test"}]}"#;
         std::fs::write(dir.join("t.srs"), set).unwrap();
         remote.binary = false;
@@ -1638,6 +1670,7 @@ mod tests {
                 remote
                     .load_cache()
                     .unwrap_err()
+                    .to_string()
                     .contains("not from this url")
             );
             assert!(remote.loaded.is_none());

@@ -141,6 +141,7 @@ pub struct Traffic {
 pub struct RuleSetStatus {
     pub tag: String,
     pub rules: usize,
+    pub entries: usize,
 }
 
 /// Counts by name, every name present and in a fixed order; a JSON object.
@@ -286,6 +287,8 @@ pub struct RuleSetInfo {
     pub source: Option<String>,
     /// Top-level rules in force.
     pub rules: usize,
+    /// List entries in those rules.
+    pub entries: usize,
     /// Unix seconds: when the rules in force were installed.
     pub loaded_at: Option<u64>,
     /// Unix seconds: the last download, or reread of a changed file.
@@ -331,6 +334,8 @@ pub struct RuleSetUpdate {
     pub result: UpdateResult,
     /// Top-level rules in force afterwards.
     pub rules: usize,
+    /// List entries in those rules.
+    pub entries: usize,
     pub error: Option<String>,
 }
 

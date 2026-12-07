@@ -95,11 +95,12 @@ impl Drop for Registration {
 
 /// A TCP connection being relayed.
 pub(crate) struct TcpConn {
-    peer: SocketAddr,
+    pub(crate) peer: SocketAddr,
     /// Read once on authentication: ssp never changes it (see
     /// [`ssp_net::tcp_congestion`] for who else can).
     congestion: OnceCell<Congestion>,
-    started: Instant,
+    /// When it was accepted.
+    pub(crate) started: Instant,
     target: OnceCell<Target>,
     pub(crate) up: Cell<u64>,
     pub(crate) down: Cell<u64>,
@@ -122,6 +123,11 @@ impl TcpConn {
 
     pub(crate) fn set_target(&self, target: Target) {
         let _ = self.target.set(target);
+    }
+
+    /// What the client asked for, once the handshake has told.
+    pub(crate) fn target(&self) -> Option<&Target> {
+        self.target.get()
     }
 
     pub(crate) fn set_congestion(&self, congestion: Congestion) {

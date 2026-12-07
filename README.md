@@ -161,7 +161,7 @@ socket = "/run/ssp/control.sock"
 | `[udp]` | 开关、出站 socket 的空闲超时 |
 | `[limits]` | 最大 TCP 连接数、最大 UDP 会话数、重放池容量 |
 | `[dns]` | 上游服务器（默认读 `/etc/resolv.conf`）、超时、地址族策略、TTL 上下限、负缓存、stale、缓存大小 |
-| `[log]` | 日志级别 |
+| `[log]` | 级别、格式（`text` 或 `json`）、访问记录开关（`access`），见「日志」 |
 | `[control]` | 控制 socket 路径 |
 | `[route]` | `rules`、`rule_set`、`final`、`block_private`、`cache_dir` |
 
@@ -190,6 +190,49 @@ update_interval = "24h"
 ```
 
 一个规则集（JSON、`.srs` 或 inline）最多 4096 条规则、100 万个列表条目（域名、关键字、IP 段、端口等，字符串合计 16 MiB）、8 条带 `domain_regex` 的规则（模式合计 16 KiB）；JSON 源与 `.srs` 解压后各不超过 16 MiB，JSON 还在解析前限制对象数（8193）与值的个数（1 262 144）。超出的整份拒绝，继续用上一份。
+
+## 日志
+
+日志写到 stderr，每个事件一行。`format = "text"`（默认）是 logfmt：`时间 级别 消息 键=值...`，值含空格、引号、`=` 或不可见字符时加双引号并转义；消息以引号开头或含 `=`、不可见字符时同样加引号；控制字符、零宽与双向控制等格式字符写成 `\n`、`\u{202e}` 这样的转义，一个事件不会跨行，也不会显示成别的样子；`format = "json"` 每行一个对象，键为 `time`、`level`、`msg` 加各字段，数字不加引号。在 systemd 下（stderr 是 journal）文本行不带时间，每行带 syslog 优先级，`journalctl -p warning` 可按级别筛；JSON 行保留 `time`。级别、格式、访问记录随重载生效。
+
+字段名与取值是稳定接口。时长以毫秒计（`_ms`），流量以字节计，`up` 是客户端发往目的地的载荷，`down` 是回程。
+
+**统计**：每 10 分钟一行 `stats`（info），什么都没开着、什么都没发生时不打；停机时最后不满 10 分钟的那段不打。
+
+| 字段 | 含义 |
+|---|---|
+| `interval_s` | 统计间隔 |
+| `tcp_open`、`udp_open` | 当前的 TCP 连接（含握手中与被拒后保持中的）与 UDP 会话 |
+| `tcp_new`、`udp_new` | 本间隔接入的 TCP 连接（含探测）与新建的 UDP 会话 |
+| `up`、`down` | 本间隔的流量 |
+| `tcp_rejected`、`udp_rejected` | 本间隔被拒的握手与包，按原因计数，如 `"auth=2 timeout=1"`；没有时为 `none` |
+| `rss` | 常驻内存 |
+
+**访问记录**：`access = true` 时记在 info，否则记在 debug（`ssp log level debug` 临时可见）。记录里有客户端地址与目的地，默认关闭。
+
+`tcp closed`：每条通过认证的 TCP 连接结束时一行，无论怎样结束（含 `ssp conns close` 与停机）。未通过认证的连接只计入 `tcp_rejected`。
+
+| 字段 | 含义 |
+|---|---|
+| `id` | 与 `ssp conns` 的 ID 相同；TCP 与 UDP 共用一个序列 |
+| `peer` | 客户端地址 |
+| `target` | 客户端请求的目的地 |
+| `protocol`、`sniffed` | 嗅探到的协议（`tls`、`http`）与主机名；没嗅探到时没有 |
+| `rule` | 决定去向的规则在 `route.rules` 中的下标，或 `final`，与 `ssp route trace` 一致；JSON 中是字符串 |
+| `action` | `direct`、`block`、`reject`、`drop`，`resolve` 失败时为 `unresolved` |
+| `remote` | 实际连上的地址 |
+| `connect_ms` | 从路由定下到连上目的地（或放弃）的用时；含连接时的 DNS，不含 `resolve` 规则的查询 |
+| `up`、`down`、`duration_ms` | 流量与时长（自接入起） |
+| `end` | `eof` 两个方向都正常结束；`idle` 空闲或半关闭超时；`rule` 被规则拦下；`dial` 目的地不可达（DNS 或连接失败）；`error` 中继中出错；`aborted` 被关闭或停机 |
+| `error` | `dial`、`error` 时的原因 |
+
+`udp routed`：UDP 会话第一次发往一个目的地时一行（会话只记住最近的 8 个目的地，被挤出的再发时重记）。字段 `id`、`peer`、`target`、`protocol`、`sniffed`（`quic`）、`rule`、`action`、`remote`；去向是 `direct`（或 `resolve`）却查不到可用地址时（DNS 失败，或地址都被禁止、族不对），`error` 给出原因；之后的发送失败只记在 debug。
+
+`udp closed`：UDP 会话结束时一行。字段 `id`、`peer`（客户端最后使用的地址）、`session`（客户端会话 ID）、`destinations`（`udp routed` 的次数）、`up`、`down`、`duration_ms`、`end`：`idle`（客户端沉默超过 61 秒且出站 socket 空闲）、`evicted`（达到 `max_udp_sessions` 时让位）、`closed`（`ssp conns close`）、`listener`（重载关闭了它的监听地址）、`stopped`。
+
+```text
+2026-12-08T01:00:00.123456Z INFO tcp closed id=1 peer=192.0.2.7:51000 target=example.com:443 protocol=tls sniffed=example.com rule=final action=direct remote=93.184.215.14:443 connect_ms=12 up=1830 down=48211 duration_ms=5230 end=eof
+```
 
 ## 开发
 

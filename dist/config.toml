@@ -11,6 +11,11 @@ socket = "/run/ssp/control.sock"
 
 [log]
 level = "info"
+# "json" writes one object per line; "text" is logfmt.
+format = "text"
+# One line per TCP connection, UDP session and UDP destination, with client
+# addresses and destinations, at info; off, they are only seen at debug.
+access = false
 
 [route]
 # Destinations the IANA special-purpose registries mark not globally

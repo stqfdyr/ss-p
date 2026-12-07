@@ -191,9 +191,9 @@ async fn load_file(
             if let Some(warning) = client_only_warning(tag, &set) {
                 warn!("{warning}");
             }
-            let rules = set.len();
+            let (rules, entries) = (set.len(), set.entries());
             live.set_rule_set(index, set);
-            info!(tag, rules, "rule-set reloaded from {}", path.display());
+            info!(tag, rules, entries, path = %path.display(), "rule-set reloaded");
             Ok(())
         }
         Err(e) => {
@@ -219,7 +219,11 @@ async fn watch_local(live: Rc<Live>, local: Local, reporter: Reporter) {
         seen = current;
         reporter.begin();
         if current.is_none() {
-            warn!(tag = %local.tag, "rule-set file {} is gone; keeping the rules in force", local.path.display());
+            warn!(
+                tag = %local.tag,
+                path = %local.path.display(),
+                "rule-set file is gone; keeping the rules in force"
+            );
             reporter.checked(
                 UpdateResult::Failed,
                 Some(format!("{} is gone", local.path.display())),
@@ -255,6 +259,40 @@ fn first_check(remote: &Remote) -> (Duration, Option<String>) {
     (wait, etag)
 }
 
+/// Installs the copy of a remote set that changed while the configuration
+/// loaded: a download that finished then is on disk but not in the router.
+/// The version of the copy installed, if any.
+async fn reload_cache(live: &Live, remote: &Remote, reporter: &Reporter) -> Option<Stamp> {
+    let mut copy = remote.clone();
+    let loaded = tokio::task::spawn_blocking(move || {
+        copy.load_cache()
+            .map(|set| (set, copy.loaded))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match loaded {
+        Ok((set, stamp)) => {
+            if let Some(warning) = client_only_warning(&remote.tag, &set) {
+                warn!("{warning}");
+            }
+            info!(
+                tag = %remote.tag,
+                rules = set.len(),
+                entries = set.entries(),
+                "rule-set reloaded from its cache"
+            );
+            live.set_rule_set(remote.index, set);
+            reporter.loaded();
+            stamp
+        }
+        Err(e) => {
+            warn!(tag = %remote.tag, error = %e, "rule-set cache unusable; keeping the rules in force");
+            None
+        }
+    }
+}
+
 /// Downloads a remote rule-set when its copy is missing or older than the
 /// update interval, then on every interval; a valid download replaces the
 /// set in the router and the copy on disk. Failures keep what was there.
@@ -264,31 +302,15 @@ async fn keep_updated(
     tls: Option<TlsConnector>,
     reporter: Reporter,
 ) {
-    if remote.loaded.is_some() && Stamp::of(&remote.cache) != remote.loaded {
-        // The copy changed while this configuration loaded: a download that
-        // finished then is on disk but not in the router.
-        let mut copy = remote.clone();
-        let loaded =
-            tokio::task::spawn_blocking(move || copy.load_cache().map(|set| (set, copy.loaded)))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-        remote.loaded = match loaded {
-            Ok((set, stamp)) => {
-                if let Some(warning) = client_only_warning(&remote.tag, &set) {
-                    warn!("{warning}");
-                }
-                info!(tag = %remote.tag, rules = set.len(), "rule-set reloaded from its cache");
-                live.set_rule_set(remote.index, set);
-                reporter.loaded();
-                stamp
-            }
-            Err(e) => {
-                warn!(tag = %remote.tag, error = %e, "rule-set cache unusable; keeping the rules in force");
-                None
-            }
-        };
+    let installed = remote.loaded.is_some();
+    if installed && Stamp::of(&remote.cache) != remote.loaded {
+        remote.loaded = reload_cache(&live, &remote, &reporter).await;
     }
     let (mut wait, mut etag) = first_check(&remote);
+    // An unusable copy was warned about when the configuration loaded.
+    if !installed && Stamp::of(&remote.cache).is_none() {
+        info!(tag = %remote.tag, "rule-set downloading; matching nothing until it arrives");
+    }
     loop {
         reporter.wait(wait).await;
         reporter.begin();
@@ -326,7 +348,7 @@ async fn keep_updated(
                         if let Some(warning) = client_only_warning(&remote.tag, &set) {
                             warn!("{warning}");
                         }
-                        let rules = set.len();
+                        let (rules, entries) = (set.len(), set.entries());
                         live.set_rule_set(remote.index, set);
                         // An ETag is only sent for the copy on disk it names.
                         etag = match store(&remote, &body, new_etag.as_deref()) {
@@ -344,7 +366,13 @@ async fn keep_updated(
                                 None
                             }
                         };
-                        info!(tag = %remote.tag, rules, bytes = body.len(), "rule-set updated");
+                        info!(
+                            tag = %remote.tag,
+                            rules,
+                            entries,
+                            bytes = body.len(),
+                            "rule-set updated"
+                        );
                     }
                     Err(e) => {
                         warn!(tag = %remote.tag, error = %e, "downloaded rule-set is invalid; keeping the old one");

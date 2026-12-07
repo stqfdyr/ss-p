@@ -32,7 +32,7 @@ use crate::{
     dns::Resolver,
     logging, notify,
     route::FloodGuard,
-    stats::Stats,
+    stats::{self, Stats, Totals},
     tcp, udp,
     upkeep::{self, SetHandle},
 };
@@ -40,8 +40,8 @@ use crate::{
 /// How long shutdown waits for open TCP connections to finish.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const RESOLV_CONF: &str = "/etc/resolv.conf";
-/// Interval of the rejected-traffic summary.
-const SUMMARY_INTERVAL: Duration = Duration::from_secs(600);
+/// Interval of the `stats` line.
+const STATS_INTERVAL: Duration = Duration::from_secs(600);
 
 /// State kept for the life of the process: counters, replay protection and
 /// connection IDs survive reloads.
@@ -351,7 +351,7 @@ impl Listeners {
         if let Some((path, listener)) = self.control {
             running.open_control(path, UnixListener::from_std(listener)?);
         }
-        let _summaries = AbortOnDrop(tokio::task::spawn_local(summaries(Rc::clone(&server))));
+        let _stats = AbortOnDrop(tokio::task::spawn_local(stats_lines(Rc::clone(&server))));
         let _sweeper = AbortOnDrop(tokio::task::spawn_local(udp::sweep(Rc::clone(&server))));
         info!(
             listen = ?live.config.listen,
@@ -374,7 +374,7 @@ impl Listeners {
                         Request::Load(reply) => (running.load().await, reply),
                     };
                     if let Err(e) = &result {
-                        error!("reload failed, keeping the running configuration: {e}");
+                        error!(error = %e, "reload failed, keeping the running configuration");
                     }
                     let mut record = server.reloads.borrow_mut();
                     record.count += u64::from(result.is_ok());
@@ -387,6 +387,8 @@ impl Listeners {
             }
         }
         notify::stopping();
+        // Before the listeners close, so the sessions' records say why.
+        server.udp.stop();
         drop(running);
         // Held connections only wait out reject_hold; handshakes may be users.
         server.tcp_pending.abort_held();
@@ -398,7 +400,6 @@ impl Listeners {
         if left > 0 {
             warn!(connections = left, "stopping with connections still open");
         }
-        info!("stopped");
         Ok(())
     }
 }
@@ -466,10 +467,13 @@ impl Running {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        for warning in &config.route.warnings {
+        let warnings = config.route.warnings.clone();
+        self.reload(config)?;
+        // In the format the reload may have just switched to.
+        for warning in &warnings {
             warn!("{warning}");
         }
-        self.reload(config)
+        Ok(())
     }
 
     /// Everything that can fail (DNS servers, TLS roots, binding new
@@ -561,6 +565,7 @@ impl Running {
             logging::set_level(config.log.level);
             self.server.log_level.set(config.log.level);
         }
+        logging::apply(&config.log);
         drop(old);
         self.server
             .salts
@@ -642,19 +647,40 @@ pub(crate) fn dns_servers(config: &Config) -> io::Result<Vec<SocketAddr>> {
     Ok(servers)
 }
 
-async fn summaries(server: Rc<Server>) {
+/// Logs a `stats` line every interval: what is open, what opened and how
+/// much was relayed since the last line, and what was rejected. Quiet while
+/// nothing is open and nothing happened.
+async fn stats_lines(server: Rc<Server>) {
+    let stats = &server.stats;
+    let mut last = stats.totals();
     loop {
-        sleep(SUMMARY_INTERVAL).await;
-        let stats = &server.stats;
-        let tcp = stats.tcp_rejected.take_summary();
-        let udp = stats.udp_rejected.take_summary();
-        if tcp.is_some() || udp.is_some() {
-            info!(
-                tcp = tcp.as_deref().unwrap_or("none"),
-                udp = udp.as_deref().unwrap_or("none"),
-                "rejected in the last {} min",
-                SUMMARY_INTERVAL.as_secs() / 60
-            );
+        sleep(STATS_INTERVAL).await;
+        let totals = stats.totals();
+        let period = totals.since(last);
+        last = totals;
+        let tcp_rejected = stats.tcp_rejected.take_summary();
+        let udp_rejected = stats.udp_rejected.take_summary();
+        let (tcp_open, udp_open) = (stats.tcp_open.get(), stats.udp_sessions.get());
+        let idle = tcp_open == 0
+            && udp_open == 0
+            && period == Totals::default()
+            && tcp_rejected.is_none()
+            && udp_rejected.is_none();
+        if idle {
+            continue;
         }
+        info!(
+            interval_s = STATS_INTERVAL.as_secs(),
+            tcp_open,
+            tcp_new = period.tcp,
+            udp_open,
+            udp_new = period.udp,
+            up = period.up,
+            down = period.down,
+            tcp_rejected = tcp_rejected.as_deref().unwrap_or("none"),
+            udp_rejected = udp_rejected.as_deref().unwrap_or("none"),
+            rss = stats::rss_bytes(),
+            "stats"
+        );
     }
 }

@@ -508,6 +508,19 @@ fn empty_rule_set_matches_nothing() {
 }
 
 #[test]
+fn rule_sets_count_their_entries() {
+    let set = RuleSet::from_json(
+        br#"{"version":3,"rules":[
+            {"domain":["a.test","b.test"],"domain_suffix":[".c.test"],"port":[443]},
+            {"type":"logical","mode":"or","rules":[{"ip_cidr":["192.0.2.0/24"]}]}
+        ]}"#,
+    )
+    .unwrap();
+    assert_eq!((set.len(), set.entries()), (2, 5));
+    assert_eq!(RuleSet::empty().entries(), 0);
+}
+
+#[test]
 fn non_final_actions_continue() {
     let r = router(
         r#"

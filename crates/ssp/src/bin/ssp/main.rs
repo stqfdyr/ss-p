@@ -299,7 +299,7 @@ fn generate_psk(out: Out, method: &str) -> Result<(), Failure> {
 
 fn run(path: &Path) -> Result<(), Failure> {
     let config = load(path)?;
-    logging::init(config.log.level);
+    logging::init(&config.log);
     for warning in &config.route.warnings {
         warn!("{warning}");
     }
@@ -310,22 +310,26 @@ fn run(path: &Path) -> Result<(), Failure> {
         .map_err(|e| format!("runtime: {e}"))?;
     let local = tokio::task::LocalSet::new();
     let (reloader, reloads) = ssp::reloader();
-    local
-        .block_on(&runtime, async {
-            let mut term = signal(SignalKind::terminate())?;
-            let mut int = signal(SignalKind::interrupt())?;
-            // Installed before serving starts: SIGHUP would otherwise kill.
-            let hup = signal(SignalKind::hangup())?;
-            tokio::task::spawn_local(on_hangup(hup, reloader));
-            let shutdown = async {
-                tokio::select! {
-                    _ = term.recv() => info!("SIGTERM"),
-                    _ = int.recv() => info!("SIGINT"),
-                }
-            };
-            listeners.serve(config, reloads, shutdown).await
-        })
-        .map_err(|e| Failure::Failed(e.to_string()))
+    let served = local.block_on(&runtime, async {
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        // Installed before serving starts: SIGHUP would otherwise kill.
+        let hup = signal(SignalKind::hangup())?;
+        tokio::task::spawn_local(on_hangup(hup, reloader));
+        let shutdown = async {
+            tokio::select! {
+                _ = term.recv() => info!("SIGTERM"),
+                _ = int.recv() => info!("SIGINT"),
+            }
+        };
+        listeners.serve(config, reloads, shutdown).await
+    });
+    // Connections still open after the grace period end here and log their
+    // records, which come before the last line.
+    drop(local);
+    served.map_err(|e| Failure::Failed(e.to_string()))?;
+    info!("stopped");
+    Ok(())
 }
 
 /// Reloads the configuration file on each SIGHUP; the server logs the outcome.

@@ -107,7 +107,11 @@ fn status_text(s: &Status) -> String {
     );
     let _ = writeln!(text, "dns {}", join(&s.dns));
     for set in &s.rule_sets {
-        let _ = writeln!(text, "rule-set {} rules={}", set.tag, set.rules);
+        let _ = writeln!(
+            text,
+            "rule-set {} rules={} entries={}",
+            set.tag, set.rules, set.entries
+        );
     }
     text
 }
@@ -268,7 +272,11 @@ pub(crate) fn rule_sets(out: Out, args: &ControlArgs) -> Result<(), Failure> {
     out.emit(&sets, |s| {
         let mut text = String::new();
         for set in &s.rule_sets {
-            let _ = write!(text, "{} {} rules={}", set.tag, set.kind, set.rules);
+            let _ = write!(
+                text,
+                "{} {} rules={} entries={}",
+                set.tag, set.kind, set.rules, set.entries
+            );
             if let Some(at) = set.loaded_at {
                 let _ = write!(text, " loaded {}", ago(at));
             }
@@ -300,7 +308,11 @@ pub(crate) fn update_rule_sets(
     out.emit(&updates, |u| {
         let mut text = String::new();
         for r in &u.results {
-            let _ = write!(text, "{} {} rules={}", r.tag, r.result, r.rules);
+            let _ = write!(
+                text,
+                "{} {} rules={} entries={}",
+                r.tag, r.result, r.rules, r.entries
+            );
             if let Some(error) = &r.error {
                 let _ = write!(text, ": {error}");
             }

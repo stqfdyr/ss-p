@@ -1197,6 +1197,136 @@ fn doctor_follows_the_running_server(dir: &Path, file: &Path) {
     );
 }
 
+/// The JSON lines of a server log with `msg`.
+fn records(log: &Path, msg: &str) -> Vec<serde_json::Value> {
+    read(log)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|r| r["msg"] == msg)
+        .collect()
+}
+
+/// Changes the level and back under JSON: the line saying so is a warn
+/// whatever the new level, and no line has `time`, `level` or `msg`
+/// twice (a field of that name would add a second).
+fn levels_change_without_a_second_level(server: &mut Server, log: &Path, socket: &str) {
+    for level in ["debug", "info"] {
+        let set = ssp(&["log", "level", level, "-s", socket]);
+        assert!(set.status.success(), "{}", stderr(&set));
+    }
+    server.wait_until("the level changes", || {
+        records(log, "log level changed").len() == 2
+    });
+    let changed = &records(log, "log level changed")[0];
+    assert_eq!(changed["level"], "warn", "{changed}");
+    assert_eq!(changed["to"], "debug", "{changed}");
+    for line in read(log).lines() {
+        for key in ["\"time\":", "\"level\":", "\"msg\":"] {
+            assert_eq!(line.matches(key).count(), 1, "{line}");
+        }
+    }
+}
+
+#[test]
+fn access_records_tell_what_became_of_each_destination() {
+    let dir = scratch("access");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let dns = dns_responder().to_string();
+    let text = config(free_port(), "info", "").replace("127.0.0.1:9", &dns);
+    let json_access = text.replace(
+        "[log]\nlevel = \"info\"\n",
+        "[log]\nlevel = \"info\"\nformat = \"json\"\naccess = true\n",
+    );
+    fs::write(&file, &json_access).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let socket = dir.join("control.sock");
+    let socket = socket.to_str().unwrap();
+
+    assert!(
+        ssp(&["probe", "-c", cfg, "--target", &dns])
+            .status
+            .success()
+    );
+    server.wait_until("the tcp record", || !records(&log, "tcp closed").is_empty());
+    let tcp = &records(&log, "tcp closed")[0];
+    assert_eq!(tcp["level"], "info", "{tcp}");
+    assert!(
+        tcp["time"].as_str().is_some_and(|t| t.ends_with('Z')),
+        "{tcp}"
+    );
+    assert!(tcp["id"].is_u64(), "{tcp}");
+    assert_eq!(
+        tcp["peer"].as_str().unwrap().split(':').next(),
+        Some("127.0.0.1")
+    );
+    for (key, want) in [
+        ("target", dns.as_str()),
+        ("rule", "final"),
+        ("action", "direct"),
+        ("remote", dns.as_str()),
+        ("end", "eof"),
+    ] {
+        assert_eq!(tcp[key], want, "{key}: {tcp}");
+    }
+    for key in ["up", "down", "connect_ms", "duration_ms"] {
+        assert!(tcp[key].is_u64(), "{key}: {tcp}");
+    }
+    assert!(
+        tcp["up"].as_u64() > Some(0) && tcp["down"].as_u64() > Some(0),
+        "{tcp}"
+    );
+    assert!(tcp.get("error").is_none(), "{tcp}");
+
+    let routed = &records(&log, "udp routed")[0];
+    assert_eq!(
+        routed["peer"].as_str().unwrap().split(':').next(),
+        Some("127.0.0.1")
+    );
+    for (key, want) in [
+        ("target", dns.as_str()),
+        ("rule", "final"),
+        ("action", "direct"),
+        ("remote", dns.as_str()),
+    ] {
+        assert_eq!(routed[key], want, "{key}: {routed}");
+    }
+    // A session's record comes when it ends.
+    assert_eq!(records(&log, "udp closed"), Vec::<serde_json::Value>::new());
+    let closed = ssp(&["conns", "close", "--peer", "127.0.0.1", "-s", socket]);
+    assert!(closed.status.success(), "{}", stderr(&closed));
+    server.wait_until("the udp record", || !records(&log, "udp closed").is_empty());
+    let udp = &records(&log, "udp closed")[0];
+    assert_eq!(udp["id"], routed["id"], "{udp}");
+    assert_eq!(udp["end"], "closed", "{udp}");
+    assert_eq!(udp["destinations"], 1, "{udp}");
+    assert!(
+        udp["session"].as_str().is_some_and(|s| s.len() == 16),
+        "{udp}"
+    );
+
+    levels_change_without_a_second_level(&mut server, &log, socket);
+
+    // Back to text, access off: records drop to debug, lines are logfmt.
+    fs::write(&file, &text).unwrap();
+    assert!(ssp(&["reload", "-s", socket]).status.success());
+    let before = read(&log).len();
+    assert!(
+        ssp(&["probe", "-c", cfg, "--target", &dns, "--tcp"])
+            .status
+            .success()
+    );
+    server.terminate();
+    let after = &read(&log)[before..];
+    assert!(!after.contains("tcp closed"), "{after}");
+    let stopped = after.lines().last().unwrap();
+    let (time, rest) = stopped.split_once(' ').unwrap();
+    assert!(time.ends_with('Z'), "{stopped}");
+    assert_eq!(rest, "INFO stopped");
+}
+
 #[test]
 fn probe_and_doctor_go_through_the_running_server() {
     let dir = scratch("probe");
@@ -1565,7 +1695,7 @@ fn runtime_commands_ask_the_running_server() {
     }
     assert_eq!(
         stdout(&run(&["rule-set", "update"])),
-        "local updated rules=1\n"
+        "local updated rules=1 entries=1\n"
     );
     let sets = json(&run(&["rule-set", "status", "--json"]));
     assert_eq!(sets["rule_sets"][0]["last_result"], "updated");
@@ -1575,7 +1705,7 @@ fn runtime_commands_ask_the_running_server() {
     let out = run(&["rule-set", "update", "local"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        stdout(&out).starts_with("local failed rules=1: "),
+        stdout(&out).starts_with("local failed rules=1 entries=1: "),
         "{}",
         stdout(&out)
     );
@@ -1835,7 +1965,7 @@ fn under_journald_lines_carry_their_priority() {
         socket.to_str().unwrap(),
     ]));
     assert!(sets["rule_sets"][0]["loaded_at"].is_null(), "{sets}");
-    // A syntax error spans several lines; each is a journal entry.
+    // A syntax error spans several lines; the event stays one entry.
     fs::write(&file, "listen = [").unwrap();
     assert_eq!(
         ssp(&["reload", "-s", socket.to_str().unwrap()])
@@ -1846,10 +1976,20 @@ fn under_journald_lines_carry_their_priority() {
     server.wait_until("the reload error", || read(&log).contains("reload failed"));
     server.terminate();
     let text = read(&log);
-    assert!(text.contains("<6> INFO serving"), "{text}");
-    assert!(text.contains("<4> WARN rule-set \"x\""), "{text}");
+    assert!(text.contains("<6>INFO serving listen="), "{text}");
+    assert!(text.contains("<4>WARN rule-set \"x\""), "{text}");
     assert!(text.contains("<3>ERROR reload failed"), "{text}");
-    assert!(text.contains("<3>1 | listen = ["), "{text}");
+    // A set not downloaded yet is news, not a problem.
+    assert!(
+        text.contains("<6>INFO rule-set downloading; matching nothing until it arrives tag=x"),
+        "{text}"
+    );
+    assert!(!text.contains("not downloaded"), "{text}");
+    assert!(
+        text.contains("<3>ERROR reload failed, keeping the running configuration error=\"parse: ")
+            && text.contains("\\n1 | listen = [\\n"),
+        "{text}"
+    );
     // No timestamps: journald adds its own.
     assert!(text.lines().all(|line| line.starts_with('<')), "{text}");
 

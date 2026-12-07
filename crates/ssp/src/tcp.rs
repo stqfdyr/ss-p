@@ -36,10 +36,11 @@ use crate::{
     conns::TcpConn,
     dial,
     dns::LookupError,
-    route::{self, Plan, Verdict},
+    logging::{self, access},
+    route::{self, Decided, Plan, Verdict},
     server::{Live, Server, now},
     stats::{Reject, add},
-    target::Target,
+    target::{Target, unmap},
 };
 
 /// Read-ahead capacity: one maximum chunk, the next length chunk, and slack
@@ -238,27 +239,34 @@ async fn serve(
         Ok(accepted) => {
             drop(pending);
             if let Err(e) = ssp_net::clear_linger(&stream) {
-                debug!(error = %e, "[{id}] linger");
+                debug!(id, error = %e, "tcp linger");
             }
-            debug!("[{id}] {peer} -> {}", accepted.target);
+            debug!(id, peer = %unmap(peer), target = %accepted.target, "tcp open");
             conn.set_target(accepted.target.clone());
             // Only for listed connections: probes never authenticate.
             match ssp_net::tcp_congestion(&stream) {
                 Ok(congestion) => conn.set_congestion(congestion),
-                Err(e) => debug!(error = %e, "[{id}] congestion control"),
+                Err(e) => debug!(id, error = %e, "tcp congestion control"),
             }
             let weak: Weak<TcpConn> = Rc::downgrade(conn);
             let _listed = server.conns.add(id, weak);
-            match relay(server, live, conn, stream, peer, accepted).await {
-                Ok(()) => debug!("[{id}] closed after {:?}", accepted_at.elapsed()),
-                Err(e) => debug!("[{id}] closed after {:?}: {e}", accepted_at.elapsed()),
-            }
+            let mut record = Record {
+                id,
+                conn,
+                decided: None,
+                remote: None,
+                connect: None,
+                end: End::Aborted,
+            };
+            record.end = relay(server, live, conn, stream, peer, accepted, &mut record)
+                .await
+                .unwrap_or_else(End::Error);
         }
         Err(Failure::Closed) => {}
         Err(Failure::Reject(reason)) => {
             pending.held();
             server.stats.tcp_rejected.add(reason);
-            debug!("[{id}] {peer} rejected: {}", reason.name());
+            debug!(id, peer = %unmap(peer), reason = reason.name(), "tcp rejected");
             drop(live);
             hold(stream, accepted_at + reject_hold).await;
         }
@@ -360,8 +368,85 @@ async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
             .await?
         }
     };
-    ssp_net::configure_tcp(&stream, &live.tcp_options)?;
     Ok(stream)
+}
+
+/// The access record of an authenticated connection: filled in as the
+/// connection goes and logged once when it drops, however it ends, an
+/// abort (`ssp conns close`, the server stopping) included.
+struct Record<'a> {
+    id: u64,
+    conn: &'a TcpConn,
+    decided: Option<Decided>,
+    /// The destination's address, once connected.
+    remote: Option<SocketAddr>,
+    /// From the route being decided to connected or given up: the lookup
+    /// `connect` makes counts, a `resolve` rule's does not.
+    connect: Option<Duration>,
+    end: End,
+}
+
+/// How a relayed connection ended.
+#[derive(Debug)]
+enum End {
+    /// `ssp conns close`, or the server stopping.
+    Aborted,
+    /// Both directions finished.
+    Eof,
+    /// No traffic for `idle_timeout`, or for `half_close_timeout` after
+    /// one direction finished.
+    Idle,
+    /// A `block`, `reject` or `drop` ended it.
+    Rule,
+    /// The destination could not be reached: its lookup or every connect
+    /// attempt failed.
+    Dial(io::Error),
+    /// Either side failed while relaying, or the client while sniffing.
+    Error(io::Error),
+}
+
+impl End {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Aborted => "aborted",
+            Self::Eof => "eof",
+            Self::Idle => "idle",
+            Self::Rule => "rule",
+            Self::Dial(_) => "dial",
+            Self::Error(_) => "error",
+        }
+    }
+
+    const fn error(&self) -> Option<&io::Error> {
+        match self {
+            Self::Dial(e) | Self::Error(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for Record<'_> {
+    fn drop(&mut self) {
+        let conn = self.conn;
+        let decided = self.decided.as_ref();
+        access!(
+            id = self.id,
+            peer = %unmap(conn.peer),
+            target = conn.target().map(display),
+            protocol = decided.and_then(Decided::protocol),
+            sniffed = decided.and_then(Decided::host),
+            rule = decided.map(|d| display(d.rule)),
+            action = decided.map(|d| d.action),
+            remote = self.remote.map(display),
+            connect_ms = self.connect.map(logging::millis),
+            up = conn.up.get(),
+            down = conn.down.get(),
+            duration_ms = logging::millis(conn.started.elapsed()),
+            end = self.end.name(),
+            error = self.end.error().map(display),
+            "tcp closed"
+        );
+    }
 }
 
 /// Holds the configuration generation only until the relay starts, so a
@@ -373,7 +458,8 @@ async fn relay(
     mut client: TcpStream,
     peer: SocketAddr,
     accepted: Accepted,
-) -> io::Result<()> {
+    record: &mut Record<'_>,
+) -> io::Result<End> {
     let Accepted {
         target,
         mut upstream,
@@ -391,24 +477,35 @@ async fn relay(
         scanned: 0,
     };
     let sniff = async |s: &Sniff| sniffing.sniff(s).await;
-    let verdict = route::decide(&live, Network::Tcp, peer, &target, sniff, None).await?;
+    let (verdict, decided) = route::decide(&live, Network::Tcp, peer, &target, sniff, None)
+        .await?
+        .split();
+    record.decided = Some(decided);
     let peeked = sniffing.peeked;
     let plan = match verdict {
         Verdict::Direct(plan) => plan,
-        Verdict::Block => return Ok(()),
+        Verdict::Block => return Ok(End::Rule),
         Verdict::Reject(RejectMethod::Default) => {
             let _ = ssp_net::set_linger_zero(&client);
-            return Ok(());
+            return Ok(End::Rule);
         }
         Verdict::Reject(RejectMethod::Drop) => {
             let until = Instant::now() + live.config.tcp.reject_hold.get();
             drop(live);
             hold(client, until).await;
-            return Ok(());
+            return Ok(End::Rule);
         }
-        Verdict::Unresolved(e) => return Err(e.into()),
+        Verdict::Unresolved(e) => return Ok(End::Dial(e.into())),
     };
-    let mut remote = connect(&live, &plan).await?;
+    let dialing = Instant::now();
+    let connected = connect(&live, &plan).await;
+    record.connect = Some(dialing.elapsed());
+    let mut remote = match connected {
+        Ok(remote) => remote,
+        Err(e) => return Ok(End::Dial(e)),
+    };
+    record.remote = remote.peer_addr().ok().map(unmap);
+    ssp_net::configure_tcp(&remote, &live.tcp_options)?;
     let first = peeked.as_deref().unwrap_or(&upstream.buf[initial_payload]);
     if !first.is_empty() {
         remote.write_all(first).await?;
@@ -458,10 +555,8 @@ async fn relay(
         io::Result::Ok(())
     };
     tokio::select! {
-        result = async { tokio::try_join!(up, down) } => result.map(|_| ()),
-        () = watchdog(&tcp, &activity, &half_closed) => {
-            Err(io::Error::new(io::ErrorKind::TimedOut, "idle"))
-        }
+        result = async { tokio::try_join!(up, down) } => result.map(|_| End::Eof),
+        () = watchdog(&tcp, &activity, &half_closed) => Ok(End::Idle),
     }
 }
 
