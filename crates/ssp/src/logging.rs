@@ -318,7 +318,7 @@ fn hidden(c: char) -> bool {
         || matches!(
             c,
             // Unicode format characters (Cf), line and paragraph
-            // separators, and the fillers that render blank.
+            // separators, the grapheme joiner and the Hangul fillers.
             '\u{00ad}'
                 | '\u{034f}'
                 | '\u{0600}'..='\u{0605}'
