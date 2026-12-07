@@ -33,6 +33,8 @@ use tracing_subscriber::{
 
 use crate::config::{LogConfig, LogFormat, LogLevel};
 
+pub mod read;
+
 static LEVEL: OnceLock<reload::Handle<LevelFilter, Registry>> = OnceLock::new();
 static JSON: AtomicBool = AtomicBool::new(false);
 static ACCESS: AtomicBool = AtomicBool::new(false);
@@ -443,6 +445,25 @@ mod tests {
         assert_eq!(value["id"], 7);
         assert_eq!(value["error"], "reset by \"peer\"\n=\\");
         assert_eq!(value["empty"], "");
+    }
+
+    #[test]
+    fn what_is_written_reads_back() {
+        let fields = sample();
+        for json in [false, true] {
+            let entry = read::parse(&record(&fields, json)).unwrap();
+            assert_eq!(entry.msg, fields.message, "json: {json}");
+            assert_eq!(entry.level, LogLevel::Info);
+            assert!(entry.time.is_some());
+            let want: Vec<(String, String)> = fields
+                .values
+                .iter()
+                .map(|(k, v)| match v {
+                    Value::Bare(s) | Value::Text(s) => ((*k).to_owned(), s.clone()),
+                })
+                .collect();
+            assert_eq!(entry.fields, want, "json: {json}");
+        }
     }
 
     #[test]

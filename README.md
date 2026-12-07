@@ -127,6 +127,15 @@ ssp rule-set match [-f source|binary] <rule-set> <domain|ip>
 ssp dns lookup [-4|-6] <name> 经运行中服务端的解析器与缓存查一个名字
 ssp dns flush                 清空运行中服务端的 DNS 缓存
 ssp log level [level]         查看日志级别，或临时改到下次重载
+ssp log stats [--every 1h]    按时段汇总 stats 行：新接入、流量、并发峰值、拒绝、启动次数
+ssp log top [--by host|target|peer|rule|action|remote|end|error]
+      [--sort count|bytes|failed] [--udp] [-n 20]
+                              访问记录按一项分组排名，带次数、失败数与流量
+ssp log conns [--host 文本] [--peer ip] [--rule n|final] [--end 原因,...]
+      [--failed] [--id n] [--udp] [-n 50]
+                              符合条件的访问记录，取最后 n 条，按时间先后
+ssp log errors                warn 与 error 按消息分组，次数多的在前
+                              （这四个读日志而非运行中的服务，见「日志 · 分析」）
 ssp probe [--tcp|--udp] [--server ip:port] [--target ip:port] [--name 名字] [--timeout 秒]
                               用配置里的 PSK 像客户端一样连本机服务，经它发一个
                               DNS 查询，报 TCP 与 UDP 各自通不通、耗时多少
@@ -233,6 +242,20 @@ update_interval = "24h"
 ```text
 2026-12-08T01:00:00.123456Z INFO tcp closed id=1 peer=192.0.2.7:51000 target=example.com:443 protocol=tls sniffed=example.com rule=final action=direct remote=93.184.215.14:443 connect_ms=12 up=1830 down=48211 duration_ms=5230 end=eof
 ```
+
+### 分析
+
+`ssp log stats|top|conns|errors` 读日志作答，不连运行中的服务。默认经 `journalctl --unit ssp --output json` 读本机 journal（`--unit` 换单元）；`--file` 读文件，`-` 为 stdin，文件可以是 ssp 写的行（两种格式可混在一起），也可以是 `journalctl --output json` 的输出，所以别处的日志能拿回来看：
+
+```sh
+ssh host journalctl -u ssp -o json --since -24h | ssp log top --by peer --file -
+```
+
+`--since`、`--until` 接一段时长（`30m`、`24h`，从现在往前）或 UTC 时间（`2026-12-08T01:00`），区间含头不含尾。输出里的时间都是 UTC。加 `--json` 时结果是一个对象：`stats` 为 `rows` 与 `total`，`top` 为 `rows`，`conns` 为 `records`（各记录的字段同上，另加 `time`，Unix 秒），`errors` 为 `problems`。
+
+- `stats` 用 `stats` 行与启动时的 `serving` 行，访问记录关着也有；`tcp_open`、`udp_open`、`rss` 取时段内的最大值。
+- `top`、`conns` 用访问记录，要 `access = true`。`top --by host` 取嗅探到的主机名，没有时取请求的主机；失败指 TCP 的 `end` 为 `dial` 或 `error`，UDP 的 `direct` 发不出去。
+- `errors` 包括 journal 里不是 ssp 写的行（如进程退出前打到 stderr 的错误），按 journal 的优先级算级别。
 
 ## 开发
 

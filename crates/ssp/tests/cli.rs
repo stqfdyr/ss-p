@@ -1325,6 +1325,248 @@ fn access_records_tell_what_became_of_each_destination() {
     let (time, rest) = stopped.split_once(' ').unwrap();
     assert!(time.ends_with('Z'), "{stopped}");
     assert_eq!(rest, "INFO stopped");
+
+    log_reads_back(&log, tcp, routed);
+}
+
+/// `ssp log` finds the records the server wrote, JSON and text lines alike.
+fn log_reads_back(log: &Path, tcp: &serde_json::Value, routed: &serde_json::Value) {
+    let log = log.to_str().unwrap();
+    let tcp_back = json(&ssp(&["log", "conns", "--file", log, "--json"]));
+    assert_eq!(
+        tcp_back["records"].as_array().unwrap().len(),
+        1,
+        "{tcp_back}"
+    );
+    for key in ["id", "peer", "target", "remote", "up", "down", "end"] {
+        assert_eq!(tcp_back["records"][0][key], tcp[key], "{key}: {tcp_back}");
+    }
+    let udp_back = json(&ssp(&["log", "conns", "--udp", "--file", log, "--json"]));
+    assert_eq!(udp_back["records"][0]["id"], routed["id"], "{udp_back}");
+    let errors = json(&ssp(&["log", "errors", "--file", log, "--json"]));
+    assert_eq!(errors["problems"], serde_json::json!([]), "{errors}");
+}
+
+/// A log in both formats, as a server that changed `[log] format` leaves it.
+const ANALYSED: &str = r#"2026-12-08T01:00:00Z INFO serving listen=[::1]:18885
+2026-12-08T01:10:00Z INFO stats interval_s=600 tcp_open=3 tcp_new=10 udp_open=1 udp_new=2 up=1000 down=50000 tcp_rejected="auth=2" udp_rejected=none rss=10485760
+{"time":"2026-12-08T01:20:00Z","level":"info","msg":"stats","interval_s":600,"tcp_open":5,"tcp_new":4,"udp_open":0,"udp_new":0,"up":24,"down":1024,"tcp_rejected":"auth=1 limit=1","udp_rejected":"none","rss":20971520}
+2026-12-08T01:30:00Z INFO tcp closed id=1 peer=192.0.2.7:5000 target=example.com:443 protocol=tls sniffed=www.example.com rule=0 action=direct remote=203.0.113.1:443 connect_ms=12 up=100 down=2000 duration_ms=1500 end=eof
+2026-12-08T01:31:00Z INFO tcp closed id=2 peer=192.0.2.7:5001 target=bad.test:443 rule=final action=direct up=0 down=0 duration_ms=5 end=dial error="no address"
+2026-12-08T01:31:30Z WARN rule-set download failed tag=ads error="timed out"
+{"time":"2026-12-08T01:32:00Z","level":"info","msg":"tcp closed","id":3,"peer":"[2001:db8::2]:6000","target":"203.0.113.9:80","rule":"1","action":"block","up":0,"down":0,"duration_ms":0,"end":"rule"}
+not a record
+2026-12-08T01:42:00Z WARN rule-set download failed tag=ads error="dns failed"
+2026-12-08T01:50:00Z ERROR control socket failed
+2026-12-08T02:05:00Z INFO stats interval_s=600 tcp_open=0 tcp_new=1 udp_open=0 udp_new=0 up=1 down=2 tcp_rejected=none udp_rejected=none rss=10485760
+"#;
+
+/// `ssp log` on `ANALYSED`, from a file.
+fn analyse(file: &Path, args: &[&str]) -> serde_json::Value {
+    let mut all = vec!["log"];
+    all.extend_from_slice(args);
+    all.extend_from_slice(&["--file", file.to_str().unwrap(), "--json"]);
+    let out = ssp(&all);
+    assert!(out.status.success(), "{all:?}: {}", stderr(&out));
+    json(&out)
+}
+
+fn ids(report: &serde_json::Value) -> Vec<u64> {
+    report["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_u64().unwrap())
+        .collect()
+}
+
+fn analysed(name: &str) -> (Scratch, PathBuf) {
+    let dir = scratch(name);
+    let file = dir.join("ssp.log");
+    fs::write(&file, ANALYSED).unwrap();
+    (dir, file)
+}
+
+#[test]
+fn log_stats_and_top_read_both_formats() {
+    let (_dir, file) = analysed("log-stats");
+    let stats = analyse(&file, &["stats", "--every", "1h"]);
+    let rows = stats["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{stats}");
+    assert_eq!(rows[0]["start"], 1_796_691_600);
+    for (key, want) in [
+        ("starts", 1),
+        ("tcp_new", 14),
+        ("udp_new", 2),
+        ("up", 1024),
+        ("down", 51_024),
+        ("tcp_open", 5),
+        ("rss", 20_971_520),
+    ] {
+        assert_eq!(rows[0][key], want, "{key}: {stats}");
+    }
+    assert_eq!(
+        rows[0]["tcp_rejected"],
+        serde_json::json!({"auth": 3, "limit": 1})
+    );
+    assert_eq!(rows[0]["udp_rejected"], serde_json::json!({}));
+    assert_eq!(stats["total"]["tcp_new"], 15);
+    let text = stdout(&ssp(&["log", "stats", "--file", file.to_str().unwrap()]));
+    assert!(text.lines().last().unwrap().starts_with("total "), "{text}");
+    assert!(text.contains("tcp auth=3 limit=1"), "{text}");
+
+    let top = analyse(&file, &["top"]);
+    assert_eq!(top["records"], 3);
+    let keys = |report: &serde_json::Value| -> Vec<String> {
+        report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(keys(&top), ["www.example.com", "203.0.113.9", "bad.test"]);
+    let peers = analyse(&file, &["top", "--by", "peer"]);
+    assert_eq!(keys(&peers), ["192.0.2.7", "2001:db8::2"]);
+    assert_eq!(
+        (
+            peers["rows"][0]["count"].as_u64(),
+            peers["rows"][0]["failed"].as_u64()
+        ),
+        (Some(2), Some(1))
+    );
+    assert_eq!(
+        keys(&analyse(&file, &["top", "--sort", "failed", "-n", "1"])),
+        ["bad.test"]
+    );
+    assert_eq!(
+        keys(&analyse(&file, &["top", "--by", "error"])),
+        ["no address"]
+    );
+}
+
+#[test]
+fn log_conns_and_errors_read_both_formats() {
+    let (_dir, file) = analysed("log-conns");
+    for (args, want) in [
+        (&[][..], &[1, 2, 3][..]),
+        (&["--failed"], &[2]),
+        (&["--peer", "2001:db8::2"], &[3]),
+        (&["--host", "EXAMPLE"], &[1]),
+        (&["--end", "rule,eof"], &[1, 3]),
+        (&["--rule", "final"], &[2]),
+        (&["--id", "3"], &[3]),
+        (&["-n", "1"], &[3]),
+        (
+            &["--since", "2026-12-08T01:31", "--until", "2026-12-08 01:32"],
+            &[2],
+        ),
+    ] {
+        let mut all = vec!["conns"];
+        all.extend_from_slice(args);
+        assert_eq!(ids(&analyse(&file, &all)), want, "{args:?}");
+    }
+    let text = stdout(&ssp(&[
+        "log",
+        "conns",
+        "--failed",
+        "--file",
+        file.to_str().unwrap(),
+    ]));
+    assert_eq!(
+        text,
+        "2026-12-08 01:31:00 #2 192.0.2.7:5001 bad.test:443 rule=final direct dial 0 B/0 B 0.0s: no address\n"
+    );
+
+    let errors = analyse(&file, &["errors"]);
+    assert_eq!(
+        errors["problems"],
+        serde_json::json!([
+            {"level": "warn", "msg": "rule-set download failed", "count": 2,
+             "first": 1_796_693_490, "last": 1_796_694_120, "example": "tag=ads error=\"dns failed\""},
+            {"level": "error", "msg": "control socket failed", "count": 1,
+             "first": 1_796_694_600, "last": 1_796_694_600, "example": ""},
+        ])
+    );
+
+    // stdin, and an unreadable file.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["log", "conns", "--failed", "--file", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(ANALYSED.as_bytes())
+        .unwrap();
+    assert_eq!(ids(&json(&child.wait_with_output().unwrap())), [2]);
+    fails(
+        &["log", "errors", "--file", "/nonexistent/ssp.log"],
+        "/nonexistent/ssp.log",
+    );
+    misused(&["log", "stats", "--every", "0s"], "must be positive");
+    misused(&["log", "conns", "--since", "yesterday"], "UTC time");
+}
+
+#[test]
+fn log_analysis_reads_the_journal_through_journalctl() {
+    let dir = scratch("log-journal");
+    // What `journalctl --output json` prints: ssp's lines without time,
+    // one that is not ssp's, and a message journald kept as bytes.
+    let records = [
+        r#"{"MESSAGE":"INFO tcp closed id=9 peer=192.0.2.1:1 target=a.test:443 rule=final action=direct up=1 down=2 duration_ms=3 end=eof","PRIORITY":"6","__REALTIME_TIMESTAMP":"1796691600000000"}"#,
+        r#"{"MESSAGE":"Started ssp.service - Shadowsocks 2022 server.","PRIORITY":"6","__REALTIME_TIMESTAMP":"1796691600000001"}"#,
+        r#"{"MESSAGE":[69,82,82,79,82,32,98,97,100,32,255],"PRIORITY":"3","__REALTIME_TIMESTAMP":"1796691600000002"}"#,
+    ];
+    fs::write(dir.join("records"), records.join("\n") + "\n").unwrap();
+    let journalctl = dir.join("journalctl");
+    fs::write(
+        &journalctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{args}'\ncat '{records}'\n",
+            args = dir.join("args").display(),
+            records = dir.join("records").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(
+        &journalctl,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+            .args(args)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        json(&out)
+    };
+    let conns = run(&[
+        "log",
+        "conns",
+        "--unit",
+        "ssp-test",
+        "--since",
+        "2026-12-08T01:00",
+        "--json",
+    ]);
+    assert_eq!(conns["records"][0]["id"], 9, "{conns}");
+    assert_eq!(conns["records"][0]["time"], 1_796_691_600, "{conns}");
+    assert_eq!(
+        read(&dir.join("args")),
+        "--unit ssp-test --output json --no-pager --quiet --since=@1796691600\n"
+    );
+    let errors = run(&["log", "errors", "--json"]);
+    assert_eq!(errors["problems"][0]["msg"], "bad \u{fffd}", "{errors}");
+    assert_eq!(errors["problems"].as_array().unwrap().len(), 1, "{errors}");
+    // The same records saved from another host.
+    let saved = analyse(&dir.join("records"), &["conns"]);
+    assert_eq!(saved["records"], conns["records"]);
 }
 
 #[test]

@@ -7,6 +7,7 @@ mod config;
 mod doctor;
 mod files;
 mod live;
+mod logs;
 mod out;
 mod probe;
 mod share;
@@ -31,8 +32,8 @@ use tracing::{Level, info, warn};
 
 use crate::{
     cli::{
-        Cli, Command, ConnsAction, ControlArgs, DnsCommand, GenerateCommand, LogCommand,
-        RouteCommand, RuleSetCommand,
+        Cli, Command, ConnsAction, ControlArgs, DnsCommand, GenerateCommand, RouteCommand,
+        RuleSetCommand,
     },
     out::{Failure, Out},
 };
@@ -105,9 +106,7 @@ fn dispatch(out: Out, command: Command) -> Result<(), Failure> {
             live::dns_lookup(out, &control, name, family)
         }
         Command::Dns(DnsCommand::Flush(control)) => live::dns_flush(out, &control),
-        Command::Log(LogCommand::Level { control, level }) => {
-            live::log_level(out, &control, level.as_deref())
-        }
+        Command::Log(command) => logs::dispatch(out, command),
         Command::Route(RouteCommand::Trace {
             control,
             live,
