@@ -202,7 +202,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dns_names_follow_rfc_1123() {
+    fn dns_names_have_label_structure() {
         let long_label = "a".repeat(63);
         let long_name = format!("{0}.{0}.{0}.{1}", long_label, "a".repeat(61));
         assert_eq!(long_name.len(), 253);

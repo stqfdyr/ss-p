@@ -96,6 +96,11 @@ impl Url {
                     bad("the host must be a DNS name (xn-- form for IDN) or an IP address")
                 })?
             };
+            // The TLS handshake names the host; rustls is stricter than DNS
+            // (no label starting or ending with `-`, no hex-like last label).
+            if https && ServerName::try_from(host).is_err() {
+                return Err(bad("the host is not a name TLS can verify"));
+            }
             (host.to_ascii_lowercase(), port)
         };
         let default_port = if https { 443 } else { 80 };
@@ -305,6 +310,8 @@ enum State {
     ChunkEnd(usize),
     UntilClose,
     Done,
+    /// An earlier push failed; the response is lost.
+    Failed,
 }
 
 impl ResponseParser {
@@ -323,10 +330,22 @@ impl ResponseParser {
     /// after which further bytes are ignored.
     ///
     /// # Errors
-    /// Malformed or too large.
-    pub fn push(&mut self, mut data: &[u8]) -> Result<bool, String> {
+    /// Malformed or too large; every later call fails too.
+    pub fn push(&mut self, data: &[u8]) -> Result<bool, String> {
+        let pushed = self.feed(data);
+        if pushed.is_err() {
+            self.state = State::Failed;
+        }
+        pushed
+    }
+
+    fn feed(&mut self, mut data: &[u8]) -> Result<bool, String> {
+        if self.state == State::Failed {
+            return Err(FAILED.into());
+        }
         while !data.is_empty() {
             let used = match self.state {
+                State::Failed => return Err(FAILED.into()),
                 State::Done => return Ok(true),
                 State::Head => self.head_bytes(data)?,
                 State::Length(due) => {
@@ -379,6 +398,7 @@ impl ResponseParser {
         let until_close = match self.state {
             State::Done => false,
             State::UntilClose => true,
+            State::Failed => return Err(FAILED.into()),
             State::Head => return Err("response head missing or too long".into()),
             State::Length(_) => return Err("body cut short".into()),
             State::ChunkSize => return Err("chunk size missing".into()),
@@ -475,6 +495,8 @@ impl ResponseParser {
         Ok(used)
     }
 }
+
+const FAILED: &str = "response already failed";
 
 /// Appends to a body without passing `limit`, in length or in capacity.
 fn append(body: &mut Vec<u8>, data: &[u8], limit: usize) -> Result<(), String> {
@@ -856,6 +878,8 @@ mod tests {
         assert_eq!(url("http://h:0080/").port, 80);
         assert_eq!(url("http://192.0.2.1:65535/").port, 65535);
         assert_eq!(url("https://A.test./x").to_string(), "https://a.test/x");
+        // Only TLS needs the stricter name.
+        assert_eq!(url("http://-h-.test/").host.as_ref(), "-h-.test");
         assert_eq!(
             url("http://_dmarc.a-b.test/").host.as_ref(),
             "_dmarc.a-b.test"
@@ -873,6 +897,9 @@ mod tests {
             "http://[::1]x/",
             "http://./",
             "http://a..b/",
+            "https://-h-/",
+            "https://h-.test/",
+            "https://cdn.0x1f/",
             "http://999.1.1.1/",
             "http://127.1/",
             "http://10.0.0.01/",
@@ -1188,6 +1215,16 @@ mod tests {
                 .and_then(|()| parser.finish());
             assert_eq!(bytewise, whole, "{}", String::from_utf8_lossy(raw));
         }
+    }
+
+    #[test]
+    fn a_failed_parse_stays_failed() {
+        let mut parser = ResponseParser::new(10);
+        parser.push(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
+        assert!(parser.push(b"0123456789A").is_err());
+        assert_eq!(parser.push(b"ab"), Err(FAILED.into()));
+        assert_eq!(parser.push(b""), Err(FAILED.into()));
+        assert_eq!(parser.finish(), Err(FAILED.into()));
     }
 
     #[test]

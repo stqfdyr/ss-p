@@ -245,8 +245,7 @@ fn first_check(remote: &Remote) -> (Duration, Option<String>) {
             .and_then(|t| t.elapsed().ok());
         if let Some(age) = age {
             wait = remote.update_interval.saturating_sub(age);
-            // Kept by an older version, a tag may not be one a response
-            // could now give.
+            // The tag goes back out in If-None-Match: only an entity-tag.
             etag = std::fs::read_to_string(&remote.etag)
                 .ok()
                 .map(|s| s.trim().to_owned())

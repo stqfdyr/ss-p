@@ -1643,8 +1643,7 @@ mod tests {
 
     #[test]
     fn rule_set_files_are_read_up_to_the_download_limit() {
-        let dir = std::env::temp_dir().join(format!("ssp-test-capped-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("capped");
         let path = dir.join("set.srs");
         std::fs::write(&path, vec![0u8; fetch::MAX_BODY]).unwrap();
         assert_eq!(read_capped(&path).unwrap().len(), fetch::MAX_BODY);
