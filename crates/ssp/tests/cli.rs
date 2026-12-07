@@ -81,7 +81,10 @@ fn config(port: u16, level: &str, extra: &str) -> String {
 }
 
 /// `ssp run`, killed if the test ends without stopping it.
-struct Server(Child);
+struct Server {
+    child: Child,
+    log: PathBuf,
+}
 
 impl Server {
     fn start(config: &Path, log: &Path, journal_stream: Option<&str>) -> Self {
@@ -103,40 +106,99 @@ impl Server {
             .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(fs::File::options().append(true).open(log).unwrap());
-        Self(command.spawn().unwrap())
+        Self {
+            child: command.spawn().unwrap(),
+            log: log.to_path_buf(),
+        }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn read_log(&self) -> String {
+        read_log(&self.log)
+    }
+
+    /// Waits for `ready` while the server runs; fails with its log if it
+    /// exits first or the wait times out.
+    fn wait_until(&mut self, what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!(
+                    "the server exited ({status}) before {what}; its log:\n{}",
+                    self.read_log()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; the server's log:\n{}",
+                self.read_log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Datagrams the server sends to a non-blocking `NOTIFY_SOCKET`, in
+    /// order, while it runs.
+    fn notifications(
+        &mut self,
+        socket: &std::os::unix::net::UnixDatagram,
+        count: usize,
+    ) -> Vec<String> {
+        let mut got = Vec::with_capacity(count);
+        let what = format!("{count} sd_notify datagram(s)");
+        self.wait_until(&what, || {
+            while got.len() < count
+                && let Some(msg) = try_notification(socket)
+            {
+                got.push(msg);
+            }
+            got.len() == count
+        });
+        got
     }
 
     /// Sends SIGTERM and asserts a clean exit.
     fn terminate(mut self) {
-        let pid = self.0.id().to_string();
+        let pid = self.child.id().to_string();
         assert!(
             Command::new("kill")
                 .args(["-TERM", &pid])
                 .status()
                 .unwrap()
-                .success()
+                .success(),
+            "sending SIGTERM failed; the server's log:\n{}",
+            self.read_log()
         );
-        assert!(self.0.wait().unwrap().success());
+        let status = self.child.wait().unwrap();
+        assert!(
+            status.success(),
+            "the server exited ({status}) on SIGTERM; its log:\n{}",
+            self.read_log()
+        );
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !ready() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap()
+}
+
+/// Reads a server log for a failure message without panicking on I/O or UTF-8
+/// errors and hiding the original failure.
+fn read_log(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => format!("<could not read {}: {e}>", path.display()),
+    }
 }
 
 /// A log file that exists before the server opens it, and the
@@ -596,25 +658,19 @@ fn check_prints_warnings_and_rejects_invalid_files() {
     fails(&["check", "-c", path], "parse");
 }
 
-/// Datagrams the server sends to `NOTIFY_SOCKET`, in order.
-fn notifications(socket: &std::os::unix::net::UnixDatagram, count: usize) -> Vec<String> {
-    socket
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+/// One datagram from a non-blocking `NOTIFY_SOCKET`, if one is queued.
+fn try_notification(socket: &std::os::unix::net::UnixDatagram) -> Option<String> {
     let mut buf = [0u8; 256];
-    (0..count)
-        .map(|_| {
-            loop {
-                // A signal to this process (the test's own SIGHUP to the child
-                // does not count, but others may) interrupts the wait.
-                match socket.recv(&mut buf) {
-                    Ok(n) => break String::from_utf8(buf[..n].to_vec()).unwrap(),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => panic!("{e}"),
-                }
-            }
-        })
-        .collect()
+    loop {
+        // A signal to this process (the test's own SIGHUP to the child
+        // does not count, but others may) interrupts the call.
+        match socket.recv(&mut buf) {
+            Ok(n) => return Some(String::from_utf8(buf[..n].to_vec()).unwrap()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+            Err(e) => panic!("{e}"),
+        }
+    }
 }
 
 #[test]
@@ -631,13 +687,15 @@ fn systemd_hears_ready_reloading_and_stopping_and_sighup_reloads() {
         &std::os::unix::net::SocketAddr::from_abstract_name(&abstract_name).unwrap(),
     )
     .unwrap();
+    by_path.set_nonblocking(true).unwrap();
+    by_name.set_nonblocking(true).unwrap();
     for (socket, value) in [
         (&by_path, path.to_str().unwrap().to_owned()),
         (&by_name, format!("@{abstract_name}")),
     ] {
-        let server = Server::start_with_env(&file, &log, &[("NOTIFY_SOCKET", &value)]);
-        assert_eq!(notifications(socket, 1), ["READY=1"]);
-        let pid = server.0.id().to_string();
+        let mut server = Server::start_with_env(&file, &log, &[("NOTIFY_SOCKET", &value)]);
+        assert_eq!(server.notifications(socket, 1), ["READY=1"]);
+        let pid = server.id().to_string();
         assert!(
             Command::new("kill")
                 .args(["-HUP", &pid])
@@ -645,14 +703,19 @@ fn systemd_hears_ready_reloading_and_stopping_and_sighup_reloads() {
                 .unwrap()
                 .success()
         );
-        let reload = notifications(socket, 2);
+        let reload = server.notifications(socket, 2);
         let usec = reload[0]
             .strip_prefix("RELOADING=1\nMONOTONIC_USEC=")
             .unwrap();
         assert!(usec.parse::<u64>().unwrap() > 0, "{}", reload[0]);
         assert_eq!(reload[1], "READY=1");
         server.terminate();
-        assert_eq!(notifications(socket, 1), ["STOPPING=1"]);
+        assert_eq!(
+            try_notification(socket).as_deref(),
+            Some("STOPPING=1"),
+            "the server's log:\n{}",
+            read_log(&log)
+        );
     }
     let log = read(&log);
     assert_eq!(log.matches("configuration reloaded").count(), 2, "{log}");
@@ -936,8 +999,8 @@ fn config_compares_with_and_reloads_the_running_server() {
     };
 
     let (log, _) = log_file(&dir);
-    let server = Server::start(&file, &log, None);
-    wait_for("the control socket", || dir.join("control.sock").exists());
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
     assert_eq!(stdout(&run(&["config", "diff"])), "no changes\n");
     // A level set by `ssp log level` is in force until the next reload.
     run(&["log", "level", "warn"]);
@@ -1144,8 +1207,8 @@ fn probe_and_doctor_go_through_the_running_server() {
     fs::write(&file, config(port, "info", "").replace("127.0.0.1:9", &dns)).unwrap();
     fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let (log, _) = log_file(&dir);
-    let server = Server::start(&file, &log, None);
-    wait_for("the control socket", || dir.join("control.sock").exists());
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
 
     let probed = json(&ssp(&["probe", "-c", cfg, "--target", &dns, "--json"]));
     for transport in ["tcp", "udp"] {
@@ -1468,8 +1531,8 @@ fn runtime_commands_ask_the_running_server() {
                 [[route.rule_set]]\ntag = \"inl\"\ntype = \"inline\"\nrules = [{ domain = [\"a.test\"] }]\n";
     fs::write(&file, config(port, "info", sets)).unwrap();
     let (log, _) = log_file(&dir);
-    let server = Server::start(&file, &log, None);
-    wait_for("the control socket", || dir.join("control.sock").exists());
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
     let run = |args: &[&str]| {
         let mut all = args.to_vec();
         all.extend(["-c", cfg]);
@@ -1477,7 +1540,7 @@ fn runtime_commands_ask_the_running_server() {
     };
 
     let status = json(&run(&["status", "--json"]));
-    assert_eq!(status["pid"], server.0.id());
+    assert_eq!(status["pid"], server.id());
     assert_eq!(status["config"], cfg);
     assert_eq!(status["log_level"], "info");
     assert_eq!(status["reloads"]["count"], 0);
@@ -1626,7 +1689,7 @@ fn runtime_commands_ask_the_running_server() {
 
     // Listing filters and closing by client.
     let _client = open_udp_session(port, 7);
-    wait_for("the UDP session", || !stdout(&run(&["conns"])).is_empty());
+    server.wait_until("the UDP session", || !stdout(&run(&["conns"])).is_empty());
     let count = |args: &[&str]| {
         let mut all = vec!["conns", "--json"];
         all.extend(args);
@@ -1678,8 +1741,8 @@ fn run_serves_reloads_and_stops_on_sigterm() {
     let socket = socket.to_str().unwrap();
     fs::write(&file, config(port, "warn", "")).unwrap();
     let (log, _) = log_file(&dir);
-    let server = Server::start(&file, &log, None);
-    wait_for("the control socket", || Path::new(socket).exists());
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || Path::new(socket).exists());
 
     let status = stdout(&ssp(&["status", "-c", path]));
     assert!(status.starts_with("version "), "{status}");
@@ -1704,7 +1767,7 @@ fn run_serves_reloads_and_stops_on_sigterm() {
     // A UDP session to list and close.
     let _client = open_udp_session(port, 5);
     let mut listing = String::new();
-    wait_for("the UDP session", || {
+    server.wait_until("the UDP session", || {
         listing = stdout(&ssp(&["conns", "-s", socket]));
         !listing.is_empty()
     });
@@ -1743,7 +1806,7 @@ fn run_serves_reloads_and_stops_on_sigterm() {
         json(&ssp(&["reload", "-c", path, "--json"]))["reloaded"],
         true
     );
-    wait_for("the reload log line", || {
+    server.wait_until("the reload log line", || {
         read(&log).contains("configuration reloaded")
     });
     server.terminate();
@@ -1760,8 +1823,8 @@ fn under_journald_lines_carry_their_priority() {
                   url = \"http://127.0.0.1:9/x.srs\"\n";
     fs::write(&file, config(free_port(), "info", remote)).unwrap();
     let (log, stream) = log_file(&dir);
-    let server = Server::start(&file, &log, Some(&stream));
-    wait_for("the serving line", || read(&log).contains("serving"));
+    let mut server = Server::start(&file, &log, Some(&stream));
+    server.wait_until("the serving line", || read(&log).contains("serving"));
     let socket = dir.join("control.sock");
     // No copy and no download: nothing was ever loaded.
     let sets = json(&ssp(&[
@@ -1780,7 +1843,7 @@ fn under_journald_lines_carry_their_priority() {
             .code(),
         Some(1)
     );
-    wait_for("the reload error", || read(&log).contains("reload failed"));
+    server.wait_until("the reload error", || read(&log).contains("reload failed"));
     server.terminate();
     let text = read(&log);
     assert!(text.contains("<6> INFO serving"), "{text}");
