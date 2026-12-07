@@ -365,17 +365,19 @@ fn logfmt_message(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
     if bare { w.write_str(s) } else { quoted(w, s) }
 }
 
-/// `s` for a terminal: [`hidden`] characters as the escapes a text line
-/// uses, so text read back from a log cannot move the cursor or reorder
+/// `s` for a terminal: `\` and [`hidden`] characters as the escapes a
+/// text line uses, so text read back from a log cannot move the cursor or reorder
 /// what is shown around it.
 #[must_use]
 pub fn visible(s: &str) -> Cow<'_, str> {
-    if !s.chars().any(hidden) {
+    if !s.chars().any(|c| c == '\\' || hidden(c)) {
         return Cow::Borrowed(s);
     }
     let mut shown = String::with_capacity(s.len() + 8);
     for c in s.chars() {
         match c {
+            // Else a literal `\u{202e}` would read as an escaped one.
+            '\\' => shown.push_str("\\\\"),
             '\n' => shown.push_str("\\n"),
             '\r' => shown.push_str("\\r"),
             '\t' => shown.push_str("\\t"),

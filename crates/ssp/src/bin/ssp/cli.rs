@@ -408,17 +408,17 @@ pub(crate) enum LogCommand {
 /// Where `ssp log` reads from, and which part.
 #[derive(Debug, Args)]
 pub(crate) struct LogSource {
-    /// Read a file (- for stdin) instead of the journal: ssp's lines, or `journalctl --output json`
+    /// Read a file (- for stdin) instead of the journal: ssp's lines, or `journalctl --output json --all`
     #[arg(long, value_name = "PATH")]
     pub(crate) file: Option<PathBuf>,
     /// The systemd unit whose journal to read
     #[arg(long, default_value = "ssp", conflicts_with = "file")]
     pub(crate) unit: String,
     /// From this long ago (30m, 24h) or this UTC time (2026-12-08T01:00)
-    #[arg(long, value_name = "WHEN", value_parser = when)]
+    #[arg(long, value_name = "WHEN", value_parser = when, allow_hyphen_values = true)]
     pub(crate) since: Option<u64>,
     /// Until this long ago or this UTC time
-    #[arg(long, value_name = "WHEN", value_parser = when)]
+    #[arg(long, value_name = "WHEN", value_parser = when, allow_hyphen_values = true)]
     pub(crate) until: Option<u64>,
 }
 

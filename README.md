@@ -245,16 +245,16 @@ update_interval = "24h"
 
 ### 分析
 
-`ssp log stats|top|conns|errors` 读日志作答，不连运行中的服务。默认经 `journalctl --unit ssp --output json` 读本机 journal（`--unit` 换单元）；`--file` 读文件，`-` 为 stdin，文件可以是 ssp 写的行（两种格式可混在一起），也可以是 `journalctl --output json` 的输出，所以别处的日志能拿回来看：
+`ssp log stats|top|conns|errors` 读日志作答，不连运行中的服务。默认经 `journalctl --unit ssp --output json` 读本机 journal（`--unit` 换单元）；`--file` 读文件，`-` 为 stdin，文件可以是 ssp 写的行（两种格式可混在一起），也可以是 `journalctl --output json` 的输出（要带 `--all`，否则超过 4 KiB 的消息是 null、读不到），所以别处的日志能拿回来看：
 
 ```sh
-ssh host journalctl -u ssp -o json --since -24h | ssp log top --by peer --file -
+ssh host journalctl -u ssp -o json --all --since -24h | ssp log top --by peer --file -
 ```
 
 `--since`、`--until` 接一段时长（`30m`、`24h`，从现在往前）或 UTC 时间（`2026-12-08T01:00`），区间含头不含尾；给了区间时，没有时间的行（journald 下写的文本行另存成文件时就没有）不算在内。`--every` 取整秒。输出里的时间都是 UTC，文本输出里的控制字符与不可见字符写成转义。journalctl 自己的提示（如当前用户读不了系统 journal）照原样出现在 stderr。加 `--json` 时结果是一个对象：`stats` 为 `rows` 与 `total`，`top` 为 `rows`，`conns` 为 `records`（各记录的字段同上，另加 `time`，Unix 秒），`errors` 为 `problems`。
 
-- `stats` 用 `stats` 行与启动时的 `serving` 行，访问记录关着也有；`tcp_open`、`udp_open`、`rss` 取时段内的最大值。
-- `top`、`conns` 用访问记录，要 `access = true`。`top --by host` 取嗅探到的主机名，没有时取请求的主机；失败指 TCP 的 `end` 为 `dial` 或 `error`，UDP 的 `direct` 发不出去。
+- `stats` 用带时间的 `stats` 行与启动时的 `serving` 行，访问记录关着也有；每行 `stats` 算进它写下的时刻（所述 10 分钟的末尾）所在的时段；`tcp_open`、`udp_open`、`rss` 取时段内的最大值。
+- `top`、`conns` 用访问记录，要 `access = true`。`--host` 比对主机名部分（不含端口）。`udp routed` 没有流量与 `end`，`--udp` 不收 `--sort bytes`、`--by end`、`--end`。`top --by host` 取嗅探到的主机名，没有时取请求的主机；失败指 TCP 的 `end` 为 `dial` 或 `error`，UDP 的 `direct` 发不出去。
 - `errors` 包括 journal 里不是 ssp 写的行（如进程退出前打到 stderr 的错误），按 journal 的优先级算级别。
 
 ## 开发

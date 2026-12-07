@@ -221,8 +221,9 @@ fn journal_entry(line: &str) -> Option<Entry> {
 
 #[derive(Debug, Default, Serialize)]
 struct Bucket {
-    /// Unix seconds: where the row starts.
-    start: u64,
+    /// Unix seconds: where the row starts; none for the total.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<u64>,
     /// The server started (or reloaded nothing: a `serving` line).
     starts: u64,
     tcp_new: u64,
@@ -308,7 +309,7 @@ pub(crate) fn stats(out: Out, source: &LogSource, every: Duration) -> Result<(),
         let start = u64::try_from(u128::from(time) / width * width / 1_000_000).unwrap_or(0);
         rows.entry(start)
             .or_insert_with(|| Bucket {
-                start,
+                start: Some(start),
                 ..Bucket::default()
             })
             .add(&entry);
@@ -327,7 +328,7 @@ pub(crate) fn stats(out: Out, source: &LogSource, every: Duration) -> Result<(),
 
 fn stats_text(report: &StatsReport) -> String {
     if report.rows.is_empty() {
-        return "no stats lines in range: they come every 10 minutes while anything is open or happens\n"
+        return "no timed stats lines in range: they come every 10 minutes while anything is open or happens\n"
             .to_owned();
     }
     let mut text = format!(
@@ -350,7 +351,10 @@ fn stats_text(report: &StatsReport) -> String {
         );
     };
     for b in &report.rows {
-        row(&mut text, &read::format_time(b.start * 1_000_000), b);
+        let label = b
+            .start
+            .map_or_else(String::new, |s| read::format_time(s * 1_000_000));
+        row(&mut text, &label, b);
     }
     row(&mut text, "total", &report.total);
     text
@@ -404,6 +408,18 @@ struct Row {
     down: u64,
 }
 
+impl Row {
+    /// Larger first; the second part breaks ties.
+    fn rank(&self, sort: TopSort) -> (u64, u64) {
+        let bytes = self.up + self.down;
+        match sort {
+            TopSort::Count => (self.count, bytes),
+            TopSort::Bytes => (bytes, self.count),
+            TopSort::Failed => (self.failed, self.count),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct TopReport {
     records: u64,
@@ -418,6 +434,12 @@ pub(crate) fn top(
     udp: bool,
     limit: usize,
 ) -> Result<(), Failure> {
+    if udp && (sort == TopSort::Bytes || by == TopBy::End) {
+        return Err(Failure::Usage(
+            "udp routed records carry no bytes or end: --sort bytes and --by end are for TCP"
+                .to_owned(),
+        ));
+    }
     let msg = if udp { UDP_ROUTED } else { TCP_CLOSED };
     let mut rows = HashMap::<String, Row>::new();
     let mut records = 0;
@@ -440,12 +462,9 @@ pub(crate) fn top(
     })?;
     let mut rows: Vec<Row> = rows.into_values().collect();
     rows.sort_by(|a, b| {
-        let rank = |r: &Row| match sort {
-            TopSort::Count => (r.count, r.up + r.down),
-            TopSort::Bytes => (r.up + r.down, r.count),
-            TopSort::Failed => (r.failed, r.count),
-        };
-        rank(b).cmp(&rank(a)).then_with(|| a.key.cmp(&b.key))
+        b.rank(sort)
+            .cmp(&a.rank(sort))
+            .then_with(|| a.key.cmp(&b.key))
     });
     rows.truncate(limit);
     out.emit(&TopReport { records, rows }, |report| {
@@ -456,6 +475,7 @@ pub(crate) fn top(
             "{:<40} {:>8} {:>8} {:>10} {:>10}\n",
             "key", "count", "failed", "up", "down"
         );
+        let traffic = |n| if udp { "-".to_owned() } else { size(n) };
         for r in &report.rows {
             let _ = writeln!(
                 text,
@@ -463,8 +483,8 @@ pub(crate) fn top(
                 visible(&r.key),
                 r.count,
                 r.failed,
-                size(r.up),
-                size(r.down)
+                traffic(r.up),
+                traffic(r.down)
             );
         }
         let _ = writeln!(text, "{} records", report.records);
@@ -539,11 +559,21 @@ pub(crate) fn conns(
     udp: bool,
     limit: usize,
 ) -> Result<(), Failure> {
+    if udp && !filter.end.is_empty() {
+        return Err(Failure::Usage(
+            "udp routed records carry no end: --end is for TCP".to_owned(),
+        ));
+    }
     let msg = if udp { UDP_ROUTED } else { TCP_CLOSED };
     let host = filter.host.as_deref().map(str::to_ascii_lowercase);
     let mut kept = VecDeque::with_capacity(limit.min(4096));
+    let mut seen = 0_u64;
     entries(source, |entry| {
-        if entry.msg != msg || !matches(&entry, filter, host.as_deref()) || limit == 0 {
+        if entry.msg != msg {
+            return;
+        }
+        seen += 1;
+        if !matches(&entry, filter, host.as_deref()) || limit == 0 {
             return;
         }
         if kept.len() == limit {
@@ -556,8 +586,11 @@ pub(crate) fn conns(
             records: kept.into(),
         },
         |r| {
-            if r.records.is_empty() {
+            if seen == 0 {
                 return no_records(msg);
+            }
+            if r.records.is_empty() {
+                return format!("none of the {seen} {msg} records in range match\n");
             }
             let mut text = String::new();
             for record in &r.records {
@@ -575,9 +608,9 @@ fn no_records(msg: &str) -> String {
 fn matches(entry: &Entry, filter: &RecordFilter, host: Option<&str>) -> bool {
     let has = |key, want: &str| entry.get(key) == Some(want);
     host.is_none_or(|h| {
-        ["target", "sniffed"]
-            .iter()
-            .filter_map(|key| entry.get(key))
+        [entry.get("target").map(host_of), entry.get("sniffed")]
+            .into_iter()
+            .flatten()
             .any(|v| v.to_ascii_lowercase().contains(h))
     }) && filter.peer.is_none_or(|ip| {
         entry
@@ -661,9 +694,15 @@ pub(crate) fn errors(out: Out, source: &LogSource) -> Result<(), Failure> {
                 example: String::new(),
             });
         problem.count += 1;
-        problem.first = problem.first.or(time);
-        problem.last = time.or(problem.last);
-        problem.example = logfmt(&entry.fields);
+        // Files may hold lines out of order, such as two hosts' logs joined.
+        problem.first = match (problem.first, time) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if time >= problem.last {
+            problem.last = time;
+            problem.example = logfmt(&entry.fields);
+        }
     })?;
     let mut problems: Vec<Problem> = groups.into_values().collect();
     problems.sort_by(|a, b| {
@@ -713,7 +752,7 @@ fn logfmt(fields: &[(String, String)]) -> String {
         if bare {
             let _ = write!(text, "{key}={}", visible(value));
         } else {
-            let _ = write!(text, "{key}={}", visible(&format!("{value:?}")));
+            let _ = write!(text, "{key}=\"{}\"", visible(value).replace('"', "\\\""));
         }
     }
     text
@@ -731,6 +770,20 @@ mod tests {
         assert_eq!(size(1536), "1.5 KiB");
         assert_eq!(size(3_843_753_144), "3.5 GiB");
         assert_eq!(size(u64::MAX), "16777215.9 TiB");
+    }
+
+    #[test]
+    fn rows_rank_by_what_was_asked() {
+        let row = Row {
+            key: String::new(),
+            count: 2,
+            failed: 1,
+            up: 3,
+            down: 4,
+        };
+        assert_eq!(row.rank(TopSort::Count), (2, 7));
+        assert_eq!(row.rank(TopSort::Bytes), (7, 2));
+        assert_eq!(row.rank(TopSort::Failed), (1, 2));
     }
 
     #[test]
@@ -786,6 +839,10 @@ mod tests {
         );
         assert_eq!(logfmt(&entry.fields[2..3]), r"target=a\u{1b}[2J.test:443");
         assert_eq!(logfmt(&entry.fields[6..]), r#"error="\u{202e}x\ny""#);
+        // Typed out rather than hidden: told apart by the doubled backslash.
+        assert_eq!(visible(r"a\u{202e}"), r"a\\u{202e}");
+        let quoted = [("m".to_owned(), "say \"hi\" \\".to_owned())];
+        assert_eq!(logfmt(&quoted), r#"m="say \"hi\" \\""#);
     }
 
     #[test]

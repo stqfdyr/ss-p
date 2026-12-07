@@ -1365,6 +1365,8 @@ WARN a untimed
 {"time":"2026-12-08T01:32:00Z","level":"info","msg":"tcp closed","id":3,"peer":"[2001:db8::2]:6000","target":"203.0.113.9:80","rule":"1","action":"block","up":0,"down":0,"duration_ms":0,"end":"rule"}
 not a record
 2026-12-08T01:42:00Z WARN rule-set download failed tag=ads error="dns failed"
+2026-12-08T01:05:00Z WARN rule-set download failed tag=ads error="early"
+2026-12-08T01:33:00Z INFO udp routed id=4 peer=192.0.2.7:5002 target=dns.test:53 rule=final action=direct remote=203.0.113.53:53
 2026-12-08T01:50:00Z ERROR control socket failed
 2026-12-08T02:05:00Z INFO stats interval_s=600 tcp_open=0 tcp_new=1 udp_open=0 udp_new=0 up=1 down=2 tcp_rejected=none udp_rejected=none rss=10485760
 "#;
@@ -1419,8 +1421,16 @@ fn log_stats_and_top_read_both_formats() {
     );
     assert_eq!(rows[0]["udp_rejected"], serde_json::json!({}));
     assert_eq!(stats["total"]["tcp_new"], 15);
+    assert_eq!(stats["total"].get("start"), None, "{stats}");
     let text = stdout(&ssp(&["log", "stats", "--file", file.to_str().unwrap()]));
     assert!(text.lines().last().unwrap().starts_with("total "), "{text}");
+    assert!(
+        text.lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("2026-12-08 01:00:00 "),
+        "{text}"
+    );
     assert!(text.contains("tcp auth=3 limit=1"), "{text}");
 
     let top = analyse(&file, &["top"]);
@@ -1434,6 +1444,10 @@ fn log_stats_and_top_read_both_formats() {
             .collect()
     };
     assert_eq!(keys(&top), ["www.example.com", "203.0.113.9", "bad.test"]);
+    assert_eq!(
+        (&top["rows"][0]["up"], &top["rows"][0]["down"]),
+        (&100.into(), &2000.into())
+    );
     let peers = analyse(&file, &["top", "--by", "peer"]);
     assert_eq!(keys(&peers), ["192.0.2.7", "2001:db8::2"]);
     assert_eq!(
@@ -1462,6 +1476,7 @@ fn log_conns_and_errors_read_both_formats() {
         (&["--peer", "2001:db8::2"], &[3]),
         (&["--peer", "::ffff:192.0.2.7"], &[1, 2]),
         (&["--host", "EXAMPLE"], &[1]),
+        (&["--host", "443"], &[]),
         (&["--end", "rule,eof"], &[1, 3]),
         (&["--rule", "final"], &[2]),
         (&["--id", "3"], &[3]),
@@ -1487,13 +1502,14 @@ fn log_conns_and_errors_read_both_formats() {
         "2026-12-08 01:31:00 #2 192.0.2.7:5001 bad.test:443 rule=final direct dial 0 B/0 B 0.0s: no address\n"
     );
 
-    // Untimed lines count without a range; ties go by level, then message.
+    // Untimed lines count without a range; ties go by level, then message;
+    // a line out of order moves neither the last time nor the example.
     let errors = analyse(&file, &["errors"]);
     assert_eq!(
         errors["problems"],
         serde_json::json!([
-            {"level": "warn", "msg": "rule-set download failed", "count": 3,
-             "first": 1_796_693_490, "last": 1_796_694_120, "example": "tag=ads error=\"dns failed\""},
+            {"level": "warn", "msg": "rule-set download failed", "count": 4,
+             "first": 1_796_691_900, "last": 1_796_694_120, "example": "tag=ads error=\"dns failed\""},
             {"level": "error", "msg": "control socket failed", "count": 1,
              "first": 1_796_694_600, "last": 1_796_694_600, "example": ""},
             {"level": "warn", "msg": "a untimed", "count": 1,
@@ -1511,7 +1527,7 @@ fn log_conns_and_errors_read_both_formats() {
     );
     assert!(lines[2].ends_with(" control socket failed"), "{text}");
     let ranged = analyse(&file, &["errors", "--since", "2026-12-08T01:00"]);
-    assert_eq!(ranged["problems"][0]["count"], 2, "{ranged}");
+    assert_eq!(ranged["problems"][0]["count"], 3, "{ranged}");
     assert_eq!(ranged["problems"].as_array().unwrap().len(), 2, "{ranged}");
 
     // stdin, and an unreadable file.
@@ -1542,6 +1558,21 @@ fn log_conns_and_errors_read_both_formats() {
     );
     misused(&["log", "conns", "--since", "2026-03-00T00:00"], "UTC time");
     misused(&["log", "conns", "--since", "yesterday"], "UTC time");
+    misused(&["log", "conns", "--since", "-1h"], "UTC time");
+    misused(&["log", "top", "--udp", "--sort", "bytes"], "for TCP");
+    misused(&["log", "top", "--udp", "--by", "end"], "for TCP");
+    misused(&["log", "conns", "--udp", "--end", "eof"], "for TCP");
+    let f = file.to_str().unwrap();
+    assert_eq!(
+        stdout(&ssp(&["log", "conns", "--id", "99", "--file", f])),
+        "none of the 3 tcp closed records in range match\n"
+    );
+    let udp = stdout(&ssp(&["log", "top", "--udp", "--file", f]));
+    assert!(
+        udp.lines()
+            .any(|l| l.starts_with("dns.test ") && l.ends_with(" -          -")),
+        "{udp}"
+    );
 }
 
 #[test]
