@@ -26,7 +26,10 @@ const CA_NAME_MAX: usize = 16;
 pub struct TcpOptions {
     /// Idle time before the first keepalive probe; `None` disables keepalive.
     pub keepalive: Option<Duration>,
+    /// Time between keepalive probes; unused when `keepalive` is `None`.
     pub keepalive_interval: Duration,
+    /// Unanswered probes after which the kernel drops the connection;
+    /// unused when `keepalive` is `None`.
     pub keepalive_retries: u32,
 }
 
