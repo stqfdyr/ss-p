@@ -2,7 +2,7 @@ use std::fmt;
 
 use base64::Engine as _;
 use thiserror::Error;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// A SIP022 method. Key length equals salt length for both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,13 +65,7 @@ pub enum PskError {
 #[derive(Clone)]
 pub struct Psk {
     method: Method,
-    bytes: [u8; 32],
-}
-
-impl Drop for Psk {
-    fn drop(&mut self) {
-        self.bytes.zeroize();
-    }
+    bytes: Zeroizing<[u8; 32]>,
 }
 
 impl ZeroizeOnDrop for Psk {}
@@ -87,7 +81,7 @@ impl Psk {
                 actual: key.len(),
             });
         }
-        let mut bytes = [0u8; 32];
+        let mut bytes = Zeroizing::new([0u8; 32]);
         bytes[..key.len()].copy_from_slice(key);
         Ok(Self { method, bytes })
     }
@@ -95,12 +89,13 @@ impl Psk {
     /// # Errors
     /// Not standard base64 with padding, or the wrong length for the method.
     pub fn from_base64(method: Method, encoded: &str) -> Result<Self, PskError> {
-        let mut decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded.trim())
+        // Decode into a buffer that is already wrapped: `decode` would drop its
+        // partly written output unwiped when the input is malformed.
+        let mut decoded = Zeroizing::new(Vec::new());
+        base64::engine::general_purpose::STANDARD
+            .decode_vec(encoded.trim(), &mut decoded)
             .map_err(|_| PskError::Base64)?;
-        let psk = Self::new(method, &decoded);
-        decoded.zeroize();
-        psk
+        Self::new(method, &decoded)
     }
 
     #[must_use]
@@ -212,6 +207,14 @@ mod tests {
             Psk::from_base64(Method::Aes128Gcm, "not base64!").unwrap_err(),
             PskError::Base64
         );
+    }
+
+    #[test]
+    fn psk_bytes_are_wiped_on_drop() {
+        // Compile-time guard: fails to build if `bytes` loses its wiping wrapper.
+        fn wiped_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+        let psk = Psk::new(Method::Aes128Gcm, &[7; 16]).unwrap();
+        wiped_on_drop(&psk.bytes);
     }
 
     #[test]
