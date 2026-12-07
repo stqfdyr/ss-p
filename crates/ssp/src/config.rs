@@ -2,6 +2,7 @@
 
 use std::{
     fmt,
+    io::Read as _,
     net::{IpAddr, SocketAddr},
     ops::RangeInclusive,
     path::{Path, PathBuf},
@@ -995,7 +996,7 @@ impl Config {
         let mut unread = None;
         let encoded = match (raw.psk, raw.psk_file) {
             (Some(psk), None) => psk,
-            (None, Some(file)) => match read(&base.join(file)) {
+            (None, Some(file)) => match read_psk_file(&base.join(file)) {
                 Ok(encoded) => encoded,
                 Err(e) if lenient => {
                     unread = Some(format!("psk_file: {e}; the key is not checked"));
@@ -1087,6 +1088,38 @@ pub fn clash(a: SocketAddr, b: SocketAddr) -> Option<(SocketAddr, SocketAddr)> {
 
 fn base_of(path: &Path) -> &Path {
     path.parent().unwrap_or_else(|| Path::new("."))
+}
+
+/// Longest `psk_file` read; a key is 24 or 44 bytes of base64.
+const MAX_PSK_FILE: usize = 4096;
+
+/// Reads a `psk_file`. Only a regular file: opening a FIFO waits for a
+/// writer, and a device such as /dev/zero never ends.
+///
+/// # Errors
+/// The file cannot be read, is not a regular file, or is longer than 4 KiB.
+pub fn read_psk_file(path: &Path) -> Result<String, ConfigError> {
+    let failed = |source| ConfigError::Read {
+        path: path.display().to_string(),
+        source,
+    };
+    if !std::fs::metadata(path).map_err(failed)?.is_file() {
+        return Err(failed(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_PSK_FILE as u64 + 1).read_to_string(&mut text))
+        .map_err(failed)?;
+    if text.len() > MAX_PSK_FILE {
+        return Err(failed(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("longer than {MAX_PSK_FILE} bytes"),
+        )));
+    }
+    Ok(text)
 }
 
 fn read(path: &Path) -> Result<String, ConfigError> {
@@ -1268,6 +1301,31 @@ mod tests {
             "[tcp]\nhandshake_timeout = \"18446744073709551615s\"\n",
             "invalid duration",
         );
+    }
+
+    #[test]
+    fn a_psk_file_must_be_a_short_regular_file() {
+        let dir = std::env::temp_dir().join(format!("ssp-test-psk-kinds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // Opening the FIFO would wait for a writer forever.
+        for path in [fifo.as_path(), Path::new("/dev/zero"), dir.as_path()] {
+            let e = read_psk_file(path).unwrap_err().to_string();
+            assert!(e.contains("not a regular file"), "{e}");
+        }
+        let long = dir.join("long");
+        std::fs::write(&long, vec![b'A'; MAX_PSK_FILE]).unwrap();
+        assert_eq!(read_psk_file(&long).unwrap().len(), MAX_PSK_FILE);
+        std::fs::write(&long, vec![b'A'; MAX_PSK_FILE + 1]).unwrap();
+        let e = read_psk_file(&long).unwrap_err().to_string();
+        assert!(e.contains("longer than 4096 bytes"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

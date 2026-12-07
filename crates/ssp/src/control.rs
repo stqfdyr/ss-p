@@ -136,8 +136,19 @@ async fn handle(server: Rc<Server>, mut stream: UnixStream, reloader: Reloader) 
         Ok(value) => json!({ "v": PROTOCOL, "ok": value }),
         Err(e) => json!({ "v": PROTOCOL, "error": e }),
     };
-    let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
-    let _ = stream.shutdown().await;
+    let _ = send(&mut stream, format!("{reply}\n").as_bytes()).await;
+}
+
+/// Writes the reply and closes the connection. A client that stops
+/// reading has [`REQUEST_TIMEOUT`] to take it, so it cannot hold the task.
+async fn send(stream: &mut UnixStream, reply: &[u8]) -> std::io::Result<()> {
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    timeout_at(deadline, async {
+        stream.write_all(reply).await?;
+        stream.shutdown().await
+    })
+    .await
+    .map_err(|_| std::io::ErrorKind::TimedOut)?
 }
 
 /// What [`read_request`] found.
@@ -597,6 +608,16 @@ mod tests {
 
     fn scratch(name: &str) -> Scratch {
         Scratch::new(&format!("control-unit-{name}"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_cannot_hold_the_reply() {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let e = send(&mut ours, &vec![b'x'; 16 << 20]).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), REQUEST_TIMEOUT);
+        drop(theirs);
     }
 
     #[test]

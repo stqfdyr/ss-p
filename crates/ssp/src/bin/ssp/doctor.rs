@@ -5,7 +5,7 @@ use std::{fmt::Write as _, os::unix::fs::MetadataExt as _, path::Path};
 
 use serde::Serialize;
 use ssp::{
-    config::{Checked, Config},
+    config::{self, Checked, Config, ConfigError},
     control::{
         self, DnsAnswer, LogLevels, Request, RuleSetKind, RuleSets, Status as ServerStatus,
         UpdateResult,
@@ -206,20 +206,19 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
         // A lack of permission may be this process's alone, and systemd
         // credentials exist only while the unit runs; anything else stops
         // the server from loading the file too.
-        let (status, hint) = match std::fs::read_to_string(&file) {
+        let read = config::read_psk_file(&file).map_err(|e| match e {
+            ConfigError::Read { source, .. } => source,
+            other => std::io::Error::other(other.to_string()),
+        });
+        let (status, hint) = match read {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
                 Status::Warn,
                 format!("{e}: run as root, or check it as the service user"),
             ),
-            Err(e)
-                if file.starts_with("/run/credentials")
-                    && file.parent().is_some_and(|dir| !dir.exists()) =>
-            {
-                (
-                    Status::Skip,
-                    format!("{e}: systemd provides it only while the unit runs"),
-                )
-            }
+            Err(e) if is_credential(&file) && file.parent().is_some_and(|dir| !dir.exists()) => (
+                Status::Skip,
+                format!("{e}: systemd provides it only while the unit runs"),
+            ),
             Err(e) => (Status::Fail, e.to_string()),
             Ok(_) => (
                 Status::Fail,
@@ -229,14 +228,28 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
         report.add("psk", status, format!("{}: {hint}", file.display()));
         return;
     }
+    let credential = is_credential(&file);
+    let (open, who) = if credential {
+        (0o007, "others")
+    } else {
+        (0o077, "group or others")
+    };
     match std::fs::metadata(&file) {
-        Ok(meta) if meta.mode() & 0o077 != 0 => report.add(
+        Ok(meta) if meta.mode() & open != 0 => report.add(
             "psk",
             Status::Warn,
             format!(
-                "{} is open to group or others (mode {:o}): make it 0600",
+                "{} is open to {who} (mode {:o}): make it 0600",
                 file.display(),
                 meta.mode() & 0o777
+            ),
+        ),
+        Ok(_) if credential => report.add(
+            "psk",
+            Status::Pass,
+            format!(
+                "{} is a systemd credential closed to others",
+                file.display()
             ),
         ),
         Ok(_) => report.add(
@@ -246,6 +259,12 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
         ),
         Err(e) => report.add("psk", Status::Warn, format!("{}: {e}", file.display())),
     }
+}
+
+/// A systemd credential: systemd gives it mode 0440 in a directory only the
+/// unit's user can enter, so its group bits say nothing.
+fn is_credential(file: &Path) -> bool {
+    file.starts_with("/run/credentials")
 }
 
 /// The CA bundle, when a rule-set is downloaded over HTTPS.

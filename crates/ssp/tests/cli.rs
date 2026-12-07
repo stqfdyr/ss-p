@@ -149,6 +149,21 @@ fn log_file(dir: &Path) -> (PathBuf, String) {
 }
 
 #[test]
+fn a_reader_that_goes_away_ends_the_command_quietly() {
+    // The read end is closed before ssp writes, so every write fails.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .arg("--help")
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(141));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
+#[test]
 fn generate_prints_a_fresh_key_for_the_method() {
     for (args, method) in [
         (&["generate", "psk"][..], Method::Aes128Gcm),
