@@ -2090,6 +2090,40 @@ fn reload_names_a_closing_listener_it_clashes_with() {
     });
 }
 
+#[test]
+fn an_ipv4_wildcard_joins_an_ipv6_one_on_its_port() {
+    run(async || {
+        let port = free_port();
+        let v6 = format!("[::]:{port}");
+        let server = start_config(config_with(&[&v6], NO_DNS.parse().unwrap(), OPEN_ROUTE));
+        // The IPv6 wildcard serves IPv6 only.
+        let local4: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        assert!(TcpStream::connect(local4).await.is_err());
+        // TCP and UDP both bind the IPv4 wildcard beside it.
+        let v4 = format!("0.0.0.0:{port}");
+        server
+            .reloader
+            .reload(config_with(
+                &[&v6, &v4],
+                NO_DNS.parse().unwrap(),
+                OPEN_ROUTE,
+            ))
+            .await
+            .unwrap();
+        let echo = tcp_echo().await;
+        let local6 = format!("[::1]:{port}").parse().unwrap();
+        for (local, salt) in [(local6, 92), (local4, 93)] {
+            assert_eq!(
+                tcp_outcome(local, &Address::Ip(echo), salt, b"x")
+                    .await
+                    .unwrap(),
+                b"x",
+                "{local}"
+            );
+        }
+    });
+}
+
 /// A port nothing listens on right now.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")

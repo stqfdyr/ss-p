@@ -190,12 +190,14 @@ mod tests {
         value
     }
 
-    /// Binds `bind` on `[::]` and then on `0.0.0.0` at the same port. An
-    /// IPv6-only bind may draw a port some IPv4 socket holds, so a taken
-    /// port is retried a bounded number of times.
+    /// Binds `bind` on `[::]` and then on `0.0.0.0` at the same port; None
+    /// when the first IPv6 bind fails (no IPv6 on this host). An IPv6-only
+    /// bind may draw a port some IPv4 socket holds, so a taken port is
+    /// retried a bounded number of times.
     fn v6_then_v4<T: AsFd>(bind: impl Fn(SocketAddr) -> io::Result<T>) -> Option<(T, T)> {
+        let any6 = "[::]:0".parse().unwrap();
+        let mut v6 = bind(any6).ok()?;
         for _ in 0..16 {
-            let v6 = bind("[::]:0".parse().unwrap()).ok()?; // None: no IPv6 on this host.
             let port = SockRef::from(&v6)
                 .local_addr()
                 .unwrap()
@@ -207,6 +209,7 @@ mod tests {
                 Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
                 Err(e) => panic!("0.0.0.0:{port}: {e}"),
             }
+            v6 = bind(any6).unwrap();
         }
         panic!("0.0.0.0 never bound beside [::] on the same port");
     }
