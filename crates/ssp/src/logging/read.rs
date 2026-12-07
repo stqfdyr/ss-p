@@ -38,8 +38,8 @@ impl Entry {
     }
 }
 
-/// Reads a line in either format; `None` for anything else, such as the
-/// second line of a multi-line message.
+/// Reads a line in either format; `None` for anything else, such as a
+/// line another program wrote.
 #[must_use]
 pub fn parse(line: &str) -> Option<Entry> {
     let line = line.trim_end_matches(['\n', '\r']);
