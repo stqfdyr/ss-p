@@ -350,6 +350,8 @@ mod tests {
             ("a.example.com.:443", "example.com"),
             ("A.Example.com:443", "example.com."),
             ("a.example.com.:443", "Example.COM."),
+            // The resolver would reach a.example.com for this one.
+            ("a.example.com..:443", "example.com"),
         ] {
             let rules =
                 format!("[[route.rules]]\ndomain_suffix = [\"{entry}\"]\naction = \"reject\"\n");
