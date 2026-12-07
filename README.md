@@ -25,11 +25,12 @@ Rust 实现的 Shadowsocks 2022（[SIP022](https://github.com/Shadowsocks-NET/sh
 
 ### 预编译二进制
 
-从 [Releases](https://github.com/stqfdyr/ss-p/releases) 下载 `ssp-<版本>-x86_64-unknown-linux-musl.tar.gz`，核对校验和与构建来源证明：
+从 [Releases](https://github.com/stqfdyr/ss-p/releases) 下载 `ssp-<标签>-x86_64-unknown-linux-musl.tar.gz`（标签形如 `v0.1.0`），核对校验和与构建来源证明后解开，同名目录里是 `ssp`、`config.toml`、`ssp.service`、`LICENSE` 与 `README.md`：
 
 ```sh
-sha256sum -c ssp-<版本>-x86_64-unknown-linux-musl.tar.gz.sha256
-gh attestation verify ssp-<版本>-x86_64-unknown-linux-musl.tar.gz --repo stqfdyr/ss-p
+sha256sum -c ssp-<标签>-x86_64-unknown-linux-musl.tar.gz.sha256
+gh attestation verify ssp-<标签>-x86_64-unknown-linux-musl.tar.gz --repo stqfdyr/ss-p
+tar -xzf ssp-<标签>-x86_64-unknown-linux-musl.tar.gz && cd ssp-<标签>-x86_64-unknown-linux-musl
 ```
 
 ### 从源码构建
