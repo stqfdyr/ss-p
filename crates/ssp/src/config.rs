@@ -532,16 +532,27 @@ impl Serialize for DnsServer {
 impl<'de> Deserialize<'de> for DnsServer {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        s.parse::<SocketAddr>()
+        let addr = s
+            .parse::<SocketAddr>()
             .or_else(|_| s.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
             .ok()
             .filter(|addr| addr.port() != 0)
-            .map(Self)
             .ok_or_else(|| {
                 de::Error::custom(format!(
                     "dns server {s:?}: use an IP address, with an optional port other than 0"
                 ))
-            })
+            })?;
+        // Without an interface a link-local address cannot be reached.
+        if let SocketAddr::V6(v6) = addr
+            && v6.ip().is_unicast_link_local()
+            && v6.scope_id() == 0
+        {
+            return Err(de::Error::custom(format!(
+                "dns server {s:?}: a link-local address needs an interface index, as in [fe80::1%2]:53"
+            )));
+        }
+        // A mapped address is its IPv4 address, dialed over an IPv4 socket.
+        Ok(Self(SocketAddr::new(addr.ip().to_canonical(), addr.port())))
     }
 }
 
@@ -1410,6 +1421,20 @@ mod tests {
     }
 
     #[test]
+    fn mapped_dns_servers_are_their_ipv4_address() {
+        let config =
+            with("[dns]\nservers = [\"::ffff:192.0.2.1\", \"[::ffff:192.0.2.2]:5353\"]\n").unwrap();
+        let servers: Vec<SocketAddr> = config.dns.servers.iter().map(|s| s.0).collect();
+        assert_eq!(
+            servers,
+            [
+                "192.0.2.1:53".parse().unwrap(),
+                "192.0.2.2:5353".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
     fn values_that_would_break_the_server_are_rejected() {
         for (extra, message) in [
             ("[tcp]\nhandshake_timeout = \"0\"\n", "handshake_timeout"),
@@ -1432,6 +1457,8 @@ mod tests {
             ("[dns]\ncache_size = 0\n", "dns: timeout"),
             ("[dns]\nmin_ttl = \"2m\"\nmax_ttl = \"1m\"\n", "min_ttl"),
             ("[dns]\nservers = [\"1.1.1.1:0\"]\n", "other than 0"),
+            ("[dns]\nservers = [\"fe80::1\"]\n", "interface index"),
+            ("[dns]\nservers = [\"[fe80::1]:53\"]\n", "interface index"),
         ] {
             rejected(extra, message);
         }
@@ -1442,6 +1469,7 @@ mod tests {
             "[tcp]\nkeepalive = \"0\"\nkeepalive_interval = \"0\"\nkeepalive_retries = 0\n",
             "[dns]\nmin_ttl = \"1m\"\nmax_ttl = \"1m\"\n",
             "[udp]\nenabled = false\ntimeout = \"0\"\n[limits]\nmax_udp_sessions = 0\n",
+            "[dns]\nservers = [\"[fe80::1%2]:53\", \"169.254.0.1\"]\n",
         ] {
             with(extra).unwrap();
         }
