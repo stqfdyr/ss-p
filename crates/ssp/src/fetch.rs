@@ -3,7 +3,13 @@
 //! redirects. URL handling and the response parser are IO-free so they can
 //! be fuzzed.
 
-use std::{borrow::Cow, io, net::Ipv6Addr, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    io,
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+    time::Duration,
+};
 
 use rustls::{
     ClientConfig, RootCertStore,
@@ -35,7 +41,8 @@ pub(crate) const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Url {
     pub https: bool,
-    /// A lowercase DNS name, an IPv4 address, or an IPv6 address unbracketed.
+    /// A lowercase DNS name without the final dot, an IPv4 address, or an
+    /// IPv6 address unbracketed.
     pub host: Box<str>,
     pub port: u16,
     /// Path and query, starting with `/`, as sent in the request line.
@@ -82,11 +89,17 @@ impl Url {
             let (host, port) = authority
                 .split_once(':')
                 .map_or((authority, None), |(host, port)| (host, Some(port)));
-            let name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_');
-            if host.is_empty() || !host.bytes().all(name) {
-                return Err(bad(
-                    "the host must be a DNS name (xn-- form for IDN) or an IP address",
-                ));
+            let host = if host.parse::<Ipv4Addr>().is_ok() {
+                host
+            } else {
+                ssp_route::dns_name(host).ok_or_else(|| {
+                    bad("the host must be a DNS name (xn-- form for IDN) or an IP address")
+                })?
+            };
+            // The TLS handshake names the host; rustls is stricter than DNS
+            // (no label starting or ending with `-`, no hex-like last label).
+            if https && ServerName::try_from(host).is_err() {
+                return Err(bad("the host is not a name TLS can verify"));
             }
             (host.to_ascii_lowercase(), port)
         };
@@ -259,32 +272,248 @@ pub struct Response {
     pub until_close: bool,
 }
 
-/// Parses a complete response read until the server closed the connection
-/// (RFC 9112), skipping interim 1xx responses before it. The body is bounded
-/// by `Content-Length`, decoded from chunked encoding, or runs to the end;
-/// anything over `limit` is an error.
+/// Parses a complete response read until the server closed the connection;
+/// see [`ResponseParser`].
 ///
 /// # Errors
 /// Malformed, incomplete, or too large.
-pub fn parse_response(mut raw: &[u8], limit: usize) -> Result<Response, String> {
-    loop {
-        let end = raw
+pub fn parse_response(raw: &[u8], limit: usize) -> Result<Response, String> {
+    let mut parser = ResponseParser::new(limit);
+    parser.push(raw)?;
+    parser.finish()
+}
+
+/// Parses a response as it arrives (RFC 9112), skipping interim 1xx
+/// responses before it. The body is bounded by `Content-Length`, decoded
+/// from chunked encoding as it comes, or runs to the end of the connection;
+/// only the decoded body is kept, and anything over `limit` is an error, so
+/// memory stays within the head, one chunk-size line and `limit`.
+#[derive(Debug)]
+pub struct ResponseParser {
+    limit: usize,
+    state: State,
+    /// The head, or a chunk-size line, so far.
+    line: Vec<u8>,
+    head: Option<Head>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Head,
+    /// Body bytes still due under `Content-Length`.
+    Length(usize),
+    ChunkSize,
+    /// Chunk bytes still due.
+    ChunkData(usize),
+    /// How much of the CRLF after a chunk has come.
+    ChunkEnd(usize),
+    UntilClose,
+    Done,
+    /// An earlier push failed; the response is lost.
+    Failed,
+}
+
+impl ResponseParser {
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            state: State::Head,
+            line: Vec::new(),
+            head: None,
+            body: Vec::new(),
+        }
+    }
+
+    /// Takes the next bytes; `Ok(true)` once the response is complete,
+    /// after which further bytes are ignored.
+    ///
+    /// # Errors
+    /// Malformed or too large; every later call fails too.
+    pub fn push(&mut self, data: &[u8]) -> Result<bool, String> {
+        let pushed = self.feed(data);
+        if pushed.is_err() {
+            self.state = State::Failed;
+        }
+        pushed
+    }
+
+    fn feed(&mut self, mut data: &[u8]) -> Result<bool, String> {
+        if self.state == State::Failed {
+            return Err(FAILED.into());
+        }
+        while !data.is_empty() {
+            let used = match self.state {
+                State::Failed => return Err(FAILED.into()),
+                State::Done => return Ok(true),
+                State::Head => self.head_bytes(data)?,
+                State::Length(due) => {
+                    let n = due.min(data.len());
+                    append(&mut self.body, &data[..n], self.limit)?;
+                    self.state = if n == due {
+                        State::Done
+                    } else {
+                        State::Length(due - n)
+                    };
+                    n
+                }
+                State::ChunkSize => self.chunk_size_bytes(data)?,
+                State::ChunkData(due) => {
+                    let n = due.min(data.len());
+                    append(&mut self.body, &data[..n], self.limit)?;
+                    self.state = if n == due {
+                        State::ChunkEnd(0)
+                    } else {
+                        State::ChunkData(due - n)
+                    };
+                    n
+                }
+                State::ChunkEnd(seen) => {
+                    if data[0] != b"\r\n"[seen] {
+                        return Err("chunk not terminated".into());
+                    }
+                    self.state = if seen == 1 {
+                        State::ChunkSize
+                    } else {
+                        State::ChunkEnd(1)
+                    };
+                    1
+                }
+                State::UntilClose => {
+                    append(&mut self.body, data, self.limit)?;
+                    data.len()
+                }
+            };
+            data = &data[used..];
+        }
+        Ok(self.state == State::Done)
+    }
+
+    /// The response, at the end of the input.
+    ///
+    /// # Errors
+    /// The input ended before the response did.
+    pub fn finish(self) -> Result<Response, String> {
+        let until_close = match self.state {
+            State::Done => false,
+            State::UntilClose => true,
+            State::Failed => return Err(FAILED.into()),
+            State::Head => return Err("response head missing or too long".into()),
+            State::Length(_) => return Err("body cut short".into()),
+            State::ChunkSize => return Err("chunk size missing".into()),
+            State::ChunkData(_) => return Err("chunk cut short".into()),
+            State::ChunkEnd(_) => return Err("chunk not terminated".into()),
+        };
+        let head = self.head.ok_or("response head missing")?;
+        Ok(Response {
+            status: head.status,
+            etag: head.etag,
+            location: head.location,
+            body: self.body,
+            until_close,
+        })
+    }
+
+    /// Buffers head bytes; once the head is whole, parses it and picks the
+    /// body framing. Returns how many bytes of `data` it took.
+    fn head_bytes(&mut self, data: &[u8]) -> Result<usize, String> {
+        // The end may straddle the bytes already buffered.
+        let from = self.line.len().saturating_sub(3);
+        let room = (MAX_HEAD + 4)
+            .saturating_sub(self.line.len())
+            .min(data.len());
+        self.line.extend_from_slice(&data[..room]);
+        let Some(end) = self.line[from..]
             .windows(4)
-            .take(MAX_HEAD)
             .position(|w| w == b"\r\n\r\n")
-            .ok_or("response head missing or too long")?;
-        let head = Head::parse(&raw[..end])?;
-        raw = &raw[end + 4..];
-        match head.status {
+            .map(|i| from + i)
+            .filter(|&end| end < MAX_HEAD)
+        else {
+            if self.line.len() >= MAX_HEAD + 3 {
+                return Err("response head missing or too long".into());
+            }
+            return Ok(room);
+        };
+        let used = end + 4 - (self.line.len() - room);
+        let head = Head::parse(&self.line[..end])?;
+        self.line.clear();
+        self.state = match head.status {
             101 => return Err("unexpected protocol switch".into()),
             // Interim responses have no body (RFC 9110 section 15.2).
-            100..=199 => {}
-            _ => return head.into_response(raw, limit),
+            100..=199 => return Ok(used),
+            204 | 304 => State::Done,
+            _ if head.chunked => State::ChunkSize,
+            _ => match head.length {
+                Some(n) if n > self.limit => return Err("body too large".into()),
+                Some(0) => State::Done,
+                Some(n) => {
+                    self.body.reserve_exact(n);
+                    State::Length(n)
+                }
+                None => State::UntilClose,
+            },
+        };
+        self.head = Some(head);
+        Ok(used)
+    }
+
+    /// Buffers a chunk-size line and reads it once whole.
+    fn chunk_size_bytes(&mut self, data: &[u8]) -> Result<usize, String> {
+        let from = self.line.len().saturating_sub(1);
+        let room = (MAX_HEAD + 2)
+            .saturating_sub(self.line.len())
+            .min(data.len());
+        self.line.extend_from_slice(&data[..room]);
+        let Some(end) = self.line[from..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map(|i| from + i)
+        else {
+            if self.line.len() >= MAX_HEAD + 2 {
+                return Err("chunk size line too long".into());
+            }
+            return Ok(room);
+        };
+        let used = end + 2 - (self.line.len() - room);
+        // chunk-size [BWS ";" chunk-ext]
+        let size = self.line[..end]
+            .split(|&b| b == b';')
+            .next()
+            .unwrap_or_default();
+        let size = number(trim_ows_end(size), 16).ok_or("bad chunk size")?;
+        self.line.clear();
+        if size > self.limit - self.body.len() {
+            return Err("body too large".into());
         }
+        // Trailer fields after the last chunk are not needed.
+        self.state = if size == 0 {
+            State::Done
+        } else {
+            State::ChunkData(size)
+        };
+        Ok(used)
     }
 }
 
+const FAILED: &str = "response already failed";
+
+/// Appends to a body without passing `limit`, in length or in capacity.
+fn append(body: &mut Vec<u8>, data: &[u8], limit: usize) -> Result<(), String> {
+    let len = body.len() + data.len();
+    if len > limit {
+        return Err("body too large".into());
+    }
+    if len > body.capacity() {
+        let grown = body.capacity().saturating_mul(2).clamp(len, limit);
+        body.reserve_exact(grown - body.len());
+    }
+    body.extend_from_slice(data);
+    Ok(())
+}
+
 /// The parts of a response head a download uses.
+#[derive(Debug)]
 struct Head {
     status: u16,
     length: Option<usize>,
@@ -357,39 +586,16 @@ impl Head {
                 }
                 head.chunked = true;
             } else if name.eq_ignore_ascii_case(b"etag") {
-                // One that is not UTF-8 is dropped: the next download is in
-                // full rather than revalidated.
-                head.etag = String::from_utf8(value.into_owned()).ok();
+                // It goes back out in If-None-Match, so one that is not an
+                // entity-tag is dropped: the next download is in full.
+                head.etag = String::from_utf8(value.into_owned())
+                    .ok()
+                    .filter(|tag| is_entity_tag(tag));
             } else if name.eq_ignore_ascii_case(b"location") {
                 head.location = String::from_utf8(value.into_owned()).ok();
             }
         }
         Ok(head)
-    }
-
-    fn into_response(self, rest: &[u8], limit: usize) -> Result<Response, String> {
-        let (body, until_close) = if matches!(self.status, 204 | 304) {
-            (Vec::new(), false)
-        } else if self.chunked {
-            (dechunk(rest, limit)?, false)
-        } else if let Some(n) = self.length {
-            if n > limit {
-                return Err("body too large".into());
-            }
-            (rest.get(..n).ok_or("body cut short")?.to_vec(), false)
-        } else {
-            if rest.len() > limit {
-                return Err("body too large".into());
-            }
-            (rest.to_vec(), true)
-        };
-        Ok(Response {
-            status: self.status,
-            etag: self.etag,
-            location: self.location,
-            body,
-            until_close,
-        })
     }
 }
 
@@ -424,6 +630,14 @@ fn crlf_lines(head: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+/// `[W/] DQUOTE *etagc DQUOTE`, where etagc is `%x21 / %x23-7E / obs-text`
+/// (RFC 9110 section 8.8.3).
+pub(crate) fn is_entity_tag(tag: &str) -> bool {
+    let opaque = tag.strip_prefix("W/").unwrap_or(tag).as_bytes();
+    matches!(opaque, [b'"', inner @ .., b'"']
+        if inner.iter().all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80))
+}
+
 /// A token character (RFC 9110 section 5.6.2).
 fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
@@ -450,35 +664,6 @@ fn number(text: &[u8], radix: u32) -> Option<usize> {
         return None;
     }
     usize::from_str_radix(std::str::from_utf8(text).ok()?, radix).ok()
-}
-
-fn dechunk(mut data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = data
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or("chunk size missing")?;
-        // chunk-size [BWS ";" chunk-ext]
-        let size = data[..line_end]
-            .split(|&b| b == b';')
-            .next()
-            .unwrap_or_default();
-        let size = number(trim_ows_end(size), 16).ok_or("bad chunk size")?;
-        data = &data[line_end + 2..];
-        if size == 0 {
-            return Ok(out);
-        }
-        if size > limit - out.len() {
-            return Err("body too large".into());
-        }
-        let chunk = data.get(..size).ok_or("chunk cut short")?;
-        out.extend_from_slice(chunk);
-        data = data
-            .get(size..)
-            .and_then(|d| d.strip_prefix(b"\r\n"))
-            .ok_or("chunk not terminated")?;
-    }
 }
 
 /// TLS settings with the system's root certificates.
@@ -542,10 +727,11 @@ async fn fetch_following(
     url: &Url,
     etag: Option<&str>,
 ) -> io::Result<Fetched> {
+    // A tag that could not have come from a response is not sent.
+    let etag = etag.filter(|tag| is_entity_tag(tag));
     let mut url = url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let (raw, closed_cleanly) = get(live, tls, &url, etag).await?;
-        let response = parse_response(&raw, MAX_BODY).map_err(io::Error::other)?;
+        let (response, closed_cleanly) = get(live, tls, &url, etag).await?;
         match step(&url, etag.is_some(), response, closed_cleanly).map_err(io::Error::other)? {
             Step::Done(fetched) => return Ok(fetched),
             Step::Follow(next) => url = next,
@@ -589,14 +775,15 @@ fn step(
     }
 }
 
-/// One request; returns the raw response read to the end, and whether the
-/// connection closed cleanly (always so without TLS, which cannot tell).
+/// One request; returns the response, and whether the connection closed
+/// cleanly (always so without TLS, which cannot tell, and when the framing
+/// ended the response first).
 async fn get(
     live: &Live,
     tls: Option<&TlsConnector>,
     url: &Url,
     etag: Option<&str>,
-) -> io::Result<(Vec<u8>, bool)> {
+) -> io::Result<(Response, bool)> {
     let tcp = &live.config.tcp;
     // The URL comes from the operator's config: private addresses are fine.
     let stream = dial::dial_name(
@@ -624,36 +811,40 @@ async fn get(
         let name = ServerName::try_from(url.host.to_string()).map_err(io::Error::other)?;
         let mut stream = tls.connect(name, stream).await?;
         stream.write_all(request.as_bytes()).await?;
-        read_all(&mut stream).await
+        read_response(&mut stream).await
     } else {
         let mut stream = stream;
         stream.write_all(request.as_bytes()).await?;
-        read_all(&mut stream).await
+        read_response(&mut stream).await
     }
 }
 
-/// Reads to the end, up to the size cap, and tells whether the end was
-/// clean: a TLS peer that closes without `close_notify` ends the read with
-/// `UnexpectedEof`, which `step` accepts only where the framing shows the
-/// body whole.
-async fn read_all(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<(Vec<u8>, bool)> {
-    let mut out = Vec::new();
+/// Reads a response until its framing ends it or the connection does, up
+/// to the size cap, and tells whether the end was clean: a TLS peer that
+/// closes without `close_notify` ends the read with `UnexpectedEof`, which
+/// `step` accepts only where the framing shows the body whole.
+async fn read_response(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<(Response, bool)> {
+    let mut parser = ResponseParser::new(MAX_BODY);
     let mut buf = vec![0u8; 16 << 10];
-    loop {
+    let mut read = 0;
+    let clean = loop {
         match stream.read(&mut buf).await {
-            Ok(0) => return Ok((out, true)),
+            Ok(0) => break true,
             Ok(n) => {
-                if out.len() + n > MAX_READ {
+                read += n;
+                if read > MAX_READ {
                     return Err(io::Error::other("response too large"));
                 }
-                out.extend_from_slice(&buf[..n]);
+                if parser.push(&buf[..n]).map_err(io::Error::other)? {
+                    break true;
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !out.is_empty() => {
-                return Ok((out, false));
-            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && read > 0 => break false,
             Err(e) => return Err(e),
         }
-    }
+    };
+    let response = parser.finish().map_err(io::Error::other)?;
+    Ok((response, clean))
 }
 
 #[cfg(test)]
@@ -686,6 +877,13 @@ mod tests {
         assert_eq!(url("http://h:/a").port, 80);
         assert_eq!(url("http://h:0080/").port, 80);
         assert_eq!(url("http://192.0.2.1:65535/").port, 65535);
+        assert_eq!(url("https://A.test./x").to_string(), "https://a.test/x");
+        // Only TLS needs the stricter name.
+        assert_eq!(url("http://-h-.test/").host.as_ref(), "-h-.test");
+        assert_eq!(
+            url("http://_dmarc.a-b.test/").host.as_ref(),
+            "_dmarc.a-b.test"
+        );
         for bad in [
             "ftp://x/",
             "https://",
@@ -697,6 +895,14 @@ mod tests {
             "http://h:65536/",
             "http://[::1/",
             "http://[::1]x/",
+            "http://./",
+            "http://a..b/",
+            "https://-h-/",
+            "https://h-.test/",
+            "https://cdn.0x1f/",
+            "http://999.1.1.1/",
+            "http://127.1/",
+            "http://10.0.0.01/",
             "http://[h]/",
             "http://::1/",
             "http://例子.com/",
@@ -831,6 +1037,8 @@ mod tests {
             (b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n", "too large"),
             (b"HTTP/1.1 200 OK\r\n\r\n0123456789A", "too large"),
             (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff\r\nab", "too large"),
+            // Refused when the size comes, counting earlier chunks.
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\na\r\n", "too large"),
             (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab", "cut short"),
             (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabc", "not terminated"),
             (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2", "size missing"),
@@ -920,12 +1128,13 @@ mod tests {
         .unwrap();
         assert_eq!((latin1.etag, &latin1.body[..]), (None, &b"ab"[..]));
         // Names are matched without regard to case; the last ETag wins.
-        let cased =
-            response(b"HTTP/1.1 200 OK\r\nETAG: a\r\netag: b\r\ncontent-LENGTH: 1\r\n\r\nxy")
-                .unwrap();
+        let cased = response(
+            b"HTTP/1.1 200 OK\r\nETAG: \"a\"\r\netag: W/\"b\"\r\ncontent-LENGTH: 1\r\n\r\nxy",
+        )
+        .unwrap();
         assert_eq!(
             (cased.etag.as_deref(), &cased.body[..]),
-            (Some("b"), &b"x"[..])
+            (Some("W/\"b\""), &b"x"[..])
         );
         // Identical Content-Length fields agree.
         let twice = response(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx")
@@ -937,6 +1146,153 @@ mod tests {
         )
         .unwrap();
         assert_eq!(both.body, b"x");
+    }
+
+    #[test]
+    fn only_entity_tags_are_kept() {
+        for tag in ["\"\"", "\"v1\"", "W/\"v1\"", "\"a!#~\"", "\"caf\u{e9}\""] {
+            assert!(is_entity_tag(tag), "{tag}");
+            let raw = format!("HTTP/1.1 200 OK\r\nETag: {tag}\r\nContent-Length: 0\r\n\r\n");
+            assert_eq!(response(raw.as_bytes()).unwrap().etag.as_deref(), Some(tag));
+        }
+        for tag in [
+            "v1",
+            "\"v1",
+            "v1\"",
+            "\"",
+            "w/\"v1\"",
+            "W/v1",
+            "\"a b\"",
+            "\"a\"b\"",
+            "\"a\tb\"",
+            "\"a\u{1}\"",
+            "\"a\u{7f}\"",
+            "\"a\"x",
+        ] {
+            assert!(!is_entity_tag(tag), "{tag:?}");
+            let raw = format!("HTTP/1.1 200 OK\r\nETag: {tag}\r\nContent-Length: 0\r\n\r\n");
+            assert_eq!(response(raw.as_bytes()).unwrap().etag, None, "{tag:?}");
+        }
+    }
+
+    /// Every response the other tests parse, valid or not.
+    const SAMPLES: &[&[u8]] = &[
+        b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\nabcEXTRA",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2 ;x\r\nde\r\n0\r\n\r\n",
+        b"HTTP/1.0 200 OK\r\n\r\nall of it",
+        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc",
+        b"HTTP/1.1 200 OK\r\n\r\n0123456789A",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabc",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff\r\nab",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n9\r\nbcdefghij\r\n0\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nLocation: /a\r\n\t/b\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\n",
+        b"HTTP/1.1 103 Early Hints\r\n\r\n",
+        b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+    ];
+
+    #[test]
+    fn any_split_parses_alike() {
+        for raw in SAMPLES {
+            let whole = response(raw);
+            for at in 0..=raw.len() {
+                let mut parser = ResponseParser::new(10);
+                let split = parser
+                    .push(&raw[..at])
+                    .and_then(|_| parser.push(&raw[at..]))
+                    .and_then(|_| parser.finish());
+                assert_eq!(split, whole, "{} at {at}", String::from_utf8_lossy(raw));
+            }
+            let mut parser = ResponseParser::new(10);
+            let bytewise = raw
+                .iter()
+                .try_for_each(|b| parser.push(std::slice::from_ref(b)).map(drop))
+                .and_then(|()| parser.finish());
+            assert_eq!(bytewise, whole, "{}", String::from_utf8_lossy(raw));
+        }
+    }
+
+    #[test]
+    fn a_failed_parse_stays_failed() {
+        let mut parser = ResponseParser::new(10);
+        parser.push(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
+        assert!(parser.push(b"0123456789A").is_err());
+        assert_eq!(parser.push(b"ab"), Err(FAILED.into()));
+        assert_eq!(parser.push(b""), Err(FAILED.into()));
+        assert_eq!(parser.finish(), Err(FAILED.into()));
+    }
+
+    #[test]
+    fn a_body_never_holds_more_than_the_limit() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..1000 {
+            raw.extend_from_slice(b"1\r\na\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        for chunked in [&raw[..], b"HTTP/1.0 200 OK\r\n\r\n"] {
+            let mut parser = ResponseParser::new(1000);
+            parser.push(chunked).unwrap();
+            if chunked.len() < 30 {
+                for _ in 0..1000 {
+                    parser.push(b"a").unwrap();
+                }
+            }
+            let body = parser.finish().unwrap().body;
+            assert_eq!((body.len(), body.capacity()), (1000, 1000));
+        }
+        // A declared length is reserved once, exactly.
+        let mut parser = ResponseParser::new(1000);
+        parser
+            .push(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nabc")
+            .unwrap();
+        assert!(parser.push(b"defgXYZ").unwrap());
+        let body = parser.finish().unwrap().body;
+        assert_eq!((&body[..], body.capacity()), (&b"abcdefg"[..], 7));
+    }
+
+    /// Parses `raw` fed whole and fed a byte at a time; both must agree.
+    fn both_ways(raw: &[u8], limit: usize) -> Result<Response, String> {
+        let whole = parse_response(raw, limit);
+        let mut parser = ResponseParser::new(limit);
+        let bytewise = raw
+            .iter()
+            .try_for_each(|b| parser.push(std::slice::from_ref(b)).map(drop))
+            .and_then(|()| parser.finish());
+        assert_eq!(bytewise, whole);
+        whole
+    }
+
+    #[test]
+    fn a_head_ends_within_its_limit() {
+        // The blank line may start at most MAX_HEAD - 1 bytes in.
+        for (start, ok) in [(MAX_HEAD - 1, true), (MAX_HEAD, false)] {
+            let mut raw = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+            raw.resize(start, b'x');
+            raw.extend_from_slice(b"\r\n\r\n");
+            let got = both_ways(&raw, 10);
+            assert_eq!(got.is_ok(), ok, "{start}: {got:?}");
+        }
+        let endless = [&b"HTTP/1.1 200 OK\r\nX: "[..], &vec![b'x'; MAX_HEAD]].concat();
+        assert!(both_ways(&endless, 10).unwrap_err().contains("too long"));
+    }
+
+    #[test]
+    fn a_chunk_size_line_is_bounded() {
+        // A size line of MAX_HEAD bytes, extension included, is the most.
+        for (len, ok) in [(MAX_HEAD, true), (MAX_HEAD + 1, false)] {
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            let start = raw.len();
+            raw.extend_from_slice(b"1;");
+            raw.resize(start + len, b'x');
+            raw.extend_from_slice(b"\r\na\r\n0\r\n\r\n");
+            let got = both_ways(&raw, 10);
+            assert_eq!(got.is_ok(), ok, "{len}: {got:?}");
+        }
     }
 
     fn reply(status: u16, location: Option<&str>, until_close: bool) -> Response {
@@ -1021,32 +1377,86 @@ mod tests {
     #[tokio::test]
     async fn reads_tell_a_clean_close_from_a_cut() {
         let mut clean: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nabc";
+        let (response, closed) = read_response(&mut clean).await.unwrap();
         assert_eq!(
-            read_all(&mut clean).await.unwrap(),
-            (b"HTTP/1.1 200 OK\r\n\r\nabc".to_vec(), true)
+            (&response.body[..], response.until_close, closed),
+            (&b"abc"[..], true, true)
         );
-        let (raw, clean) = read_all(&mut Truncated(Some(b"HTTP/1.1 200 OK\r\n\r\nab")))
+        let (response, closed) = read_response(&mut Truncated(Some(b"HTTP/1.1 200 OK\r\n\r\nab")))
             .await
             .unwrap();
         assert_eq!(
-            (&raw[..], clean),
-            (&b"HTTP/1.1 200 OK\r\n\r\nab"[..], false)
+            (&response.body[..], response.until_close, closed),
+            (&b"ab"[..], true, false)
         );
-        let e = read_all(&mut Truncated(None)).await.unwrap_err();
+        // The framing ends a body before the connection does.
+        let (response, closed) = read_response(&mut Truncated(Some(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab",
+        )))
+        .await
+        .unwrap();
+        assert_eq!((&response.body[..], closed), (&b"ab"[..], true));
+        let e = read_response(&mut Truncated(None)).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// Repeats `unit` without end.
+    struct Cycle(&'static [u8], usize);
+
+    impl AsyncRead for Cycle {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            while buf.remaining() > 0 {
+                let at = self.1;
+                let n = buf.remaining().min(self.0.len() - at);
+                buf.put_slice(&self.0[at..at + n]);
+                self.1 = (at + n) % self.0.len();
+            }
+            Poll::Ready(Ok(()))
+        }
     }
 
     #[tokio::test]
     async fn reads_stop_at_the_size_cap() {
-        let cap = MAX_READ as u64;
-        let (raw, _) = read_all(&mut tokio::io::repeat(b'a').take(cap))
-            .await
-            .unwrap();
-        assert_eq!(raw.len() as u64, cap);
-        let e = read_all(&mut tokio::io::repeat(b'a').take(cap + 1))
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains("too large"), "{e}");
+        // One body byte per 70 bytes read: the cap stops it long before the
+        // body limit could.
+        let mut endless = tokio::io::AsyncReadExt::chain(
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            Cycle(
+                b"1;xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\na\r\n",
+                0,
+            ),
+        );
+        let e = read_response(&mut endless).await.unwrap_err();
+        assert!(e.to_string().contains("response too large"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_response_may_take_the_size_cap_exactly() {
+        // Chunks of one byte padded with extensions, to MAX_READ in all.
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let unit = [&b"1;"[..], &[b'x'; 61], b"\r\na\r\n"].concat();
+        let end = b"0\r\n\r\n";
+        let units = (MAX_READ - head.len() - end.len()) / unit.len() - 1;
+        let mut raw = head.to_vec();
+        for _ in 0..units {
+            raw.extend_from_slice(&unit);
+        }
+        let last = MAX_READ - raw.len() - end.len();
+        let tail = |pad: usize| [&b"1;"[..], &vec![b'x'; pad], b"\r\na\r\n", end].concat();
+        let mut exact = raw.clone();
+        exact.extend_from_slice(&tail(last - 7));
+        assert_eq!(exact.len(), MAX_READ);
+        let (response, _) = read_response(&mut exact.as_slice()).await.unwrap();
+        assert_eq!(response.body.len(), units + 1);
+        // Reading stops once the last chunk is in, before the final CRLF:
+        // the cap counts what had to be read.
+        raw.extend_from_slice(&tail(last - 4));
+        let e = read_response(&mut raw.as_slice()).await.unwrap_err();
+        assert!(e.to_string().contains("response too large"), "{e}");
     }
 
     #[tokio::test]
@@ -1058,11 +1468,8 @@ mod tests {
             raw.extend_from_slice(b"\r\n");
         }
         raw.extend_from_slice(b"0\r\n\r\n");
-        let (read, _) = read_all(&mut raw.as_slice()).await.unwrap();
-        assert_eq!(
-            parse_response(&read, MAX_BODY).unwrap().body.len(),
-            MAX_BODY
-        );
+        let (response, _) = read_response(&mut raw.as_slice()).await.unwrap();
+        assert_eq!(response.body.len(), MAX_BODY);
     }
 
     #[test]

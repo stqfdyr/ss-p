@@ -4,9 +4,9 @@
 //! [`sniff_stream`] says when it needs more. QUIC datagrams go to
 //! [`crate::QuicSniffer`].
 
-use std::{borrow::Cow, net::Ipv4Addr};
+use std::borrow::Cow;
 
-use crate::{MAX_DOMAIN_LEN, MAX_HELLO, Protocol, Sniffer};
+use crate::{MAX_HELLO, Protocol, Sniffer, dns_name};
 
 /// Outcome of sniffing what a client has sent so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,18 +114,11 @@ pub(crate) fn host_name(host: &str) -> Box<str> {
     host.to_ascii_lowercase().into_boxed_str()
 }
 
-/// A name a domain rule can match: ASCII letters, digits, `.`, `-` and
-/// `_`, not an IPv4 literal (SNI must not be one, RFC 6066 3; an HTTP host
-/// that is one names no domain). IPv6 literals fail the character test.
+/// A name a domain rule can match ([`dns_name`]), without a final dot. An
+/// IPv4 literal is not one (SNI must not be one, RFC 6066 3; an HTTP host
+/// that is one names no domain); IPv6 literals fail the character test.
 fn valid_host(bytes: &[u8]) -> Option<&str> {
-    let host = std::str::from_utf8(bytes).ok()?;
-    let ok = !host.is_empty()
-        && host.len() <= MAX_DOMAIN_LEN
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        && host.parse::<Ipv4Addr>().is_err();
-    ok.then_some(host)
+    dns_name(std::str::from_utf8(bytes).ok()?)
 }
 
 struct Cursor<'a>(&'a [u8]);
@@ -596,6 +589,18 @@ mod tests {
             (b"GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n", None),
             (b"GET / HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n", None),
             (b"GET / HTTP/1.1\r\nHost: h.test:http\r\n\r\n", None),
+            // Names by DNS label structure; a final dot is dropped.
+            (b"GET / HTTP/1.1\r\nHost: a..b\r\n\r\n", None),
+            (b"GET / HTTP/1.1\r\nHost: 127.1\r\n\r\n", None),
+            (
+                b"GET / HTTP/1.1\r\nHost: foo-.blogspot.test\r\n\r\n",
+                Some("foo-.blogspot.test"),
+            ),
+            (b"GET / HTTP/1.1\r\nHost: .\r\n\r\n", None),
+            (
+                b"GET / HTTP/1.1\r\nHost: Dot.Test.:80\r\n\r\n",
+                Some("dot.test"),
+            ),
             (
                 b"GET / HTTP/1.1\nHost: bare-lf.test\n\n",
                 Some("bare-lf.test"),

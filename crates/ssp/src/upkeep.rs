@@ -22,7 +22,7 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{Config, Local, Origin, Remote, Stamp, client_only_warning, parse_set},
+    config::{Config, Local, Origin, Remote, Stamp, client_only_warning, parse_set, read_capped},
     control::UpdateResult,
     fetch::{self, Fetched},
     server::{AbortOnDrop, Live, now},
@@ -181,7 +181,7 @@ async fn load_file(
 ) -> Result<(), String> {
     let owned: PathBuf = path.to_owned();
     let parsed = tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::read(&owned).map_err(|e| e.to_string())?;
+        let bytes = read_capped(&owned).map_err(|e| e.to_string())?;
         parse_set(&bytes, binary)
     })
     .await
@@ -233,6 +233,28 @@ async fn watch_local(live: Rc<Live>, local: Local, reporter: Reporter) {
     }
 }
 
+/// How long until the first check of a remote set, and the tag to
+/// revalidate with: at once and in full without a copy loaded from this URL
+/// (none, unparsable, another URL's, half-stored, or of unknown origin).
+fn first_check(remote: &Remote) -> (Duration, Option<String>) {
+    let (mut wait, mut etag) = (Duration::ZERO, None);
+    if remote.loaded.is_some() && remote.origin() == Origin::Url {
+        let age = std::fs::metadata(&remote.cache)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        if let Some(age) = age {
+            wait = remote.update_interval.saturating_sub(age);
+            // The tag goes back out in If-None-Match: only an entity-tag.
+            etag = std::fs::read_to_string(&remote.etag)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| fetch::is_entity_tag(s));
+        }
+    }
+    (wait, etag)
+}
+
 /// Downloads a remote rule-set when its copy is missing or older than the
 /// update interval, then on every interval; a valid download replaces the
 /// set in the router and the copy on disk. Failures keep what was there.
@@ -266,22 +288,7 @@ async fn keep_updated(
             }
         };
     }
-    // Without a copy loaded from this URL (none, unparsable, another URL's,
-    // half-stored, or of unknown origin) it downloads at once, in full.
-    let (mut wait, mut etag) = (Duration::ZERO, None);
-    if remote.loaded.is_some() && remote.origin() == Origin::Url {
-        let age = std::fs::metadata(&remote.cache)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok());
-        if let Some(age) = age {
-            wait = remote.update_interval.saturating_sub(age);
-            etag = std::fs::read_to_string(&remote.etag)
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-        }
-    }
+    let (mut wait, mut etag) = first_check(&remote);
     loop {
         reporter.wait(wait).await;
         reporter.begin();
@@ -316,6 +323,9 @@ async fn keep_updated(
                 .unwrap_or_else(|e| Err(e.to_string()));
                 match parsed {
                     Ok((set, body)) => {
+                        if let Some(warning) = client_only_warning(&remote.tag, &set) {
+                            warn!("{warning}");
+                        }
                         let rules = set.len();
                         live.set_rule_set(remote.index, set);
                         // An ETag is only sent for the copy on disk it names.

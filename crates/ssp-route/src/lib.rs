@@ -24,7 +24,7 @@ mod srs_write;
 pub use action::{
     Action, Host, Reject, RejectMethod, Resolve, RouteOptions, Sniff, Sniffer, Strategy,
 };
-pub use domain::{MAX_DOMAIN_LEN, lowercase};
+pub use domain::{MAX_DOMAIN_LEN, dns_name, lowercase};
 pub use duration::parse_duration;
 pub use error::{Error, Result};
 pub use options::{HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, RuleOptions};

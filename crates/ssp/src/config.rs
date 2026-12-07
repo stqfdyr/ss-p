@@ -15,7 +15,7 @@ use ss2022::{Method, Psk};
 use ssp_dns::CacheConfig;
 use ssp_route::{HeadlessRuleOptions, Router, RuleOptions, RuleSet, Strategy};
 
-use crate::fetch::Url;
+use crate::fetch::{self, Url};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -122,7 +122,10 @@ impl Remote {
         self.loaded = None;
         let origin = self.origin();
         let stamp = Stamp::of(&self.cache);
-        let bytes = std::fs::read(&self.cache).map_err(|_| "not downloaded yet".to_owned())?;
+        let bytes = read_capped(&self.cache).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "not downloaded yet".to_owned(),
+            _ => e.to_string(),
+        })?;
         if origin == Origin::Other || self.origin() != origin {
             return Err("cached copy is not from this url".to_owned());
         }
@@ -296,7 +299,7 @@ impl RawRoute {
                 }
                 SetKind::Local => {
                     let local = raw.local(index, base).map_err(context)?;
-                    let bytes = std::fs::read(&local.path)
+                    let bytes = read_capped(&local.path)
                         .map_err(|e| context(format!("read {}: {e}", local.path.display())))?;
                     let set = parse_set(&bytes, local.binary)
                         .map_err(|e| context(format!("{}: {e}", local.path.display())))?;
@@ -328,6 +331,26 @@ impl RawRoute {
             warnings,
         })
     }
+}
+
+/// Reads a rule-set file, refusing one larger than a download may be
+/// before reading it all: the parser would refuse it anyway.
+///
+/// # Errors
+/// The file cannot be read or is too large.
+pub fn read_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(u64::try_from(fetch::MAX_BODY + 1).unwrap_or(u64::MAX))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > fetch::MAX_BODY {
+        return Err(std::io::Error::other(format!(
+            "larger than {} bytes",
+            fetch::MAX_BODY
+        )));
+    }
+    Ok(bytes)
 }
 
 /// A warning for a rule-set with conditions that only a client can evaluate.
@@ -1616,5 +1639,17 @@ mod tests {
             config.route.warnings,
             ["rule-set \"apps\": conditions on process_name never match on a server"]
         );
+    }
+
+    #[test]
+    fn rule_set_files_are_read_up_to_the_download_limit() {
+        let dir = scratch("capped");
+        let path = dir.join("set.srs");
+        std::fs::write(&path, vec![0u8; fetch::MAX_BODY]).unwrap();
+        assert_eq!(read_capped(&path).unwrap().len(), fetch::MAX_BODY);
+        std::fs::write(&path, vec![0u8; fetch::MAX_BODY + 1]).unwrap();
+        let e = read_capped(&path).unwrap_err();
+        assert!(e.to_string().contains("larger than"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
