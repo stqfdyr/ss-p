@@ -4,6 +4,7 @@
 //! Field names and values are an interface for anything that parses the log.
 
 use std::{
+    borrow::Cow,
     fmt::{self, Write as _},
     os::{fd::AsFd, unix::fs::MetadataExt as _},
     sync::{
@@ -362,6 +363,29 @@ fn logfmt_value(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
 fn logfmt_message(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
     let bare = !s.starts_with('"') && s.chars().all(|c| !hidden(c) && c != '=');
     if bare { w.write_str(s) } else { quoted(w, s) }
+}
+
+/// `s` for a terminal: [`hidden`] characters as the escapes a text line
+/// uses, so text read back from a log cannot move the cursor or reorder
+/// what is shown around it.
+#[must_use]
+pub fn visible(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(hidden) {
+        return Cow::Borrowed(s);
+    }
+    let mut shown = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\n' => shown.push_str("\\n"),
+            '\r' => shown.push_str("\\r"),
+            '\t' => shown.push_str("\\t"),
+            c if hidden(c) => {
+                let _ = write!(shown, "\\u{{{:x}}}", u32::from(c));
+            }
+            c => shown.push(c),
+        }
+    }
+    Cow::Owned(shown)
 }
 
 /// `s` in quotes, with `\`, `"` and [`hidden`] characters escaped.

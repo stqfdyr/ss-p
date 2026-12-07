@@ -1353,7 +1353,10 @@ fn log_reads_back(log: &Path, tcp: &serde_json::Value, routed: &serde_json::Valu
 }
 
 /// A log in both formats, as a server that changed `[log] format` leaves it.
-const ANALYSED: &str = r#"2026-12-08T01:00:00Z INFO serving listen=[::1]:18885
+const ANALYSED: &str = r#"WARN rule-set download failed tag=ads error="untimed"
+WARN b untimed
+WARN a untimed
+2026-12-08T01:00:00Z INFO serving listen=[::1]:18885
 2026-12-08T01:10:00Z INFO stats interval_s=600 tcp_open=3 tcp_new=10 udp_open=1 udp_new=2 up=1000 down=50000 tcp_rejected="auth=2" udp_rejected=none rss=10485760
 {"time":"2026-12-08T01:20:00Z","level":"info","msg":"stats","interval_s":600,"tcp_open":5,"tcp_new":4,"udp_open":0,"udp_new":0,"up":24,"down":1024,"tcp_rejected":"auth=1 limit=1","udp_rejected":"none","rss":20971520}
 2026-12-08T01:30:00Z INFO tcp closed id=1 peer=192.0.2.7:5000 target=example.com:443 protocol=tls sniffed=www.example.com rule=0 action=direct remote=203.0.113.1:443 connect_ms=12 up=100 down=2000 duration_ms=1500 end=eof
@@ -1457,6 +1460,7 @@ fn log_conns_and_errors_read_both_formats() {
         (&[][..], &[1, 2, 3][..]),
         (&["--failed"], &[2]),
         (&["--peer", "2001:db8::2"], &[3]),
+        (&["--peer", "::ffff:192.0.2.7"], &[1, 2]),
         (&["--host", "EXAMPLE"], &[1]),
         (&["--end", "rule,eof"], &[1, 3]),
         (&["--rule", "final"], &[2]),
@@ -1483,16 +1487,32 @@ fn log_conns_and_errors_read_both_formats() {
         "2026-12-08 01:31:00 #2 192.0.2.7:5001 bad.test:443 rule=final direct dial 0 B/0 B 0.0s: no address\n"
     );
 
+    // Untimed lines count without a range; ties go by level, then message.
     let errors = analyse(&file, &["errors"]);
     assert_eq!(
         errors["problems"],
         serde_json::json!([
-            {"level": "warn", "msg": "rule-set download failed", "count": 2,
+            {"level": "warn", "msg": "rule-set download failed", "count": 3,
              "first": 1_796_693_490, "last": 1_796_694_120, "example": "tag=ads error=\"dns failed\""},
             {"level": "error", "msg": "control socket failed", "count": 1,
              "first": 1_796_694_600, "last": 1_796_694_600, "example": ""},
+            {"level": "warn", "msg": "a untimed", "count": 1,
+             "first": null, "last": null, "example": ""},
+            {"level": "warn", "msg": "b untimed", "count": 1,
+             "first": null, "last": null, "example": ""},
         ])
     );
+    let text = stdout(&ssp(&["log", "errors", "--file", file.to_str().unwrap()]));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    assert!(
+        lines[1].ends_with(r#"rule-set download failed  [tag=ads error="dns failed"]"#),
+        "{text}"
+    );
+    assert!(lines[2].ends_with(" control socket failed"), "{text}");
+    let ranged = analyse(&file, &["errors", "--since", "2026-12-08T01:00"]);
+    assert_eq!(ranged["problems"][0]["count"], 2, "{ranged}");
+    assert_eq!(ranged["problems"].as_array().unwrap().len(), 2, "{ranged}");
 
     // stdin, and an unreadable file.
     let mut child = Command::new(env!("CARGO_BIN_EXE_ssp"))
@@ -1512,7 +1532,15 @@ fn log_conns_and_errors_read_both_formats() {
         &["log", "errors", "--file", "/nonexistent/ssp.log"],
         "/nonexistent/ssp.log",
     );
-    misused(&["log", "stats", "--every", "0s"], "must be positive");
+    misused(
+        &["log", "stats", "--every", "0s"],
+        "whole number of seconds",
+    );
+    misused(
+        &["log", "stats", "--every", "1500ms"],
+        "whole number of seconds",
+    );
+    misused(&["log", "conns", "--since", "2026-03-00T00:00"], "UTC time");
     misused(&["log", "conns", "--since", "yesterday"], "UTC time");
 }
 
@@ -1531,7 +1559,9 @@ fn log_analysis_reads_the_journal_through_journalctl() {
     fs::write(
         &journalctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{args}'\ncat '{records}'\n",
+            // More on stderr than a pipe holds, before any record.
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{args}'\n\
+             head -c 200000 /dev/zero | tr '\\0' w >&2\ncat '{records}'\n",
             args = dir.join("args").display(),
             records = dir.join("records").display()
         ),
@@ -1564,7 +1594,7 @@ fn log_analysis_reads_the_journal_through_journalctl() {
     assert_eq!(conns["records"][0]["time"], 1_796_691_600, "{conns}");
     assert_eq!(
         read(&dir.join("args")),
-        "--unit ssp-test --output json --no-pager --quiet --since=@1796691600\n"
+        "--unit ssp-test --output json --all --no-pager --since=@1796691600\n"
     );
     let errors = run(&["log", "errors", "--json"]);
     assert_eq!(errors["problems"][0]["msg"], "bad \u{fffd}", "{errors}");

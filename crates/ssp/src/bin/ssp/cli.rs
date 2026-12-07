@@ -464,13 +464,15 @@ pub(crate) enum TopSort {
     Failed,
 }
 
-/// A Go-style duration: `30m`, `1h`, `24h`.
+/// A Go-style duration of whole seconds: `30m`, `1h`, `24h`; rows start on
+/// whole seconds.
 fn span(text: &str) -> Result<Duration, String> {
     let span: Span = text.parse()?;
-    if span.get().is_zero() {
-        return Err("must be positive".to_owned());
+    let span = span.get();
+    if span.is_zero() || span.subsec_nanos() != 0 {
+        return Err("must be a positive whole number of seconds".to_owned());
     }
-    Ok(span.get())
+    Ok(span)
 }
 
 /// Unix microseconds: a duration before now, or a UTC time.

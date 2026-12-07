@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fmt::Write as _,
     io::{self, BufRead, BufReader},
+    net::IpAddr,
     path::Path,
     process::{Command, Stdio},
     time::Duration,
@@ -13,7 +14,10 @@ use std::{
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap as _};
 use ssp::{
     config::LogLevel,
-    logging::read::{self, Entry},
+    logging::{
+        read::{self, Entry},
+        visible,
+    },
 };
 
 use crate::{
@@ -69,10 +73,12 @@ pub(crate) fn dispatch(out: Out, command: LogCommand) -> Result<(), Failure> {
 }
 
 /// Calls `each` with every entry of the source within `--since` and
-/// `--until`, oldest first.
+/// `--until`, oldest first. With either given, an entry without a time
+/// is outside.
 fn entries(source: &LogSource, mut each: impl FnMut(Entry)) -> Result<(), Failure> {
+    let ranged = source.since.is_some() || source.until.is_some();
     let mut within = |entry: Entry| {
-        let inside = entry.time.is_none_or(|t| {
+        let inside = entry.time.map_or(!ranged, |t| {
             source.since.is_none_or(|since| t >= since)
                 && source.until.is_none_or(|until| t < until)
         });
@@ -124,8 +130,9 @@ fn journal(source: &LogSource, each: &mut impl FnMut(Entry)) -> io::Result<()> {
         &source.unit,
         "--output",
         "json",
+        // Fields over 4 KiB are null without it.
+        "--all",
         "--no-pager",
-        "--quiet",
     ]);
     if let Some(since) = source.since {
         command.arg(format!("--since=@{}", since / 1_000_000));
@@ -133,10 +140,12 @@ fn journal(source: &LogSource, each: &mut impl FnMut(Entry)) -> io::Result<()> {
     if let Some(until) = source.until {
         command.arg(format!("--until=@{}", until.div_ceil(1_000_000)));
     }
+    // Its stderr goes to ours: unread, a full pipe would stall it, and its
+    // notes (journals it may not open) are for the user.
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => {
@@ -148,16 +157,16 @@ fn journal(source: &LogSource, each: &mut impl FnMut(Entry)) -> io::Result<()> {
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("no stdout"))?;
-    lines(BufReader::new(stdout), each, journal_entry)?;
-    let done = child.wait_with_output()?;
-    if done.status.success() {
+    if let Err(e) = lines(BufReader::new(stdout), each, journal_entry) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    let status = child.wait()?;
+    if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(format!(
-            "journalctl failed ({}): {}",
-            done.status,
-            String::from_utf8_lossy(&done.stderr).trim()
-        )))
+        Err(io::Error::other(format!("journalctl failed ({status})")))
     }
 }
 
@@ -350,7 +359,10 @@ fn stats_text(report: &StatsReport) -> String {
 fn rejections(b: &Bucket) -> String {
     let side = |name: &str, counts: &BTreeMap<String, u64>| {
         (!counts.is_empty()).then(|| {
-            let pairs: Vec<String> = counts.iter().map(|(r, n)| format!("{r}={n}")).collect();
+            let pairs: Vec<String> = counts
+                .iter()
+                .map(|(r, n)| format!("{}={n}", visible(r)))
+                .collect();
             format!("{name} {}", pairs.join(" "))
         })
     };
@@ -448,7 +460,7 @@ pub(crate) fn top(
             let _ = writeln!(
                 text,
                 "{:<40} {:>8} {:>8} {:>10} {:>10}",
-                r.key,
+                visible(&r.key),
                 r.count,
                 r.failed,
                 size(r.up),
@@ -567,10 +579,12 @@ fn matches(entry: &Entry, filter: &RecordFilter, host: Option<&str>) -> bool {
             .iter()
             .filter_map(|key| entry.get(key))
             .any(|v| v.to_ascii_lowercase().contains(h))
-    }) && filter
-        .peer
-        .is_none_or(|ip| entry.get("peer").map(host_of) == Some(ip.to_string().as_str()))
-        && filter.rule.as_deref().is_none_or(|rule| has("rule", rule))
+    }) && filter.peer.is_none_or(|ip| {
+        entry
+            .get("peer")
+            .and_then(|p| host_of(p).parse::<IpAddr>().ok())
+            .is_some_and(|p| p.to_canonical() == ip.to_canonical())
+    }) && filter.rule.as_deref().is_none_or(|rule| has("rule", rule))
         && (filter.end.is_empty() || filter.end.iter().any(|end| has("end", end)))
         && (!filter.failed || failed(entry))
         && filter.id.is_none_or(|id| entry.number("id") == Some(id))
@@ -578,7 +592,7 @@ fn matches(entry: &Entry, filter: &RecordFilter, host: Option<&str>) -> bool {
 
 /// `time #id peer target (sniffed) rule action -> remote end up/down duration`.
 fn record_line(text: &mut String, entry: &Entry) {
-    let get = |key| entry.get(key).unwrap_or("-");
+    let get = |key| visible(entry.get(key).unwrap_or("-"));
     let _ = write!(
         text,
         "{} #{} {} {}",
@@ -588,13 +602,13 @@ fn record_line(text: &mut String, entry: &Entry) {
         get("target")
     );
     if let Some(host) = entry.get("sniffed") {
-        let _ = write!(text, " ({} {host})", get("protocol"));
+        let _ = write!(text, " ({} {})", get("protocol"), visible(host));
     }
     let _ = write!(text, " rule={} {}", get("rule"), get("action"));
     if let Some(remote) = entry.get("remote") {
-        let _ = write!(text, " -> {remote}");
+        let _ = write!(text, " -> {}", visible(remote));
     }
-    if let Some(end) = entry.get("end") {
+    if let Some(end) = entry.get("end").map(visible) {
         let n = |key| entry.number(key).unwrap_or(0);
         let _ = write!(
             text,
@@ -605,7 +619,7 @@ fn record_line(text: &mut String, entry: &Entry) {
         );
     }
     if let Some(error) = entry.get("error") {
-        let _ = write!(text, ": {error}");
+        let _ = write!(text, ": {}", visible(error));
     }
     text.push('\n');
 }
@@ -647,11 +661,16 @@ pub(crate) fn errors(out: Out, source: &LogSource) -> Result<(), Failure> {
                 example: String::new(),
             });
         problem.count += 1;
+        problem.first = problem.first.or(time);
         problem.last = time.or(problem.last);
         problem.example = logfmt(&entry.fields);
     })?;
     let mut problems: Vec<Problem> = groups.into_values().collect();
-    problems.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| b.last.cmp(&a.last)));
+    problems.sort_by(|a, b| {
+        (b.count, b.last)
+            .cmp(&(a.count, a.last))
+            .then_with(|| (a.level, &a.msg).cmp(&(b.level, &b.msg)))
+    });
     out.emit(&Problems { problems }, |p| {
         if p.problems.is_empty() {
             return "no warnings or errors in range\n".to_owned();
@@ -669,7 +688,7 @@ pub(crate) fn errors(out: Out, source: &LogSource) -> Result<(), Failure> {
                 problem
                     .last
                     .map_or_else(|| "-".to_owned(), |t| read::format_time(t * 1_000_000)),
-                problem.msg
+                visible(&problem.msg)
             );
             if !problem.example.is_empty() {
                 let _ = write!(text, "  [{}]", problem.example);
@@ -680,7 +699,7 @@ pub(crate) fn errors(out: Out, source: &LogSource) -> Result<(), Failure> {
     })
 }
 
-/// Fields as `key=value`, quoted where logfmt needs it.
+/// Fields as `key=value`, quoted where logfmt needs it, [`visible`].
 fn logfmt(fields: &[(String, String)]) -> String {
     let mut text = String::new();
     for (key, value) in fields {
@@ -690,11 +709,11 @@ fn logfmt(fields: &[(String, String)]) -> String {
         let bare = !value.is_empty()
             && value
                 .chars()
-                .all(|c| !c.is_whitespace() && !c.is_control() && c != '"' && c != '=');
+                .all(|c| !c.is_whitespace() && c != '"' && c != '=');
         if bare {
-            let _ = write!(text, "{key}={value}");
+            let _ = write!(text, "{key}={}", visible(value));
         } else {
-            let _ = write!(text, "{key}={value:?}");
+            let _ = write!(text, "{key}={}", visible(&format!("{value:?}")));
         }
     }
     text
@@ -750,6 +769,23 @@ mod tests {
         assert_eq!(theirs.level, LogLevel::Error);
         assert_eq!(theirs.msg, "ssp: \u{fffd}");
         assert_eq!(journal_entry(r#"{"PRIORITY":"3"}"#), None);
+    }
+
+    #[test]
+    fn what_a_client_sent_is_shown_escaped() {
+        let entry = read::parse(
+            "INFO tcp closed id=1 peer=192.0.2.7:1 target=\"a\\u{1b}[2J.test:443\" \
+             rule=final action=direct end=error error=\"\\u{202e}x\\ny\"",
+        )
+        .unwrap();
+        let mut text = String::new();
+        record_line(&mut text, &entry);
+        assert_eq!(
+            text,
+            "- #1 192.0.2.7:1 a\\u{1b}[2J.test:443 rule=final direct error 0 B/0 B 0.0s: \\u{202e}x\\ny\n"
+        );
+        assert_eq!(logfmt(&entry.fields[2..3]), r"target=a\u{1b}[2J.test:443");
+        assert_eq!(logfmt(&entry.fields[6..]), r#"error="\u{202e}x\ny""#);
     }
 
     #[test]

@@ -223,9 +223,13 @@ pub fn parse_time(text: &str) -> Option<u64> {
     let text = text.strip_suffix('Z').unwrap_or(text);
     let (date, clock) = text.split_at_checked(10)?;
     let clock = clock.strip_prefix(['T', ' '])?;
-    let mut ymd = date.split('-').map(|p| p.parse::<u64>().ok());
-    let (year, month, day) = (ymd.next()??, ymd.next()??, ymd.next()??);
-    if ymd.next().is_some() || year < 1970 || !(1..=12).contains(&month) {
+    let mut ymd = date.split('-');
+    let year = digits(ymd.next()?, 4)?;
+    let month = digits(ymd.next()?, 2)?;
+    let day = digits(ymd.next()?, 2)?;
+    // Checked before the arithmetic, which needs a day from 1 on.
+    if ymd.next().is_some() || year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day)
+    {
         return None;
     }
     let days = days_from_civil(year, month, day);
@@ -237,13 +241,7 @@ pub fn parse_time(text: &str) -> Option<u64> {
         Some((clock, fraction)) => (clock, fraction),
         None => (clock, ""),
     };
-    let mut hms = clock.split(':').map(|p| {
-        if p.len() == 2 {
-            p.parse::<u64>().ok()
-        } else {
-            None
-        }
-    });
+    let mut hms = clock.split(':').map(|p| digits(p, 2));
     let (hour, minute) = (hms.next()??, hms.next()??);
     let second = hms.next().unwrap_or(Some(0))?;
     if hms.next().is_some() || hour > 23 || minute > 59 || second > 59 {
@@ -258,6 +256,14 @@ pub fn parse_time(text: &str) -> Option<u64> {
         .take(6)
         .fold(0, |n, b| n * 10 + u64::from(b - b'0'));
     Some(((days * 24 + hour) * 60 + minute) * 60_000_000 + second * 1_000_000 + micros)
+}
+
+/// Exactly `width` ASCII digits; `str::parse` would also take a sign.
+fn digits(text: &str, width: usize) -> Option<u64> {
+    if text.len() != width || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// `YYYY-MM-DD HH:MM:SS` in UTC.
@@ -308,6 +314,10 @@ mod tests {
         );
         assert_eq!(parse_time("2026-12-08 01:40"), Some(1_796_694_000_000_000));
         assert_eq!(
+            parse_time("1970-01-31T23:59:59Z"),
+            Some((30 * 86_400 + 86_399) * 1_000_000)
+        );
+        assert_eq!(
             parse_time("2024-02-29T12:00:00.5Z"),
             Some(1_709_208_000_500_000)
         );
@@ -316,11 +326,17 @@ mod tests {
             "2026-13-01T00:00:00Z",
             "2026-12-08T24:00:00Z",
             "2026-12-08T01:60",
+            "2026-12-08T01:00:60",
             "2026-12-08T1:00",
             "2026-12-08",
             "1969-12-31T23:59:59Z",
             "2026-12-08T01:00:00.Z",
             "2026-12-08T01:00:00.1x",
+            "2026-03-00T00:00",
+            "1970-01-00T00:00",
+            "2026-01-32T00:00",
+            "2026-12-08T+1:00",
+            "2026-+1-08T00:00",
             "INFO",
         ] {
             assert_eq!(parse_time(bad), None, "{bad}");
