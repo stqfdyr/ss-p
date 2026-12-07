@@ -115,24 +115,7 @@ fn status_text(s: &Status) -> String {
 /// `ssp conns`, filtered and ordered on this side: the server lists all.
 pub(crate) fn conns(out: Out, args: &ControlArgs, filter: &ConnFilter) -> Result<(), Failure> {
     let Conns { conns } = ask(args, &Request::Conns)?;
-    let mut conns: Vec<_> = conns
-        .into_iter()
-        .filter(|c| {
-            (!filter.tcp || c.transport == control::Transport::Tcp)
-                && (!filter.udp || c.transport == control::Transport::Udp)
-                && filter
-                    .peer
-                    .is_none_or(|ip| c.peer.ip().to_canonical() == ip.to_canonical())
-                && filter
-                    .target
-                    .as_deref()
-                    .is_none_or(|text| c.target.as_deref().is_some_and(|t| t.contains(text)))
-                && filter
-                    .cc
-                    .as_deref()
-                    .is_none_or(|name| c.congestion.as_deref() == Some(name))
-        })
-        .collect();
+    let mut conns: Vec<_> = conns.into_iter().filter(|c| keeps(filter, c)).collect();
     match filter.sort.unwrap_or(ConnOrder::Id) {
         ConnOrder::Id => {}
         ConnOrder::Age => conns.sort_by_key(|c| std::cmp::Reverse(c.age_secs)),
@@ -144,31 +127,50 @@ pub(crate) fn conns(out: Out, args: &ControlArgs, filter: &ConnFilter) -> Result
         conns.truncate(limit);
     }
     out.emit(&Conns { conns }, |c| {
-        let mut text = String::new();
-        for c in &c.conns {
-            let _ = write!(
-                text,
-                "{} {} {} -> {} age={}s",
-                c.id,
-                c.transport,
-                c.peer,
-                c.target.as_deref().unwrap_or("-"),
-                c.age_secs
-            );
-            if let Some(idle) = c.idle_secs {
-                let _ = write!(text, " idle={idle}s");
-            }
-            let _ = write!(text, " up={} down={}", c.up, c.down);
-            if let Some(cc) = &c.congestion {
-                let _ = write!(text, " cc={cc}");
-            }
-            if let Some(session) = &c.session {
-                let _ = write!(text, " session={session}");
-            }
-            text.push('\n');
-        }
-        text
+        c.conns.iter().map(conn_line).collect()
     })
+}
+
+/// Whether `ssp conns` lists this connection under these filters.
+fn keeps(filter: &ConnFilter, c: &control::ConnInfo) -> bool {
+    (!filter.tcp || c.transport == control::Transport::Tcp)
+        && (!filter.udp || c.transport == control::Transport::Udp)
+        && filter
+            .peer
+            .is_none_or(|ip| c.peer.ip().to_canonical() == ip.to_canonical())
+        && filter
+            .target
+            .as_deref()
+            .is_none_or(|text| c.target.as_deref().is_some_and(|t| t.contains(text)))
+        && filter.cc.as_deref().is_none_or(|name| {
+            c.congestion
+                .as_deref()
+                .is_some_and(|cc| cc.eq_ignore_ascii_case(name))
+        })
+}
+
+/// One line of `ssp conns`.
+fn conn_line(c: &control::ConnInfo) -> String {
+    let mut text = format!(
+        "{} {} {} -> {} age={}s",
+        c.id,
+        c.transport,
+        c.peer,
+        c.target.as_deref().unwrap_or("-"),
+        c.age_secs
+    );
+    if let Some(idle) = c.idle_secs {
+        let _ = write!(text, " idle={idle}s");
+    }
+    let _ = write!(text, " up={} down={}", c.up, c.down);
+    if let Some(cc) = &c.congestion {
+        let _ = write!(text, " cc={cc}");
+    }
+    if let Some(session) = &c.session {
+        let _ = write!(text, " session={session}");
+    }
+    text.push('\n');
+    text
 }
 
 /// `ssp conns close`: by ID, or every connection from one client.
@@ -421,6 +423,47 @@ fn span(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conns_filter_and_show_the_congestion_control() {
+        let tcp = control::ConnInfo {
+            id: 3,
+            transport: control::Transport::Tcp,
+            peer: "[2001:db8::1]:5000".parse().unwrap(),
+            target: Some("example.com:443".to_owned()),
+            age_secs: 7,
+            idle_secs: None,
+            up: 1,
+            down: 2,
+            session: None,
+            congestion: Some("brutal".to_owned()),
+        };
+        let udp = control::ConnInfo {
+            transport: control::Transport::Udp,
+            congestion: None,
+            ..tcp.clone()
+        };
+        let cc = |name: Option<&str>| ConnFilter {
+            tcp: false,
+            udp: false,
+            peer: None,
+            target: None,
+            cc: name.map(str::to_owned),
+            sort: None,
+            limit: None,
+        };
+        assert!(keeps(&cc(None), &tcp));
+        assert!(keeps(&cc(None), &udp));
+        assert!(keeps(&cc(Some("brutal")), &tcp));
+        assert!(keeps(&cc(Some("Brutal")), &tcp));
+        assert!(!keeps(&cc(Some("bbr")), &tcp));
+        assert!(!keeps(&cc(Some("brutal")), &udp));
+        assert_eq!(
+            conn_line(&tcp),
+            "3 tcp [2001:db8::1]:5000 -> example.com:443 age=7s up=1 down=2 cc=brutal\n"
+        );
+        assert!(!conn_line(&udp).contains("cc="));
+    }
 
     #[test]
     fn spans_and_sizes_read_naturally() {

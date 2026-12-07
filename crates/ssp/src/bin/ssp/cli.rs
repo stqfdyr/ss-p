@@ -228,7 +228,7 @@ pub(crate) struct ConnFilter {
     /// Only those whose destination contains this text
     #[arg(long, value_name = "TEXT")]
     pub(crate) target: Option<String>,
-    /// Only TCP connections sent to with this congestion control algorithm, such as bbr or brutal
+    /// Only TCP connections sent to with this congestion control algorithm, as `cc=` shows it (bbr, brutal); case ignored
     #[arg(long, value_name = "NAME", conflicts_with = "udp")]
     pub(crate) cc: Option<String>,
     /// Order: by ID (oldest first, the default), age (longest open first) or traffic (most first)

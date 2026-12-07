@@ -60,11 +60,12 @@ impl Registry {
     /// one (UDP, or a TCP connection whose algorithm could not be read) are
     /// left out.
     pub(crate) fn congestion(&self) -> BTreeMap<String, usize> {
+        // Not borrowed while the upgraded connections drop: a session's
+        // drop removes its entry.
+        let conns: Vec<Rc<dyn Conn>> = self.0.borrow().values().filter_map(Weak::upgrade).collect();
         let mut counts = BTreeMap::<Congestion, usize>::new();
-        for conn in self.0.borrow().values().filter_map(Weak::upgrade) {
-            if let Some(congestion) = conn.congestion() {
-                *counts.entry(congestion).or_default() += 1;
-            }
+        for congestion in conns.iter().filter_map(|c| c.congestion()) {
+            *counts.entry(congestion).or_default() += 1;
         }
         counts
             .into_iter()
@@ -95,7 +96,8 @@ impl Drop for Registration {
 /// A TCP connection being relayed.
 pub(crate) struct TcpConn {
     peer: SocketAddr,
-    /// Read once on authentication: ssp never changes it.
+    /// Read once on authentication: ssp never changes it (see
+    /// [`ssp_net::tcp_congestion`] for who else can).
     congestion: OnceCell<Congestion>,
     started: Instant,
     target: OnceCell<Target>,

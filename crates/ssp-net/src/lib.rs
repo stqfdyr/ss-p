@@ -174,36 +174,20 @@ impl std::fmt::Display for Congestion {
 }
 
 /// The congestion control algorithm of a TCP socket. The kernel picks it as
-/// the connection is set up, from the route's `congctl` or else the system
-/// default; it changes afterwards only when set on the socket.
+/// the connection is set up: the route's `congctl` when locked, else the
+/// listener's or the system default. Afterwards only a setsockopt or a BPF
+/// `sock_ops` program changes it, so a value read once goes stale only on
+/// hosts that do either.
 ///
 /// # Errors
 /// The getsockopt call failed, or the kernel returned a name not in UTF-8.
 pub fn tcp_congestion(stream: &impl AsFd) -> io::Result<Congestion> {
+    let read = SockRef::from(stream).tcp_congestion()?;
+    // The kernel pads the name with NULs up to the length asked for.
+    let read = &read[..read.len().min(CA_NAME_MAX)];
+    let end = read.iter().position(|&b| b == 0).unwrap_or(read.len());
     let mut name = [0u8; CA_NAME_MAX];
-    #[expect(clippy::cast_possible_truncation, reason = "CA_NAME_MAX is 16")]
-    let mut len = CA_NAME_MAX as libc::socklen_t;
-    // SAFETY: the fd is borrowed open for the call; name and len point to a
-    // CA_NAME_MAX-byte buffer and its size on the stack, and the kernel
-    // writes at most len bytes into it.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_fd().as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_CONGESTION,
-            name.as_mut_ptr().cast(),
-            &raw mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let written = usize::try_from(len).map_or(CA_NAME_MAX, |n| n.min(CA_NAME_MAX));
-    let end = name[..written]
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(written);
-    name[end..].fill(0);
+    name[..end].copy_from_slice(&read[..end]);
     if std::str::from_utf8(&name[..end]).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -378,7 +362,7 @@ mod tests {
         let (accepted, _) = listener.accept().unwrap();
         let default = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control").unwrap();
         assert_eq!(tcp_congestion(&accepted).unwrap().as_str(), default.trim());
-        // Reno is built in and open to every user.
+        // Reno is built in and in the default tcp_allowed_congestion_control.
         SockRef::from(&client).set_tcp_congestion(b"reno").unwrap();
         let reno = tcp_congestion(&client).unwrap();
         assert_eq!(reno.as_str(), "reno");

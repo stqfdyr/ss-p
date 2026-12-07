@@ -249,6 +249,7 @@ fn usage_errors_exit_with_two() {
         &["--udp"],
         &["--peer", "192.0.2.1"],
         &["--target", "x"],
+        &["--cc", "bbr"],
         &["--sort", "age"],
         &["--sort", "id"],
         &["--limit", "1"],
