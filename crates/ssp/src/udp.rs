@@ -294,6 +294,7 @@ impl Conn for Session {
             up: self.up.get(),
             down: self.down.get(),
             session: Some(format!("{:016x}", self.client_id)),
+            congestion: None,
         }
     }
 

@@ -104,9 +104,11 @@ ssp config diff               运行中的配置与文件的差异，即重载�
                               逐键比较，不比较 psk_file 与本地规则集文件的内容
 ssp reload                    让运行中的服务重载：全换或全不换
 ssp status                    运行中服务的计数与生效的配置
-ssp conns [--tcp|--udp] [--peer ip] [--target 文本]
+ssp conns [--tcp|--udp] [--peer ip] [--target 文本] [--cc 算法]
       [--sort id|age|traffic] [--limit n]
-                              当前连接与 UDP 会话
+                              当前连接与 UDP 会话；TCP 连接的 cc= 是内核往客户端
+                              发数据用的拥塞控制算法（系统默认，或路由 congctl
+                              指定的，如 brutal），status 里有按算法的计数
 ssp conns close <id>... | --peer ip
                               按 ID 关闭，或关掉一个客户端的全部
 ssp route trace [--live] [--udp] [--source ip:port]

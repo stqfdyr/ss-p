@@ -4,6 +4,7 @@
 //! mismatch is reported rather than bridged.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     net::{IpAddr, SocketAddr},
 };
@@ -118,6 +119,10 @@ pub struct TcpStatus {
     pub open: usize,
     pub accepted: u64,
     pub rejected: Counts,
+    /// Authenticated connections by congestion control algorithm, as
+    /// `ssp conns` lists them; those whose algorithm could not be read are
+    /// left out.
+    pub congestion: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +241,9 @@ pub struct ConnInfo {
     pub down: u64,
     /// UDP: the client session ID, 16 hex digits.
     pub session: Option<String>,
+    /// TCP: the congestion control algorithm sending to the client, such as
+    /// `bbr` or `brutal`; none when it could not be read.
+    pub congestion: Option<String>,
 }
 
 /// The outcome of [`Request::Close`].

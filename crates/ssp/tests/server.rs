@@ -2464,6 +2464,14 @@ fn control_socket_reports_status_and_reloads_from_disk() {
     });
 }
 
+/// The system's TCP congestion control; loopback has no route `congctl`.
+fn default_congestion() -> String {
+    std::fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control")
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
 #[test]
 fn conns_lists_and_closes_connections_and_sessions() {
     run(async || {
@@ -2527,10 +2535,15 @@ fn conns_lists_and_closes_connections_and_sessions() {
         assert_eq!(tcp_conn.target, Some(echo.to_string()), "{list:?}");
         assert_eq!((tcp_conn.up, tcp_conn.down), (4, 4), "{list:?}");
         assert_eq!(tcp_conn.idle_secs, None, "{list:?}");
+        let default = default_congestion();
+        assert_eq!(tcp_conn.congestion.as_ref(), Some(&default), "{list:?}");
         let udp_conn = list.iter().find(|c| c.transport == Transport::Udp).unwrap();
         assert_eq!(udp_conn.target, Some(udp_target.to_string()), "{list:?}");
         assert_eq!(udp_conn.session.as_deref(), Some("000000000000001f"));
         assert!(udp_conn.idle_secs.is_some(), "{list:?}");
+        assert_eq!(udp_conn.congestion, None, "{list:?}");
+        let status = control::<Status>(&socket, Request::Status).await.unwrap();
+        assert_eq!(status.tcp.congestion, [(default, 1)].into());
 
         let closed = close(tcp_conn.id).await;
         assert_eq!((closed.closed, closed.unknown), (vec![tcp_conn.id], vec![]));

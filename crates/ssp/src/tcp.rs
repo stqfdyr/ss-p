@@ -242,6 +242,11 @@ async fn serve(
             }
             debug!("[{id}] {peer} -> {}", accepted.target);
             conn.set_target(accepted.target.clone());
+            // Only for listed connections: probes never authenticate.
+            match ssp_net::tcp_congestion(&stream) {
+                Ok(congestion) => conn.set_congestion(congestion),
+                Err(e) => debug!(error = %e, "[{id}] congestion control"),
+            }
             let weak: Weak<TcpConn> = Rc::downgrade(conn);
             let _listed = server.conns.add(id, weak);
             match relay(server, live, conn, stream, peer, accepted).await {
