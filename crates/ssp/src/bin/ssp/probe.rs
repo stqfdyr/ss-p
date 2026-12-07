@@ -28,6 +28,12 @@ use crate::{
 /// Queried when the configuration names no DNS server a probe may reach.
 const FALLBACK_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
 
+/// A request names an IPv6 target without its scope (SIP022 address
+/// types), so the server could not reach a scoped one.
+fn nameable(target: SocketAddr) -> bool {
+    !matches!(target, SocketAddr::V6(v6) if v6.scope_id() != 0)
+}
+
 /// Where a client on this host reaches the server: the first listen
 /// address, the loopback address of its family for a wildcard.
 fn local_server(config: &Config) -> Result<SocketAddr, String> {
@@ -63,7 +69,7 @@ pub(crate) struct Options {
 impl Options {
     /// Defaults from the configuration: its first listen address (loopback
     /// for a wildcard), and the first DNS server it names that the server
-    /// may connect to, else 1.1.1.1:53.
+    /// may connect to and a request can name, else 1.1.1.1:53.
     pub(crate) fn from_config(config: &Config, server: Option<SocketAddr>) -> Result<Self, String> {
         let server = match server {
             Some(server) => server,
@@ -74,7 +80,7 @@ impl Options {
             .servers
             .iter()
             .map(|s| s.0)
-            .find(|s| !config.route.block_private || !ssp::is_forbidden(s.ip()))
+            .find(|s| nameable(*s) && (!config.route.block_private || !ssp::is_forbidden(s.ip())))
             .unwrap_or(FALLBACK_TARGET);
         Ok(Self {
             server,
@@ -148,6 +154,12 @@ pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
         options.udp = args.udp;
     }
     options.target = args.target.unwrap_or(options.target);
+    if !nameable(options.target) {
+        return Err(Failure::Usage(format!(
+            "--target {}: a request cannot carry an IPv6 scope",
+            options.target
+        )));
+    }
     if encode_query(0, &args.name, Family::V4, &mut [0u8; MAX_QUERY_LEN]).is_none() {
         return Err(Failure::Usage(format!(
             "--name {:?} is not a host name",
@@ -420,5 +432,43 @@ fn udp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
             Err(ResponseError::Mismatch) => {}
             answer => return Ok((start.elapsed(), answer)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn the_default_target_is_never_scoped() {
+        let config = |servers: &str, block_private: bool| {
+            Config::parse(
+                &format!(
+                    "listen = [\"127.0.0.1:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
+                     psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"\n[dns]\nservers = [{servers}]\n\
+                     [route]\nblock_private = {block_private}\n"
+                ),
+                Path::new("/"),
+            )
+            .unwrap()
+        };
+        let target = |servers: &str| {
+            Options::from_config(&config(servers, false), None)
+                .unwrap()
+                .target
+        };
+        assert_eq!(
+            target(r#""[fe80::1%2]:53", "[2001:db8::2]:5353""#),
+            "[2001:db8::2]:5353".parse().unwrap()
+        );
+        assert_eq!(target("\"[fe80::1%2]:53\""), FALLBACK_TARGET);
+        // With block_private on, the first server it may connect to.
+        let guarded = config(r#""127.0.0.1:53", "9.9.9.9:53""#, true);
+        assert_eq!(
+            Options::from_config(&guarded, None).unwrap().target,
+            "9.9.9.9:53".parse().unwrap()
+        );
     }
 }
