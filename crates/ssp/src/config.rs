@@ -532,27 +532,27 @@ impl Serialize for DnsServer {
 impl<'de> Deserialize<'de> for DnsServer {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        let addr = s
-            .parse::<SocketAddr>()
+        s.parse::<SocketAddr>()
             .or_else(|_| s.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
             .ok()
             .filter(|addr| addr.port() != 0)
+            // Without an interface a link-local address cannot be reached.
+            .filter(|addr| {
+                !matches!(addr, SocketAddr::V6(v6)
+                    if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
+            })
+            // A mapped address is its IPv4 address, dialed over an IPv4
+            // socket; any other address keeps its scope.
+            .map(|addr| match addr.ip().to_canonical() {
+                IpAddr::V4(v4) => Self(SocketAddr::new(v4.into(), addr.port())),
+                IpAddr::V6(_) => Self(addr),
+            })
             .ok_or_else(|| {
                 de::Error::custom(format!(
-                    "dns server {s:?}: use an IP address, with an optional port other than 0"
+                    "dns server {s:?}: use an IP address, with an optional port other than 0; \
+                     a link-local address needs an interface index, as in [fe80::1%2]:53"
                 ))
-            })?;
-        // Without an interface a link-local address cannot be reached.
-        if let SocketAddr::V6(v6) = addr
-            && v6.ip().is_unicast_link_local()
-            && v6.scope_id() == 0
-        {
-            return Err(de::Error::custom(format!(
-                "dns server {s:?}: a link-local address needs an interface index, as in [fe80::1%2]:53"
-            )));
-        }
-        // A mapped address is its IPv4 address, dialed over an IPv4 socket.
-        Ok(Self(SocketAddr::new(addr.ip().to_canonical(), addr.port())))
+            })
     }
 }
 
@@ -1418,6 +1418,15 @@ mod tests {
                 .to_string()
                 .contains("exactly one")
         );
+    }
+
+    #[test]
+    fn scoped_dns_servers_keep_their_scope() {
+        let config = with("[dns]\nservers = [\"[fe80::1%2]:53\"]\n").unwrap();
+        let SocketAddr::V6(v6) = config.dns.servers[0].0 else {
+            panic!("not IPv6");
+        };
+        assert_eq!((v6.scope_id(), v6.port()), (2, 53));
     }
 
     #[test]

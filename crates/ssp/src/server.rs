@@ -625,7 +625,7 @@ pub(crate) fn dns_servers(config: &Config) -> io::Result<Vec<SocketAddr>> {
     for value in found.skipped {
         warn!(
             nameserver = value,
-            "{RESOLV_CONF}: skipped: needs an interface scope this server cannot use; set dns.servers"
+            "{RESOLV_CONF}: skipped: scoped and link-local IPv6 servers are not supported; set dns.servers"
         );
     }
     let servers: Vec<SocketAddr> = found
@@ -636,7 +636,7 @@ pub(crate) fn dns_servers(config: &Config) -> io::Result<Vec<SocketAddr>> {
     if servers.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("no nameserver in {RESOLV_CONF}; set dns.servers"),
+            format!("no usable nameserver in {RESOLV_CONF}; set dns.servers"),
         ));
     }
     Ok(servers)
