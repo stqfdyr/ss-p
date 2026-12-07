@@ -29,9 +29,10 @@ use crate::{
 const FALLBACK_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
 
 /// A request names an IPv6 target without its scope (SIP022 address
-/// types), so the server could not reach a scoped one.
+/// types), so the server cannot reach a link-local one; on any other
+/// address the scope has no effect.
 fn nameable(target: SocketAddr) -> bool {
-    !matches!(target, SocketAddr::V6(v6) if v6.scope_id() != 0)
+    !matches!(target, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local())
 }
 
 /// Where a client on this host reaches the server: the first listen
@@ -69,7 +70,7 @@ pub(crate) struct Options {
 impl Options {
     /// Defaults from the configuration: its first listen address (loopback
     /// for a wildcard), and the first DNS server it names that the server
-    /// may connect to and a request can name, else 1.1.1.1:53.
+    /// may connect to and that is not link-local, else 1.1.1.1:53.
     pub(crate) fn from_config(config: &Config, server: Option<SocketAddr>) -> Result<Self, String> {
         let server = match server {
             Some(server) => server,
@@ -148,18 +149,17 @@ impl Leg {
 /// `ssp probe`: the configuration's defaults, overridden by the arguments.
 pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
     let config = crate::load(&args.config.config)?;
+    if let Some(target) = args.target.filter(|t| !nameable(*t)) {
+        return Err(Failure::Usage(format!(
+            "--target {target}: a request cannot carry the interface a link-local address needs"
+        )));
+    }
     let mut options = Options::from_config(&config, args.server).map_err(Failure::Usage)?;
     if args.tcp || args.udp {
         options.tcp = args.tcp;
         options.udp = args.udp;
     }
     options.target = args.target.unwrap_or(options.target);
-    if !nameable(options.target) {
-        return Err(Failure::Usage(format!(
-            "--target {}: a request cannot carry an IPv6 scope",
-            options.target
-        )));
-    }
     if encode_query(0, &args.name, Family::V4, &mut [0u8; MAX_QUERY_LEN]).is_none() {
         return Err(Failure::Usage(format!(
             "--name {:?} is not a host name",
@@ -442,7 +442,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_target_is_never_scoped() {
+    fn the_default_target_is_never_link_local() {
         let config = |servers: &str, block_private: bool| {
             Config::parse(
                 &format!(
@@ -462,6 +462,11 @@ mod tests {
         assert_eq!(
             target(r#""[fe80::1%2]:53", "[2001:db8::2]:5353""#),
             "[2001:db8::2]:5353".parse().unwrap()
+        );
+        // The scope of a global address does not matter.
+        assert_eq!(
+            target(r#""[2001:db8::3%2]:53""#),
+            "[2001:db8::3%2]:53".parse().unwrap()
         );
         assert_eq!(target("\"[fe80::1%2]:53\""), FALLBACK_TARGET);
         // With block_private on, the first server it may connect to.
