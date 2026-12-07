@@ -621,14 +621,22 @@ pub(crate) fn dns_servers(config: &Config) -> io::Result<Vec<SocketAddr>> {
     }
     let text = std::fs::read_to_string(RESOLV_CONF)
         .map_err(|e| io::Error::new(e.kind(), format!("{RESOLV_CONF}: {e}; set dns.servers")))?;
-    let servers: Vec<SocketAddr> = ssp_dns::nameservers(&text)
+    let found = ssp_dns::nameservers(&text);
+    for value in found.skipped {
+        warn!(
+            nameserver = value,
+            "{RESOLV_CONF}: skipped: scoped and link-local IPv6 servers are not supported; set dns.servers"
+        );
+    }
+    let servers: Vec<SocketAddr> = found
+        .servers
         .into_iter()
         .map(|ip| SocketAddr::new(ip, 53))
         .collect();
     if servers.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("no nameserver in {RESOLV_CONF}; set dns.servers"),
+            format!("no usable nameserver in {RESOLV_CONF}; set dns.servers"),
         ));
     }
     Ok(servers)

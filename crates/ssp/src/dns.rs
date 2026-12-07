@@ -32,9 +32,9 @@ use crate::{config::DnsConfig, control::CacheState};
 const MAX_INFLIGHT: usize = 256;
 /// One try at one server; the lookup moves to the next server after it.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
-/// UDP receive buffer: room for any answer to an EDNS0 query advertising
-/// 1232 bytes. A larger datagram is cut short, and parses only if the
-/// sections the parser reads fit.
+/// Largest UDP answer read: room for any answer to an EDNS0 query
+/// advertising 1232 bytes. A longer datagram is cut short by the kernel, so
+/// the query is asked again over TCP.
 const MAX_RESPONSE: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,13 +251,15 @@ async fn exchange(
     let socket = UdpSocket::bind(local).await?;
     socket.connect(server).await?;
     socket.send(query).await?;
-    let mut buf = [0u8; MAX_RESPONSE];
+    // One byte over the limit tells a datagram that was cut short.
+    let mut buf = [0u8; MAX_RESPONSE + 1];
     loop {
         let n = socket.recv(&mut buf).await?;
         match parse_response(&buf[..n], id, name, family) {
-            Ok(answer) => return Ok(answer),
             // Stray or spoofed: keep listening until the attempt times out.
             Err(ResponseError::Mismatch) => {}
+            _ if n > MAX_RESPONSE => break,
+            Ok(answer) => return Ok(answer),
             Err(ResponseError::Truncated) => break,
             Err(e) => return Err(io::Error::other(e)),
         }
@@ -313,6 +315,10 @@ mod tests {
         NoData,
         /// Truncated over UDP; 192.0.2.7 over TCP.
         Truncated,
+        /// 192.0.2.7 with trailing bytes to this length over UDP.
+        Padded(usize),
+        /// Over UDP, an oversized datagram with another ID, then 192.0.2.7.
+        Stray,
     }
 
     /// The reply to `query` (header, question, OPT) with `flags` and, if
@@ -348,12 +354,22 @@ mod tests {
             let mut buf = [0u8; 512];
             while let Ok((n, from)) = udp.recv_from(&mut buf).await {
                 count.set(count.get() + 1);
-                let flags = match mode {
-                    Mode::Fail => 0x8182,
-                    Mode::NoData => 0x8180,
-                    Mode::Truncated => 0x8380,
+                let mut out = match mode {
+                    Mode::Fail => reply(&buf[..n], 0x8182, false),
+                    Mode::NoData => reply(&buf[..n], 0x8180, false),
+                    Mode::Truncated => reply(&buf[..n], 0x8380, false),
+                    Mode::Padded(_) | Mode::Stray => reply(&buf[..n], 0x8180, true),
                 };
-                let _ = udp.send_to(&reply(&buf[..n], flags, false), from).await;
+                if let Mode::Stray = mode {
+                    let mut stray = out.clone();
+                    stray[0] ^= 0xFF;
+                    stray.resize(MAX_RESPONSE + 100, 0);
+                    let _ = udp.send_to(&stray, from).await;
+                }
+                if let Mode::Padded(len) = mode {
+                    out.resize(len, 0);
+                }
+                let _ = udp.send_to(&out, from).await;
             }
         });
         let count = Rc::clone(&tcp_count);
@@ -395,6 +411,28 @@ mod tests {
                 .unwrap();
             assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
             assert_eq!((udp.get(), tcp.get()), (1, 1));
+        });
+    }
+
+    #[test]
+    fn datagrams_cut_short_are_asked_again_over_tcp() {
+        for (len, tcp_queries) in [(MAX_RESPONSE, 0), (MAX_RESPONSE + 1, 1), (9000, 1)] {
+            run(async || {
+                let (addr, udp, tcp) = server(Mode::Padded(len)).await;
+                let addrs = resolver(&[addr]).lookup("big.test", Family::V4).await;
+                assert_eq!(*addrs.unwrap(), ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+                assert_eq!((udp.get(), tcp.get()), (1, tcp_queries), "{len}");
+            });
+        }
+    }
+
+    #[test]
+    fn stray_datagrams_are_ignored() {
+        run(async || {
+            let (addr, udp, tcp) = server(Mode::Stray).await;
+            let addrs = resolver(&[addr]).lookup("a.test", Family::V4).await;
+            assert_eq!(*addrs.unwrap(), ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!((udp.get(), tcp.get()), (1, 0));
         });
     }
 

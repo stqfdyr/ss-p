@@ -25,6 +25,7 @@ const TYPE_NS: u16 = 2;
 const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const TYPE_AAAA: u16 = 28;
+const TYPE_OPT: u16 = 41;
 const MAX_CNAME_HOPS: usize = 16;
 const FLAG_TC: u16 = 0x0200;
 /// RFC 2181 section 8: a TTL with the top bit set counts as zero.
@@ -131,7 +132,7 @@ pub fn parse_response(
         return Err(ResponseError::Mismatch);
     }
     let count = |i: usize| u16::from_be_bytes([header[i], header[i + 1]]);
-    let (qd, an, ns) = (count(4), count(6), count(8));
+    let (qd, an, ns, ar) = (count(4), count(6), count(8), count(10));
     if qd != 1 {
         return Err(ResponseError::Mismatch);
     }
@@ -148,10 +149,6 @@ pub fn parse_response(
     if flags & FLAG_TC != 0 {
         return Err(ResponseError::Truncated);
     }
-    let rcode = flags & 0x000F;
-    if rcode != 0 && rcode != 3 {
-        return Err(ResponseError::Rcode(rcode));
-    }
 
     // The chain is followed in answer order, which is how servers emit it;
     // a CNAME listed after the records it leads to is not followed back.
@@ -163,6 +160,7 @@ pub fn parse_response(
     for _ in 0..an {
         r.name(&mut owner)?;
         let (rtype, rclass, rttl, rdata) = r.record_header()?;
+        let rttl = ttl_of(rttl);
         if rclass != CLASS_IN || !owner.eq(&target) {
             r.skip(rdata)?;
             continue;
@@ -197,32 +195,14 @@ pub fn parse_response(
             _ => r.skip(rdata)?,
         }
     }
+    let (negative, delegated) = r.authority(ns)?;
+    let extended = r.extended_rcode(ar)?;
+    let rcode = (u16::from(extended) << 4) | (flags & 0x000F);
+    if rcode != 0 && rcode != 3 {
+        return Err(ResponseError::Rcode(rcode));
+    }
     if !addrs.is_empty() && rcode == 0 {
         return Ok(Answer::Addresses { addrs, ttl });
-    }
-    // No addresses: an SOA in the authority section makes a negative
-    // answer; NS records without one, a referral (RFC 2308 2.2). The header
-    // flags cannot tell them apart: a forwarder may leave RA clear.
-    let mut negative = None;
-    let mut delegated = false;
-    for _ in 0..ns {
-        r.name(&mut owner)?;
-        let (rtype, rclass, rttl, rdata) = r.record_header()?;
-        if rtype != TYPE_SOA || rclass != CLASS_IN {
-            delegated |= rtype == TYPE_NS && rclass == CLASS_IN;
-            r.skip(rdata)?;
-            continue;
-        }
-        let end = r.at + rdata;
-        r.name(&mut owner)?;
-        r.name(&mut owner)?;
-        let fixed = r.take(20)?;
-        if r.at != end {
-            return Err(ResponseError::Malformed);
-        }
-        let minimum = ttl_of([fixed[16], fixed[17], fixed[18], fixed[19]]);
-        negative = Some(rttl.min(minimum));
-        break;
     }
     if rcode == 0 && delegated && negative.is_none() {
         return Err(ResponseError::Referral);
@@ -296,24 +276,87 @@ impl<'a> Reader<'a> {
         Ok(u16::from_be_bytes([b[0], b[1]]))
     }
 
-    /// Type, class, TTL and RDATA length. Every caller consumes exactly the
-    /// RDATA length or fails, so a length past the message fails there.
-    fn record_header(&mut self) -> Result<(u16, u16, u32, usize), ResponseError> {
+    /// Type, class, TTL as sent and RDATA length. Every caller consumes
+    /// exactly the RDATA length or fails, so a length past the message fails
+    /// there.
+    fn record_header(&mut self) -> Result<(u16, u16, [u8; 4], usize), ResponseError> {
         let b = self.take(10)?;
         let rdata = usize::from(u16::from_be_bytes([b[8], b[9]]));
         Ok((
             u16::from_be_bytes([b[0], b[1]]),
             u16::from_be_bytes([b[2], b[3]]),
-            ttl_of([b[4], b[5], b[6], b[7]]),
+            [b[4], b[5], b[6], b[7]],
             rdata,
         ))
     }
 
-    /// Reads a possibly compressed name into `out`. Every pointer must point
-    /// before the one that led to it, so decoding always terminates. A label
+    /// Reads the authority section: the negative TTL of the first SOA, and
+    /// whether NS records were present. An SOA makes a negative answer; NS
+    /// records without one, a referral (RFC 2308 2.2). The header flags
+    /// cannot tell them apart: a forwarder may leave RA clear.
+    fn authority(&mut self, count: u16) -> Result<(Option<u32>, bool), ResponseError> {
+        let mut owner = NameBuf::new();
+        let mut negative = None;
+        let mut delegated = false;
+        for _ in 0..count {
+            self.uncompared_name(&mut owner)?;
+            let (rtype, rclass, rttl, rdata) = self.record_header()?;
+            if rtype != TYPE_SOA || rclass != CLASS_IN || negative.is_some() {
+                delegated |= rtype == TYPE_NS && rclass == CLASS_IN;
+                self.skip(rdata)?;
+                continue;
+            }
+            let end = self.at + rdata;
+            self.uncompared_name(&mut owner)?;
+            self.uncompared_name(&mut owner)?;
+            let fixed = self.take(20)?;
+            if self.at != end {
+                return Err(ResponseError::Malformed);
+            }
+            let minimum = ttl_of([fixed[16], fixed[17], fixed[18], fixed[19]]);
+            negative = Some(ttl_of(rttl).min(minimum));
+        }
+        Ok((negative, delegated))
+    }
+
+    /// Reads the additional section for the upper eight bits of the RCODE,
+    /// which the OPT record holds (RFC 6891 6.1.3); 0 without one. A message
+    /// with more than one OPT, or one not owned by the root, is malformed
+    /// (6.1.1, 6.1.2).
+    fn extended_rcode(&mut self, count: u16) -> Result<u8, ResponseError> {
+        let mut owner = NameBuf::new();
+        let mut extended = None;
+        for _ in 0..count {
+            self.uncompared_name(&mut owner)?;
+            let (rtype, _, rttl, rdata) = self.record_header()?;
+            self.skip(rdata)?;
+            if rtype == TYPE_OPT {
+                if extended.is_some() || owner.len != 0 {
+                    return Err(ResponseError::Malformed);
+                }
+                extended = Some(rttl[0]);
+            }
+        }
+        Ok(extended.unwrap_or(0))
+    }
+
+    /// Reads a possibly compressed name into `out` for comparison. A label
     /// containing a dot is rejected: in dotted form it would alias another
-    /// name. So is a name over 255 bytes in wire form (RFC 1035 3.1).
+    /// name.
     fn name(&mut self, out: &mut NameBuf) -> Result<(), ResponseError> {
+        self.read_name(out, false)
+    }
+
+    /// Reads a name that is never compared, such as an SOA mailbox, where a
+    /// dot inside a label is legal (`john\.doe`, RFC 1035 5.1).
+    fn uncompared_name(&mut self, out: &mut NameBuf) -> Result<(), ResponseError> {
+        self.read_name(out, true)
+    }
+
+    /// Every pointer must point before the one that led to it, so decoding
+    /// always terminates. A name over 255 bytes in wire form is rejected
+    /// (RFC 1035 3.1).
+    fn read_name(&mut self, out: &mut NameBuf, dots: bool) -> Result<(), ResponseError> {
         out.len = 0;
         let mut pos = self.at;
         let mut limit = self.at;
@@ -335,7 +378,9 @@ impl<'a> Reader<'a> {
                         .msg
                         .get(pos + 1..pos + 1 + usize::from(len))
                         .ok_or(ResponseError::Malformed)?;
-                    if label.contains(&b'.') || out.len + label.len() + 1 > MAX_DOTTED_NAME {
+                    if (!dots && label.contains(&b'.'))
+                        || out.len + label.len() + 1 > MAX_DOTTED_NAME
+                    {
                         return Err(ResponseError::Malformed);
                     }
                     let dst = &mut out.buf[out.len..out.len + label.len()];
@@ -478,6 +523,32 @@ mod tests {
     }
 
     #[test]
+    fn dots_inside_uncompared_labels_are_legal() {
+        let mut soa = wire("ns.test");
+        soa.extend_from_slice(b"\x08john.doe\x04test\x00");
+        soa.extend_from_slice(&[0; 16]);
+        soa.extend_from_slice(&120u32.to_be_bytes());
+        let soa = rr(&wire("example.com"), TYPE_SOA, 900, &soa);
+        let nx = response(1, "x.example.com", Family::V4, 0x8183, &[], &[&soa]);
+        assert_eq!(
+            parse_response(&nx, 1, "x.example.com", Family::V4),
+            Ok(Answer::Negative { ttl: Some(120) })
+        );
+        let a = rr(QNAME, TYPE_A, 60, &[192, 0, 2, 1]);
+        let glue = rr(b"\x03a.b\x04test\x00", TYPE_A, 60, &[192, 0, 2, 53]);
+        let msg = response(1, "x.example.com", Family::V4, 0x8180, &[&a], &[&soa]);
+        assert!(matches!(
+            parse_response(
+                &with_additional(msg, &[&glue]),
+                1,
+                "x.example.com",
+                Family::V4
+            ),
+            Ok(Answer::Addresses { .. })
+        ));
+    }
+
+    #[test]
     fn negative_answers_take_the_soa_minimum() {
         let mut soa = wire("ns.test");
         soa.extend_from_slice(&wire("admin.test"));
@@ -494,6 +565,81 @@ mod tests {
         assert_eq!(
             parse_response(&nodata, 1, "x.example.com", Family::V6),
             Ok(Answer::Negative { ttl: None })
+        );
+    }
+
+    /// `msg` with `records` as its additional section.
+    fn with_additional(mut msg: Vec<u8>, records: &[&[u8]]) -> Vec<u8> {
+        msg[10..12].copy_from_slice(&u16::try_from(records.len()).unwrap().to_be_bytes());
+        for r in records {
+            msg.extend_from_slice(r);
+        }
+        msg
+    }
+
+    /// An OPT record with the given owner and upper RCODE bits.
+    fn opt(owner: &[u8], extended: u8) -> Vec<u8> {
+        let mut out = owner.to_vec();
+        out.extend_from_slice(&[0, 41, 0x04, 0xD0, extended, 0, 0, 0, 0, 0]);
+        out
+    }
+
+    #[test]
+    fn the_rcode_takes_its_upper_bits_from_opt() {
+        let a = rr(&wire("a.test"), TYPE_A, 60, &[192, 0, 2, 1]);
+        let answer = |flags, extended| {
+            let msg = response(5, "a.test", Family::V4, flags, &[&a], &[]);
+            parse_response(
+                &with_additional(msg, &[&opt(&[0], extended)]),
+                5,
+                "a.test",
+                Family::V4,
+            )
+        };
+        assert!(matches!(answer(0x8180, 0), Ok(Answer::Addresses { .. })));
+        // BADVERS (16), whatever the records say.
+        assert_eq!(answer(0x8180, 1), Err(ResponseError::Rcode(16)));
+        assert_eq!(answer(0x8183, 1), Err(ResponseError::Rcode(19)));
+        assert_eq!(answer(0x8183, 0xFF), Err(ResponseError::Rcode(0xFF3)));
+        // Other additional records leave the RCODE alone.
+        let glue = rr(&wire("ns.test"), TYPE_A, 60, &[192, 0, 2, 53]);
+        let msg = response(5, "a.test", Family::V4, 0x8180, &[&a], &[]);
+        assert!(matches!(
+            parse_response(
+                &with_additional(msg, &[&glue, &opt(&[0], 0)]),
+                5,
+                "a.test",
+                Family::V4
+            ),
+            Ok(Answer::Addresses { .. })
+        ));
+    }
+
+    #[test]
+    fn a_second_or_misplaced_opt_is_malformed() {
+        let a = rr(&wire("a.test"), TYPE_A, 60, &[192, 0, 2, 1]);
+        let msg = response(5, "a.test", Family::V4, 0x8180, &[&a], &[]);
+        let root = opt(&[0], 0);
+        for extra in [
+            vec![&root[..], &root[..]],
+            vec![&opt(&wire("a.test"), 0)[..]],
+        ] {
+            assert_eq!(
+                parse_response(
+                    &with_additional(msg.clone(), &extra),
+                    5,
+                    "a.test",
+                    Family::V4
+                ),
+                Err(ResponseError::Malformed)
+            );
+        }
+        // A cut-off additional section is malformed too.
+        let mut cut = with_additional(msg, &[&root]);
+        cut.pop();
+        assert_eq!(
+            parse_response(&cut, 5, "a.test", Family::V4),
+            Err(ResponseError::Malformed)
         );
     }
 
