@@ -24,7 +24,7 @@ mod srs_write;
 pub use action::{
     Action, Host, Reject, RejectMethod, Resolve, RouteOptions, Sniff, Sniffer, Strategy,
 };
-pub use domain::{MAX_DOMAIN_LEN, dns_name, lowercase};
+pub use domain::{MAX_DOMAIN_LEN, dns_name, normalize_domain};
 pub use duration::parse_duration;
 pub use error::{Error, Result};
 pub use options::{HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, RuleOptions};
@@ -101,7 +101,7 @@ protocols! {
 pub enum Destination<'a> {
     /// IPv4-mapped IPv6 addresses must already be unmapped.
     Ip(SocketAddr),
-    /// Lowercase (see [`lowercase`]).
+    /// Normalized (see [`normalize_domain`]).
     Domain(&'a str, u16),
 }
 
@@ -122,7 +122,8 @@ pub struct Metadata<'a> {
     /// The client's address, IPv4-mapped addresses unmapped.
     pub source: SocketAddr,
     pub destination: Destination<'a>,
-    /// Lowercase domain found by sniffing; takes precedence over a domain destination.
+    /// Normalized domain found by sniffing (see [`normalize_domain`]); takes
+    /// precedence over a domain destination.
     pub sniffed_domain: Option<&'a str>,
     pub protocol: Option<Protocol>,
     /// Addresses a `resolve` action found for a domain destination.

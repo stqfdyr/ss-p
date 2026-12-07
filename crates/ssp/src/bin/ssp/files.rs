@@ -152,7 +152,7 @@ pub(crate) fn rule_set_match(
     let destination = match target.parse::<std::net::IpAddr>() {
         Ok(ip) => Destination::Ip(std::net::SocketAddr::new(ip.to_canonical(), 0)),
         Err(_) => Destination::Domain(
-            ssp_route::lowercase(target, &mut buf)
+            ssp_route::normalize_domain(target, &mut buf)
                 .ok_or_else(|| format!("{target:?} is too long for a domain"))?,
             0,
         ),
