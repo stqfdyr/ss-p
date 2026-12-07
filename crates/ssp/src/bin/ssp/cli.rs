@@ -228,6 +228,9 @@ pub(crate) struct ConnFilter {
     /// Only those whose destination contains this text
     #[arg(long, value_name = "TEXT")]
     pub(crate) target: Option<String>,
+    /// Only TCP connections sent to with this congestion control algorithm, such as bbr or brutal
+    #[arg(long, value_name = "NAME", conflicts_with = "udp")]
+    pub(crate) cc: Option<String>,
     /// Order: by ID (oldest first, the default), age (longest open first) or traffic (most first)
     #[arg(long, value_enum)]
     pub(crate) sort: Option<ConnOrder>,
@@ -243,6 +246,7 @@ impl ConnFilter {
             || self.udp
             || self.peer.is_some()
             || self.target.is_some()
+            || self.cc.is_some()
             || self.sort.is_some()
             || self.limit.is_some()
     }

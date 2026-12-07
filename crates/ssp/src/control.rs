@@ -460,6 +460,7 @@ fn status(server: &Server) -> Status {
             open: stats.tcp_open.get(),
             accepted: stats.tcp_accepted.get(),
             rejected: stats.tcp_rejected.totals(),
+            congestion: server.conns.congestion(),
         },
         udp: UdpStatus {
             sessions: stats.udp_sessions.get(),

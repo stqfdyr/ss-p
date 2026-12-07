@@ -8,6 +8,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
+use ssp_net::Congestion;
 use tokio::{task::AbortHandle, time::Instant};
 
 use crate::{
@@ -20,6 +21,10 @@ pub(crate) trait Conn {
     /// How `ssp conns` shows it, listed under `id`.
     fn info(&self, id: u64, now: Instant) -> ConnInfo;
     fn close(&self);
+    /// TCP: the congestion control algorithm of the client connection.
+    fn congestion(&self) -> Option<Congestion> {
+        None
+    }
 }
 
 /// Every listed connection by ID; entries leave when their [`Registration`] drops.
@@ -51,6 +56,22 @@ impl Registry {
             .collect()
     }
 
+    /// Listed connections by congestion control algorithm; those without
+    /// one (UDP, or a TCP connection whose algorithm could not be read) are
+    /// left out.
+    pub(crate) fn congestion(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::<Congestion, usize>::new();
+        for conn in self.0.borrow().values().filter_map(Weak::upgrade) {
+            if let Some(congestion) = conn.congestion() {
+                *counts.entry(congestion).or_default() += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .map(|(congestion, n)| (congestion.to_string(), n))
+            .collect()
+    }
+
     /// Closes the connection with this ID; false when there is none.
     pub(crate) fn close(&self, id: u64) -> bool {
         // Not borrowed while closing: the close removes the entry.
@@ -74,6 +95,8 @@ impl Drop for Registration {
 /// A TCP connection being relayed.
 pub(crate) struct TcpConn {
     peer: SocketAddr,
+    /// Read once at accept: ssp never changes it.
+    congestion: Option<Congestion>,
     started: Instant,
     target: OnceCell<Target>,
     pub(crate) up: Cell<u64>,
@@ -83,9 +106,10 @@ pub(crate) struct TcpConn {
 }
 
 impl TcpConn {
-    pub(crate) fn new(peer: SocketAddr) -> Self {
+    pub(crate) fn new(peer: SocketAddr, congestion: Option<Congestion>) -> Self {
         Self {
             peer,
+            congestion,
             started: Instant::now(),
             target: OnceCell::new(),
             up: Cell::new(0),
@@ -111,6 +135,7 @@ impl Conn for TcpConn {
             up: self.up.get(),
             down: self.down.get(),
             session: None,
+            congestion: self.congestion.map(|c| c.to_string()),
         }
     }
 
@@ -118,6 +143,10 @@ impl Conn for TcpConn {
         if let Some(task) = self.task.get() {
             task.abort();
         }
+    }
+
+    fn congestion(&self) -> Option<Congestion> {
+        self.congestion
     }
 }
 
@@ -139,6 +168,7 @@ mod tests {
                 up: 0,
                 down: 0,
                 session: None,
+                congestion: None,
             }
         }
         fn close(&self) {}

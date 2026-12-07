@@ -83,6 +83,15 @@ fn status_text(s: &Status) -> String {
         "tcp open={} accepted={} rejected: {}",
         s.tcp.open, s.tcp.accepted, s.tcp.rejected
     );
+    if !s.tcp.congestion.is_empty() {
+        let counts: Vec<String> = s
+            .tcp
+            .congestion
+            .iter()
+            .map(|(cc, n)| format!("{cc}={n}"))
+            .collect();
+        let _ = writeln!(text, "tcp cc {}", counts.join(" "));
+    }
     let _ = writeln!(
         text,
         "udp sessions={} rejected: {}",
@@ -118,6 +127,10 @@ pub(crate) fn conns(out: Out, args: &ControlArgs, filter: &ConnFilter) -> Result
                     .target
                     .as_deref()
                     .is_none_or(|text| c.target.as_deref().is_some_and(|t| t.contains(text)))
+                && filter
+                    .cc
+                    .as_deref()
+                    .is_none_or(|name| c.congestion.as_deref() == Some(name))
         })
         .collect();
     match filter.sort.unwrap_or(ConnOrder::Id) {
@@ -146,6 +159,9 @@ pub(crate) fn conns(out: Out, args: &ControlArgs, filter: &ConnFilter) -> Result
                 let _ = write!(text, " idle={idle}s");
             }
             let _ = write!(text, " up={} down={}", c.up, c.down);
+            if let Some(cc) = &c.congestion {
+                let _ = write!(text, " cc={cc}");
+            }
             if let Some(session) = &c.session {
                 let _ = write!(text, " session={session}");
             }

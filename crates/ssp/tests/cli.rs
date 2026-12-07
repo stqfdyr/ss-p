@@ -1641,8 +1641,14 @@ fn runtime_commands_ask_the_running_server() {
     assert_eq!(count(&["--peer", "127.0.0.2"]), 0);
     assert_eq!(count(&["--target", "127.0.0.1:9"]), 1);
     assert_eq!(count(&["--limit", "0"]), 0);
+    // A UDP session has no congestion control.
+    assert_eq!(count(&["--cc", "reno"]), 0);
     misused(
         &["conns", "--tcp", "--udp", "-c", cfg],
+        "cannot be used with",
+    );
+    misused(
+        &["conns", "--cc", "bbr", "--udp", "-c", cfg],
         "cannot be used with",
     );
     let id = json(&run(&["conns", "--json"]))["conns"][0]["id"].clone();
@@ -1680,6 +1686,7 @@ fn run_serves_reloads_and_stops_on_sigterm() {
         status.contains("tcp open=0 accepted=0 rejected: none"),
         "{status}"
     );
+    assert!(!status.contains("tcp cc"), "{status}");
     let status = json(&ssp(&["status", "-c", path, "--json"]));
     assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(status["listen"][0], format!("127.0.0.1:{port}"));
