@@ -425,7 +425,7 @@ pub(crate) struct LogSource {
 /// Which access records `ssp log conns` shows.
 #[derive(Debug, Args)]
 pub(crate) struct RecordFilter {
-    /// Requested or sniffed host containing this, any case
+    /// Requested (without its port) or sniffed host name containing this, any case
     #[arg(long)]
     pub(crate) host: Option<String>,
     /// From this client IP
