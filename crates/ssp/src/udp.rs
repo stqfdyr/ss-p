@@ -7,9 +7,9 @@
 //! listen address meets the same replay window, and replies leave through
 //! the listener the client last sent to. Two timeouts apply: the outbound
 //! socket closes after the protocol's idle timeout, while the session and
-//! its replay window stay at least 60 seconds after the last client packet.
+//! its replay window stay at least 61 seconds after the last client packet.
 //! At `max_udp_sessions` a new session evicts the one whose client has been
-//! silent longest, once that silence reaches those 60 seconds: replies alone,
+//! silent longest, once that silence reaches those 61 seconds: replies alone,
 //! which anyone can send to an outbound port, never hold a slot against a
 //! new client.
 //!
@@ -31,7 +31,7 @@ use std::{
 };
 
 use ss2022::{
-    Address, TAG_LEN,
+    Address, MAX_TIME_DIFF, TAG_LEN,
     replay::PacketWindow,
     udp::{
         SeparateHeader, ServerPacketHeader, SessionKey, open_client_packet, open_separate_header,
@@ -58,8 +58,15 @@ use crate::{
     target::{Target, for_socket, unmap},
 };
 
-/// SIP022 3.2.4: sessions are remembered at least this long after the last client packet.
-const SESSION_KEEP: Duration = Duration::from_secs(60);
+/// How long a session is remembered after its last client packet. SIP022
+/// 3.2.4 asks for at least 60 s, twice the timestamp tolerance, so that a
+/// replay of any packet still within that tolerance meets its window. Wall
+/// time is read in whole seconds: a packet stamped 30 s ahead that arrived
+/// late in its second still passes 60 s later, hence one more. That second
+/// holds only if `last_seen` is read no earlier than the wall clock the
+/// timestamp check used (`clocks`), and only while the wall clock does not
+/// step back.
+const SESSION_KEEP: Duration = Duration::from_secs(2 * MAX_TIME_DIFF + 1);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// Destinations one session may have waiting on a lookup or a sniff at once;
 /// packets to further destinations that would wait are dropped, as a
@@ -320,6 +327,14 @@ fn outbound_idle(last_active: Instant, timeout: Duration, now: Instant) -> bool 
     now.duration_since(last_active) > timeout
 }
 
+/// Wall-clock seconds, then the monotonic instant: a `last_seen` taken from
+/// the instant never predates the wall reading the timestamp is checked
+/// against, which `SESSION_KEEP` relies on.
+fn clocks() -> (u64, Instant) {
+    let wall = unix_time();
+    (wall, Instant::now())
+}
+
 /// Whether the client sent within `SESSION_KEEP`, so its session must stay.
 fn client_recent(last_seen: Instant, now: Instant) -> bool {
     now.duration_since(last_seen) < SESSION_KEEP
@@ -403,21 +418,21 @@ fn handle(
 ) -> Result<(), Reject> {
     let relay = &server.udp;
     let live = server.live();
-    let now = Instant::now();
+    let (wall, now) = clocks();
     let header = open_separate_header(&live.header_key, packet)?;
     let existing = relay.sessions.borrow().get(&header.session_id).cloned();
     let (session, request) = if let Some(session) = existing {
         if !session.window.borrow().check(header.packet_id) {
             return Err(Reject::Replay);
         }
-        let request = open_client_packet(&session.key, packet, unix_time())?;
+        let request = open_client_packet(&session.key, packet, wall)?;
         if !session.window.borrow_mut().commit(header.packet_id) {
             return Err(Reject::Replay);
         }
         (session, request)
     } else {
         let key = SessionKey::new(&live.config.psk, header.session_id);
-        let request = open_client_packet(&key, packet, unix_time())?;
+        let request = open_client_packet(&key, packet, wall)?;
         // A session ended early continues its old window.
         let window = match relay.closed.borrow().get(&header.session_id) {
             Some(closed) => {
@@ -1032,6 +1047,50 @@ mod tests {
     }
 
     #[test]
+    fn a_forgotten_session_has_no_packet_left_to_replay() {
+        // The last packet's timestamp was checked `millis` into wall-clock
+        // second `second`, stamped as far ahead as the check allows, and
+        // `last_seen` read at that moment (no earlier: `clocks`). Once
+        // `client_recent` lets the session go, a replay must fail the check.
+        let last_seen = Instant::now();
+        let forgotten = SESSION_KEEP;
+        assert!(client_recent(
+            last_seen,
+            last_seen + forgotten - Duration::from_millis(1)
+        ));
+        assert!(!client_recent(last_seen, last_seen + forgotten));
+        let psk = ss2022::Psk::new(ss2022::Method::Aes128Gcm, &[7; 16]).unwrap();
+        let header_key = ss2022::udp::HeaderKey::new(&psk);
+        let key = SessionKey::new(&psk, 1);
+        let second = 1_000_000;
+        let sealed = ss2022::client::seal_client_packet(
+            &header_key,
+            &key,
+            SeparateHeader {
+                session_id: 1,
+                packet_id: 0,
+            },
+            &Address::Ip(SocketAddr::from(([192, 0, 2, 1], 53))),
+            0,
+            b"x",
+            second + MAX_TIME_DIFF,
+        );
+        let open_at = |now| {
+            let mut packet = sealed.clone();
+            open_separate_header(&header_key, &mut packet).unwrap();
+            open_client_packet(&key, &mut packet, now).map(|_| ())
+        };
+        assert!(open_at(second).is_ok());
+        for millis in [0, 500, 999] {
+            let reading = second + (Duration::from_millis(millis) + forgotten).as_secs();
+            assert!(
+                matches!(open_at(reading), Err(ss2022::ProtocolError::Timestamp(_))),
+                "a packet arriving {millis} ms into its second replays at {reading}"
+            );
+        }
+    }
+
+    #[test]
     fn the_latest_destinations_are_remembered() {
         let ip = |port| Target::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
         let addr = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
@@ -1109,8 +1168,8 @@ mod tests {
     fn sessions_stay_while_recent_and_the_silent_longest_goes_first() {
         let now = Instant::now() + Duration::from_secs(100);
         let ago = |s| now - Duration::from_secs(s);
-        assert!(client_recent(ago(59), now));
-        assert!(!client_recent(ago(60), now));
+        assert!(client_recent(ago(60), now));
+        assert!(!client_recent(ago(61), now));
         let timeout = Duration::from_secs(10);
         assert!(!outbound_idle(ago(10), timeout, now));
         assert!(outbound_idle(ago(11), timeout, now));
