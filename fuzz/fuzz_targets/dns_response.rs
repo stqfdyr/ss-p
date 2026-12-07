@@ -21,11 +21,12 @@ fuzz_target!(|data: &[u8]| {
         let mut msg = q[..n].to_vec();
         msg[2] = 0x81;
         msg[3] = 0x80;
-        if let (Some(&an), Some(&ns)) = (data.get(2), data.get(3)) {
+        if let (Some(&an), Some(&ns), Some(&ar)) = (data.get(2), data.get(3), data.get(4)) {
             msg[7] = an % 32;
             msg[9] = ns % 4;
+            msg[11] = ar % 4;
         }
-        msg.extend_from_slice(data.get(4..).unwrap_or_default());
+        msg.extend_from_slice(data.get(5..).unwrap_or_default());
         let _ = parse_response(&msg, id, name, family);
     }
 });

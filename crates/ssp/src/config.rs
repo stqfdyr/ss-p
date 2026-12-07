@@ -463,7 +463,8 @@ impl RawRuleSet {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DnsConfig {
-    /// `ip` or `ip:port`; empty means the nameservers in /etc/resolv.conf.
+    /// `ip` or `ip:port`, a link-local one with its interface index
+    /// (`[fe80::1%2]:53`); empty means the nameservers in /etc/resolv.conf.
     pub servers: Vec<DnsServer>,
     /// Whole lookup, across servers and retries.
     pub timeout: Span,

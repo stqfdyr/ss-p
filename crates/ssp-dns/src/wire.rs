@@ -299,7 +299,7 @@ impl<'a> Reader<'a> {
         let mut negative = None;
         let mut delegated = false;
         for _ in 0..count {
-            self.name(&mut owner)?;
+            self.uncompared_name(&mut owner)?;
             let (rtype, rclass, rttl, rdata) = self.record_header()?;
             if rtype != TYPE_SOA || rclass != CLASS_IN || negative.is_some() {
                 delegated |= rtype == TYPE_NS && rclass == CLASS_IN;
@@ -307,8 +307,8 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let end = self.at + rdata;
-            self.name(&mut owner)?;
-            self.name(&mut owner)?;
+            self.uncompared_name(&mut owner)?;
+            self.uncompared_name(&mut owner)?;
             let fixed = self.take(20)?;
             if self.at != end {
                 return Err(ResponseError::Malformed);
@@ -327,7 +327,7 @@ impl<'a> Reader<'a> {
         let mut owner = NameBuf::new();
         let mut extended = None;
         for _ in 0..count {
-            self.name(&mut owner)?;
+            self.uncompared_name(&mut owner)?;
             let (rtype, _, rttl, rdata) = self.record_header()?;
             self.skip(rdata)?;
             if rtype == TYPE_OPT {
@@ -340,11 +340,23 @@ impl<'a> Reader<'a> {
         Ok(extended.unwrap_or(0))
     }
 
-    /// Reads a possibly compressed name into `out`. Every pointer must point
-    /// before the one that led to it, so decoding always terminates. A label
+    /// Reads a possibly compressed name into `out` for comparison. A label
     /// containing a dot is rejected: in dotted form it would alias another
-    /// name. So is a name over 255 bytes in wire form (RFC 1035 3.1).
+    /// name.
     fn name(&mut self, out: &mut NameBuf) -> Result<(), ResponseError> {
+        self.read_name(out, false)
+    }
+
+    /// Reads a name that is never compared, such as an SOA mailbox, where a
+    /// dot inside a label is legal (`john\.doe`, RFC 1035 5.1).
+    fn uncompared_name(&mut self, out: &mut NameBuf) -> Result<(), ResponseError> {
+        self.read_name(out, true)
+    }
+
+    /// Every pointer must point before the one that led to it, so decoding
+    /// always terminates. A name over 255 bytes in wire form is rejected
+    /// (RFC 1035 3.1).
+    fn read_name(&mut self, out: &mut NameBuf, dots: bool) -> Result<(), ResponseError> {
         out.len = 0;
         let mut pos = self.at;
         let mut limit = self.at;
@@ -366,7 +378,9 @@ impl<'a> Reader<'a> {
                         .msg
                         .get(pos + 1..pos + 1 + usize::from(len))
                         .ok_or(ResponseError::Malformed)?;
-                    if label.contains(&b'.') || out.len + label.len() + 1 > MAX_DOTTED_NAME {
+                    if (!dots && label.contains(&b'.'))
+                        || out.len + label.len() + 1 > MAX_DOTTED_NAME
+                    {
                         return Err(ResponseError::Malformed);
                     }
                     let dst = &mut out.buf[out.len..out.len + label.len()];
@@ -506,6 +520,32 @@ mod tests {
                 ttl: 60
             })
         );
+    }
+
+    #[test]
+    fn dots_inside_uncompared_labels_are_legal() {
+        let mut soa = wire("ns.test");
+        soa.extend_from_slice(b"\x08john.doe\x04test\x00");
+        soa.extend_from_slice(&[0; 16]);
+        soa.extend_from_slice(&120u32.to_be_bytes());
+        let soa = rr(&wire("example.com"), TYPE_SOA, 900, &soa);
+        let nx = response(1, "x.example.com", Family::V4, 0x8183, &[], &[&soa]);
+        assert_eq!(
+            parse_response(&nx, 1, "x.example.com", Family::V4),
+            Ok(Answer::Negative { ttl: Some(120) })
+        );
+        let a = rr(QNAME, TYPE_A, 60, &[192, 0, 2, 1]);
+        let glue = rr(b"\x03a.b\x04test\x00", TYPE_A, 60, &[192, 0, 2, 53]);
+        let msg = response(1, "x.example.com", Family::V4, 0x8180, &[&a], &[&soa]);
+        assert!(matches!(
+            parse_response(
+                &with_additional(msg, &[&glue]),
+                1,
+                "x.example.com",
+                Family::V4
+            ),
+            Ok(Answer::Addresses { .. })
+        ));
     }
 
     #[test]

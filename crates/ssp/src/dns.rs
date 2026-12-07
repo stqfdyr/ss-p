@@ -315,7 +315,7 @@ mod tests {
         NoData,
         /// Truncated over UDP; 192.0.2.7 over TCP.
         Truncated,
-        /// 192.0.2.7 with trailing bytes to this length over UDP and TCP.
+        /// 192.0.2.7 with trailing bytes to this length over UDP.
         Padded(usize),
         /// Over UDP, an oversized datagram with another ID, then 192.0.2.7.
         Stray,
