@@ -68,12 +68,13 @@ const MAX_PENDING_ROUTES: usize = 4;
 /// Datagrams held for one destination while its route is decided, beyond
 /// the first. Real QUIC `ClientHello`s span at most three.
 const MAX_QUEUED_PACKETS: usize = 8;
+/// Bytes of the datagrams held for one destination, beyond the first.
+const MAX_QUEUED_BYTES: usize = 16 * 1024;
 /// Routing outcomes one session remembers. A session alternating between a
 /// few destinations (DNS to two resolvers, a peer-to-peer socket's peers)
 /// would otherwise route every packet anew, which costs about as much as
 /// relaying it; a longer list makes each miss scan further.
 const MEMO_TARGETS: usize = 8;
-const MAX_QUEUED_BYTES: usize = 16 * 1024;
 /// Datagram bytes held across all sessions for routes that wait, first
 /// packets included. Beyond it such destinations and later datagrams are
 /// dropped, so a client cycling destinations while DNS stalls cannot grow

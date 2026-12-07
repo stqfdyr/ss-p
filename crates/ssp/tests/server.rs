@@ -182,15 +182,19 @@ async fn ends_between(stream: &mut TcpStream, min: Duration, max: Duration) {
 }
 
 async fn udp_echo() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = socket.local_addr().unwrap();
+    udp_echo_at("127.0.0.1:0").await.unwrap()
+}
+
+async fn udp_echo_at(bind: &str) -> std::io::Result<SocketAddr> {
+    let socket = UdpSocket::bind(bind).await?;
+    let addr = socket.local_addr()?;
     tokio::task::spawn_local(async move {
         let mut buf = vec![0u8; 65_536];
         while let Ok((n, from)) = socket.recv_from(&mut buf).await {
             let _ = socket.send_to(&buf[..n], from).await;
         }
     });
-    addr
+    Ok(addr)
 }
 
 fn request(target: SocketAddr, salt_fill: u8, payload: &[u8], extra: &[&[u8]]) -> Vec<u8> {
@@ -729,6 +733,28 @@ fn udp_relays_and_rejects_replays() {
                 .await
                 .is_err()
         );
+    });
+}
+
+#[test]
+fn udp_relays_to_ipv6_destinations() {
+    run(async || {
+        // Without IPv6 loopback the host has nothing to show here.
+        let Ok(echo) = udp_echo_at("[::1]:0").await else {
+            return;
+        };
+        let server = start();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        socket
+            .send_to(&client_packet(91, 0, echo, b"v6"), server.udp)
+            .await
+            .unwrap();
+        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_reply(&mut buf[..n]), (Address::Ip(echo), &b"v6"[..]));
     });
 }
 
