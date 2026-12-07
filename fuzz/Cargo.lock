@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "ss2022"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "ssp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "clap",
@@ -577,14 +577,14 @@ dependencies = [
 
 [[package]]
 name = "ssp-dns"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "ssp-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "socket2",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "ssp-route"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "miniz_oxide",
  "regex",
