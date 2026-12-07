@@ -272,8 +272,10 @@ impl RuleSet {
         self.rules.len()
     }
 
-    /// List entries in every rule: names, keywords, patterns, CIDRs, ports...
-    /// What a set holds, where [`RuleSet::len`] says little.
+    /// List entries in every rule (names, keywords, patterns, CIDRs, ports...)
+    /// as the size limit counts them, client-only ones included: the same
+    /// rules may count differently in source and binary form. What a set
+    /// holds, where [`RuleSet::len`] says little.
     #[must_use]
     pub fn entries(&self) -> usize {
         self.entries

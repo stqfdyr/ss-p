@@ -302,11 +302,13 @@ async fn keep_updated(
     tls: Option<TlsConnector>,
     reporter: Reporter,
 ) {
-    if remote.loaded.is_some() && Stamp::of(&remote.cache) != remote.loaded {
+    let installed = remote.loaded.is_some();
+    if installed && Stamp::of(&remote.cache) != remote.loaded {
         remote.loaded = reload_cache(&live, &remote, &reporter).await;
     }
     let (mut wait, mut etag) = first_check(&remote);
-    if remote.loaded.is_none() {
+    // An unusable copy was warned about when the configuration loaded.
+    if !installed && Stamp::of(&remote.cache).is_none() {
         info!(tag = %remote.tag, "rule-set downloading; matching nothing until it arrives");
     }
     loop {

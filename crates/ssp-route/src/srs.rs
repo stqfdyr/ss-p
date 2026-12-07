@@ -53,7 +53,7 @@ pub(crate) const ITEM_FINAL: u8 = 0xFF;
 pub(crate) const PREFIX_LABEL: u8 = b'\r';
 pub(crate) const ROOT_LABEL: u8 = b'\n';
 
-/// The rules, and the list entries they hold.
+/// The rules, and the list entries they hold as the size limit counts them.
 pub(crate) fn read(
     bytes: &[u8],
     client_only: &mut Vec<&'static str>,

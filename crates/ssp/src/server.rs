@@ -374,7 +374,7 @@ impl Listeners {
                         Request::Load(reply) => (running.load().await, reply),
                     };
                     if let Err(e) = &result {
-                        error!("reload failed, keeping the running configuration: {e}");
+                        error!(error = %e, "reload failed, keeping the running configuration");
                     }
                     let mut record = server.reloads.borrow_mut();
                     record.count += u64::from(result.is_ok());
@@ -400,7 +400,6 @@ impl Listeners {
         if left > 0 {
             warn!(connections = left, "stopping with connections still open");
         }
-        info!("stopped");
         Ok(())
     }
 }

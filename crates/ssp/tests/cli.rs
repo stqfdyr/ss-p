@@ -1942,7 +1942,7 @@ fn under_journald_lines_carry_their_priority() {
         socket.to_str().unwrap(),
     ]));
     assert!(sets["rule_sets"][0]["loaded_at"].is_null(), "{sets}");
-    // A syntax error spans several lines; each is a journal entry.
+    // A syntax error spans several lines; the event stays one entry.
     fs::write(&file, "listen = [").unwrap();
     assert_eq!(
         ssp(&["reload", "-s", socket.to_str().unwrap()])
@@ -1962,7 +1962,11 @@ fn under_journald_lines_carry_their_priority() {
         "{text}"
     );
     assert!(!text.contains("not downloaded"), "{text}");
-    assert!(text.contains("<3>1 | listen = ["), "{text}");
+    assert!(
+        text.contains("<3>ERROR reload failed, keeping the running configuration error=\"parse: ")
+            && text.contains("\\n1 | listen = [\\n"),
+        "{text}"
+    );
     // No timestamps: journald adds its own.
     assert!(text.lines().all(|line| line.starts_with('<')), "{text}");
 

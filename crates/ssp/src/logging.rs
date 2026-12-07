@@ -1,8 +1,7 @@
 //! Logging to stderr, one event per line: logfmt text or JSON. Level, format
 //! and the access records follow the configuration on every reload.
 //!
-//! Field names and values are an interface: `ssp log` reads them back, and
-//! so may anything else that parses the log.
+//! Field names and values are an interface for anything that parses the log.
 
 use std::{
     fmt::{self, Write as _},
@@ -146,8 +145,7 @@ const fn priority_prefix(level: Level) -> &'static str {
 
 /// Formats an event as one line: logfmt text (`time LEVEL message
 /// key=value...`) or a JSON object (`time`, `level`, `msg`, then the
-/// fields). Only a text message can span lines; under journald each of its
-/// lines gets the priority prefix, since journald stores each as an entry.
+/// fields). Under journald the line starts with its priority prefix.
 struct Line {
     journal: bool,
 }
@@ -179,15 +177,9 @@ where
             fields: &fields,
         };
         if self.journal {
-            let mut lines = Prefixed {
-                inner: &mut writer,
-                prefix: priority_prefix(level),
-                line_start: true,
-            };
-            line.write(&mut lines, json)
-        } else {
-            line.write(&mut writer, json)
+            writer.write_str(priority_prefix(level))?;
         }
+        line.write(&mut writer, json)
     }
 }
 
@@ -214,7 +206,12 @@ impl Record<'_> {
         }
         w.write_str(self.level.as_str())?;
         if !self.fields.message.is_empty() {
-            write!(w, " {}", self.fields.message)?;
+            w.write_char(' ')?;
+            for c in self.fields.message.chars() {
+                if !escape(w, c)? {
+                    w.write_char(c)?;
+                }
+            }
         }
         for (name, value) in &self.fields.values {
             write!(w, " {name}=")?;
@@ -316,12 +313,41 @@ impl Visit for Fields {
     }
 }
 
-/// A logfmt value: bare when it is a run of printable characters other than
-/// `"` and `=`, else quoted with `\`, `"` and control characters escaped.
+/// Characters a text line writes as escapes: control characters, which
+/// could end the line, and those a terminal shows as nothing or that
+/// reorder the text around them (zero-width, bidirectional and line or
+/// paragraph separators), which could make a line read as something else.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+/// Writes `c` as an escape when it is [`hidden`]; whether it did.
+fn escape(w: &mut impl fmt::Write, c: char) -> Result<bool, fmt::Error> {
+    match c {
+        '\n' => w.write_str("\\n")?,
+        '\r' => w.write_str("\\r")?,
+        '\t' => w.write_str("\\t")?,
+        c if hidden(c) => write!(w, "\\u{{{:x}}}", u32::from(c))?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// A logfmt value: bare when it is a run of shown characters other than
+/// whitespace, `"` and `=`, else quoted with `\`, `"` and [`hidden`]
+/// characters escaped.
 fn logfmt_value(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
     let bare = !s.is_empty()
         && s.chars()
-            .all(|c| !c.is_whitespace() && !c.is_control() && c != '"' && c != '=');
+            .all(|c| !c.is_whitespace() && !hidden(c) && c != '"' && c != '=');
     if bare {
         return w.write_str(s);
     }
@@ -330,10 +356,7 @@ fn logfmt_value(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
         match c {
             '"' => w.write_str("\\\"")?,
             '\\' => w.write_str("\\\\")?,
-            '\n' => w.write_str("\\n")?,
-            '\r' => w.write_str("\\r")?,
-            '\t' => w.write_str("\\t")?,
-            c if c.is_control() => write!(w, "\\u{{{:x}}}", u32::from(c))?,
+            c if escape(w, c)? => {}
             c => w.write_char(c)?,
         }
     }
@@ -355,29 +378,6 @@ fn json_string(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
         }
     }
     w.write_char('"')
-}
-
-/// Writes `prefix` at the start of every line passing through.
-struct Prefixed<'a, W> {
-    inner: &'a mut W,
-    prefix: &'static str,
-    line_start: bool,
-}
-
-impl<W: fmt::Write> fmt::Write for Prefixed<'_, W> {
-    fn write_str(&mut self, mut s: &str) -> fmt::Result {
-        while !s.is_empty() {
-            if self.line_start {
-                self.inner.write_str(self.prefix)?;
-            }
-            let end = s.find('\n').map_or(s.len(), |i| i + 1);
-            let (line, rest) = s.split_at(end);
-            self.inner.write_str(line)?;
-            self.line_start = line.ends_with('\n');
-            s = rest;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -455,16 +455,32 @@ mod tests {
     }
 
     #[test]
-    fn every_line_gets_the_prefix_however_it_is_split() {
-        let mut out = String::new();
-        let mut lines = Prefixed {
-            inner: &mut out,
-            prefix: "<3>",
-            line_start: true,
+    fn text_keeps_a_multi_line_message_on_one_line() {
+        let fields = Fields {
+            message: "reload failed:\n1 | listen = [\r\t".to_owned(),
+            values: Vec::new(),
         };
-        for piece in ["ERROR a", "\nb\n", "", "c", "\n"] {
-            lines.write_str(piece).unwrap();
-        }
-        assert_eq!(out, "<3>ERROR a\n<3>b\n<3>c\n");
+        assert_eq!(
+            record(&fields, false),
+            "2026-12-08T00:00:00.000000Z INFO reload failed:\\n1 | listen = [\\r\\t\n"
+        );
+    }
+
+    #[test]
+    fn text_escapes_what_a_terminal_would_hide_or_reorder() {
+        let fields = Fields {
+            message: "a\u{202e}b".to_owned(),
+            values: vec![
+                ("target", Value::Text("\u{202e}moc.elpmaxe:443".to_owned())),
+                ("zero", Value::Text("a\u{200b}b\u{2028}\u{7f}".to_owned())),
+                ("name", Value::Text("例子.测试".to_owned())),
+            ],
+        };
+        assert_eq!(
+            record(&fields, false),
+            "2026-12-08T00:00:00.000000Z INFO a\\u{202e}b \
+             target=\"\\u{202e}moc.elpmaxe:443\" zero=\"a\\u{200b}b\\u{2028}\\u{7f}\" \
+             name=例子.测试\n"
+        );
     }
 }

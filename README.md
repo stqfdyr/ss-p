@@ -193,7 +193,7 @@ update_interval = "24h"
 
 ## 日志
 
-日志写到 stderr，每个事件一行。`format = "text"`（默认）是 logfmt：`时间 级别 消息 键=值...`，值含空格、引号、`=` 或控制字符时加双引号并转义；`format = "json"` 每行一个对象，键为 `time`、`level`、`msg` 加各字段，数字不加引号。在 systemd 下（stderr 是 journal）文本行不带时间，每行带 syslog 优先级，`journalctl -p warning` 可按级别筛；JSON 行保留 `time`。级别、格式、访问记录随重载生效。
+日志写到 stderr，每个事件一行。`format = "text"`（默认）是 logfmt：`时间 级别 消息 键=值...`，值含空格、引号、`=` 或不可见字符时加双引号并转义；消息与值里的控制字符、零宽与双向控制字符写成 `\n`、`\u{202e}` 这样的转义，一个事件不会跨行，也不会显示成别的样子；`format = "json"` 每行一个对象，键为 `time`、`level`、`msg` 加各字段，数字不加引号。在 systemd 下（stderr 是 journal）文本行不带时间，每行带 syslog 优先级，`journalctl -p warning` 可按级别筛；JSON 行保留 `time`。级别、格式、访问记录随重载生效。
 
 字段名与取值是稳定接口。时长以毫秒计（`_ms`），流量以字节计，`up` 是客户端发往目的地的载荷，`down` 是回程。
 
@@ -226,7 +226,7 @@ update_interval = "24h"
 | `end` | `eof` 两个方向都正常结束；`idle` 空闲或半关闭超时；`rule` 被规则拦下；`dial` 目的地不可达（DNS 或连接失败）；`error` 中继中出错；`aborted` 被关闭或停机 |
 | `error` | `dial`、`error` 时的原因 |
 
-`udp routed`：UDP 会话第一次发往一个目的地时一行（会话只记住最近的 8 个目的地，被挤出的再发时重记）。字段 `id`、`peer`、`target`、`protocol`、`sniffed`（`quic`）、`rule`、`action`、`remote`；去向是 `direct` 却发不出去时，`error` 给出原因。
+`udp routed`：UDP 会话第一次发往一个目的地时一行（会话只记住最近的 8 个目的地，被挤出的再发时重记）。字段 `id`、`peer`、`target`、`protocol`、`sniffed`（`quic`）、`rule`、`action`、`remote`；去向是 `direct`（或 `resolve`）却查不到可用地址时（DNS 失败，或地址都被禁止、族不对），`error` 给出原因；之后的发送失败只记在 debug。
 
 `udp closed`：UDP 会话结束时一行。字段 `id`、`peer`（客户端最后使用的地址）、`session`（客户端会话 ID）、`destinations`（`udp routed` 的次数）、`up`、`down`、`duration_ms`、`end`：`idle`（客户端沉默超过 61 秒且出站 socket 空闲）、`evicted`（达到 `max_udp_sessions` 时让位）、`closed`（`ssp conns close`）、`listener`（重载关闭了它的监听地址）、`stopped`。
 
