@@ -64,7 +64,8 @@ use crate::{
 /// time is read in whole seconds: a packet stamped 30 s ahead that arrived
 /// late in its second still passes 60 s later, hence one more. That second
 /// holds only if `last_seen` is read no earlier than the wall clock the
-/// timestamp check used.
+/// timestamp check used (`clocks`), and only while the wall clock does not
+/// step back.
 const SESSION_KEEP: Duration = Duration::from_secs(2 * MAX_TIME_DIFF + 1);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// Destinations one session may have waiting on a lookup or a sniff at once;
@@ -326,6 +327,14 @@ fn outbound_idle(last_active: Instant, timeout: Duration, now: Instant) -> bool 
     now.duration_since(last_active) > timeout
 }
 
+/// Wall-clock seconds, then the monotonic instant: a `last_seen` taken from
+/// the instant never predates the wall reading the timestamp is checked
+/// against, which `SESSION_KEEP` relies on.
+fn clocks() -> (u64, Instant) {
+    let wall = unix_time();
+    (wall, Instant::now())
+}
+
 /// Whether the client sent within `SESSION_KEEP`, so its session must stay.
 fn client_recent(last_seen: Instant, now: Instant) -> bool {
     now.duration_since(last_seen) < SESSION_KEEP
@@ -409,10 +418,7 @@ fn handle(
 ) -> Result<(), Reject> {
     let relay = &server.udp;
     let live = server.live();
-    // Wall clock first: `last_seen` must not predate the reading the
-    // timestamp is checked against (see `SESSION_KEEP`).
-    let wall = unix_time();
-    let now = Instant::now();
+    let (wall, now) = clocks();
     let header = open_separate_header(&live.header_key, packet)?;
     let existing = relay.sessions.borrow().get(&header.session_id).cloned();
     let (session, request) = if let Some(session) = existing {
@@ -1044,9 +1050,8 @@ mod tests {
     fn a_forgotten_session_has_no_packet_left_to_replay() {
         // The last packet's timestamp was checked `millis` into wall-clock
         // second `second`, stamped as far ahead as the check allows, and
-        // `last_seen` read at that moment (no earlier, as `handle` does).
-        // Once `client_recent` lets the session go, the whole-second wall
-        // clock must reject that stamp.
+        // `last_seen` read at that moment (no earlier: `clocks`). Once
+        // `client_recent` lets the session go, a replay must fail the check.
         let last_seen = Instant::now();
         let forgotten = SESSION_KEEP;
         assert!(client_recent(
@@ -1054,12 +1059,32 @@ mod tests {
             last_seen + forgotten - Duration::from_millis(1)
         ));
         assert!(!client_recent(last_seen, last_seen + forgotten));
+        let psk = ss2022::Psk::new(ss2022::Method::Aes128Gcm, &[7; 16]).unwrap();
+        let header_key = ss2022::udp::HeaderKey::new(&psk);
+        let key = SessionKey::new(&psk, 1);
         let second = 1_000_000;
-        let stamped = second + MAX_TIME_DIFF;
+        let sealed = ss2022::client::seal_client_packet(
+            &header_key,
+            &key,
+            SeparateHeader {
+                session_id: 1,
+                packet_id: 0,
+            },
+            &Address::Ip(SocketAddr::from(([192, 0, 2, 1], 53))),
+            0,
+            b"x",
+            second + MAX_TIME_DIFF,
+        );
+        let open_at = |now| {
+            let mut packet = sealed.clone();
+            open_separate_header(&header_key, &mut packet).unwrap();
+            open_client_packet(&key, &mut packet, now).map(|_| ())
+        };
+        assert!(open_at(second).is_ok());
         for millis in [0, 500, 999] {
             let reading = second + (Duration::from_millis(millis) + forgotten).as_secs();
             assert!(
-                reading.abs_diff(stamped) > MAX_TIME_DIFF,
+                matches!(open_at(reading), Err(ss2022::ProtocolError::Timestamp(_))),
                 "a packet arriving {millis} ms into its second replays at {reading}"
             );
         }
