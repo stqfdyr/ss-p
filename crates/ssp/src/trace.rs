@@ -240,6 +240,7 @@ async fn describe_send(live: &Live, plan: &Plan, dual_stack: bool, out: &mut Vec
     for s in skipped {
         out.push(match s {
             Skipped::Lookup(family, e) => format!("{}: {e:?}", record(family)),
+            Skipped::Strategy(ip) => format!("{} skips {ip}", route::strategy_name(plan.strategy)),
             Skipped::Unusable(ip) => match (block_private && is_forbidden(ip), ip.is_ipv6()) {
                 (true, true) if !dual_stack => {
                     format!("block_private refuses {ip}; no IPv6 on this host either")
@@ -456,6 +457,23 @@ mod tests {
         assert_eq!(
             dialed(&["fd00::1"], Strategy::Ipv4Only),
             "   block_private refuses [fd00::1]\n   nothing to dial (Forbidden)\n"
+        );
+    }
+
+    #[test]
+    fn udp_sends_resolved_addresses_in_the_strategy_only() {
+        let domain = || Target::Domain("a.test".into(), 53);
+        let both = ["2606:4700::1111", "1.1.1.1"];
+        let to_v4 = "   send to 1.1.1.1:53 (session timeout 10s)\n";
+        assert_eq!(
+            sent(domain(), &both, Strategy::Ipv4Only, true),
+            format!("   ipv4_only skips 2606:4700::1111\n{to_v4}")
+        );
+        // The preferred family first, whatever order the rule found them in.
+        assert_eq!(sent(domain(), &both, Strategy::PreferIpv4, true), to_v4);
+        assert_eq!(
+            sent(domain(), &both[1..], Strategy::Ipv6Only, true),
+            "   ipv6_only skips 1.1.1.1\n   nothing to send to (no usable address)\n"
         );
     }
 
