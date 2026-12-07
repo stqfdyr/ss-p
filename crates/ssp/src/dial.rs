@@ -43,6 +43,11 @@ pub(crate) fn families(strategy: Strategy) -> (Family, Option<Family>) {
     }
 }
 
+/// Whether `ip` belongs to `family`.
+pub(crate) fn is_of(ip: IpAddr, family: Family) -> bool {
+    ip.is_ipv4() == (family == Family::V4)
+}
+
 /// Connects to `name:port`. Each attempt is bounded by `connect_timeout`;
 /// lookups by the resolver's own timeout.
 pub(crate) async fn dial_name(
@@ -86,7 +91,7 @@ pub(crate) async fn dial_addrs(
         let picked: Addrs = addrs
             .iter()
             .copied()
-            .filter(|ip| ip.is_ipv4() == (family == Family::V4))
+            .filter(|ip| is_of(*ip, family))
             .collect();
         if picked.is_empty() {
             Err(LookupError::NotFound)
