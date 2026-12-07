@@ -1,6 +1,5 @@
 //! `ssp` command line.
 #![forbid(unsafe_code)]
-#![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod cli;
 mod commands;
@@ -55,7 +54,7 @@ fn main() -> ExitCode {
             Err(failure) => failure,
         },
         Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
-            print!("{e}");
+            out::print(&e.to_string());
             return ExitCode::SUCCESS;
         }
         Err(e) => Failure::Usage(e.render().to_string()),
@@ -249,7 +248,7 @@ fn route_trace(
         // Before the trace, which may fail: the warnings may say why.
         if !out.json {
             for warning in &warnings {
-                println!("warning: {warning}");
+                out::print(&format!("warning: {warning}\n"));
             }
         }
         let warned = |e: String| {

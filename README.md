@@ -140,7 +140,7 @@ ssp commands                  列出全部命令与参数
 - 配置文件用 `-c` 指定，默认取环境变量 `SSP_CONFIG`（为空同未设），再默认 `/etc/ssp/config.toml`。连运行中服务的命令也可以用 `-s <socket>` 直接指定控制 socket，它优先于配置文件。
 - `ssp help <命令>` 看单个命令的说明；`ssp commands --json` 给出全部命令、参数、默认值与可选值，供脚本使用。
 - 加 `--json` 时结果是 stdout 上的一个 JSON 对象，出错时也是：`{"error":{"kind":"…","message":"…"}}`；`conns close` 部分失败时错误里另有 `closed`、`unknown`。帮助只出文本。
-- 退出码：0 成功，1 失败，2 用法错误，3 连不上运行中的服务。
+- 退出码：0 成功，1 失败，2 用法错误，3 连不上运行中的服务；读 stdout 的一方先走了（`ssp conns | head`）时安静退出，退出码 141，同被 SIGPIPE 结束。
 
 连运行中服务的命令（`reload`、`status`、`conns`、`rule-set status|update`、`dns`、`log level`、`config diff`、`config show|get --live`、`route trace --live`）需要在配置里开启控制 socket，没有它时 `doctor` 的服务一项记 warn：
 

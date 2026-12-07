@@ -1,6 +1,6 @@
 //! Results on stdout, errors on stderr, exit codes; JSON with `--json`.
 
-use std::process::ExitCode;
+use std::{io::Write as _, process::ExitCode};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -94,6 +94,30 @@ impl From<control::Error> for Failure {
     }
 }
 
+/// Exit status when stdout's reader went away (`ssp conns | head`): the
+/// shell's for a process killed by SIGPIPE, which Rust ignores.
+const BROKEN_PIPE: i32 = 128 + 13;
+
+/// Writes `text` to stdout. A reader that went away ends the process
+/// quietly, as SIGPIPE would; any other failure to write ends it with 1.
+pub(crate) fn print(text: &str) {
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(BROKEN_PIPE);
+        }
+        let prefix = logging::line_prefix(std::io::stderr(), Level::ERROR);
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{prefix}ssp: writing the result: {e}"
+        );
+        std::process::exit(1);
+    }
+}
+
 /// How results are printed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Out {
@@ -110,9 +134,9 @@ impl Out {
         if self.json {
             let line = serde_json::to_string(value)
                 .map_err(|e| Failure::Failed(format!("encoding the result: {e}")))?;
-            println!("{line}");
+            print(&(line + "\n"));
         } else {
-            print!("{}", text(value));
+            print(&text(value));
         }
         Ok(())
     }
@@ -132,15 +156,16 @@ impl Out {
             };
             error.insert("kind".to_owned(), failure.kind().into());
             error.insert("message".to_owned(), message.trim_end().into());
-            println!("{}", serde_json::json!({ "error": error }));
+            print(&format!("{}\n", serde_json::json!({ "error": error })));
         } else {
             let prefix = logging::line_prefix(std::io::stderr(), Level::ERROR);
             let text = match failure {
                 Failure::Usage(_) => message.trim_end().to_owned(),
                 _ => format!("ssp: {message}"),
             };
+            let mut stderr = std::io::stderr().lock();
             for line in text.lines() {
-                eprintln!("{prefix}{line}");
+                let _ = writeln!(stderr, "{prefix}{line}");
             }
         }
         ExitCode::from(failure.code())
