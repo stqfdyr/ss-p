@@ -50,6 +50,7 @@ use tracing::debug;
 use crate::{
     conns::{Conn, Registration},
     control::{ConnInfo, Transport},
+    dial::{families, is_of},
     dns::LookupError,
     route::{self, Plan, Sniffed, Verdict},
     server::{AbortOnDrop, Live, Server, now as unix_time},
@@ -736,11 +737,14 @@ pub(crate) enum Skipped {
     /// `block_private` forbids it, or it is IPv6 and the socket is not
     /// dual-stack.
     Unusable(IpAddr),
+    /// A `resolve` rule found it, but the strategy excludes its family.
+    Strategy(IpAddr),
 }
 
 /// The address a direct plan sends to, and the session timeout it asks
-/// for: the first usable address, resolving a domain family by family.
-/// `skipped` hears each failed lookup and unusable address passed over.
+/// for: the first usable address, family by family as the strategy orders
+/// them, resolving a domain if no `resolve` rule did. `skipped` hears each
+/// failed lookup and each address passed over.
 pub(crate) async fn route_plan(
     live: &Live,
     plan: &Plan,
@@ -748,18 +752,43 @@ pub(crate) async fn route_plan(
     mut skipped: impl FnMut(Skipped),
 ) -> Option<Route> {
     let block_private = live.config.route.block_private;
-    let pick =
-        |addrs: &[IpAddr], skipped: &mut _| first_usable(addrs, dual_stack, block_private, skipped);
+    let pick = |addrs: &[IpAddr], family: Option<Family>, skipped: &mut _| {
+        first_usable(
+            addrs
+                .iter()
+                .copied()
+                .filter(|&ip| family.is_none_or(|f| is_of(ip, f))),
+            dual_stack,
+            block_private,
+            skipped,
+        )
+    };
     let port = plan.target.port();
     let ip = match (&plan.target, &plan.resolved) {
-        (Target::Ip(addr), _) => pick(&[addr.ip()], &mut skipped),
-        (Target::Domain(..), Some(addrs)) => pick(addrs, &mut skipped),
+        (Target::Ip(addr), _) => pick(&[addr.ip()], None, &mut skipped),
+        (Target::Domain(..), Some(addrs)) => {
+            // As TCP's `dial_addrs`: only the strategy's families, in its order.
+            let (first, second) = families(plan.strategy);
+            for &ip in addrs.iter() {
+                if !is_of(ip, first) && !second.is_some_and(|f| is_of(ip, f)) {
+                    skipped(Skipped::Strategy(ip));
+                }
+            }
+            let mut found = None;
+            for family in [Some(first), second].into_iter().flatten() {
+                found = pick(addrs, Some(family), &mut skipped);
+                if found.is_some() {
+                    break;
+                }
+            }
+            found
+        }
         (Target::Domain(host, _), None) => {
             let (first, second) = udp_families(plan.strategy, dual_stack)?;
             let mut found = None;
             for family in [Some(first), second].into_iter().flatten() {
                 match live.resolver.lookup(host, family).await {
-                    Ok(addrs) => found = pick(&addrs, &mut skipped),
+                    Ok(addrs) => found = pick(&addrs, None, &mut skipped),
                     Err(e) => skipped(Skipped::Lookup(family, e)),
                 }
                 if found.is_some() {
@@ -778,12 +807,12 @@ pub(crate) async fn route_plan(
 }
 
 fn first_usable(
-    addrs: &[IpAddr],
+    mut addrs: impl Iterator<Item = IpAddr>,
     dual_stack: bool,
     block_private: bool,
     skipped: &mut impl FnMut(Skipped),
 ) -> Option<IpAddr> {
-    addrs.iter().copied().find(|&ip| {
+    addrs.find(|&ip| {
         let ok = usable(ip, dual_stack, block_private);
         if !ok {
             skipped(Skipped::Unusable(ip));
@@ -800,7 +829,7 @@ fn usable(ip: IpAddr, dual_stack: bool, block_private: bool) -> bool {
 /// Families to try for a UDP domain destination, in order. A socket that is
 /// not dual-stack can only reach IPv4.
 fn udp_families(strategy: Strategy, dual_stack: bool) -> Option<(Family, Option<Family>)> {
-    let (first, second) = crate::dial::families(strategy);
+    let (first, second) = families(strategy);
     if dual_stack {
         Some((first, second))
     } else if first == Family::V4 || second == Some(Family::V4) {
