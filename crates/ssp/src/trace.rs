@@ -18,7 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use ssp_dns::Family;
-use ssp_route::{MAX_DOMAIN_LEN, Network, Protocol, RejectMethod, lowercase};
+use ssp_route::{MAX_DOMAIN_LEN, Network, Protocol, RejectMethod, normalize_domain};
 
 use crate::{
     config::Config,
@@ -306,7 +306,7 @@ fn parse_sniff(text: &str) -> Result<Sniffed, String> {
     let mut buf = [0u8; MAX_DOMAIN_LEN];
     let domain = domain
         .map(|d| {
-            lowercase(d, &mut buf)
+            normalize_domain(d, &mut buf)
                 .map(Box::from)
                 .ok_or_else(|| format!("sniff domain {d:?} is too long"))
         })
@@ -342,6 +342,25 @@ mod tests {
             .block_on(&runtime, trace(config, &args))
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn a_final_dot_on_rules_or_targets_changes_nothing() {
+        for (target, entry) in [
+            ("a.example.com.:443", "example.com"),
+            ("A.Example.com:443", "example.com."),
+            ("a.example.com.:443", "Example.COM."),
+            // The resolver would reach a.example.com for this one.
+            ("a.example.com..:443", "example.com"),
+        ] {
+            let rules =
+                format!("[[route.rules]]\ndomain_suffix = [\"{entry}\"]\naction = \"reject\"\n");
+            let out = traced(Network::Tcp, target, &rules);
+            assert!(
+                out.starts_with("rules[0] reject"),
+                "{target} {entry}: {out}"
+            );
+        }
     }
 
     #[test]

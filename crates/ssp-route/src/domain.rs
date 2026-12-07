@@ -7,8 +7,10 @@ use regex::RegexSet;
 use crate::{Error, Result, error::quoted};
 
 /// The three kinds of key sing-box's domain matcher stores. Keys are kept
-/// ASCII-lowercase: names are matched lowercase, so an entry written with
-/// capitals would otherwise never match (sing-box keeps them as written).
+/// ASCII-lowercase and without final dots, the form names are matched in
+/// (see [`normalize_domain`]): an entry written with capitals or as a
+/// fully qualified name would otherwise never match (sing-box keeps both as
+/// written).
 ///
 /// - exact: `domain` entries.
 /// - root suffix: `domain_suffix` without a leading dot; matches the name
@@ -57,7 +59,7 @@ impl DomainSet {
         self.suffix.shrink_to_fit();
     }
 
-    /// `domain` must be lowercase.
+    /// `domain` must be normalized (see [`normalize_domain`]).
     pub(crate) fn matches(&self, domain: &str) -> bool {
         if self.exact.contains(domain) || self.root.contains(domain) || self.suffix.contains(domain)
         {
@@ -89,12 +91,30 @@ impl DomainSet {
 }
 
 fn key(entry: &str) -> Box<str> {
-    entry.to_ascii_lowercase().into_boxed_str()
+    without_final_dots(entry)
+        .to_ascii_lowercase()
+        .into_boxed_str()
 }
 
-/// `domain_keyword` entries, ASCII-lowercased for the same reason as [`DomainSet`] keys.
+/// `name` without its final dots, unless that leaves it empty: `.` stays
+/// the root, not an empty name. All of them go, not one: the resolver drops
+/// two (its own and `encode_query`'s), so `a.test..` reaches `a.test` and
+/// must match as `a.test`, also when a `resolve` action looks it up.
+fn without_final_dots(name: &str) -> &str {
+    match name.trim_end_matches('.') {
+        "" => name,
+        trimmed => trimmed,
+    }
+}
+
+/// `domain_keyword` entries, ASCII-lowercased for the same reason as
+/// [`DomainSet`] keys. A final dot stays: a keyword is a substring, and
+/// `google.` must not match `googleapis.com`.
 pub(crate) fn keywords<'a>(entries: impl IntoIterator<Item = &'a str>) -> Box<[Box<str>]> {
-    entries.into_iter().map(key).collect()
+    entries
+        .into_iter()
+        .map(|k| k.to_ascii_lowercase().into_boxed_str())
+        .collect()
 }
 
 /// The destination-address items of one rule: any of them matching satisfies the group.
@@ -185,11 +205,14 @@ pub fn dns_name(text: &str) -> Option<&str> {
 /// Longest name a destination or sniffed domain can have here.
 pub const MAX_DOMAIN_LEN: usize = 255;
 
-/// ASCII-lowercases `domain` into `buf` without allocating; `None` if it is
-/// longer than [`MAX_DOMAIN_LEN`]. sing-box lowercases with full Unicode
-/// rules; non-ASCII names reach a server only as punycode, which is ASCII.
+/// The form domains are matched in: `domain` ASCII-lowercased and without
+/// its final dots (`a.test.` names the same host as `a.test`; `.` stays), written into
+/// `buf` without allocating; `None` if it is longer than
+/// [`MAX_DOMAIN_LEN`]. sing-box lowercases with full Unicode rules and keeps
+/// the dot; non-ASCII names reach a server only as punycode, which is ASCII.
 #[must_use]
-pub fn lowercase<'a>(domain: &str, buf: &'a mut [u8; MAX_DOMAIN_LEN]) -> Option<&'a str> {
+pub fn normalize_domain<'a>(domain: &str, buf: &'a mut [u8; MAX_DOMAIN_LEN]) -> Option<&'a str> {
+    let domain = without_final_dots(domain);
     let out = buf.get_mut(..domain.len())?;
     out.copy_from_slice(domain.as_bytes());
     out.make_ascii_lowercase();
@@ -249,6 +272,22 @@ mod tests {
     }
 
     #[test]
+    fn a_final_dot_names_the_same_host() {
+        let s = set(&["exact.org."], &["Example.COM.", ".sub.net."]);
+        for name in ["exact.org", "example.com", "a.example.com", "a.sub.net"] {
+            assert!(s.matches(name), "{name}");
+        }
+        assert!(!s.matches("sub.net"));
+        // Every final dot is dropped.
+        let s = set(&["a.test.."], &[]);
+        assert!(s.matches("a.test"));
+        // The root stays the root.
+        let s = set(&["."], &[]);
+        assert!(s.matches("."));
+        assert!(!s.matches(""));
+    }
+
+    #[test]
     fn sing_box_suffix_semantics() {
         let s = set(&["exact.org"], &["example.com", ".sub.net"]);
         assert!(s.matches("exact.org"));
@@ -270,6 +309,8 @@ mod tests {
             assert!(s.matches(name), "{name}");
         }
         assert_eq!(&*keywords(["GooG"])[0], "goog");
+        // A keyword is a substring: its final dot stays.
+        assert_eq!(&*keywords(["Google."])[0], "google.");
     }
 
     #[test]
@@ -295,12 +336,22 @@ mod tests {
     }
 
     #[test]
-    fn lowercasing() {
+    fn normalized_form() {
         let mut buf = [0u8; MAX_DOMAIN_LEN];
         assert_eq!(
-            lowercase("WWW.Example.COM", &mut buf),
+            normalize_domain("WWW.Example.COM", &mut buf),
             Some("www.example.com")
         );
-        assert_eq!(lowercase(&"a".repeat(256), &mut buf), None);
+        assert_eq!(normalize_domain(&"a".repeat(256), &mut buf), None);
+        // A final dot does not count towards the length.
+        let fqdn = format!("{}.", "a".repeat(MAX_DOMAIN_LEN));
+        assert_eq!(
+            normalize_domain(&fqdn, &mut buf).map(str::len),
+            Some(MAX_DOMAIN_LEN)
+        );
+        assert_eq!(normalize_domain("A.Test.", &mut buf), Some("a.test"));
+        assert_eq!(normalize_domain("a.test..", &mut buf), Some("a.test"));
+        assert_eq!(normalize_domain("..", &mut buf), Some(".."));
+        assert_eq!(normalize_domain(".", &mut buf), Some("."));
     }
 }

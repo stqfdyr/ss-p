@@ -10,7 +10,7 @@ use std::{
 
 use ssp_route::{
     Action, Destination, Host, MAX_DOMAIN_LEN, Metadata, Network, Protocol, RejectMethod, Resolve,
-    RouteOptions, Sniff, Sniffer, Strategy, lowercase, server_speaks_first,
+    RouteOptions, Sniff, Sniffer, Strategy, normalize_domain, server_speaks_first,
 };
 use tokio::time::{Instant, timeout};
 
@@ -118,7 +118,7 @@ pub(crate) async fn decide<E>(
         let destination = match &target {
             Target::Ip(addr) => Destination::Ip(*addr),
             Target::Domain(host, port) => {
-                Destination::Domain(lowercase(host, &mut buf).unwrap_or(host), *port)
+                Destination::Domain(normalize_domain(host, &mut buf).unwrap_or(host), *port)
             }
         };
         let md = Metadata {
