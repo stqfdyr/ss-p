@@ -279,9 +279,14 @@ async fn exchange(
     parse_response(&body, id, name, family).map_err(io::Error::other)
 }
 
-/// Lowercase without a trailing dot; `None` if too long.
+/// Lowercase without a trailing dot; `None` if too long or if another dot
+/// is left. Routing drops one final dot (`ssp_route::normalize_domain`), so
+/// `a.test..` is matched as `a.test.`: it must not resolve as `a.test`.
 fn normalize<'a>(name: &str, buf: &'a mut [u8; 255]) -> Option<&'a str> {
     let name = name.strip_suffix('.').unwrap_or(name);
+    if name.ends_with('.') {
+        return None;
+    }
     let out = buf.get_mut(..name.len())?;
     out.copy_from_slice(name.as_bytes());
     out.make_ascii_lowercase();
@@ -458,6 +463,14 @@ mod tests {
             }
             assert_eq!(count.get(), 1);
         });
+    }
+
+    #[test]
+    fn names_drop_only_one_final_dot() {
+        let mut buf = [0u8; 255];
+        assert_eq!(normalize("A.Test.", &mut buf), Some("a.test"));
+        assert_eq!(normalize("a.test..", &mut buf), None);
+        assert_eq!(normalize("..", &mut buf), None);
     }
 
     #[test]

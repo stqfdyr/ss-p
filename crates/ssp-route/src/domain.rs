@@ -59,7 +59,7 @@ impl DomainSet {
         self.suffix.shrink_to_fit();
     }
 
-    /// `domain` must be lowercase.
+    /// `domain` must be normalized (see [`normalize_domain`]).
     pub(crate) fn matches(&self, domain: &str) -> bool {
         if self.exact.contains(domain) || self.root.contains(domain) || self.suffix.contains(domain)
         {
