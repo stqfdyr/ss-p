@@ -1,8 +1,94 @@
 //! Replay protection: the TCP salt pool and the UDP packet ID window.
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    hash::{BuildHasher, Hasher, RandomState},
+};
 
 use crate::{ProtocolError, Salt};
+
+const HASH_K0: u64 = 0xa076_1d64_78bd_642f;
+const HASH_K1: u64 = 0xe703_7ed1_a0b4_28db;
+
+#[inline]
+fn folded_mul(a: u64, b: u64) -> u64 {
+    let r = u128::from(a) * u128::from(b);
+    let bytes = r.to_le_bytes();
+    let lo = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    lo ^ hi
+}
+
+/// Fast per-pool seeded hasher for authenticated random salts.
+#[derive(Debug, Clone)]
+struct SaltBuildHasher {
+    seed: u64,
+}
+
+impl SaltBuildHasher {
+    fn new() -> Self {
+        Self {
+            seed: RandomState::new().hash_one(0u64),
+        }
+    }
+}
+
+struct SaltHasher {
+    state: u64,
+}
+
+impl Hasher for SaltHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut s = self.state;
+        let mut rest = bytes;
+        while rest.len() >= 16 {
+            let a = u64::from_le_bytes([
+                rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
+            ]);
+            let b = u64::from_le_bytes([
+                rest[8], rest[9], rest[10], rest[11], rest[12], rest[13], rest[14], rest[15],
+            ]);
+            s = folded_mul(a ^ HASH_K0, b ^ s);
+            rest = &rest[16..];
+        }
+        if !rest.is_empty() {
+            let mut tail = [0u8; 16];
+            tail[..rest.len()].copy_from_slice(rest);
+            let a = u64::from_le_bytes([
+                tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
+            ]);
+            let b = u64::from_le_bytes([
+                tail[8], tail[9], tail[10], tail[11], tail[12], tail[13], tail[14], tail[15],
+            ]);
+            s = folded_mul(a ^ HASH_K1, b ^ s);
+        }
+        self.state = s;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.state = folded_mul(self.state ^ u64::from(i), HASH_K1);
+    }
+}
+
+impl BuildHasher for SaltBuildHasher {
+    type Hasher = SaltHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SaltHasher { state: self.seed }
+    }
+}
 
 /// How long a salt stays in one generation of the pool.
 const GENERATION_SECS: u64 = 60;
@@ -25,8 +111,8 @@ const GENERATION_SECS: u64 = 60;
 /// acceptable.
 #[derive(Debug)]
 pub struct SaltPool {
-    current: HashSet<Salt>,
-    previous: HashSet<Salt>,
+    current: HashSet<Salt, SaltBuildHasher>,
+    previous: HashSet<Salt, SaltBuildHasher>,
     generation_start: u64,
     capacity: usize,
 }
@@ -35,9 +121,10 @@ impl SaltPool {
     /// `capacity` bounds the entries of both generations together.
     #[must_use]
     pub fn new(capacity: usize, now: u64) -> Self {
+        let hasher = SaltBuildHasher::new();
         Self {
-            current: HashSet::new(),
-            previous: HashSet::new(),
+            current: HashSet::with_hasher(hasher.clone()),
+            previous: HashSet::with_hasher(hasher),
             generation_start: now,
             capacity,
         }
@@ -51,13 +138,19 @@ impl SaltPool {
     /// forgetting salts early would let replays through.
     pub fn check_and_insert(&mut self, salt: &Salt, now: u64) -> Result<(), ProtocolError> {
         self.rotate(now);
-        if self.current.contains(salt) || self.previous.contains(salt) {
+        if !self.previous.is_empty() && self.previous.contains(salt) {
             return Err(ProtocolError::Replay);
         }
         if self.len() >= self.capacity {
-            return Err(ProtocolError::ReplayPoolFull);
+            return if self.current.contains(salt) {
+                Err(ProtocolError::Replay)
+            } else {
+                Err(ProtocolError::ReplayPoolFull)
+            };
         }
-        self.current.insert(*salt);
+        if !self.current.insert(*salt) {
+            return Err(ProtocolError::Replay);
+        }
         Ok(())
     }
 
@@ -88,7 +181,11 @@ impl SaltPool {
             self.previous.clear();
             self.current.clear();
         } else {
-            self.previous = std::mem::take(&mut self.current);
+            std::mem::swap(&mut self.previous, &mut self.current);
+            self.current.clear();
+            if self.current.capacity() > self.previous.len().saturating_mul(4).max(64) {
+                self.current.shrink_to_fit();
+            }
         }
         self.generation_start = now;
     }
@@ -281,6 +378,31 @@ mod tests {
             pool.check_and_insert(&salt(3), 0),
             Err(ProtocolError::ReplayPoolFull)
         );
+    }
+
+    #[test]
+    fn salt_pool_handles_32_byte_salts_and_full_current_replay() {
+        let s32 = |n: u8| Salt::new(&[n; 32]);
+        let mut pool = SaltPool::new(2, 0);
+        pool.check_and_insert(&s32(1), 0).unwrap();
+        pool.check_and_insert(&s32(2), 0).unwrap();
+        // Full pool still reports Replay (not ReplayPoolFull) for a salt in current.
+        assert_eq!(
+            pool.check_and_insert(&s32(2), 10),
+            Err(ProtocolError::Replay)
+        );
+        assert_eq!(
+            pool.check_and_insert(&s32(3), 10),
+            Err(ProtocolError::ReplayPoolFull)
+        );
+        // Rotation moves both to previous and allows new salts once capacity grows.
+        pool.set_capacity(4);
+        pool.check_and_insert(&s32(3), 60).unwrap();
+        assert_eq!(
+            pool.check_and_insert(&s32(1), 119),
+            Err(ProtocolError::Replay)
+        );
+        pool.check_and_insert(&s32(1), 120).unwrap();
     }
 
     /// The server's sequence: pre-check, then record; both must agree.

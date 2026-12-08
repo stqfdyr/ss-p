@@ -13,7 +13,7 @@ use std::{net::IpAddr, sync::Arc};
 
 use crate::{
     Error, Metadata, Network, Protocol, Result, RuleSet,
-    domain::{DomainItems, DomainSet, MAX_DOMAIN_LEN, compile_regex, keywords},
+    domain::{DomainItems, DomainSetBuilder, MAX_DOMAIN_LEN, compile_regex, keywords},
     error::quoted,
     ip::{IpSet, IpSetBuilder, is_public, parse_prefix},
     port::{PortSet, PortSetBuilder},
@@ -281,7 +281,7 @@ impl DefaultRule {
             self.networks = Some(bits);
         }
         if !c.domain.is_empty() || !c.domain_suffix.is_empty() {
-            let mut set = DomainSet::default();
+            let mut set = DomainSetBuilder::with_capacity(c.domain.len() + c.domain_suffix.len());
             for d in c.domain {
                 check_domain_entry(d).map_err(|e| e.at("domain"))?;
                 set.add_domain(d);
@@ -290,8 +290,7 @@ impl DefaultRule {
                 check_domain_entry(d).map_err(|e| e.at("domain_suffix"))?;
                 set.add_suffix(d);
             }
-            set.shrink();
-            self.domain.get_or_insert_with(DomainItems::default).set = Some(set);
+            self.domain.get_or_insert_with(DomainItems::default).set = Some(set.build());
         }
         if !c.domain_keyword.is_empty() {
             self.domain

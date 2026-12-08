@@ -275,6 +275,13 @@ impl ResponseSealer {
         }
     }
 
+    /// Whether the next [`Self::seal`] will emit the response header (and
+    /// therefore needs the current wall-clock timestamp).
+    #[must_use]
+    pub const fn needs_head(&self) -> bool {
+        self.head.is_some()
+    }
+
     /// Bytes to reserve in front of the payload for the next [`Self::seal`].
     #[must_use]
     pub const fn prefix_len(&self) -> usize {

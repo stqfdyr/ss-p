@@ -22,7 +22,7 @@ const C_INT_LEN: libc::socklen_t = size_of::<libc::c_int>() as libc::socklen_t;
 const CA_NAME_MAX: usize = 16;
 
 /// Options for accepted and outbound TCP connections.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpOptions {
     /// Idle time before the first keepalive probe; `None` disables keepalive.
     pub keepalive: Option<Duration>,
@@ -122,6 +122,28 @@ pub fn configure_tcp(stream: &impl AsFd, options: &TcpOptions) -> io::Result<()>
             .with_interval(options.keepalive_interval)
             .with_retries(options.keepalive_retries);
         socket.set_tcp_keepalive(&keepalive)?;
+    }
+    Ok(())
+}
+
+/// Applies `TCP_NODELAY` and keepalive to a listening socket so Linux
+/// automatically inherits them on every accepted connection, saving per-accept
+/// `setsockopt` calls. Explicitly disables keepalive when `options.keepalive`
+/// is `None` so reloads can turn it off on an existing listener.
+///
+/// # Errors
+/// A setsockopt call failed.
+pub fn configure_tcp_listener(listener: &impl AsFd, options: &TcpOptions) -> io::Result<()> {
+    let socket = SockRef::from(listener);
+    socket.set_tcp_nodelay(true)?;
+    if let Some(idle) = options.keepalive {
+        let keepalive = TcpKeepalive::new()
+            .with_time(idle)
+            .with_interval(options.keepalive_interval)
+            .with_retries(options.keepalive_retries);
+        socket.set_tcp_keepalive(&keepalive)?;
+    } else {
+        socket.set_keepalive(false)?;
     }
     Ok(())
 }
@@ -344,6 +366,49 @@ mod tests {
         .unwrap();
         assert!(SockRef::from(&plain).tcp_nodelay().unwrap());
         assert!(!SockRef::from(&plain).keepalive().unwrap());
+    }
+
+    #[test]
+    fn listener_tcp_options_are_inherited_by_accepted_streams() {
+        let listener = tcp_listener("127.0.0.1:0".parse().unwrap(), 0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        configure_tcp_listener(
+            &listener,
+            &TcpOptions {
+                keepalive: Some(Duration::from_secs(45)),
+                keepalive_interval: Duration::from_secs(12),
+                keepalive_retries: 5,
+            },
+        )
+        .unwrap();
+        let _c1 = std::net::TcpStream::connect(addr).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let (s1, _) = listener.accept().unwrap();
+        let sr1 = SockRef::from(&s1);
+        assert!(sr1.tcp_nodelay().unwrap());
+        assert!(sr1.keepalive().unwrap());
+        assert_eq!(sr1.tcp_keepalive_time().unwrap(), Duration::from_secs(45));
+        assert_eq!(
+            sr1.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(12)
+        );
+        assert_eq!(sr1.tcp_keepalive_retries().unwrap(), 5);
+
+        // Reload turning keepalive off propagates to newly accepted connections.
+        configure_tcp_listener(
+            &listener,
+            &TcpOptions {
+                keepalive: None,
+                keepalive_interval: Duration::from_secs(12),
+                keepalive_retries: 5,
+            },
+        )
+        .unwrap();
+        let _c2 = std::net::TcpStream::connect(addr).unwrap();
+        let (s2, _) = listener.accept().unwrap();
+        let sr2 = SockRef::from(&s2);
+        assert!(sr2.tcp_nodelay().unwrap());
+        assert!(!sr2.keepalive().unwrap());
     }
 
     #[test]

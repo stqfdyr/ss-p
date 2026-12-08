@@ -159,6 +159,38 @@ impl FloodGuard {
 /// A protocol found by sniffing, with the lowercase host it names.
 pub(crate) type Sniffed = (Protocol, Option<Box<str>>);
 
+fn match_rule<'a>(
+    router: &'a ssp_route::Router,
+    from: usize,
+    network: Network,
+    source: SocketAddr,
+    target: &Target,
+    sniffed: Option<&Sniffed>,
+    resolved: &[IpAddr],
+) -> Option<(usize, &'a Action)> {
+    let mut buf = [0u8; MAX_DOMAIN_LEN];
+    let destination = match target {
+        Target::Ip(addr) => Destination::Ip(*addr),
+        Target::Domain(host, port) => {
+            Destination::Domain(normalize_domain(host, &mut buf).unwrap_or(host), *port)
+        }
+    };
+    let md = Metadata {
+        network,
+        source: unmap(source),
+        destination,
+        sniffed_domain: sniffed.and_then(|(_, d)| d.as_deref()),
+        protocol: sniffed.map(|(p, _)| *p),
+        resolved,
+    };
+    router.first_match(from, &md)
+}
+
+fn normalized_host(host: &str) -> String {
+    let mut buf = [0u8; MAX_DOMAIN_LEN];
+    normalize_domain(host, &mut buf).unwrap_or(host).to_owned()
+}
+
 /// Runs the rules for one destination. `sniff` carries out a `sniff` rule on
 /// the client's first data; it runs only when such a rule is reached, and
 /// only until it finds something; its error ends the decision. Route
@@ -174,7 +206,6 @@ pub(crate) async fn decide<E>(
 ) -> Result<Decision, E> {
     let route = &live.config.route;
     let router = live.router();
-    let mut buf = [0u8; MAX_DOMAIN_LEN];
     let mut target = target.clone();
     let mut options = RouteOptions::default();
     let mut resolved: Option<Addrs> = None;
@@ -183,21 +214,16 @@ pub(crate) async fn decide<E>(
     let mut from = 0;
     let (verdict, rule) = 'decided: {
         let (outbound, rule) = loop {
-            let destination = match &target {
-                Target::Ip(addr) => Destination::Ip(*addr),
-                Target::Domain(host, port) => {
-                    Destination::Domain(normalize_domain(host, &mut buf).unwrap_or(host), *port)
-                }
-            };
-            let md = Metadata {
+            let matched = match_rule(
+                &router,
+                from,
                 network,
-                source: unmap(source),
-                destination,
-                sniffed_domain: sniffed.as_ref().and_then(|(_, d)| d.as_deref()),
-                protocol: sniffed.as_ref().map(|(p, _)| *p),
-                resolved: resolved.as_deref().unwrap_or(&[]),
-            };
-            let Some((index, action)) = router.first_match(from, &md) else {
+                source,
+                &target,
+                sniffed.as_ref(),
+                resolved.as_deref().unwrap_or(&[]),
+            );
+            let Some((index, action)) = matched else {
                 note(&mut trace, || {
                     format!("final: {}", OUTBOUNDS[route.final_outbound])
                 });
@@ -221,9 +247,10 @@ pub(crate) async fn decide<E>(
                     break 'decided (Verdict::Reject(method), Some(index));
                 }
                 Action::Resolve(r) => {
-                    if let Destination::Domain(name, _) = destination {
+                    if let Target::Domain(host, _) = &target {
+                        let name = normalized_host(host);
                         strategy = r.strategy;
-                        match resolve(live, name, r).await {
+                        match resolve(live, &name, r).await {
                             Ok(addrs) => {
                                 note(&mut trace, || format!("  resolved: {addrs:?}"));
                                 resolved = Some(addrs);

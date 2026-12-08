@@ -1,36 +1,119 @@
 //! Domain matching: exact names, suffixes, keywords and regular expressions.
 
-use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 
 use regex::RegexSet;
 
 use crate::{Error, Result, error::quoted};
 
-/// The three kinds of key sing-box's domain matcher stores. Keys are kept
-/// ASCII-lowercase and without final dots, the form names are matched in
-/// (see [`normalize_domain`]): an entry written with capitals or as a
-/// fully qualified name would otherwise never match (sing-box keeps both as
-/// written).
-///
-/// - exact: `domain` entries.
-/// - root suffix: `domain_suffix` without a leading dot; matches the name
-///   itself and every subdomain (`example.com` matches `a.example.com`, not
-///   `aexample.com`).
-/// - string suffix: `domain_suffix` with a leading dot, and the legacy
-///   `.srs` v1 encoding; matches any name ending in the string.
+const KIND_EXACT: u8 = 1;
+const KIND_ROOT: u8 = 2;
+const KIND_SUFFIX: u8 = 4;
+
+// Packed 64-bit hash table slot (0 means empty; valid entries have kind != 0):
+// - bits  0..3  (3 bits):  kind bitmask (exact | root | suffix)
+// - bits  3..12 (9 bits):  key byte length (up to 511)
+// - bits 12..40 (28 bits): byte offset into `arena` (up to 256 MiB)
+// - bits 40..64 (24 bits): top 24 bits of 64-bit hash (fast-reject fingerprint)
+const KIND_MASK: u64 = 0x7;
+const LEN_SHIFT: u32 = 3;
+const LEN_BITS: u32 = 9;
+const MAX_SLOT_LEN: usize = (1 << LEN_BITS) - 1;
+const LEN_MASK: u64 = (1 << LEN_BITS) - 1;
+const OFF_SHIFT: u32 = 12;
+const OFF_BITS: u32 = 28;
+const MAX_SLOT_OFF: usize = (1 << OFF_BITS) - 1;
+const OFF_MASK: u64 = (1 << OFF_BITS) - 1;
+const TAG_SHIFT: u32 = 40;
+const TAG_MASK: u64 = u64::MAX << TAG_SHIFT;
+const TAG_LEN_MASK: u64 = TAG_MASK | (LEN_MASK << LEN_SHIFT);
+
+const HASH_K0: u64 = 0xa076_1d64_78bd_642f;
+const HASH_K1: u64 = 0xe703_7ed1_a0b4_28db;
+
+#[inline]
+fn folded_mul(a: u64, b: u64) -> u64 {
+    let r = u128::from(a) * u128::from(b);
+    let bytes = r.to_le_bytes();
+    let lo = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    lo ^ hi
+}
+
+#[inline]
+fn read_u64_le(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+#[inline]
+fn read_u32_le(b: &[u8]) -> u64 {
+    u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Fast, per-set seeded 64-bit hash (wyhash-style 128-bit folded multiply).
+/// Keys are immutable after build, and each set gets a fresh random seed.
+#[inline]
+fn hash_bytes(bytes: &[u8], seed: u64) -> u64 {
+    let len = bytes.len();
+    let mut s = seed ^ folded_mul(seed ^ HASH_K0, HASH_K1);
+    let (a, b) = if len <= 16 {
+        if len >= 4 {
+            let mid = (len >> 3) << 2;
+            let lo = (read_u32_le(bytes) << 32) | read_u32_le(&bytes[mid..]);
+            let hi = (read_u32_le(&bytes[len - 4..]) << 32) | read_u32_le(&bytes[len - 4 - mid..]);
+            (lo, hi)
+        } else if len > 0 {
+            let v = (u64::from(bytes[0]) << 16)
+                | (u64::from(bytes[len >> 1]) << 8)
+                | u64::from(bytes[len - 1]);
+            (v, 0)
+        } else {
+            (0, 0)
+        }
+    } else {
+        let mut rest = bytes;
+        while rest.len() > 16 {
+            s = folded_mul(read_u64_le(rest) ^ HASH_K1, read_u64_le(&rest[8..]) ^ s);
+            rest = &rest[16..];
+        }
+        (
+            read_u64_le(&bytes[len - 16..]),
+            read_u64_le(&bytes[len - 8..]),
+        )
+    };
+    let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+    folded_mul(HASH_K1 ^ len_u64, folded_mul(a ^ HASH_K1, b ^ s))
+}
+
+/// Builder for [`DomainSet`]: accumulates normalized keys in one contiguous
+/// arena and compiles them into a single packed open-addressing table.
 #[derive(Debug, Default)]
-pub(crate) struct DomainSet {
-    exact: HashSet<Box<str>>,
-    root: HashSet<Box<str>>,
-    suffix: HashSet<Box<str>>,
-    /// Some string suffix does not start with a dot (only crafted `.srs`
-    /// files have these), so every position must be tried, not only dots.
+pub(crate) struct DomainSetBuilder {
+    arena: Vec<u8>,
+    entries: Vec<(u32, u16, u8)>,
+    overflow: Vec<(Box<str>, u8)>,
+    kinds: u8,
     suffix_any_start: bool,
 }
 
-impl DomainSet {
+impl DomainSetBuilder {
+    pub(crate) fn with_capacity(entries: usize) -> Self {
+        Self {
+            // Typical domain key is ~16 bytes; pre-sizing avoids repeated reallocs.
+            arena: Vec::with_capacity(entries.saturating_mul(16).min(4 << 20)),
+            entries: Vec::with_capacity(entries),
+            overflow: Vec::new(),
+            kinds: 0,
+            suffix_any_start: false,
+        }
+    }
+
     pub(crate) fn add_domain(&mut self, domain: &str) {
-        self.exact.insert(key(domain));
+        self.add(domain, KIND_EXACT);
     }
 
     /// A `domain_suffix` entry as written in rules.
@@ -43,57 +126,221 @@ impl DomainSet {
     }
 
     pub(crate) fn add_root_suffix(&mut self, suffix: &str) {
-        self.root.insert(key(suffix));
+        self.add(suffix, KIND_ROOT);
     }
 
     pub(crate) fn add_string_suffix(&mut self, suffix: &str) {
         if !suffix.starts_with('.') {
             self.suffix_any_start = true;
         }
-        self.suffix.insert(key(suffix));
+        self.add(suffix, KIND_SUFFIX);
     }
 
-    pub(crate) fn shrink(&mut self) {
-        self.exact.shrink_to_fit();
-        self.root.shrink_to_fit();
-        self.suffix.shrink_to_fit();
+    fn add(&mut self, entry: &str, kind: u8) {
+        self.kinds |= kind;
+        let trimmed = without_final_dots(entry);
+        let len = trimmed.len();
+        let off = self.arena.len();
+        if len <= MAX_SLOT_LEN
+            && off <= MAX_SLOT_OFF
+            && let (Ok(off_u32), Ok(len_u16)) = (u32::try_from(off), u16::try_from(len))
+        {
+            self.arena
+                .extend(trimmed.bytes().map(|b| b.to_ascii_lowercase()));
+            self.entries.push((off_u32, len_u16, kind));
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase().into_boxed_str();
+        if let Some((_, existing)) = self.overflow.iter_mut().find(|(s, _)| *s == lower) {
+            *existing |= kind;
+        } else {
+            self.overflow.push((lower, kind));
+        }
+    }
+
+    pub(crate) fn build(self) -> DomainSet {
+        let mut min_len = usize::MAX;
+        let mut max_len = 0usize;
+        for &(_, len_u16, _) in &self.entries {
+            let l = usize::from(len_u16);
+            min_len = min_len.min(l);
+            max_len = max_len.max(l);
+        }
+        for (s, _) in &self.overflow {
+            min_len = min_len.min(s.len());
+            max_len = max_len.max(s.len());
+        }
+        if min_len == usize::MAX {
+            min_len = 0;
+        }
+        let seed = RandomState::new().hash_one(0u64);
+        if self.entries.is_empty() {
+            return DomainSet {
+                arena: Box::default(),
+                table: Box::default(),
+                overflow: self.overflow.into_boxed_slice(),
+                seed,
+                min_len: u16::try_from(min_len).unwrap_or(u16::MAX),
+                max_len: u16::try_from(max_len).unwrap_or(u16::MAX),
+                kinds: self.kinds,
+                suffix_any_start: self.suffix_any_start,
+            };
+        }
+        // Keep load factor <= 75% (and at least one empty slot) for short probes.
+        let min_slots = self
+            .entries
+            .len()
+            .saturating_mul(4)
+            .div_ceil(3)
+            .max(self.entries.len() + 1);
+        let cap = min_slots.next_power_of_two().max(4);
+        let mask = cap - 1;
+        let mut table = vec![0u64; cap].into_boxed_slice();
+        let arena = self.arena.into_boxed_slice();
+        let mask_u64 = u64::try_from(mask).unwrap_or(u64::MAX);
+        for (off_u32, len_u16, kind) in self.entries {
+            let off = usize::try_from(off_u32).unwrap_or(0);
+            let len = usize::from(len_u16);
+            let bytes = &arena[off..off + len];
+            let h = hash_bytes(bytes, seed);
+            let tag_len = (h & TAG_MASK) | (u64::from(len_u16) << LEN_SHIFT);
+            let packed = tag_len | (u64::from(off_u32) << OFF_SHIFT) | u64::from(kind);
+            let mut idx = usize::try_from(h & mask_u64).unwrap_or(0);
+            loop {
+                let slot = table[idx];
+                if slot == 0 {
+                    table[idx] = packed;
+                    break;
+                }
+                if (slot & TAG_LEN_MASK) == tag_len {
+                    let s_off = usize::try_from((slot >> OFF_SHIFT) & OFF_MASK).unwrap_or(0);
+                    if arena.get(s_off..s_off + len) == Some(bytes) {
+                        table[idx] = slot | u64::from(kind);
+                        break;
+                    }
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        DomainSet {
+            arena,
+            table,
+            overflow: self.overflow.into_boxed_slice(),
+            seed,
+            min_len: u16::try_from(min_len).unwrap_or(u16::MAX),
+            max_len: u16::try_from(max_len).unwrap_or(u16::MAX),
+            kinds: self.kinds,
+            suffix_any_start: self.suffix_any_start,
+        }
+    }
+}
+
+/// The three kinds of key sing-box's domain matcher stores, packed into one
+/// contiguous byte arena and one flat fingerprint-tagged open-addressing table.
+/// Keys are kept ASCII-lowercase and without final dots, the form names are
+/// matched in (see [`normalize_domain`]): an entry written with capitals or as
+/// a fully qualified name would otherwise never match (sing-box keeps both as
+/// written).
+///
+/// - exact: `domain` entries.
+/// - root suffix: `domain_suffix` without a leading dot; matches the name
+///   itself and every subdomain (`example.com` matches `a.example.com`, not
+///   `aexample.com`).
+/// - string suffix: `domain_suffix` with a leading dot, and the legacy
+///   `.srs` v1 encoding; matches any name ending in the string.
+#[derive(Debug, Default)]
+pub(crate) struct DomainSet {
+    arena: Box<[u8]>,
+    table: Box<[u64]>,
+    overflow: Box<[(Box<str>, u8)]>,
+    seed: u64,
+    min_len: u16,
+    max_len: u16,
+    kinds: u8,
+    /// Some string suffix does not start with a dot (only crafted `.srs`
+    /// files have these), so every position must be tried, not only dots.
+    suffix_any_start: bool,
+}
+
+impl DomainSet {
+    #[inline]
+    fn lookup(&self, domain: &str) -> u8 {
+        let bytes = domain.as_bytes();
+        let len = bytes.len();
+        if len < usize::from(self.min_len) || len > usize::from(self.max_len) {
+            return 0;
+        }
+        if !self.table.is_empty() && len <= MAX_SLOT_LEN {
+            let h = hash_bytes(bytes, self.seed);
+            let len_u64 = u64::try_from(len).unwrap_or(0);
+            let tag_len = (h & TAG_MASK) | (len_u64 << LEN_SHIFT);
+            let mask = self.table.len() - 1;
+            let mask_u64 = u64::try_from(mask).unwrap_or(u64::MAX);
+            let mut idx = usize::try_from(h & mask_u64).unwrap_or(0);
+            loop {
+                let slot = self.table[idx];
+                if slot == 0 {
+                    break;
+                }
+                if (slot & TAG_LEN_MASK) == tag_len {
+                    let off = usize::try_from((slot >> OFF_SHIFT) & OFF_MASK).unwrap_or(0);
+                    if self.arena.get(off..off + len) == Some(bytes) {
+                        return u8::try_from(slot & KIND_MASK).unwrap_or(0);
+                    }
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        if !self.overflow.is_empty()
+            && let Some((_, kind)) = self.overflow.iter().find(|(s, _)| &**s == domain)
+        {
+            return *kind;
+        }
+        0
     }
 
     /// `domain` must be normalized (see [`normalize_domain`]).
     pub(crate) fn matches(&self, domain: &str) -> bool {
-        if self.exact.contains(domain) || self.root.contains(domain) || self.suffix.contains(domain)
-        {
+        let min_len = usize::from(self.min_len);
+        if self.kinds == 0 || domain.len() < min_len {
+            return false;
+        }
+        // Any kind (exact, root suffix, or string suffix) matches the full name.
+        if self.lookup(domain) != 0 {
             return true;
         }
-        let check_root = !self.root.is_empty();
-        let check_suffix = !self.suffix.is_empty();
+        let check_root = self.kinds & KIND_ROOT != 0;
+        let check_suffix = self.kinds & KIND_SUFFIX != 0;
+        if !check_root && !check_suffix {
+            return false;
+        }
         if self.suffix_any_start
             && domain
                 .char_indices()
                 .skip(1)
-                .any(|(i, _)| self.suffix.contains(&domain[i..]))
+                .take_while(|&(i, _)| domain.len() - i >= min_len)
+                .any(|(i, _)| self.lookup(&domain[i..]) & KIND_SUFFIX != 0)
         {
             return true;
         }
+        let check_dot_suffix = check_suffix && !self.suffix_any_start;
         for (i, byte) in domain.bytes().enumerate() {
             if byte != b'.' {
                 continue;
             }
-            if check_root && self.root.contains(&domain[i + 1..]) {
+            let rem = domain.len() - i;
+            if rem < min_len {
+                break;
+            }
+            if check_root && rem > min_len && self.lookup(&domain[i + 1..]) & KIND_ROOT != 0 {
                 return true;
             }
-            if check_suffix && !self.suffix_any_start && self.suffix.contains(&domain[i..]) {
+            if check_dot_suffix && self.lookup(&domain[i..]) & KIND_SUFFIX != 0 {
                 return true;
             }
         }
         false
     }
-}
-
-fn key(entry: &str) -> Box<str> {
-    without_final_dots(entry)
-        .to_ascii_lowercase()
-        .into_boxed_str()
 }
 
 /// `name` without its final dots, unless that leaves it empty: `.` stays
@@ -261,14 +508,14 @@ mod tests {
     }
 
     fn set(domains: &[&str], suffixes: &[&str]) -> DomainSet {
-        let mut s = DomainSet::default();
+        let mut s = DomainSetBuilder::default();
         for d in domains {
             s.add_domain(d);
         }
         for d in suffixes {
             s.add_suffix(d);
         }
-        s
+        s.build()
     }
 
     #[test]
@@ -303,8 +550,12 @@ mod tests {
 
     #[test]
     fn entries_are_lowercased() {
-        let mut s = set(&["Exact.ORG"], &["Example.COM", ".Sub.Net"]);
-        s.add_string_suffix("AMPLE.io");
+        let mut b = DomainSetBuilder::default();
+        b.add_domain("Exact.ORG");
+        b.add_suffix("Example.COM");
+        b.add_suffix(".Sub.Net");
+        b.add_string_suffix("AMPLE.io");
+        let s = b.build();
         for name in ["exact.org", "a.example.com", "x.sub.net", "example.io"] {
             assert!(s.matches(name), "{name}");
         }
@@ -315,11 +566,47 @@ mod tests {
 
     #[test]
     fn suffix_without_dot_matches_any_ending() {
-        let mut s = DomainSet::default();
-        s.add_string_suffix("ample.com");
+        let mut b = DomainSetBuilder::default();
+        b.add_string_suffix("ample.com");
+        let s = b.build();
         assert!(s.matches("example.com"));
         assert!(s.matches("ample.com"));
         assert!(!s.matches("mple.com"));
+    }
+
+    #[test]
+    fn compact_domain_set_merges_kinds_and_covers_all_key_lengths() {
+        // Exercise empty set, every hash length branch (1..=64 bytes), kind
+        // merging when the same key is added under multiple kinds, length
+        // pruning, and the >511-byte overflow fallback.
+        let empty = DomainSetBuilder::default().build();
+        assert!(!empty.matches("example.com"));
+        assert!(!empty.matches(""));
+
+        let mut b = DomainSetBuilder::with_capacity(128);
+        b.add_domain("merge.test");
+        b.add_root_suffix("merge.test");
+        b.add_string_suffix(".dot.test");
+        for len in [1, 2, 3, 4, 7, 8, 12, 15, 16, 17, 24, 31, 32, 48, 63] {
+            let name = format!("{}.k", "a".repeat(len));
+            b.add_domain(&name);
+        }
+        let over = "x".repeat(520);
+        b.add_domain(&over);
+        let s = b.build();
+
+        assert!(s.matches("merge.test"));
+        assert!(s.matches("sub.merge.test"));
+        assert!(s.matches("a.dot.test"));
+        assert!(!s.matches("dot.test"));
+        assert!(!s.matches("z")); // pruned by min_len
+        for len in [1, 2, 3, 4, 7, 8, 12, 15, 16, 17, 24, 31, 32, 48, 63] {
+            let name = format!("{}.k", "a".repeat(len));
+            assert!(s.matches(&name), "len {len}");
+            assert!(!s.matches(&format!("x.{name}")), "exact only len {len}");
+        }
+        assert!(s.matches(&over));
+        assert!(!s.matches(&format!("{over}y")));
     }
 
     #[test]

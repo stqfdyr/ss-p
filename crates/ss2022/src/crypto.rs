@@ -56,15 +56,19 @@ fn open_with(key: &LessSafeKey, nonce: [u8; 12], buf: &mut [u8]) -> Result<usize
 
 /// One direction of a TCP stream: session subkey plus the u96 little-endian
 /// nonce counter, incremented after every chunk (SIP022 3.1.1).
+///
+/// The `LessSafeKey` (~544 B, 64-byte aligned) is boxed so `RequestHead`,
+/// `ChunkReader` and `ResponseSealer` stay small when moved across async
+/// state machines.
 pub(crate) struct StreamCipher {
-    key: LessSafeKey,
+    key: Box<LessSafeKey>,
     counter: u64,
 }
 
 impl StreamCipher {
     pub(crate) fn new(psk: &Psk, salt: &[u8]) -> Self {
         Self {
-            key: subkey(psk, salt),
+            key: Box::new(subkey(psk, salt)),
             counter: 0,
         }
     }

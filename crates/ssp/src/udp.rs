@@ -23,6 +23,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     convert::Infallible,
+    hash::{BuildHasher, Hasher, RandomState},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     rc::{Rc, Weak},
@@ -103,13 +104,69 @@ const MAX_REPLY_PAYLOAD: usize = MAX_DATAGRAM - REPLY_PREFIX_MAX - TAG_LEN;
 const ANY_V4: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 const ANY_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
 
+const HASH_K: u64 = 0xe703_7ed1_a0b4_28db;
+
+/// Fast per-relay seeded hasher for 64-bit decrypted session IDs.
+#[derive(Clone)]
+struct U64BuildHasher {
+    seed: u64,
+}
+
+impl U64BuildHasher {
+    fn new() -> Self {
+        Self {
+            seed: RandomState::new().hash_one(0u64),
+        }
+    }
+}
+
+struct U64Hasher {
+    state: u64,
+}
+
+impl Hasher for U64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state = self.state.wrapping_mul(HASH_K) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let r = u128::from(i ^ self.state) * u128::from(HASH_K);
+        let bytes = r.to_le_bytes();
+        let lo = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        self.state = lo ^ hi;
+    }
+}
+
+impl BuildHasher for U64BuildHasher {
+    type Hasher = U64Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        U64Hasher { state: self.seed }
+    }
+}
+
 /// The sessions of every listener and what their tasks share.
 pub(crate) struct Relay {
-    sessions: RefCell<HashMap<u64, Rc<Session>>>,
+    sessions: RefCell<HashMap<u64, Rc<Session>, U64BuildHasher>>,
     /// Replay windows of sessions ended early (`ssp conns close`, a listener
     /// closing), kept until `SESSION_KEEP` after their last packet: a
     /// replayed packet must not open a new session (SIP022 3.2.4).
-    closed: RefCell<HashMap<u64, Closed>>,
+    closed: RefCell<HashMap<u64, Closed, U64BuildHasher>>,
     /// While every session is recent, no eviction can succeed before this.
     full_until: Cell<Option<Instant>>,
     /// The reply buffer every session's reply task shares. It is only
@@ -129,9 +186,10 @@ struct Closed {
 
 impl Relay {
     pub(crate) fn new() -> Self {
+        let hasher = U64BuildHasher::new();
         Self {
-            sessions: RefCell::default(),
-            closed: RefCell::default(),
+            sessions: RefCell::new(HashMap::with_hasher(hasher.clone())),
+            closed: RefCell::new(HashMap::with_hasher(hasher)),
             full_until: Cell::new(None),
             scratch: RefCell::new(
                 vec![0u8; REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD + TAG_LEN].into_boxed_slice(),
@@ -301,14 +359,14 @@ impl Session {
     /// Sends one datagram to a routed destination, opening the outbound
     /// socket if it is closed. A full send buffer drops the datagram rather
     /// than stalling every session.
-    fn send(self: &Rc<Self>, server: &Rc<Server>, route: Route, payload: &[u8]) {
+    fn send(self: &Rc<Self>, server: &Rc<Server>, route: Route, payload: &[u8], now: Instant) {
         let mut slot = self.outbound.borrow_mut();
         let outbound = match &mut *slot {
             Some(outbound) => {
                 outbound.timeout = outbound.timeout.max(route.timeout);
                 outbound
             }
-            empty @ None => match self.open_outbound(server, route.timeout) {
+            empty @ None => match self.open_outbound(server, route.timeout, now) {
                 Ok(outbound) => empty.insert(outbound),
                 Err(e) => {
                     debug!(id = self.id, error = %e, "udp outbound socket");
@@ -324,7 +382,7 @@ impl Session {
             Ok(_) => {
                 add(&server.stats.bytes_up, payload.len());
                 add(&self.up, payload.len());
-                outbound.last_active.set(Instant::now());
+                outbound.last_active.set(now);
             }
             Err(e) => debug!(id = self.id, to = %route.addr, error = %e, "udp send failed"),
         }
@@ -334,6 +392,7 @@ impl Session {
         self: &Rc<Self>,
         server: &Rc<Server>,
         timeout: Duration,
+        now: Instant,
     ) -> io::Result<Outbound> {
         let any = if server.udp.dual_stack {
             ANY_V6
@@ -341,7 +400,7 @@ impl Session {
             ANY_V4
         };
         let socket = Rc::new(UdpSocket::from_std(ssp_net::udp_socket(any)?)?);
-        let last_active = Rc::new(Cell::new(Instant::now()));
+        let last_active = Rc::new(Cell::new(now));
         let replies = tokio::task::spawn_local(replies(
             Rc::downgrade(server),
             Rc::downgrade(self),
@@ -567,14 +626,20 @@ fn handle(
         *session.listener.borrow_mut() = Rc::downgrade(listener);
     }
     session.last_seen.set(now);
-    forward(server, &session, &request.target, request.payload);
+    forward(server, &session, &request.target, request.payload, now);
     Ok(())
 }
 
-fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, payload: &[u8]) {
+fn forward(
+    server: &Rc<Server>,
+    session: &Rc<Session>,
+    target: &Address<'_>,
+    payload: &[u8],
+    now: Instant,
+) {
     if let Some(memo) = recall(&session.memo.borrow(), target) {
         if let Some(route) = memo.route {
-            session.send(server, route, payload);
+            session.send(server, route, payload, now);
         }
         return;
     }
@@ -671,8 +736,9 @@ async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) 
     );
     remember(&mut session.memo.borrow_mut(), target, route);
     if let Some(route) = route {
+        let now = Instant::now();
         for packet in &pending.queue.borrow().packets {
-            session.send(&server, route, packet);
+            session.send(&server, route, packet, now);
         }
     }
 }
@@ -1029,6 +1095,8 @@ async fn replies(
         };
         let live = server.live();
         let mut buf = server.udp.scratch.borrow_mut();
+        // Reuse one clock pair across packets drained in the same wakeup.
+        let mut times: Option<(u64, Instant)> = None;
         // Drain everything queued; try_recv_from clears readiness on WouldBlock.
         loop {
             // One byte more than a reply may carry: a longer datagram is
@@ -1044,7 +1112,8 @@ async fn replies(
                     break;
                 }
             };
-            last_active.set(Instant::now());
+            let (wall, now) = *times.get_or_insert_with(clocks);
+            last_active.set(now);
             if n > MAX_REPLY_PAYLOAD {
                 debug!(id = session.id, from = %unmap(from), "udp reply too long: dropped");
                 continue;
@@ -1063,13 +1132,7 @@ async fn replies(
                 padding_len: 0,
             };
             let frame = &mut buf[start..REPLY_PREFIX_MAX + n + TAG_LEN];
-            seal_server_packet(
-                &live.header_key,
-                &session.server_key,
-                &header,
-                unix_time(),
-                frame,
-            );
+            seal_server_packet(&live.header_key, &session.server_key, &header, wall, frame);
             let client = session.client.get();
             // A full send buffer drops the datagram, as the network would.
             let Some(listener) = session.listener.borrow().upgrade() else {

@@ -3,22 +3,22 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    io,
+    io::{self, IoSlice},
     net::SocketAddr,
-    ops::Range,
+    ops::{Deref, DerefMut, Range},
     rc::{Rc, Weak},
     time::Duration,
 };
 
 use ss2022::{
-    Salt, TAG_LEN,
+    Method, Salt, TAG_LEN,
     tcp::{
         Chunk, ChunkReader, LENGTH_CHUNK_LEN, MAX_CHUNK_PAYLOAD, RequestHead, ResponseSealer,
         request_fixed_len, response_fixed_len,
     },
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{
         TcpListener, TcpStream,
         tcp::{ReadHalf, WriteHalf},
@@ -43,13 +43,164 @@ use crate::{
     target::{Target, unmap},
 };
 
+/// Initial per-connection buffer size: fits request/response heads and short
+/// exchanges without touching large mmap-backed buffers; promoted on demand.
+const INITIAL_BUF: usize = 4 * 1024;
 /// Read-ahead capacity: one maximum chunk, the next length chunk, and slack
 /// so a read can pull several small chunks at once.
 const READ_AHEAD: usize = MAX_CHUNK_PAYLOAD + TAG_LEN + LENGTH_CHUNK_LEN + 16 * 1024;
+/// Full downstream chunk buffer, large enough for either AES-128 or AES-256.
+const MAX_DOWN_BUF: usize = response_fixed_len(Method::Aes256Gcm) + MAX_CHUNK_PAYLOAD + TAG_LEN;
+const MAX_SMALL_POOL: usize = 64;
+const MAX_LARGE_UP_POOL: usize = 8;
+const MAX_LARGE_DOWN_POOL: usize = 8;
+/// Maximum decrypted chunks coalesced into one `writev` call in `pump_up`.
+const MAX_WRITE_BATCH: usize = 8;
+
 const _: () = assert!(
     READ_AHEAD >= MAX_CHUNK_PAYLOAD + TAG_LEN,
     "ReadAhead::fill needs room for the largest chunk"
 );
+const _: () = assert!(
+    INITIAL_BUF >= response_fixed_len(Method::Aes256Gcm) + 1 + TAG_LEN,
+    "initial downstream buffer holds a response header and at least one payload byte"
+);
+
+/// Single-threaded tiered buffer pool so short connections reuse hot 4 KiB
+/// pages instead of repeatedly invoking mmap/munmap and zero-filling pages.
+#[derive(Default)]
+pub(crate) struct BufPool {
+    small: RefCell<Vec<Box<[u8]>>>,
+    large_up: RefCell<Vec<Box<[u8]>>>,
+    large_down: RefCell<Vec<Box<[u8]>>>,
+}
+
+impl BufPool {
+    fn take_small(self: &Rc<Self>) -> PooledBuf {
+        let buf = self
+            .small
+            .borrow_mut()
+            .pop()
+            .unwrap_or_else(|| vec![0u8; INITIAL_BUF].into_boxed_slice());
+        PooledBuf {
+            buf,
+            pool: Some(Rc::clone(self)),
+        }
+    }
+
+    fn take_large_up(self: &Rc<Self>) -> PooledBuf {
+        let buf = self
+            .large_up
+            .borrow_mut()
+            .pop()
+            .unwrap_or_else(|| vec![0u8; READ_AHEAD].into_boxed_slice());
+        PooledBuf {
+            buf,
+            pool: Some(Rc::clone(self)),
+        }
+    }
+
+    fn take_large_down(self: &Rc<Self>) -> PooledBuf {
+        let buf = self
+            .large_down
+            .borrow_mut()
+            .pop()
+            .unwrap_or_else(|| vec![0u8; MAX_DOWN_BUF].into_boxed_slice());
+        PooledBuf {
+            buf,
+            pool: Some(Rc::clone(self)),
+        }
+    }
+
+    fn put(&self, buf: Box<[u8]>) {
+        match buf.len() {
+            INITIAL_BUF => {
+                let mut pool = self.small.borrow_mut();
+                if pool.len() < MAX_SMALL_POOL {
+                    pool.push(buf);
+                }
+            }
+            READ_AHEAD => {
+                let mut pool = self.large_up.borrow_mut();
+                if pool.len() < MAX_LARGE_UP_POOL {
+                    pool.push(buf);
+                }
+            }
+            MAX_DOWN_BUF => {
+                let mut pool = self.large_down.borrow_mut();
+                if pool.len() < MAX_LARGE_DOWN_POOL {
+                    pool.push(buf);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct PooledBuf {
+    buf: Box<[u8]>,
+    pool: Option<Rc<BufPool>>,
+}
+
+impl PooledBuf {
+    #[cfg(test)]
+    fn unpooled(size: usize) -> Self {
+        Self {
+            buf: vec![0u8; size].into_boxed_slice(),
+            pool: None,
+        }
+    }
+}
+
+impl Deref for PooledBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl DerefMut for PooledBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.put(std::mem::take(&mut self.buf));
+        }
+    }
+}
+
+/// Guards an unauthenticated TCP stream so any early exit (closed, rejected,
+/// evicted or shutdown abort) sets `SO_LINGER(0)` and closes with RST
+/// (SIP022 3.1.4, strategy 1), while authenticated streams skip both
+/// `setsockopt` calls.
+struct UnauthStream(Option<TcpStream>);
+
+impl UnauthStream {
+    const fn new(stream: TcpStream) -> Self {
+        Self(Some(stream))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut TcpStream> {
+        self.0.as_mut()
+    }
+
+    fn into_authenticated(mut self) -> Option<TcpStream> {
+        self.0.take()
+    }
+}
+
+impl Drop for UnauthStream {
+    fn drop(&mut self) {
+        if let Some(stream) = self.0.take() {
+            let _ = ssp_net::set_linger_zero(&stream);
+        }
+    }
+}
 
 pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
     loop {
@@ -65,23 +216,20 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
         let live = server.live();
         let stats = &server.stats;
         stats.tcp_accepted.set(stats.tcp_accepted.get() + 1);
-        // Until it authenticates, however the connection ends it ends with RST
-        // (SIP022 3.1.4, strategy 1); `serve` clears this after the handshake.
-        let _ = ssp_net::set_linger_zero(&stream);
         if stats.tcp_open.get() >= live.config.limits.max_connections {
             match server.tcp_pending.evict() {
                 Some(Stage::Handshake) => stats.tcp_rejected.add(Reject::Limit),
                 // Already counted under the reason it was rejected for.
                 Some(Stage::Held) => {}
                 None => {
+                    let _ = ssp_net::set_linger_zero(&stream);
                     stats.tcp_rejected.add(Reject::Limit);
                     continue;
                 }
             }
         }
-        if let Err(e) = ssp_net::configure_tcp(&stream, &live.tcp_options) {
-            debug!(error = %e, "socket options on accepted connection");
-        }
+        // `TCP_NODELAY` and keepalive options are set on the listening socket
+        // and inherited automatically by Linux on `accept`.
         // Counted here, not in the task: a backlog drained in one go would
         // otherwise see none of its own connections.
         let open = OpenGuard::new(Rc::clone(&server));
@@ -92,7 +240,7 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
             let conn = Rc::clone(&conn);
             async move {
                 let _open = open;
-                serve(&server, live, &conn, stream, peer, key).await;
+                serve(&server, live, &conn, UnauthStream::new(stream), peer, key).await;
             }
         });
         server.tcp_pending.insert(key, task.abort_handle());
@@ -224,7 +372,7 @@ async fn serve(
     server: &Server,
     live: Rc<Live>,
     conn: &Rc<TcpConn>,
-    mut stream: TcpStream,
+    mut stream: UnauthStream,
     peer: SocketAddr,
     pending_key: u64,
 ) {
@@ -235,12 +383,15 @@ async fn serve(
         pending: &server.tcp_pending,
         key: pending_key,
     };
-    match handshake(server, &live, &mut stream).await {
+    let Some(raw) = stream.as_mut() else {
+        return;
+    };
+    match handshake(server, &live, raw).await {
         Ok(accepted) => {
             drop(pending);
-            if let Err(e) = ssp_net::clear_linger(&stream) {
-                debug!(id, error = %e, "tcp linger");
-            }
+            let Some(stream) = stream.into_authenticated() else {
+                return;
+            };
             debug!(id, peer = %unmap(peer), target = %accepted.target, "tcp open");
             conn.set_target(accepted.target.clone());
             // Only for listed connections: probes never authenticate.
@@ -268,7 +419,7 @@ async fn serve(
             server.stats.tcp_rejected.add(reason);
             debug!(id, peer = %unmap(peer), reason = reason.name(), "tcp rejected");
             drop(live);
-            hold(stream, accepted_at + reject_hold).await;
+            Box::pin(hold_unauth(stream, accepted_at + reject_hold)).await;
         }
     }
 }
@@ -276,10 +427,27 @@ async fn serve(
 /// SIP022 3.1.4: whatever failed and however many bytes arrived, behave the
 /// same: read and discard until the peer closes or the deadline passes, then
 /// close with RST.
+#[cold]
+async fn hold_unauth(mut stream: UnauthStream, until: Instant) {
+    let Some(raw) = stream.as_mut() else {
+        return;
+    };
+    let mut sink = vec![0u8; 1024];
+    let _ = timeout_at(until, async {
+        while let Ok(n) = raw.read(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+/// Rule-triggered `drop`: drains until EOF or `until`, then closes with RST.
+#[cold]
 async fn hold(mut stream: TcpStream, until: Instant) {
-    // Already set for an unauthenticated connection; not for a rule's drop.
     let _ = ssp_net::set_linger_zero(&stream);
-    let mut sink = [0u8; 1024];
+    let mut sink = vec![0u8; 1024];
     let _ = timeout_at(until, async {
         while let Ok(n) = stream.read(&mut sink).await {
             if n == 0 {
@@ -312,7 +480,7 @@ async fn handshake(
         .check_and_insert(head.salt(), now())?;
     let request_salt = *head.salt();
 
-    let mut upstream = ReadAhead::new();
+    let mut upstream = ReadAhead::new(&server.tcp_bufs);
     let need = head.variable_chunk_len();
     match timeout_at(deadline, upstream.fill(stream, need)).await {
         Err(_) => return Err(Failure::Reject(Reject::Timeout)),
@@ -333,16 +501,16 @@ async fn handshake(
     })
 }
 
-async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
+async fn connect(live: &Live, plan: &Plan) -> io::Result<(TcpStream, SocketAddr)> {
     let tcp = &live.config.tcp;
     let block_private = live.config.route.block_private;
     let fallback_delay = plan.fallback_delay.unwrap_or(tcp.fallback_delay.get());
-    let stream = match (&plan.target, &plan.resolved) {
+    match (&plan.target, &plan.resolved) {
         (Target::Ip(addr), _) => {
             if block_private && route::is_forbidden(addr.ip()) {
                 return Err(LookupError::Forbidden.into());
             }
-            dial::connect_one(*addr, tcp.connect_timeout.get()).await?
+            dial::connect_one(*addr, tcp.connect_timeout.get()).await
         }
         (Target::Domain(_, port), Some(addrs)) => {
             let addrs = route::guard(block_private, addrs.clone())?;
@@ -353,7 +521,7 @@ async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
                 fallback_delay,
                 tcp.connect_timeout.get(),
             )
-            .await?
+            .await
         }
         (Target::Domain(host, port), None) => {
             dial::dial_name(
@@ -365,10 +533,9 @@ async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
                 tcp.connect_timeout.get(),
                 block_private,
             )
-            .await?
+            .await
         }
-    };
-    Ok(stream)
+    }
 }
 
 /// The access record of an authenticated connection: filled in as the
@@ -492,7 +659,7 @@ async fn relay(
         Verdict::Reject(RejectMethod::Drop) => {
             let until = Instant::now() + live.config.tcp.reject_hold.get();
             drop(live);
-            hold(client, until).await;
+            Box::pin(hold(client, until)).await;
             return Ok(End::Rule);
         }
         Verdict::Unresolved(e) => return Ok(End::Dial(e.into())),
@@ -500,11 +667,11 @@ async fn relay(
     let dialing = Instant::now();
     let connected = connect(&live, &plan).await;
     record.connect = Some(dialing.elapsed());
-    let mut remote = match connected {
-        Ok(remote) => remote,
+    let (mut remote, remote_addr) = match connected {
+        Ok(connected) => connected,
         Err(e) => return Ok(End::Dial(e)),
     };
-    record.remote = remote.peer_addr().ok().map(unmap);
+    record.remote = Some(unmap(remote_addr));
     ssp_net::configure_tcp(&remote, &live.tcp_options)?;
     let first = peeked.as_deref().unwrap_or(&upstream.buf[initial_payload]);
     if !first.is_empty() {
@@ -514,26 +681,52 @@ async fn relay(
     }
     let psk = &live.config.psk;
     let mut sealer = ResponseSealer::new(psk, server.random_salt(psk.method())?, request_salt);
-    let mut down_buf = vec![0u8; response_fixed_len(psk.method()) + MAX_CHUNK_PAYLOAD + TAG_LEN];
     let tcp = live.config.tcp.clone();
     drop(live);
+    pump_both(
+        server,
+        conn,
+        &tcp,
+        client,
+        remote,
+        &mut upstream,
+        &mut reader,
+        &mut sealer,
+    )
+    .await
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn pump_both(
+    server: &Server,
+    conn: &TcpConn,
+    tcp: &TcpConfig,
+    mut client: TcpStream,
+    mut remote: TcpStream,
+    upstream: &mut ReadAhead,
+    reader: &mut ChunkReader,
+    sealer: &mut ResponseSealer,
+) -> io::Result<End> {
+    let mut down_buf = server.tcp_bufs.take_small();
     let (mut client_read, mut client_write) = client.split();
     let (mut remote_read, mut remote_write) = remote.split();
+    let track_activity = Cell::new(tcp.idle_timeout.nonzero().is_some());
     let activity = Cell::new(Instant::now());
     let half_closed = Notify::new();
     let up = async {
         pump_up(
             server,
             conn,
-            &mut upstream,
-            &mut reader,
+            upstream,
+            reader,
             &mut client_read,
             &mut remote_write,
             &activity,
+            &track_activity,
         )
         .await?;
         // The end of one direction starts the half-close clock.
+        track_activity.set(true);
         activity.set(Instant::now());
         half_closed.notify_one();
         io::Result::Ok(())
@@ -542,21 +735,23 @@ async fn relay(
         pump_down(
             server,
             conn,
-            &mut sealer,
+            sealer,
             &mut down_buf,
             &mut remote_read,
             &mut client_write,
             &activity,
+            &track_activity,
         )
         .await?;
         // The end of one direction starts the half-close clock.
+        track_activity.set(true);
         activity.set(Instant::now());
         half_closed.notify_one();
         io::Result::Ok(())
     };
     tokio::select! {
         result = async { tokio::try_join!(up, down) } => result.map(|_| End::Eof),
-        () = watchdog(&tcp, &activity, &half_closed) => Ok(End::Idle),
+        () = watchdog(tcp, &activity, &half_closed) => Ok(End::Idle),
     }
 }
 
@@ -590,6 +785,7 @@ async fn expiry(limit: Option<Duration>, activity: &Cell<Instant>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump_up(
     server: &Server,
     conn: &TcpConn,
@@ -598,51 +794,138 @@ async fn pump_up(
     from: &mut ReadHalf<'_>,
     to: &mut WriteHalf<'_>,
     activity: &Cell<Instant>,
+    track_activity: &Cell<bool>,
 ) -> io::Result<()> {
+    let mut ranges = [(0u32, 0u32); MAX_WRITE_BATCH];
     loop {
-        let need = reader.needed();
+        let mut need = reader.needed();
         if !upstream.fill(from, need).await? {
             if reader.at_boundary() {
                 return to.shutdown().await;
             }
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let chunk = upstream.take(need);
-        match reader.open(&mut upstream.buf[chunk]).map_err(invalid)? {
-            Chunk::Length(_) => {}
-            Chunk::Payload(payload) => {
-                to.write_all(payload).await?;
-                add(&server.stats.bytes_up, payload.len());
-                add(&conn.up, payload.len());
+        // Decrypt every complete chunk already sitting in `upstream` without
+        // moving or growing the buffer, then flush them in one `writev`.
+        let mut count = 0usize;
+        let mut total = 0usize;
+        loop {
+            let chunk = upstream.take(need);
+            let start = chunk.start;
+            match reader.open(&mut upstream.buf[chunk]).map_err(invalid)? {
+                Chunk::Length(_) => {}
+                Chunk::Payload(payload) => {
+                    if !payload.is_empty() {
+                        let len = payload.len();
+                        let s = u32::try_from(start).unwrap_or(0);
+                        let e = u32::try_from(start + len).unwrap_or(0);
+                        ranges[count] = (s, e);
+                        count += 1;
+                        total += len;
+                    }
+                }
+            }
+            if count == MAX_WRITE_BATCH {
+                break;
+            }
+            need = reader.needed();
+            if upstream.available() < need {
+                break;
+            }
+        }
+        if count == 1 {
+            let (s, e) = ranges[0];
+            let s = usize::try_from(s).unwrap_or(0);
+            let e = usize::try_from(e).unwrap_or(0);
+            to.write_all(&upstream.buf[s..e]).await?;
+        } else if count > 1 {
+            write_all_vectored(to, &upstream.buf, &ranges[..count]).await?;
+        }
+        if total > 0 {
+            add(&server.stats.bytes_up, total);
+            add(&conn.up, total);
+            if track_activity.get() {
                 activity.set(Instant::now());
             }
         }
     }
 }
 
+async fn write_all_vectored(
+    to: &mut (impl AsyncWrite + Unpin),
+    buf: &[u8],
+    ranges: &[(u32, u32)],
+) -> io::Result<()> {
+    let mut idx = 0;
+    let mut offset = 0;
+    while idx < ranges.len() {
+        // Keep `IoSlice` array strictly inside `poll_fn` so it is never stored
+        // in the async state machine across `.await`.
+        let mut written = std::future::poll_fn(|cx| {
+            let mut slices = [IoSlice::new(&[]); MAX_WRITE_BATCH];
+            let (s0, e0) = ranges[idx];
+            let s0 = usize::try_from(s0).unwrap_or(0);
+            let e0 = usize::try_from(e0).unwrap_or(0);
+            slices[0] = IoSlice::new(&buf[s0 + offset..e0]);
+            let mut n_slices = 1;
+            for &(s, e) in &ranges[idx + 1..] {
+                let s = usize::try_from(s).unwrap_or(0);
+                let e = usize::try_from(e).unwrap_or(0);
+                slices[n_slices] = IoSlice::new(&buf[s..e]);
+                n_slices += 1;
+            }
+            std::pin::Pin::new(&mut *to).poll_write_vectored(cx, &slices[..n_slices])
+        })
+        .await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        while written > 0 && idx < ranges.len() {
+            let (s, e) = ranges[idx];
+            let rem = usize::try_from(e - s).unwrap_or(0) - offset;
+            if written >= rem {
+                written -= rem;
+                idx += 1;
+                offset = 0;
+            } else {
+                offset += written;
+                written = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn pump_down(
     server: &Server,
     conn: &TcpConn,
     sealer: &mut ResponseSealer,
-    buf: &mut [u8],
+    buf: &mut PooledBuf,
     from: &mut ReadHalf<'_>,
     to: &mut WriteHalf<'_>,
     activity: &Cell<Instant>,
+    track_activity: &Cell<bool>,
 ) -> io::Result<()> {
     loop {
         let prefix = sealer.prefix_len();
-        let n = from
-            .read(&mut buf[prefix..prefix + MAX_CHUNK_PAYLOAD])
-            .await?;
+        let max_payload = (buf.len() - prefix - TAG_LEN).min(MAX_CHUNK_PAYLOAD);
+        let n = from.read(&mut buf[prefix..prefix + max_payload]).await?;
         if n == 0 {
             return to.shutdown().await;
         }
         let frame = &mut buf[..prefix + n + TAG_LEN];
-        sealer.seal(frame, now()).map_err(invalid)?;
+        let ts = if sealer.needs_head() { now() } else { 0 };
+        sealer.seal(frame, ts).map_err(invalid)?;
         to.write_all(frame).await?;
         add(&server.stats.bytes_down, n);
         add(&conn.down, n);
-        activity.set(Instant::now());
+        if track_activity.get() {
+            activity.set(Instant::now());
+        }
+        if n == max_payload && buf.len() < MAX_DOWN_BUF {
+            *buf = server.tcp_bufs.take_large_down();
+        }
     }
 }
 
@@ -733,19 +1016,49 @@ fn invalid(e: ss2022::ProtocolError) -> io::Error {
 }
 
 /// Buffered reads of the request stream: one read can bring in several chunks.
+/// Starts at `INITIAL_BUF` (4 KiB) from the buffer pool and promotes to
+/// `READ_AHEAD` (82 KiB) on the first large chunk or full read.
 struct ReadAhead {
-    buf: Box<[u8]>,
+    buf: PooledBuf,
     start: usize,
     end: usize,
 }
 
 impl ReadAhead {
-    fn new() -> Self {
+    fn new(pool: &Rc<BufPool>) -> Self {
         Self {
-            buf: vec![0u8; READ_AHEAD].into_boxed_slice(),
+            buf: pool.take_small(),
             start: 0,
             end: 0,
         }
+    }
+
+    #[cfg(test)]
+    fn unpooled() -> Self {
+        Self {
+            buf: PooledBuf::unpooled(INITIAL_BUF),
+            start: 0,
+            end: 0,
+        }
+    }
+
+    const fn available(&self) -> usize {
+        self.end - self.start
+    }
+
+    fn grow_large(&mut self) {
+        let mut next = match &self.buf.pool {
+            Some(pool) => pool.take_large_up(),
+            None => PooledBuf {
+                buf: vec![0u8; READ_AHEAD].into_boxed_slice(),
+                pool: None,
+            },
+        };
+        let live = self.end - self.start;
+        next[..live].copy_from_slice(&self.buf[self.start..self.end]);
+        self.buf = next;
+        self.start = 0;
+        self.end = live;
     }
 
     /// Buffers at least `n` bytes. `Ok(false)` means EOF with nothing buffered;
@@ -754,12 +1067,15 @@ impl ReadAhead {
         if self.end - self.start >= n {
             return Ok(true);
         }
-        if self.start + n > self.buf.len() {
+        if n > self.buf.len() {
+            self.grow_large();
+        } else if self.start + n > self.buf.len() {
             self.buf.copy_within(self.start..self.end, 0);
             self.end -= self.start;
             self.start = 0;
         }
         while self.end - self.start < n {
+            let avail = self.buf.len() - self.end;
             let read = from.read(&mut self.buf[self.end..]).await?;
             if read == 0 {
                 return if self.end == self.start {
@@ -769,6 +1085,9 @@ impl ReadAhead {
                 };
             }
             self.end += read;
+            if read == avail && self.buf.len() < READ_AHEAD {
+                self.grow_large();
+            }
         }
         Ok(true)
     }
@@ -838,7 +1157,7 @@ mod tests {
                     at: 0,
                     step,
                 };
-                let mut ahead = ReadAhead::new();
+                let mut ahead = ReadAhead::unpooled();
                 let mut offset = 0;
                 for n in sizes {
                     assert!(ahead.fill(&mut from, n).await.unwrap(), "step {step}");
@@ -856,7 +1175,7 @@ mod tests {
                 at: 0,
                 step: 4,
             };
-            let mut ahead = ReadAhead::new();
+            let mut ahead = ReadAhead::unpooled();
             let end = ahead.fill(&mut from, 18).await.unwrap_err();
             assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
         });
@@ -898,6 +1217,123 @@ mod tests {
             assert!(first.await.unwrap_err().is_cancelled());
             assert!(fourth.await.unwrap_err().is_cancelled());
             assert!(!second.is_finished());
+        });
+    }
+
+    #[test]
+    fn write_all_vectored_handles_partial_writes() {
+        struct ShortWriter {
+            out: Vec<u8>,
+            step: usize,
+        }
+
+        impl AsyncWrite for ShortWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let n = buf.len().min(self.step);
+                self.out.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                let mut left = self.step;
+                let mut wrote = 0;
+                for slice in bufs {
+                    if left == 0 {
+                        break;
+                    }
+                    let n = slice.len().min(left);
+                    self.out.extend_from_slice(&slice[..n]);
+                    left -= n;
+                    wrote += n;
+                }
+                Poll::Ready(Ok(wrote))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let buf = b"xxHELLOyyWORLDzz!";
+        let ranges = [(2u32, 7u32), (9, 14), (16, 17)];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for step in [1, 2, 3, 5, 7, 100] {
+            runtime.block_on(async {
+                let mut w = ShortWriter {
+                    out: Vec::new(),
+                    step,
+                };
+                write_all_vectored(&mut w, buf, &ranges).await.unwrap();
+                assert_eq!(w.out, b"HELLOWORLD!", "step {step}");
+            });
+        }
+        // Zero bytes written reports WriteZero instead of looping forever.
+        runtime.block_on(async {
+            let mut w = ShortWriter {
+                out: Vec::new(),
+                step: 0,
+            };
+            let err = write_all_vectored(&mut w, buf, &ranges).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        });
+    }
+
+    #[test]
+    fn buf_pool_reuses_small_and_promotes_large_read_ahead() {
+        let pool = Rc::new(BufPool::default());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Small exchange stays in INITIAL_BUF and returns to the small pool.
+            {
+                let mut ahead = ReadAhead::new(&pool);
+                assert_eq!(ahead.buf.len(), INITIAL_BUF);
+                let mut from = Trickle {
+                    data: vec![0xab; 64],
+                    at: 0,
+                    step: 64,
+                };
+                assert!(ahead.fill(&mut from, 64).await.unwrap());
+                assert_eq!(ahead.buf.len(), INITIAL_BUF);
+            }
+            assert_eq!(pool.small.borrow().len(), 1);
+            assert_eq!(pool.large_up.borrow().len(), 0);
+
+            // Large chunk promotes to READ_AHEAD and returns both buffers to their tiers.
+            {
+                let mut ahead = ReadAhead::new(&pool);
+                assert_eq!(pool.small.borrow().len(), 0);
+                let mut from = Trickle {
+                    data: vec![0xcd; INITIAL_BUF + 512],
+                    at: 0,
+                    step: INITIAL_BUF + 512,
+                };
+                assert!(ahead.fill(&mut from, INITIAL_BUF + 512).await.unwrap());
+                assert_eq!(ahead.buf.len(), READ_AHEAD);
+                let r = ahead.take(INITIAL_BUF + 512);
+                assert!(ahead.buf[r].iter().all(|&b| b == 0xcd));
+            }
+            assert_eq!(pool.small.borrow().len(), 1);
+            assert_eq!(pool.large_up.borrow().len(), 1);
         });
     }
 }

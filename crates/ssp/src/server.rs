@@ -52,9 +52,12 @@ pub(crate) struct Server {
     pub(crate) udp: udp::Relay,
     /// Relayed TCP connections and UDP sessions, for `ssp conns`.
     pub(crate) conns: Rc<Registry>,
+    /// Tiered reusable TCP relay buffers.
+    pub(crate) tcp_bufs: Rc<tcp::BufPool>,
     live: RefCell<Rc<Live>>,
     pub(crate) started: Instant,
     rng: SystemRandom,
+    entropy: RefCell<EntropyPool>,
     next_id: Cell<u64>,
     /// TCP connections not yet authenticated, evictable at the connection limit.
     pub(crate) tcp_pending: crate::tcp::Pending,
@@ -62,6 +65,21 @@ pub(crate) struct Server {
     /// control socket since the last reload.
     pub(crate) log_level: Cell<LogLevel>,
     pub(crate) reloads: RefCell<ReloadStatus>,
+}
+
+/// Batches `getrandom` syscalls for public per-connection salts and session IDs.
+struct EntropyPool {
+    buf: Box<[u8; 4096]>,
+    pos: usize,
+}
+
+impl EntropyPool {
+    fn new() -> Self {
+        Self {
+            buf: Box::new([0u8; 4096]),
+            pos: 4096,
+        }
+    }
 }
 
 /// Everything a reload replaces at once. Work that starts takes the
@@ -122,9 +140,11 @@ impl Server {
             stats: Stats::default(),
             udp: udp::Relay::new(),
             conns: Rc::default(),
+            tcp_bufs: Rc::default(),
             live: RefCell::new(live),
             started: Instant::now(),
             rng: SystemRandom::new(),
+            entropy: RefCell::new(EntropyPool::new()),
             next_id: Cell::new(1),
             tcp_pending: crate::tcp::Pending::default(),
             log_level: Cell::new(level),
@@ -163,9 +183,23 @@ impl Server {
     }
 
     fn fill(&self, buf: &mut [u8]) -> io::Result<()> {
-        self.rng
-            .fill(buf)
-            .map_err(|_| io::Error::other("system random number generator failed"))
+        let mut pool = self.entropy.borrow_mut();
+        if buf.len() > pool.buf.len() {
+            return self
+                .rng
+                .fill(buf)
+                .map_err(|_| io::Error::other("system random number generator failed"));
+        }
+        if pool.pos + buf.len() > pool.buf.len() {
+            self.rng
+                .fill(&mut *pool.buf)
+                .map_err(|_| io::Error::other("system random number generator failed"))?;
+            pool.pos = 0;
+        }
+        let end = pool.pos + buf.len();
+        buf.copy_from_slice(&pool.buf[pool.pos..end]);
+        pool.pos = end;
+        Ok(())
     }
 }
 
@@ -425,6 +459,9 @@ struct Running {
 
 impl Running {
     fn open(&mut self, addr: SocketAddr, tcp: Rc<TcpListener>) {
+        if let Err(e) = ssp_net::configure_tcp_listener(&*tcp, &self.server.live().tcp_options) {
+            warn!(listen = %addr, error = %e, "socket options on tcp listener");
+        }
         let accept =
             tokio::task::spawn_local(tcp::accept_loop(Rc::clone(&self.server), Rc::clone(&tcp)));
         self.slots.push(Slot {
@@ -566,6 +603,7 @@ impl Running {
             self.server.log_level.set(config.log.level);
         }
         logging::apply(&config.log);
+        let old_tcp_options = old.tcp_options;
         drop(old);
         self.server
             .salts
@@ -576,6 +614,13 @@ impl Running {
 
         let listen = &live.config.listen;
         self.slots.retain(|s| listen.contains(&s.addr));
+        if old_tcp_options != live.tcp_options {
+            for slot in &self.slots {
+                if let Err(e) = ssp_net::configure_tcp_listener(&*slot.tcp, &live.tcp_options) {
+                    warn!(listen = %slot.addr, error = %e, "socket options unchanged on this listener");
+                }
+            }
+        }
         if !live.config.udp.enabled {
             for slot in &mut self.slots {
                 slot.udp = None;

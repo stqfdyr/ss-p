@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::{
     Error, HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, Result,
-    domain::{DomainItems, DomainSet, compile_regex, keywords},
+    domain::{DomainItems, DomainSet, DomainSetBuilder, compile_regex, keywords},
     ip::{IpSet, IpSetBuilder, prefix_count, prefixes},
     rule::{DefaultRule, IpItems, LogicalRule, MAX_DEPTH, Matcher, network_bit, port_set},
     ruleset::{Budget, MAX_BODY, MAX_VERSION},
@@ -433,8 +433,9 @@ impl<'a> Reader<'a, '_> {
 
     fn domain_set(&mut self) -> Result<DomainSet> {
         let trie = self.succinct()?;
-        self.budget.entries(trie.key_count())?;
-        let mut set = DomainSet::default();
+        let count = trie.key_count();
+        self.budget.entries(count)?;
+        let mut set = DomainSetBuilder::with_capacity(count);
         let budget = &mut self.budget;
         trie.for_each_key(|key| {
             budget.entry_bytes(stored_len(key))?;
@@ -446,8 +447,7 @@ impl<'a> Reader<'a, '_> {
             }
             Ok(())
         })?;
-        set.shrink();
-        Ok(set)
+        Ok(set.build())
     }
 }
 

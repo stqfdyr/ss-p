@@ -786,7 +786,7 @@ async fn get(
 ) -> io::Result<(Response, bool)> {
     let tcp = &live.config.tcp;
     // The URL comes from the operator's config: private addresses are fine.
-    let stream = dial::dial_name(
+    let (stream, _) = dial::dial_name(
         &live.resolver,
         &url.host,
         url.port,
