@@ -7,6 +7,7 @@ use std::{
     net::SocketAddr,
     ops::{Deref, DerefMut, Range},
     rc::{Rc, Weak},
+    sync::Arc,
     time::Duration,
 };
 
@@ -501,7 +502,12 @@ async fn handshake(
     })
 }
 
-async fn connect(live: &Live, plan: &Plan) -> io::Result<(TcpStream, SocketAddr)> {
+async fn connect(
+    server: &Server,
+    live: &Live,
+    plan: &Plan,
+    fast_open: Option<Arc<[u8]>>,
+) -> io::Result<dial::Connected> {
     let tcp = &live.config.tcp;
     let block_private = live.config.route.block_private;
     let fallback_delay = plan.fallback_delay.unwrap_or(tcp.fallback_delay.get());
@@ -510,28 +516,32 @@ async fn connect(live: &Live, plan: &Plan) -> io::Result<(TcpStream, SocketAddr)
             if block_private && route::is_forbidden(addr.ip()) {
                 return Err(LookupError::Forbidden.into());
             }
-            dial::connect_one(*addr, tcp.connect_timeout.get()).await
+            dial::connect_one(*addr, tcp.connect_timeout.get(), fast_open.as_ref()).await
         }
         (Target::Domain(_, port), Some(addrs)) => {
             let addrs = route::guard(block_private, addrs.clone())?;
             dial::dial_addrs(
+                Some(&server.dial_history),
                 &addrs,
                 *port,
                 plan.strategy,
                 fallback_delay,
                 tcp.connect_timeout.get(),
+                fast_open,
             )
             .await
         }
         (Target::Domain(host, port), None) => {
             dial::dial_name(
                 &live.resolver,
+                Some(&server.dial_history),
                 host,
                 *port,
                 plan.strategy,
                 fallback_delay,
                 tcp.connect_timeout.get(),
                 block_private,
+                fast_open,
             )
             .await
         }
@@ -664,18 +674,32 @@ async fn relay(
         }
         Verdict::Unresolved(e) => return Ok(End::Dial(e.into())),
     };
+    let fast_open = if live.config.tcp.fast_open_connect {
+        let first = peeked
+            .as_deref()
+            .unwrap_or(&upstream.buf[initial_payload.clone()]);
+        dial::is_tls_client_hello(first).then(|| Arc::<[u8]>::from(first))
+    } else {
+        None
+    };
     let dialing = Instant::now();
-    let connected = connect(&live, &plan).await;
+    let connected = connect(server, &live, &plan, fast_open).await;
     record.connect = Some(dialing.elapsed());
-    let (mut remote, remote_addr) = match connected {
+    let dial::Connected {
+        stream: mut remote,
+        addr: remote_addr,
+        sent,
+    } = match connected {
         Ok(connected) => connected,
         Err(e) => return Ok(End::Dial(e)),
     };
     record.remote = Some(unmap(remote_addr));
     ssp_net::configure_tcp(&remote, &live.tcp_options)?;
     let first = peeked.as_deref().unwrap_or(&upstream.buf[initial_payload]);
+    if sent < first.len() {
+        remote.write_all(&first[sent..]).await?;
+    }
     if !first.is_empty() {
-        remote.write_all(first).await?;
         add(&server.stats.bytes_up, first.len());
         add(&conn.up, first.len());
     }

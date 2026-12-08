@@ -21,7 +21,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
     sync::watch,
-    time::{Instant, timeout_at},
+    task::JoinSet,
+    time::{Instant, sleep_until, timeout_at},
 };
 use tracing::debug;
 
@@ -30,8 +31,14 @@ use crate::{config::DnsConfig, control::CacheState};
 /// Distinct names being queried at once; lookups beyond this fail fast
 /// instead of piling up tasks and sockets.
 const MAX_INFLIGHT: usize = 256;
-/// One try at one server; the lookup moves to the next server after it.
+/// One try at one server; a hedged attempt may start earlier.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Start a hedged attempt to the next server when the previous one has not
+/// answered within this window, bounding single-packet UDP loss.
+const HEDGE_DELAY: Duration = Duration::from_millis(200);
+/// Cap concurrent attempts per lookup so unreachable servers cannot pile up
+/// sockets beyond `MAX_INFLIGHT * MAX_CONCURRENT_ATTEMPTS`.
+const MAX_CONCURRENT_ATTEMPTS: usize = 3;
 /// Largest UDP answer read: room for any answer to an EDNS0 query
 /// advertising 1232 bytes. A longer datagram is cut short by the kernel, so
 /// the query is asked again over TCP.
@@ -156,7 +163,11 @@ impl Resolver {
         };
         let rx = self.start(name, family);
         if let Some(addrs) = stale {
-            return Ok(addrs);
+            return if addrs.is_empty() {
+                Err(LookupError::NotFound)
+            } else {
+                Ok(addrs)
+            };
         }
         let mut rx = rx?;
         let result = rx
@@ -217,19 +228,68 @@ impl Resolver {
         self.rng.fill(&mut id).map_err(|_| LookupError::Failed)?;
         let id = u16::from_ne_bytes(id);
         let len = encode_query(id, name, family, &mut query).ok_or(LookupError::NotFound)?;
-        let query = &query[..len];
+        let query: Rc<[u8]> = Rc::from(&query[..len]);
+        let name: Rc<str> = Rc::from(name);
         let deadline = Instant::now() + self.timeout;
+        let mut remaining = self
+            .servers
+            .iter()
+            .copied()
+            .cycle()
+            .take(self.servers.len() * 3);
+        let mut attempts: JoinSet<Result<Answer, AttemptError>> = JoinSet::new();
+        let mut next_at = Instant::now();
         let mut timed_out = false;
-        for &server in self.servers.iter().cycle().take(self.servers.len() * 3) {
+        let mut next_server = remaining.next();
+        loop {
             let now = Instant::now();
             if now >= deadline {
+                timed_out = true;
                 break;
             }
-            let attempt = deadline.min(now + ATTEMPT_TIMEOUT);
-            match timeout_at(attempt, exchange(server, query, id, name, family)).await {
-                Ok(Ok(answer)) => return Ok(answer),
-                Ok(Err(e)) => debug!(%server, error = %e, "dns attempt"),
-                Err(_) => timed_out = true,
+            if attempts.len() < MAX_CONCURRENT_ATTEMPTS
+                && (attempts.is_empty() || now >= next_at)
+                && let Some(server) = next_server.take()
+            {
+                next_server = remaining.next();
+                let attempt_deadline = deadline.min(now + ATTEMPT_TIMEOUT);
+                let q = Rc::clone(&query);
+                let n = Rc::clone(&name);
+                attempts.spawn_local(async move {
+                    match timeout_at(attempt_deadline, exchange(server, &q, id, &n, family)).await {
+                        Ok(Ok(answer)) => Ok(answer),
+                        Ok(Err(e)) => {
+                            debug!(%server, error = %e, "dns attempt");
+                            Err(AttemptError::Failed)
+                        }
+                        Err(_) => Err(AttemptError::TimedOut),
+                    }
+                });
+                next_at = now + HEDGE_DELAY;
+                continue;
+            }
+            if attempts.is_empty() && next_server.is_none() {
+                break;
+            }
+            let can_hedge = next_server.is_some() && attempts.len() < MAX_CONCURRENT_ATTEMPTS;
+            tokio::select! {
+                Some(joined) = attempts.join_next(), if !attempts.is_empty() => {
+                    match joined {
+                        Ok(Ok(answer)) => return Ok(answer),
+                        Ok(Err(AttemptError::TimedOut)) => {
+                            timed_out = true;
+                            next_at = Instant::now();
+                        }
+                        Ok(Err(AttemptError::Failed)) | Err(_) => {
+                            next_at = Instant::now();
+                        }
+                    }
+                }
+                () = sleep_until(next_at), if can_hedge => {}
+                () = sleep_until(deadline) => {
+                    timed_out = true;
+                    break;
+                }
             }
         }
         Err(if timed_out {
@@ -238,6 +298,12 @@ impl Resolver {
             LookupError::Failed
         })
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AttemptError {
+    Failed,
+    TimedOut,
 }
 
 /// One query to one server: UDP, then TCP if the answer was truncated.
@@ -314,6 +380,8 @@ mod tests {
     /// How the fake server answers every query.
     #[derive(Clone, Copy)]
     enum Mode {
+        /// 192.0.2.7 over UDP.
+        Ok,
         /// SERVFAIL.
         Fail,
         /// NOERROR without records.
@@ -324,6 +392,12 @@ mod tests {
         Padded(usize),
         /// Over UDP, an oversized datagram with another ID, then 192.0.2.7.
         Stray,
+        /// Never answers over UDP.
+        Blackhole,
+        /// Drops the first UDP packet, answers the second with 192.0.2.7.
+        DropFirst,
+        /// Waits `Duration` before answering 192.0.2.7.
+        Delay(Duration),
     }
 
     /// The reply to `query` (header, question, OPT) with `flags` and, if
@@ -358,12 +432,22 @@ mod tests {
         tokio::task::spawn_local(async move {
             let mut buf = [0u8; 512];
             while let Ok((n, from)) = udp.recv_from(&mut buf).await {
-                count.set(count.get() + 1);
+                let seen = count.get() + 1;
+                count.set(seen);
+                match mode {
+                    Mode::Blackhole => continue,
+                    Mode::DropFirst if seen == 1 => continue,
+                    Mode::Delay(wait) => tokio::time::sleep(wait).await,
+                    _ => {}
+                }
                 let mut out = match mode {
                     Mode::Fail => reply(&buf[..n], 0x8182, false),
                     Mode::NoData => reply(&buf[..n], 0x8180, false),
                     Mode::Truncated => reply(&buf[..n], 0x8380, false),
-                    Mode::Padded(_) | Mode::Stray => reply(&buf[..n], 0x8180, true),
+                    Mode::Ok | Mode::Padded(_) | Mode::Stray | Mode::DropFirst | Mode::Delay(_) => {
+                        reply(&buf[..n], 0x8180, true)
+                    }
+                    Mode::Blackhole => unreachable!(),
                 };
                 if let Mode::Stray = mode {
                     let mut stray = out.clone();
@@ -482,5 +566,121 @@ mod tests {
         );
         assert_eq!(literal("2001:db8::1", Family::V4), None);
         assert_eq!(literal("a.test", Family::V4), None);
+    }
+
+    #[test]
+    fn fast_primary_does_not_trigger_hedge() {
+        run(async || {
+            let (primary, p_count, _) = server(Mode::Ok).await;
+            let (backup, b_count, _) = server(Mode::Ok).await;
+            let addrs = resolver(&[primary, backup])
+                .lookup("fast.test", Family::V4)
+                .await
+                .unwrap();
+            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!((p_count.get(), b_count.get()), (1, 0));
+        });
+    }
+
+    #[test]
+    fn hedged_query_falls_back_before_attempt_timeout() {
+        run(async || {
+            let (blackhole, bh_count, _) = server(Mode::Blackhole).await;
+            let (healthy, ok_count, _) = server(Mode::Ok).await;
+            let started = Instant::now();
+            let addrs = resolver(&[blackhole, healthy])
+                .lookup("hedge.test", Family::V4)
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!((bh_count.get(), ok_count.get()), (1, 1));
+            assert!(elapsed >= HEDGE_DELAY, "elapsed {elapsed:?}");
+            assert!(elapsed < ATTEMPT_TIMEOUT / 2, "elapsed {elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn single_server_packet_loss_recovers_via_hedge() {
+        run(async || {
+            let (flaky, count, _) = server(Mode::DropFirst).await;
+            let started = Instant::now();
+            let addrs = resolver(&[flaky])
+                .lookup("loss.test", Family::V4)
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!(count.get(), 2);
+            assert!(elapsed < ATTEMPT_TIMEOUT / 2, "elapsed {elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn slow_primary_still_wins_after_hedge_starts() {
+        run(async || {
+            let (slow, slow_count, _) = server(Mode::Delay(Duration::from_millis(260))).await;
+            let (blackhole, bh_count, _) = server(Mode::Blackhole).await;
+            let addrs = resolver(&[slow, blackhole])
+                .lookup("slow.test", Family::V4)
+                .await
+                .unwrap();
+            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!((slow_count.get(), bh_count.get()), (1, 1));
+        });
+    }
+
+    #[test]
+    fn stale_negative_serves_not_found_and_refreshes_in_background() {
+        run(async || {
+            let (addr, count, _) = server(Mode::NoData).await;
+            let cfg = DnsConfig {
+                min_ttl: "0".parse().unwrap(),
+                negative_ttl: "0".parse().unwrap(),
+                stale: "10s".parse().unwrap(),
+                ..DnsConfig::default()
+            };
+            let resolver = Rc::new(Resolver::new(&cfg, vec![addr]));
+            // Seed V4 positive so V6 negative is eligible for stale serving.
+            let now = std::time::Instant::now();
+            resolver.cache.borrow_mut().insert(
+                "v4only.test",
+                Family::V4,
+                &Answer::Addresses {
+                    addrs: vec!["192.0.2.7".parse().unwrap()],
+                    ttl: 60,
+                },
+                now,
+            );
+            resolver.cache.borrow_mut().insert(
+                "v4only.test",
+                Family::V6,
+                &Answer::Negative { ttl: Some(0) },
+                now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+            );
+            let result = resolver.lookup("v4only.test", Family::V6).await;
+            assert_eq!(result, Err(LookupError::NotFound));
+            // Give the background refresh task a moment to complete.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(count.get(), 1);
+        });
+    }
+
+    #[test]
+    fn hedged_attempts_respect_concurrency_cap() {
+        run(async || {
+            let (s1, c1, _) = server(Mode::Blackhole).await;
+            let (s2, c2, _) = server(Mode::Blackhole).await;
+            let (s3, c3, _) = server(Mode::Blackhole).await;
+            let (s4, c4, _) = server(Mode::Blackhole).await;
+            let cfg = DnsConfig {
+                timeout: "750ms".parse().unwrap(),
+                ..DnsConfig::default()
+            };
+            let resolver = Rc::new(Resolver::new(&cfg, vec![s1, s2, s3, s4]));
+            let result = resolver.lookup("cap.test", Family::V4).await;
+            assert_eq!(result, Err(LookupError::Timeout));
+            assert_eq!((c1.get(), c2.get(), c3.get(), c4.get()), (1, 1, 1, 0));
+        });
     }
 }

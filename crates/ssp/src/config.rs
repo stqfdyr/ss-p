@@ -617,6 +617,11 @@ pub struct TcpConfig {
     pub half_close_timeout: Span,
     /// TCP Fast Open queue on listeners; 0 disables.
     pub fast_open: u32,
+    /// Use TCP Fast Open (`MSG_FASTOPEN`) on outbound connections when the
+    /// client's first bytes are a TLS `ClientHello`; requires kernel client TFO
+    /// (`net.ipv4.tcp_fastopen` bit 1) and falls back to plain `connect` when
+    /// unsupported.
+    pub fast_open_connect: bool,
 }
 
 impl Default for TcpConfig {
@@ -632,6 +637,7 @@ impl Default for TcpConfig {
             idle_timeout: Span::from_secs(0),
             half_close_timeout: Span::from_secs(60),
             fast_open: 256,
+            fast_open_connect: false,
         }
     }
 }
@@ -1226,7 +1232,7 @@ mod tests {
         assert_eq!(config.route.block_private, route.block_private);
         // Every key of every section, so `config show` lists them all.
         let tcp = toml::Table::try_from(TcpConfig::default()).unwrap();
-        assert_eq!(tcp.len(), 10);
+        assert_eq!(tcp.len(), 11);
         assert!(
             !format!("{config:?}").contains(PSK16),
             "Debug leaves the text out"

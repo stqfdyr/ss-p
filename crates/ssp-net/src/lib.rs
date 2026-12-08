@@ -6,12 +6,12 @@
 
 use std::{
     io,
-    net::{SocketAddr, TcpListener, UdpSocket},
+    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::fd::{AsFd, AsRawFd},
     time::Duration,
 };
 
-use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, TcpKeepalive, Type};
 
 /// Listen backlog; the kernel caps it at `net.core.somaxconn`.
 const BACKLOG: i32 = 1024;
@@ -78,6 +78,68 @@ pub fn set_fast_open(socket: &impl AsFd, queue: u32) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+/// Initiates a non-blocking TCP connection to `addr`, sending `data` in the
+/// SYN via Linux TCP Fast Open (`MSG_FASTOPEN`) when `data` is non-empty.
+///
+/// Returns the non-blocking stream and how many leading bytes of `data` were
+/// already accepted by the kernel (`0` on cookie miss, empty `data`, or when
+/// client TFO is disabled in `net.ipv4.tcp_fastopen` and the call falls back
+/// to a plain non-blocking `connect`). Callers must still wait for the socket
+/// to become writable and inspect `SO_ERROR` before treating it as connected.
+///
+/// # Errors
+/// Socket creation failed, or `sendto` / `connect` failed immediately with an
+/// error other than `EINPROGRESS` / `WouldBlock` (or `EOPNOTSUPP` /
+/// `ENOPROTOOPT` on the TFO fallback path).
+pub fn tcp_connect_fast_open(addr: SocketAddr, data: &[u8]) -> io::Result<(TcpStream, usize)> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_nonblocking(true)?;
+    let sock_addr = SockAddr::from(addr);
+    if data.is_empty() {
+        connect_nonblocking(&socket, &sock_addr)?;
+        return Ok((socket.into(), 0));
+    }
+    loop {
+        // SAFETY: `socket` is open for the duration of the call; `data` points
+        // to `data.len()` readable bytes; `sock_addr` points to a valid socket
+        // address of `sock_addr.len()` bytes.
+        let rc = unsafe {
+            libc::sendto(
+                socket.as_fd().as_raw_fd(),
+                data.as_ptr().cast(),
+                data.len(),
+                libc::MSG_FASTOPEN,
+                sock_addr.as_ptr().cast(),
+                sock_addr.len(),
+            )
+        };
+        if rc >= 0 {
+            let sent = usize::try_from(rc).unwrap_or(0);
+            return Ok((socket.into(), sent));
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EINPROGRESS | libc::EAGAIN) => {
+                return Ok((socket.into(), 0));
+            }
+            Some(libc::EOPNOTSUPP | libc::ENOPROTOOPT) => {
+                connect_nonblocking(&socket, &sock_addr)?;
+                return Ok((socket.into(), 0));
+            }
+            _ => return Err(err),
+        }
+    }
+}
+
+fn connect_nonblocking(socket: &Socket, addr: &SockAddr) -> io::Result<()> {
+    match socket.connect(addr) {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EALREADY)) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -477,5 +539,58 @@ mod tests {
             "{measured:?} outside {shortest:?}..={longest:?}"
         );
         assert!(before > 0);
+    }
+
+    fn wait_writable(stream: &TcpStream) -> Option<io::Error> {
+        let mut pfd = libc::pollfd {
+            fd: stream.as_fd().as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd` on the stack for the call.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, 2000) };
+        assert_eq!(rc, 1, "poll failed: {}", io::Error::last_os_error());
+        stream.take_error().unwrap()
+    }
+
+    #[test]
+    fn fast_open_connect_delivers_payload_and_surfaces_refusal() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        for payload in [&b"hello-tfo-payload"[..], &b""[..]] {
+            let (mut client, sent) = tcp_connect_fast_open(addr, payload).unwrap();
+            assert!(sent <= payload.len());
+            assert!(wait_writable(&client).is_none());
+            if sent < payload.len() {
+                client.set_nonblocking(false).unwrap();
+                client.write_all(&payload[sent..]).unwrap();
+            }
+            let (mut accepted, _) = listener.accept().unwrap();
+            let mut got = vec![0u8; payload.len()];
+            accepted.read_exact(&mut got).unwrap();
+            assert_eq!(got, payload);
+        }
+
+        // Closed port surfaces ECONNREFUSED either immediately or via SO_ERROR.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        match tcp_connect_fast_open(closed_addr, b"hello") {
+            Ok((stream, _)) => {
+                let err = wait_writable(&stream).expect("closed port must error");
+                assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+            }
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused),
+        }
+
+        // Unconnectable broadcast destination errors synchronously on both
+        // MSG_FASTOPEN and plain non-blocking connect.
+        let bcast: SocketAddr = "255.255.255.255:1".parse().unwrap();
+        assert!(tcp_connect_fast_open(bcast, b"hello").is_err());
+        assert!(tcp_connect_fast_open(bcast, b"").is_err());
     }
 }

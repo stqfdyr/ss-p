@@ -1,6 +1,7 @@
 //! Answers by name and family, with TTL bounds, negative entries and a
-//! window in which an expired positive answer is still served while the
-//! caller refreshes it.
+//! window in which expired answers are still served while the caller refreshes
+//! them. Negative answers use the stale window only while the other family
+//! holds a usable address entry for the same name.
 
 use std::{
     collections::HashMap,
@@ -71,6 +72,11 @@ impl Cache {
     }
 
     /// `name` must already be lowercase without a trailing dot.
+    ///
+    /// A negative entry also serves stale while the other address family still
+    /// holds a usable positive entry for `name`, preventing single-stack hosts
+    /// from hitting Happy Eyeballs resolution delays every `negative_ttl` while
+    /// keeping genuine NXDOMAIN responses fresh.
     #[must_use]
     pub fn lookup(&self, name: &str, family: Family, now: Instant) -> Lookup {
         let Some(entry) = self.map(family).get(name) else {
@@ -78,11 +84,19 @@ impl Cache {
         };
         if now < entry.expires {
             Lookup::Fresh(entry.clone())
-        } else if !entry.addrs.is_empty() && now < entry.expires + self.config.stale {
+        } else if now < entry.expires + self.config.stale
+            && (!entry.addrs.is_empty() || self.has_positive(name, other_family(family), now))
+        {
             Lookup::Stale(entry.clone())
         } else {
             Lookup::Miss
         }
+    }
+
+    fn has_positive(&self, name: &str, family: Family, now: Instant) -> bool {
+        self.map(family)
+            .get(name)
+            .is_some_and(|e| !e.addrs.is_empty() && now < e.expires + self.config.stale)
     }
 
     /// Stores `answer` and returns the entry as cached.
@@ -105,9 +119,12 @@ impl Cache {
         };
         let stale = c.stale;
         let capacity = c.capacity.max(1);
-        let map = self.map_mut(family);
+        let (map, other) = match family {
+            Family::V4 => (&mut self.v4, &self.v6),
+            Family::V6 => (&mut self.v6, &self.v4),
+        };
         if map.len() >= capacity && !map.contains_key(name) {
-            evict(map, now, stale, capacity);
+            evict(map, other, now, stale, capacity);
         }
         map.insert(name.into(), entry.clone());
         entry
@@ -136,12 +153,12 @@ impl Cache {
             Family::V6 => &self.v6,
         }
     }
+}
 
-    fn map_mut(&mut self, family: Family) -> &mut HashMap<Box<str>, Entry> {
-        match family {
-            Family::V4 => &mut self.v4,
-            Family::V6 => &mut self.v6,
-        }
+const fn other_family(family: Family) -> Family {
+    match family {
+        Family::V4 => Family::V6,
+        Family::V6 => Family::V4,
     }
 }
 
@@ -149,9 +166,22 @@ impl Cache {
 /// than `keep` (an eighth below capacity, at least one below), the entries
 /// closest to expiry down to `keep`. So it runs at most once per capacity / 8
 /// inserts, and the linear selection amortizes.
-fn evict(map: &mut HashMap<Box<str>, Entry>, now: Instant, stale: Duration, capacity: usize) {
+fn evict(
+    map: &mut HashMap<Box<str>, Entry>,
+    other: &HashMap<Box<str>, Entry>,
+    now: Instant,
+    stale: Duration,
+    capacity: usize,
+) {
     let keep = capacity - (capacity / 8).max(1);
-    map.retain(|_, e| now < e.expires || (!e.addrs.is_empty() && now < e.expires + stale));
+    map.retain(|name, e| {
+        now < e.expires
+            || (now < e.expires + stale
+                && (!e.addrs.is_empty()
+                    || other
+                        .get(name)
+                        .is_some_and(|o| !o.addrs.is_empty() && now < o.expires + stale)))
+    });
     let Some(drop) = map.len().checked_sub(keep).filter(|&n| n > 0) else {
         return;
     };
@@ -392,5 +422,105 @@ mod tests {
         cache.insert("new", Family::V4, &addrs(60), t0);
         assert_eq!(cache.len(), 15);
         assert!(!present(&cache, "soon", t0));
+    }
+
+    #[test]
+    fn negative_entry_serves_stale_only_when_other_family_is_usable() {
+        let mut cache = Cache::new(exact());
+        let t0 = Instant::now();
+        let neg = Answer::Negative { ttl: Some(1) };
+        // Single-stack host: V4 has an address, V6 is negative.
+        cache.insert("v4only.test", Family::V4, &addrs(10), t0);
+        cache.insert("v4only.test", Family::V6, &neg, t0);
+        // Genuine NXDOMAIN: both families negative.
+        cache.insert("nx.test", Family::V4, &neg, t0);
+        cache.insert("nx.test", Family::V6, &neg, t0);
+
+        // Past negative expiry (1s) but inside stale window (1s + 5s = 6s):
+        // v4only's V6 serves stale; nx.test misses immediately.
+        let at_2s = t0 + Duration::from_secs(2);
+        let Lookup::Stale(stale) = cache.lookup("v4only.test", Family::V6, at_2s) else {
+            panic!("expected stale negative entry for single-stack host");
+        };
+        assert!(stale.addrs.is_empty());
+        assert!(matches!(
+            cache.lookup("nx.test", Family::V6, at_2s),
+            Lookup::Miss
+        ));
+
+        // Past V6 stale window (6s): even with V4 still fresh, V6 misses.
+        assert!(matches!(
+            cache.lookup("v4only.test", Family::V6, t0 + Duration::from_secs(6)),
+            Lookup::Miss
+        ));
+
+        // While the other family is itself in its stale window, negative still
+        // serves stale; once the other family leaves its stale window (at 6s),
+        // negative stops serving stale too.
+        cache.insert("short.test", Family::V4, &addrs(1), t0);
+        cache.insert(
+            "short.test",
+            Family::V6,
+            &Answer::Negative { ttl: Some(1) },
+            t0,
+        );
+        assert!(matches!(
+            cache.lookup("short.test", Family::V6, t0 + Duration::from_secs(3)),
+            Lookup::Stale(_)
+        ));
+        assert!(matches!(
+            cache.lookup("short.test", Family::V6, t0 + Duration::from_secs(6)),
+            Lookup::Miss
+        ));
+
+        // Stale = 0 disables stale for negative entries as well.
+        let mut no_stale = Cache::new(CacheConfig {
+            stale: Duration::ZERO,
+            ..exact()
+        });
+        no_stale.insert("v4only.test", Family::V4, &addrs(10), t0);
+        no_stale.insert("v4only.test", Family::V6, &neg, t0);
+        assert!(matches!(
+            no_stale.lookup("v4only.test", Family::V6, at_2s),
+            Lookup::Miss
+        ));
+    }
+
+    #[test]
+    fn eviction_keeps_usable_negative_stale_entries() {
+        let mut cache = Cache::new(exact());
+        let t0 = Instant::now();
+        let neg = Answer::Negative { ttl: Some(1) };
+        for i in 0..8 {
+            let name = format!("v4only{i}");
+            // V4 has 1s TTL + 5s stale = usable until 6s, stale at 2s.
+            cache.insert(&name, Family::V4, &addrs(1), t0);
+            cache.insert(&name, Family::V6, &neg, t0);
+            cache.insert(&format!("nx{i}"), Family::V6, &neg, t0);
+        }
+        // At t0 + 2s: nx0..7 are expired and unusable; v4only0..7 are still
+        // usable stale negatives because their V4 entries are inside stale.
+        let now = t0 + Duration::from_secs(2);
+        cache.insert("new", Family::V6, &addrs(60), now);
+        for i in 0..8 {
+            assert!(matches!(
+                cache.lookup(&format!("v4only{i}"), Family::V6, now),
+                Lookup::Stale(_)
+            ));
+            assert!(matches!(
+                cache.lookup(&format!("nx{i}"), Family::V6, now),
+                Lookup::Miss
+            ));
+        }
+        // Once V4 exits its stale window at t0 + 6s (exact boundary), the V6
+        // stale negative entries become unusable and are purged before live ones.
+        let mut exp = Cache::new(exact());
+        for i in 0..16 {
+            let name = format!("h{i}");
+            exp.insert(&name, Family::V4, &addrs(1), t0);
+            exp.insert(&name, Family::V6, &Answer::Negative { ttl: Some(5) }, t0);
+        }
+        exp.insert("new", Family::V6, &addrs(60), t0 + Duration::from_secs(6));
+        assert_eq!(exp.v6.len(), 1);
     }
 }

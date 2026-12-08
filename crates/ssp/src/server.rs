@@ -29,6 +29,7 @@ use crate::{
     config::{self, Config, LogLevel},
     conns::Registry,
     control::{self, Control, ReloadStatus},
+    dial::DialHistory,
     dns::Resolver,
     logging, notify,
     route::FloodGuard,
@@ -54,6 +55,8 @@ pub(crate) struct Server {
     pub(crate) conns: Rc<Registry>,
     /// Tiered reusable TCP relay buffers.
     pub(crate) tcp_bufs: Rc<tcp::BufPool>,
+    /// Short-lived memory of failed/overtaken outbound endpoints.
+    pub(crate) dial_history: DialHistory,
     live: RefCell<Rc<Live>>,
     pub(crate) started: Instant,
     rng: SystemRandom,
@@ -141,6 +144,7 @@ impl Server {
             udp: udp::Relay::new(),
             conns: Rc::default(),
             tcp_bufs: Rc::default(),
+            dial_history: DialHistory::default(),
             live: RefCell::new(live),
             started: Instant::now(),
             rng: SystemRandom::new(),

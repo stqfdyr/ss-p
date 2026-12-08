@@ -786,16 +786,19 @@ async fn get(
 ) -> io::Result<(Response, bool)> {
     let tcp = &live.config.tcp;
     // The URL comes from the operator's config: private addresses are fine.
-    let (stream, _) = dial::dial_name(
+    let stream = dial::dial_name(
         &live.resolver,
+        None,
         &url.host,
         url.port,
         live.config.dns.strategy.0,
         tcp.fallback_delay.get(),
         tcp.connect_timeout.get(),
         false,
+        None,
     )
-    .await?;
+    .await?
+    .stream;
     let mut request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ssp/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         url.path,

@@ -2691,14 +2691,21 @@ fn route_trace_shows_each_step() {
             "{out}"
         );
         assert!(out.contains("block_private refuses [10.0.0.2]"), "{out}");
-        // The server speaks first on SMTP: nothing to sniff, so no wait.
-        let out = trace(args(Tcp, Some("tls:mail.test"), "192.0.2.1:25")).await;
-        assert!(
-            out.starts_with(
-                "rules[0] sniff\n  not sniffed: the server speaks first on this port\n"
-            ),
-            "{out}"
-        );
+        // The server speaks first on SMTP and SSH: nothing to sniff, so no wait.
+        for port in [25, 22] {
+            let out = trace(args(
+                Tcp,
+                Some("tls:mail.test"),
+                &format!("192.0.2.1:{port}"),
+            ))
+            .await;
+            assert!(
+                out.starts_with(
+                    "rules[0] sniff\n  not sniffed: the server speaks first on this port\n"
+                ),
+                "{port}: {out}"
+            );
+        }
     });
 }
 
@@ -2740,5 +2747,57 @@ fn route_options_apply_as_soon_as_matched() {
             out.starts_with("final: direct\n=> direct to other.test:80\n"),
             "{out}"
         );
+    });
+}
+
+#[test]
+fn outbound_fast_open_connect_relays_tls_and_plain_payloads() {
+    run(async || {
+        let std_listener = ssp_net::tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        let echo_addr = std_listener.local_addr().unwrap();
+        let listener = TcpListener::from_std(std_listener).unwrap();
+        tokio::task::spawn_local(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::task::spawn_local(async move {
+                    let (mut r, mut w) = stream.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                    let _ = w.shutdown().await;
+                });
+            }
+        });
+
+        let server = start_tcp("fast_open_connect = true\n");
+        let tls_hello = [
+            0x16, 0x03, 0x01, 0x00, 0x0a, 0x01, 0x00, 0x00, 0x06, 0x03, 0x03, 0xaa, 0xbb, 0xcc,
+            0xdd,
+        ];
+        let plain = b"POST /non-idempotent HTTP/1.1\r\n\r\n";
+
+        for (salt, payload) in [(0x71u8, &tls_hello[..]), (0x72u8, &plain[..])] {
+            let mut client = TcpStream::connect(server.tcp).await.unwrap();
+            let wire = request(echo_addr, salt, payload, &[b"tail"]);
+            client.write_all(&wire).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut raw = Vec::new();
+            timeout(Duration::from_secs(2), client.read_to_end(&mut raw))
+                .await
+                .unwrap()
+                .unwrap();
+            let expected: Vec<u8> = payload.iter().chain(b"tail").copied().collect();
+            let req_salt = Salt::new(&[salt; 16]);
+            let fixed = response_fixed_len(METHOD);
+            let mut reader =
+                open_response_head(&psk(), &mut raw[..fixed], &req_salt, now()).unwrap();
+            let mut plain_out = Vec::new();
+            let mut pos = fixed;
+            while pos < raw.len() {
+                let need = reader.needed();
+                if let Chunk::Payload(p) = reader.open(&mut raw[pos..pos + need]).unwrap() {
+                    plain_out.extend_from_slice(p);
+                }
+                pos += need;
+            }
+            assert_eq!(plain_out, expected);
+        }
     });
 }
