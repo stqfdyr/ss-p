@@ -36,5 +36,10 @@ fn v6_free(port: u16) -> bool {
         !matches!(r, Err(e) if e.kind() == io::ErrorKind::AddrInUse)
     }
     let addr = SocketAddr::from(([0u16; 8], port));
-    free(ssp_net::tcp_listener(addr, 0)) && free(ssp_net::udp_listener(addr))
+    let opts = ssp_net::TcpOptions {
+        keepalive: None,
+        keepalive_interval: std::time::Duration::from_secs(10),
+        keepalive_retries: 3,
+    };
+    free(ssp_net::tcp_listener(addr, 0, &opts)) && free(ssp_net::udp_listener(addr))
 }

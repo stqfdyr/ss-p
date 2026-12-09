@@ -42,6 +42,53 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// Interval of the `stats` line.
 const STATS_INTERVAL: Duration = Duration::from_secs(600);
+/// Batch size for random wire salts and UDP session IDs; amortizes `getrandom`
+/// syscalls without keeping secret material (only public salts/IDs draw here).
+const ENTROPY_POOL_LEN: usize = 4096;
+
+/// Single-threaded batch buffer over `SystemRandom` for public salts and
+/// session IDs. Consumed slices and dropped remainders are cleared.
+struct EntropyPool {
+    rng: SystemRandom,
+    buf: Box<[u8; ENTROPY_POOL_LEN]>,
+    pos: usize,
+}
+
+impl EntropyPool {
+    fn new() -> Self {
+        Self {
+            rng: SystemRandom::new(),
+            buf: Box::new([0u8; ENTROPY_POOL_LEN]),
+            pos: ENTROPY_POOL_LEN,
+        }
+    }
+
+    fn fill(&mut self, dst: &mut [u8]) -> io::Result<()> {
+        if dst.len() > self.buf.len() {
+            return self
+                .rng
+                .fill(dst)
+                .map_err(|_| io::Error::other("system random number generator failed"));
+        }
+        if self.buf.len() - self.pos < dst.len() {
+            self.rng
+                .fill(&mut self.buf[..])
+                .map_err(|_| io::Error::other("system random number generator failed"))?;
+            self.pos = 0;
+        }
+        let end = self.pos + dst.len();
+        dst.copy_from_slice(&self.buf[self.pos..end]);
+        self.buf[self.pos..end].fill(0);
+        self.pos = end;
+        Ok(())
+    }
+}
+
+impl Drop for EntropyPool {
+    fn drop(&mut self) {
+        self.buf.fill(0);
+    }
+}
 
 /// State kept for the life of the process: counters, replay protection and
 /// connection IDs survive reloads.
@@ -54,10 +101,13 @@ pub(crate) struct Server {
     pub(crate) conns: Rc<Registry>,
     live: RefCell<Rc<Live>>,
     pub(crate) started: Instant,
-    rng: SystemRandom,
+    entropy: RefCell<EntropyPool>,
     next_id: Cell<u64>,
     /// TCP connections not yet authenticated, evictable at the connection limit.
     pub(crate) tcp_pending: crate::tcp::Pending,
+    /// Shared scratch buffers borrowed synchronously during TCP polls so idle
+    /// connections hold zero user-space transfer buffers.
+    pub(crate) tcp_scratch: crate::tcp::Scratch,
     /// The log level in force: the configured one, or one set through the
     /// control socket since the last reload.
     pub(crate) log_level: Cell<LogLevel>,
@@ -81,14 +131,18 @@ pub(crate) struct Live {
     pub(crate) sets: RefCell<Vec<SetHandle>>,
 }
 
+fn tcp_options(config: &Config) -> TcpOptions {
+    let tcp = &config.tcp;
+    TcpOptions {
+        keepalive: tcp.keepalive.nonzero(),
+        keepalive_interval: tcp.keepalive_interval.get(),
+        keepalive_retries: tcp.keepalive_retries,
+    }
+}
+
 impl Live {
     pub(crate) fn new(mut config: Config, resolver: Rc<Resolver>) -> Self {
-        let tcp = &config.tcp;
-        let tcp_options = TcpOptions {
-            keepalive: tcp.keepalive.nonzero(),
-            keepalive_interval: tcp.keepalive_interval.get(),
-            keepalive_retries: tcp.keepalive_retries,
-        };
+        let tcp_options = tcp_options(&config);
         // Taken out so the config does not keep replaced rule-sets alive.
         let router = std::mem::take(&mut config.route.router);
         Self {
@@ -115,6 +169,11 @@ impl Live {
 }
 
 impl Server {
+    #[cfg(test)]
+    pub(crate) fn for_test(live: Rc<Live>) -> Self {
+        Self::new(live)
+    }
+
     fn new(live: Rc<Live>) -> Self {
         let level = live.config.log.level;
         Self {
@@ -124,9 +183,10 @@ impl Server {
             conns: Rc::default(),
             live: RefCell::new(live),
             started: Instant::now(),
-            rng: SystemRandom::new(),
+            entropy: RefCell::new(EntropyPool::new()),
             next_id: Cell::new(1),
             tcp_pending: crate::tcp::Pending::default(),
+            tcp_scratch: crate::tcp::Scratch::new(),
             log_level: Cell::new(level),
             reloads: RefCell::new(ReloadStatus {
                 count: 0,
@@ -163,9 +223,7 @@ impl Server {
     }
 
     fn fill(&self, buf: &mut [u8]) -> io::Result<()> {
-        self.rng
-            .fill(buf)
-            .map_err(|_| io::Error::other("system random number generator failed"))
+        self.entropy.borrow_mut().fill(buf)
     }
 }
 
@@ -263,8 +321,12 @@ struct Bound {
     udp: Option<std::net::UdpSocket>,
 }
 
-fn bind_tcp(addr: SocketAddr, fast_open: u32) -> io::Result<std::net::TcpListener> {
-    ssp_net::tcp_listener(addr, fast_open)
+fn bind_tcp(
+    addr: SocketAddr,
+    fast_open: u32,
+    options: &TcpOptions,
+) -> io::Result<std::net::TcpListener> {
+    ssp_net::tcp_listener(addr, fast_open, options)
         .map_err(|e| io::Error::new(e.kind(), format!("tcp {addr}: {e}")))
 }
 
@@ -278,13 +340,14 @@ impl Listeners {
     /// # Errors
     /// Any bind failed.
     pub fn bind(config: &Config) -> io::Result<Self> {
+        let tcp_opts = tcp_options(config);
         let bound = config
             .listen
             .iter()
             .map(|&addr| {
                 Ok(Bound {
                     addr,
-                    tcp: bind_tcp(addr, config.tcp.fast_open)?,
+                    tcp: bind_tcp(addr, config.tcp.fast_open, &tcp_opts)?,
                     udp: config.udp.enabled.then(|| bind_udp(addr)).transpose()?,
                 })
             })
@@ -508,7 +571,7 @@ impl Running {
                 ));
             }
             if slot.is_none() {
-                let listener = bind_tcp(addr, config.tcp.fast_open)?;
+                let listener = bind_tcp(addr, config.tcp.fast_open, &tcp_options(&config))?;
                 tcp.push((addr, Rc::new(TcpListener::from_std(listener)?)));
             }
             if config.udp.enabled && slot.is_none_or(|s| s.udp.is_none()) {
@@ -550,6 +613,14 @@ impl Running {
         } else {
             Rc::new(Resolver::new(&config.dns, servers))
         };
+        let new_tcp_options = tcp_options(&config);
+        if old.tcp_options != new_tcp_options {
+            for slot in &self.slots {
+                if let Err(e) = ssp_net::configure_tcp_listener(&*slot.tcp, &new_tcp_options) {
+                    warn!(listen = %slot.addr, error = %e, "tcp socket options unchanged on this listener");
+                }
+            }
+        }
         if old.config.tcp.fast_open != config.tcp.fast_open {
             for slot in &self.slots {
                 if let Err(e) = ssp_net::set_fast_open(&*slot.tcp, config.tcp.fast_open) {
@@ -682,5 +753,33 @@ async fn stats_lines(server: Rc<Server>) {
             rss = stats::rss_bytes(),
             "stats"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entropy_pool_refills_clears_and_handles_large_requests() {
+        let mut pool = EntropyPool::new();
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        pool.fill(&mut a).unwrap();
+        pool.fill(&mut b).unwrap();
+        assert_ne!(a, b);
+        assert!(pool.buf[..64].iter().all(|&byte| byte == 0));
+
+        // Exhaust across the 4 KiB refill boundary.
+        let mut chunk = [0u8; 300];
+        for _ in 0..20 {
+            pool.fill(&mut chunk).unwrap();
+        }
+        assert!(pool.buf[..pool.pos].iter().all(|&byte| byte == 0));
+
+        // Larger than pool size bypasses the buffer directly.
+        let mut big = vec![0u8; ENTROPY_POOL_LEN + 64];
+        pool.fill(&mut big).unwrap();
+        assert!(big.iter().any(|&byte| byte != 0));
     }
 }

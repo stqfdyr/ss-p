@@ -58,7 +58,7 @@ pub(crate) async fn dial_name(
     fallback_delay: Duration,
     connect_timeout: Duration,
     block_private: bool,
-) -> io::Result<TcpStream> {
+) -> io::Result<(TcpStream, SocketAddr)> {
     let (preferred, other) = families(strategy);
     let connect = move |addr| connect_one(addr, connect_timeout);
     let lookup = |family| async move {
@@ -67,13 +67,13 @@ pub(crate) async fn dial_name(
             .await
             .and_then(|a| guard(block_private, a))
     };
-    race(
+    Box::pin(race(
         lookup(preferred),
         other.map(lookup),
         port,
         fallback_delay,
         connect,
-    )
+    ))
     .await
 }
 
@@ -85,7 +85,7 @@ pub(crate) async fn dial_addrs(
     strategy: Strategy,
     fallback_delay: Duration,
     connect_timeout: Duration,
-) -> io::Result<TcpStream> {
+) -> io::Result<(TcpStream, SocketAddr)> {
     let (preferred, other) = families(strategy);
     let pick = |family: Family| -> Result<Addrs, LookupError> {
         let picked: Addrs = addrs
@@ -100,20 +100,26 @@ pub(crate) async fn dial_addrs(
         }
     };
     let (a, b) = (pick(preferred), other.map(pick));
-    race(
+    Box::pin(race(
         async { a },
         b.map(|b| async { b }),
         port,
         fallback_delay,
         move |addr| connect_one(addr, connect_timeout),
-    )
+    ))
     .await
 }
 
-pub(crate) async fn connect_one(addr: SocketAddr, limit: Duration) -> io::Result<TcpStream> {
-    timeout(limit, TcpStream::connect(addr))
+pub(crate) async fn connect_one(
+    addr: SocketAddr,
+    limit: Duration,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    let stream = timeout(limit, TcpStream::connect(addr))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect {addr} timed out")))?
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, format!("connect {addr} timed out"))
+        })??;
+    Ok((stream, addr))
 }
 
 /// The Happy Eyeballs state machine, generic over lookups and connects.
@@ -358,10 +364,12 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
             ];
             let limit = Duration::from_secs(1);
-            let stream = dial_addrs(&addrs, port, Strategy::Ipv4Only, Duration::ZERO, limit)
-                .await
-                .unwrap();
-            assert_eq!(stream.peer_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+            let (stream, remote) =
+                dial_addrs(&addrs, port, Strategy::Ipv4Only, Duration::ZERO, limit)
+                    .await
+                    .unwrap();
+            assert_eq!(remote.ip(), Ipv4Addr::LOCALHOST);
+            assert_eq!(stream.peer_addr().unwrap(), remote);
             let none =
                 dial_addrs(&addrs[..1], port, Strategy::Ipv4Only, Duration::ZERO, limit).await;
             assert_eq!(none.unwrap_err().kind(), io::ErrorKind::NotFound);

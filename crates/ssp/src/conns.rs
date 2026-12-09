@@ -2,7 +2,7 @@
 //! control socket (`ssp conns`).
 
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     net::SocketAddr,
     rc::{Rc, Weak},
@@ -93,45 +93,43 @@ impl Drop for Registration {
     }
 }
 
-/// A TCP connection being relayed.
+/// A TCP connection being relayed. Allocated only after authentication so
+/// unauthenticated probes never enter the registry or allocate connection state.
 pub(crate) struct TcpConn {
     pub(crate) peer: SocketAddr,
     /// Read once on authentication: ssp never changes it (see
     /// [`ssp_net::tcp_congestion`] for who else can).
-    congestion: OnceCell<Congestion>,
+    congestion: Option<Congestion>,
     /// When it was accepted.
     pub(crate) started: Instant,
-    target: OnceCell<Target>,
+    target: Target,
     pub(crate) up: Cell<u64>,
     pub(crate) down: Cell<u64>,
-    /// Set right after the connection's task is spawned.
-    pub(crate) task: OnceCell<AbortHandle>,
+    task: Option<AbortHandle>,
 }
 
 impl TcpConn {
-    pub(crate) fn new(peer: SocketAddr) -> Self {
+    pub(crate) const fn new(
+        peer: SocketAddr,
+        started: Instant,
+        target: Target,
+        congestion: Option<Congestion>,
+        task: Option<AbortHandle>,
+    ) -> Self {
         Self {
             peer,
-            congestion: OnceCell::new(),
-            started: Instant::now(),
-            target: OnceCell::new(),
+            congestion,
+            started,
+            target,
             up: Cell::new(0),
             down: Cell::new(0),
-            task: OnceCell::new(),
+            task,
         }
     }
 
-    pub(crate) fn set_target(&self, target: Target) {
-        let _ = self.target.set(target);
-    }
-
-    /// What the client asked for, once the handshake has told.
-    pub(crate) fn target(&self) -> Option<&Target> {
-        self.target.get()
-    }
-
-    pub(crate) fn set_congestion(&self, congestion: Congestion) {
-        let _ = self.congestion.set(congestion);
+    /// What the client asked for.
+    pub(crate) const fn target(&self) -> &Target {
+        &self.target
     }
 }
 
@@ -141,24 +139,24 @@ impl Conn for TcpConn {
             id,
             transport: Transport::Tcp,
             peer: self.peer,
-            target: self.target.get().map(ToString::to_string),
+            target: Some(self.target.to_string()),
             age_secs: now.duration_since(self.started).as_secs(),
             idle_secs: None,
             up: self.up.get(),
             down: self.down.get(),
             session: None,
-            congestion: self.congestion.get().map(ToString::to_string),
+            congestion: self.congestion.map(|c| c.to_string()),
         }
     }
 
     fn close(&self) {
-        if let Some(task) = self.task.get() {
+        if let Some(task) = &self.task {
             task.abort();
         }
     }
 
     fn congestion(&self) -> Option<Congestion> {
-        self.congestion.get().copied()
+        self.congestion
     }
 }
 

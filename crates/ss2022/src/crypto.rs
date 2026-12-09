@@ -31,10 +31,16 @@ fn aead_key(method: Method, key: &[u8]) -> LessSafeKey {
     LessSafeKey::new(UnboundKey::new(algorithm, key).expect("key length matches the method"))
 }
 
-fn subkey(psk: &Psk, salt: &[u8]) -> LessSafeKey {
+pub(crate) fn subkey(psk: &Psk, salt: &[u8]) -> LessSafeKey {
     let method = psk.method();
     let derived = derive_subkey(psk, salt);
     aead_key(method, &derived[..method.key_len()])
+}
+
+/// Opens the initial chunk (nonce 0) without boxing the key, so unauthenticated
+/// probes allocate nothing.
+pub(crate) fn open_initial(key: &LessSafeKey, buf: &mut [u8]) -> Result<usize, ProtocolError> {
+    open_with(key, [0u8; 12], buf)
 }
 
 /// Splits `buf` into body and tag space and seals the body in place.
@@ -56,16 +62,23 @@ fn open_with(key: &LessSafeKey, nonce: [u8; 12], buf: &mut [u8]) -> Result<usize
 
 /// One direction of a TCP stream: session subkey plus the u96 little-endian
 /// nonce counter, incremented after every chunk (SIP022 3.1.1).
+///
+/// The key schedule (544 bytes) is boxed so `ChunkReader` and `ResponseSealer`
+/// stay small inside per-connection async state machines.
 pub(crate) struct StreamCipher {
-    key: LessSafeKey,
+    key: Box<LessSafeKey>,
     counter: u64,
 }
 
 impl StreamCipher {
     pub(crate) fn new(psk: &Psk, salt: &[u8]) -> Self {
+        Self::from_key(subkey(psk, salt), 0)
+    }
+
+    pub(crate) fn from_key(key: LessSafeKey, counter: u64) -> Self {
         Self {
-            key: subkey(psk, salt),
-            counter: 0,
+            key: Box::new(key),
+            counter,
         }
     }
 

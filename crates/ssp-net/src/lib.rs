@@ -22,7 +22,7 @@ const C_INT_LEN: libc::socklen_t = size_of::<libc::c_int>() as libc::socklen_t;
 const CA_NAME_MAX: usize = 16;
 
 /// Options for accepted and outbound TCP connections.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpOptions {
     /// Idle time before the first keepalive probe; `None` disables keepalive.
     pub keepalive: Option<Duration>,
@@ -38,10 +38,16 @@ pub struct TcpOptions {
 ///
 /// `fast_open` is the TCP Fast Open queue length; 0 leaves TFO off. The
 /// kernel also needs `net.ipv4.tcp_fastopen` bit 2 for server-side TFO.
+/// `options` are set on the listener before `listen` so Linux clones
+/// `TCP_NODELAY` and keepalive into every accepted connection.
 ///
 /// # Errors
-/// Socket creation, bind or listen failed.
-pub fn tcp_listener(addr: SocketAddr, fast_open: u32) -> io::Result<TcpListener> {
+/// Socket creation, socket option configuration, bind or listen failed.
+pub fn tcp_listener(
+    addr: SocketAddr,
+    fast_open: u32,
+    options: &TcpOptions,
+) -> io::Result<TcpListener> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
     if addr.is_ipv6() {
@@ -52,8 +58,29 @@ pub fn tcp_listener(addr: SocketAddr, fast_open: u32) -> io::Result<TcpListener>
     if fast_open > 0 {
         set_fast_open(&socket, fast_open)?;
     }
+    configure_tcp_listener(&socket, options)?;
     socket.listen(BACKLOG)?;
     Ok(socket.into())
+}
+
+/// Applies `TCP_NODELAY` and keepalive to a listening socket so newly accepted
+/// connections inherit them (including turning keepalive off on reload).
+///
+/// # Errors
+/// A setsockopt call failed.
+pub fn configure_tcp_listener(listener: &impl AsFd, options: &TcpOptions) -> io::Result<()> {
+    let socket = SockRef::from(listener);
+    socket.set_tcp_nodelay(true)?;
+    if let Some(idle) = options.keepalive {
+        let keepalive = TcpKeepalive::new()
+            .with_time(idle)
+            .with_interval(options.keepalive_interval)
+            .with_retries(options.keepalive_retries);
+        socket.set_tcp_keepalive(&keepalive)?;
+    } else {
+        socket.set_keepalive(false)?;
+    }
+    Ok(())
 }
 
 /// Sets the TCP Fast Open queue of a listener; Linux accepts this before
@@ -185,12 +212,28 @@ impl std::fmt::Display for Congestion {
 /// # Errors
 /// The getsockopt call failed, or the kernel returned a name not in UTF-8.
 pub fn tcp_congestion(stream: &impl AsFd) -> io::Result<Congestion> {
-    let read = SockRef::from(stream).tcp_congestion()?;
-    // The kernel pads the name with NULs up to the length asked for.
-    let read = &read[..read.len().min(CA_NAME_MAX)];
-    let end = read.iter().position(|&b| b == 0).unwrap_or(read.len());
     let mut name = [0u8; CA_NAME_MAX];
-    name[..end].copy_from_slice(&read[..end]);
+    #[expect(clippy::cast_possible_truncation, reason = "CA_NAME_MAX is 16")]
+    let mut len = CA_NAME_MAX as libc::socklen_t;
+    // SAFETY: `stream` borrows an open fd for the call; `name` is a writable
+    // stack buffer whose length matches `len`, which the kernel bounds its
+    // write to and updates with the byte count written.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_fd().as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            name.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The kernel pads the name with NULs up to the length asked for.
+    let read = usize::try_from(len).unwrap_or(0).min(CA_NAME_MAX);
+    let end = name[..read].iter().position(|&b| b == 0).unwrap_or(read);
+    name[end..].fill(0);
     if std::str::from_utf8(&name[..end]).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -269,9 +312,15 @@ mod tests {
         panic!("0.0.0.0 never bound beside [::] on the same port");
     }
 
+    const NO_KEEPALIVE: TcpOptions = TcpOptions {
+        keepalive: None,
+        keepalive_interval: Duration::from_secs(10),
+        keepalive_retries: 3,
+    };
+
     #[test]
     fn ipv6_listeners_leave_ipv4_to_their_own() {
-        let Some((tcp, _tcp4)) = v6_then_v4(|a| tcp_listener(a, 0)) else {
+        let Some((tcp, _tcp4)) = v6_then_v4(|a| tcp_listener(a, 0, &NO_KEEPALIVE)) else {
             return; // No IPv6 on this host.
         };
         assert!(SockRef::from(&tcp).only_v6().unwrap());
@@ -284,9 +333,9 @@ mod tests {
 
     #[test]
     fn fast_open_is_set_only_when_asked() {
-        let on = tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        let on = tcp_listener("127.0.0.1:0".parse().unwrap(), 16, &NO_KEEPALIVE).unwrap();
         assert_eq!(fast_open_queue(&on), 16);
-        let off = tcp_listener("127.0.0.1:0".parse().unwrap(), 0).unwrap();
+        let off = tcp_listener("127.0.0.1:0".parse().unwrap(), 0, &NO_KEEPALIVE).unwrap();
         // Hosts whose sysctl enables server TFO without the option give
         // every listener a queue.
         let without_option = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_fastopen")
@@ -344,6 +393,38 @@ mod tests {
         .unwrap();
         assert!(SockRef::from(&plain).tcp_nodelay().unwrap());
         assert!(!SockRef::from(&plain).keepalive().unwrap());
+    }
+
+    #[test]
+    fn listener_tcp_options_propagate_to_accepted_connections() {
+        let with_ka = TcpOptions {
+            keepalive: Some(Duration::from_secs(45)),
+            keepalive_interval: Duration::from_secs(12),
+            keepalive_retries: 4,
+        };
+        let listener = tcp_listener("127.0.0.1:0".parse().unwrap(), 0, &with_ka).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let _client1 = std::net::TcpStream::connect(addr).unwrap();
+        let (accepted1, _) = listener.accept().unwrap();
+        let s1 = SockRef::from(&accepted1);
+        assert!(s1.tcp_nodelay().unwrap());
+        assert!(s1.keepalive().unwrap());
+        assert_eq!(s1.tcp_keepalive_time().unwrap(), Duration::from_secs(45));
+        assert_eq!(
+            s1.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(12)
+        );
+        assert_eq!(s1.tcp_keepalive_retries().unwrap(), 4);
+
+        // Reloading keepalive to None disables inheritance for new connections.
+        configure_tcp_listener(&listener, &NO_KEEPALIVE).unwrap();
+        let _client2 = std::net::TcpStream::connect(addr).unwrap();
+        let (accepted2, _) = listener.accept().unwrap();
+        let s2 = SockRef::from(&accepted2);
+        assert!(s2.tcp_nodelay().unwrap());
+        assert!(!s2.keepalive().unwrap());
     }
 
     #[test]

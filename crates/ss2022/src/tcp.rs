@@ -12,7 +12,9 @@
 
 use crate::{
     Address, HEADER_TYPE_CLIENT, HEADER_TYPE_SERVER, MAX_PADDING_LEN, Method, ProtocolError, Psk,
-    Salt, TAG_LEN, check_timestamp, crypto::StreamCipher, read_u64,
+    Salt, TAG_LEN, check_timestamp,
+    crypto::{StreamCipher, open_initial, subkey},
+    read_u64,
 };
 
 /// Encrypted length chunk: a u16 plus tag.
@@ -63,8 +65,10 @@ impl RequestHead {
             return Err(ProtocolError::Truncated);
         }
         let (salt, chunk) = buf.split_at_mut(method.salt_len());
-        let mut cipher = StreamCipher::new(psk, salt);
-        cipher.open(chunk)?;
+        // Authenticate and validate on the stack first so rejected probes do
+        // not allocate a boxed key schedule.
+        let key = subkey(psk, salt);
+        open_initial(&key, chunk)?;
         let header_type = chunk[0];
         if header_type != HEADER_TYPE_CLIENT {
             return Err(ProtocolError::HeaderType(header_type));
@@ -75,7 +79,7 @@ impl RequestHead {
             return Err(ProtocolError::Truncated);
         }
         Ok(Self {
-            cipher,
+            cipher: StreamCipher::from_key(key, 1),
             salt: Salt::new(salt),
             variable_len,
         })
@@ -275,6 +279,13 @@ impl ResponseSealer {
         }
     }
 
+    /// Whether the next [`Self::seal`] will emit the response header and needs
+    /// the current wall-clock timestamp.
+    #[must_use]
+    pub const fn needs_head(&self) -> bool {
+        self.head.is_some()
+    }
+
     /// Bytes to reserve in front of the payload for the next [`Self::seal`].
     #[must_use]
     pub const fn prefix_len(&self) -> usize {
@@ -415,9 +426,11 @@ mod tests {
         // a response sent to a server must not pass as a request.
         let psk = Psk::new(Method::Aes128Gcm, &[5u8; 16]).unwrap();
         let mut sealer = ResponseSealer::new(&psk, Salt::new(&[1; 16]), Salt::new(&[2; 16]));
+        assert!(sealer.needs_head());
         let prefix = sealer.prefix_len();
         let mut buf = vec![0u8; prefix + 1 + TAG_LEN];
         sealer.seal(&mut buf, NOW).unwrap();
+        assert!(!sealer.needs_head());
         // The response header is longer than a request's fixed header, so a
         // server reading request_fixed_len bytes authenticates a truncated
         // chunk and fails.

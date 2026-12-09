@@ -3,36 +3,33 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    io,
+    future::{Future, poll_fn},
+    io::{self, IoSlice},
     net::SocketAddr,
-    ops::Range,
+    pin::Pin,
     rc::{Rc, Weak},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
 use ss2022::{
-    Salt, TAG_LEN,
+    Method, Salt, TAG_LEN,
     tcp::{
         Chunk, ChunkReader, LENGTH_CHUNK_LEN, MAX_CHUNK_PAYLOAD, RequestHead, ResponseSealer,
         request_fixed_len, response_fixed_len,
     },
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    net::{
-        TcpListener, TcpStream,
-        tcp::{ReadHalf, WriteHalf},
-    },
-    sync::Notify,
+    io::{AsyncRead as _, AsyncReadExt, AsyncWrite as _, AsyncWriteExt, ReadBuf},
+    net::{TcpListener, TcpStream},
     task::AbortHandle,
-    time::{Instant, sleep, sleep_until, timeout_at},
+    time::{Instant, Sleep, sleep, timeout_at},
 };
 use tracing::{debug, warn};
 
 use ssp_route::{MAX_STREAM_SNIFF, Network, RejectMethod, Sniff, StreamProgress, sniff_stream};
 
 use crate::{
-    config::TcpConfig,
     conns::TcpConn,
     dial,
     dns::LookupError,
@@ -48,8 +45,84 @@ use crate::{
 const READ_AHEAD: usize = MAX_CHUNK_PAYLOAD + TAG_LEN + LENGTH_CHUNK_LEN + 16 * 1024;
 const _: () = assert!(
     READ_AHEAD >= MAX_CHUNK_PAYLOAD + TAG_LEN,
-    "ReadAhead::fill needs room for the largest chunk"
+    "up scratch needs room for the largest chunk"
 );
+const _: () = assert!(
+    READ_AHEAD <= u32::MAX as usize,
+    "chunk payload ranges in up scratch use u32 offsets"
+);
+
+/// Downstream scratch capacity: room for the largest initial response frame
+/// (AES-256-GCM header + 64 KiB payload + tag) plus a second maximum chunk
+/// so bulk streams seal and write two 64 KiB chunks in one write.
+const DOWN_SCRATCH: usize = response_fixed_len(Method::Aes256Gcm)
+    + MAX_CHUNK_PAYLOAD
+    + TAG_LEN
+    + LENGTH_CHUNK_LEN
+    + MAX_CHUNK_PAYLOAD
+    + TAG_LEN;
+
+/// Shared drain sink for rejected or dropped connections in `hold_unauth`.
+const HOLD_SINK_LEN: usize = 4096;
+/// Cap drain reads per wakeup in `hold_unauth` so a flooding peer cannot
+/// starve the single-threaded runtime.
+const MAX_HOLD_DRAIN: usize = 32;
+/// Maximum decrypted payload chunks gathered into one `write_vectored` call.
+const MAX_UP_BATCH: usize = 8;
+/// Cap per-direction iterations in a single `RelayState::poll` so saturated
+/// loopback transfers interleave fairly with the reverse direction and timers.
+const MAX_ITERS_PER_POLL: usize = 8;
+
+/// Server-wide scratch buffers shared across all TCP tasks on this
+/// single-threaded runtime. Borrowed strictly within synchronous polls and
+/// never across `.await`, so idle connections hold zero transfer buffers.
+pub(crate) struct Scratch {
+    up: RefCell<Box<[u8]>>,
+    down: RefCell<Box<[u8]>>,
+    hold: RefCell<Box<[u8; HOLD_SINK_LEN]>>,
+}
+
+impl Scratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            up: RefCell::new(vec![0u8; READ_AHEAD].into_boxed_slice()),
+            down: RefCell::new(vec![0u8; DOWN_SCRATCH].into_boxed_slice()),
+            hold: RefCell::new(Box::new([0u8; HOLD_SINK_LEN])),
+        }
+    }
+}
+
+/// Keeps an accepted connection armed to close with RST until it authenticates
+/// (SIP022 3.1.4, strategy 1). Wrapping the stream immediately after `accept`
+/// ensures even a task evicted before its first poll closes with RST, while
+/// authenticated connections skip both `SO_LINGER` setsockopt calls.
+struct UnauthStream {
+    stream: Option<TcpStream>,
+}
+
+impl UnauthStream {
+    const fn new(stream: TcpStream) -> Self {
+        Self {
+            stream: Some(stream),
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut TcpStream> {
+        self.stream.as_mut()
+    }
+
+    fn into_authenticated(mut self) -> Option<TcpStream> {
+        self.stream.take()
+    }
+}
+
+impl Drop for UnauthStream {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            let _ = ssp_net::set_linger_zero(&stream);
+        }
+    }
+}
 
 pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
     loop {
@@ -62,12 +135,12 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
                 continue;
             }
         };
+        // Wrap before any branch or spawn so any early drop or pre-poll
+        // eviction sends RST.
+        let stream = UnauthStream::new(stream);
         let live = server.live();
         let stats = &server.stats;
         stats.tcp_accepted.set(stats.tcp_accepted.get() + 1);
-        // Until it authenticates, however the connection ends it ends with RST
-        // (SIP022 3.1.4, strategy 1); `serve` clears this after the handshake.
-        let _ = ssp_net::set_linger_zero(&stream);
         if stats.tcp_open.get() >= live.config.limits.max_connections {
             match server.tcp_pending.evict() {
                 Some(Stage::Handshake) => stats.tcp_rejected.add(Reject::Limit),
@@ -79,24 +152,19 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
                 }
             }
         }
-        if let Err(e) = ssp_net::configure_tcp(&stream, &live.tcp_options) {
-            debug!(error = %e, "socket options on accepted connection");
-        }
         // Counted here, not in the task: a backlog drained in one go would
         // otherwise see none of its own connections.
         let open = OpenGuard::new(Rc::clone(&server));
         let key = server.tcp_pending.reserve();
-        let conn = Rc::new(TcpConn::new(peer));
+        let accepted_at = Instant::now();
         let task = tokio::task::spawn_local({
             let server = Rc::clone(&server);
-            let conn = Rc::clone(&conn);
             async move {
                 let _open = open;
-                serve(&server, live, &conn, stream, peer, key).await;
+                serve(&server, live, stream, peer, accepted_at, key).await;
             }
         });
         server.tcp_pending.insert(key, task.abort_handle());
-        let _ = conn.task.set(task.abort_handle());
     }
 }
 
@@ -191,6 +259,12 @@ impl PendingEntry<'_> {
             self.pending.held.borrow_mut().insert(self.key, task);
         }
     }
+
+    /// Removes the handshake entry upon authentication and returns the task's
+    /// `AbortHandle` for [`TcpConn`].
+    fn take_authenticated(self) -> Option<AbortHandle> {
+        self.pending.handshake.borrow_mut().remove(&self.key)
+    }
 }
 
 impl Drop for PendingEntry<'_> {
@@ -214,8 +288,8 @@ impl From<ss2022::ProtocolError> for Failure {
 
 struct Accepted {
     target: Target,
-    upstream: ReadAhead,
-    initial_payload: Range<usize>,
+    initial_payload: Vec<u8>,
+    leftover: Vec<u8>,
     reader: ChunkReader,
     request_salt: Salt,
 }
@@ -223,42 +297,76 @@ struct Accepted {
 async fn serve(
     server: &Server,
     live: Rc<Live>,
-    conn: &Rc<TcpConn>,
-    mut stream: TcpStream,
+    mut stream: UnauthStream,
     peer: SocketAddr,
+    accepted_at: Instant,
     pending_key: u64,
 ) {
-    let accepted_at = Instant::now();
     let id = server.next_id();
     let reject_hold = live.config.tcp.reject_hold.get();
     let pending = PendingEntry {
         pending: &server.tcp_pending,
         key: pending_key,
     };
-    match handshake(server, &live, &mut stream).await {
+    let Some(raw) = stream.as_mut() else {
+        return;
+    };
+    match handshake(server, &live, raw).await {
         Ok(accepted) => {
-            drop(pending);
-            if let Err(e) = ssp_net::clear_linger(&stream) {
-                debug!(id, error = %e, "tcp linger");
-            }
+            let abort = pending.take_authenticated();
+            let Some(client) = stream.into_authenticated() else {
+                return;
+            };
             debug!(id, peer = %unmap(peer), target = %accepted.target, "tcp open");
-            conn.set_target(accepted.target.clone());
             // Only for listed connections: probes never authenticate.
-            match ssp_net::tcp_congestion(&stream) {
-                Ok(congestion) => conn.set_congestion(congestion),
-                Err(e) => debug!(id, error = %e, "tcp congestion control"),
-            }
-            let weak: Weak<TcpConn> = Rc::downgrade(conn);
+            let congestion = match ssp_net::tcp_congestion(&client) {
+                Ok(congestion) => Some(congestion),
+                Err(e) => {
+                    debug!(id, error = %e, "tcp congestion control");
+                    None
+                }
+            };
+            let conn = Rc::new(TcpConn::new(
+                peer,
+                accepted_at,
+                accepted.target.clone(),
+                congestion,
+                abort,
+            ));
+            let weak: Weak<TcpConn> = Rc::downgrade(&conn);
             let _listed = server.conns.add(id, weak);
             let mut record = Record {
                 id,
-                conn,
+                conn: &conn,
                 decided: None,
                 remote: None,
                 connect: None,
                 end: End::Aborted,
             };
-            record.end = relay(server, live, conn, stream, peer, accepted, &mut record)
+            // Box the short-lived routing/dialing phase so its state machine
+            // is freed before steady-state relaying begins.
+            let established = match Box::pin(route_and_dial(
+                server,
+                live,
+                &conn,
+                client,
+                peer,
+                accepted,
+                &mut record,
+            ))
+            .await
+            {
+                Ok(Ok(established)) => established,
+                Ok(Err(end)) => {
+                    record.end = end;
+                    return;
+                }
+                Err(e) => {
+                    record.end = End::Error(e);
+                    return;
+                }
+            };
+            record.end = run_relay(server, &conn, established)
                 .await
                 .unwrap_or_else(End::Error);
         }
@@ -268,26 +376,108 @@ async fn serve(
             server.stats.tcp_rejected.add(reason);
             debug!(id, peer = %unmap(peer), reason = reason.name(), "tcp rejected");
             drop(live);
-            hold(stream, accepted_at + reject_hold).await;
+            hold_unauth(server, stream, accepted_at + reject_hold).await;
         }
     }
 }
 
 /// SIP022 3.1.4: whatever failed and however many bytes arrived, behave the
 /// same: read and discard until the peer closes or the deadline passes, then
-/// close with RST.
-async fn hold(mut stream: TcpStream, until: Instant) {
-    // Already set for an unauthenticated connection; not for a rule's drop.
-    let _ = ssp_net::set_linger_zero(&stream);
-    let mut sink = [0u8; 1024];
-    let _ = timeout_at(until, async {
-        while let Ok(n) = stream.read(&mut sink).await {
-            if n == 0 {
-                break;
+/// close with RST (on `UnauthStream::drop`).
+async fn hold_unauth(server: &Server, mut stream: UnauthStream, until: Instant) {
+    let Some(raw) = stream.as_mut() else {
+        return;
+    };
+    let _ = timeout_at(until, drain_until_eof(server, raw)).await;
+}
+
+async fn drain_until_eof(server: &Server, stream: &mut TcpStream) {
+    poll_fn(|cx| {
+        let mut sink = server.tcp_scratch.hold.borrow_mut();
+        for _ in 0..MAX_HOLD_DRAIN {
+            let mut rb = ReadBuf::new(&mut sink[..]);
+            match Pin::new(&mut *stream).poll_read(cx, &mut rb) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(_)) => return Poll::Ready(()),
+                Poll::Ready(Ok(())) if rb.filled().is_empty() => return Poll::Ready(()),
+                Poll::Ready(Ok(())) => {}
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     })
     .await;
+}
+
+/// Reads at least `need` encrypted bytes from `from` (starting from any bytes
+/// already in `leftover`), decrypts/parses the exact `need`-byte chunk inside
+/// `server.tcp_scratch.up`, and retains only trailing unread bytes in
+/// `leftover`. Uses `AsyncRead::poll_read` so short reads clear Tokio's
+/// readiness cache without an extra `EAGAIN` syscall, and stays cancel-safe
+/// across `.await`.
+async fn read_and_open<T>(
+    server: &Server,
+    from: &mut TcpStream,
+    leftover: &mut Vec<u8>,
+    need: usize,
+    parse: impl FnOnce(&mut [u8]) -> Result<T, ss2022::ProtocolError>,
+) -> io::Result<Option<T>> {
+    if leftover.len() >= need {
+        let out = parse(&mut leftover[..need]).map_err(invalid)?;
+        if leftover.len() == need {
+            *leftover = Vec::new();
+        } else {
+            leftover.drain(..need);
+        }
+        return Ok(Some(out));
+    }
+    let mut parse = Some(parse);
+    poll_fn(|cx| {
+        let mut scratch = server.tcp_scratch.up.borrow_mut();
+        let mut have = leftover.len();
+        if have > 0 {
+            scratch[..have].copy_from_slice(leftover);
+        }
+        while have < need {
+            let mut rb = ReadBuf::new(&mut scratch[have..]);
+            match Pin::new(&mut *from).poll_read(cx, &mut rb) {
+                Poll::Pending => {
+                    if have > 0 {
+                        leftover.clear();
+                        leftover.extend_from_slice(&scratch[..have]);
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(if have == 0 {
+                            Ok(None)
+                        } else {
+                            Err(io::ErrorKind::UnexpectedEof.into())
+                        });
+                    }
+                    have += n;
+                }
+            }
+        }
+        let Some(f) = parse.take() else {
+            return Poll::Ready(Err(io::Error::other("chunk parser already consumed")));
+        };
+        let out = match f(&mut scratch[..need]).map_err(invalid) {
+            Ok(out) => out,
+            Err(e) => return Poll::Ready(Err(e)),
+        };
+        if have > need {
+            leftover.clear();
+            leftover.extend_from_slice(&scratch[need..have]);
+        } else {
+            *leftover = Vec::new();
+        }
+        Poll::Ready(Ok(Some(out)))
+    })
+    .await
 }
 
 async fn handshake(
@@ -312,37 +502,47 @@ async fn handshake(
         .check_and_insert(head.salt(), now())?;
     let request_salt = *head.salt();
 
-    let mut upstream = ReadAhead::new();
     let need = head.variable_chunk_len();
-    match timeout_at(deadline, upstream.fill(stream, need)).await {
+    let mut leftover = Vec::new();
+    let opened = match timeout_at(
+        deadline,
+        read_and_open(server, stream, &mut leftover, need, |chunk| {
+            let (request, reader) = head.open_variable(chunk)?;
+            let target = Target::from(&request.target);
+            let initial_payload = if request.initial_payload.is_empty() {
+                Vec::new()
+            } else {
+                request.initial_payload.to_vec()
+            };
+            Ok((target, initial_payload, reader))
+        }),
+    )
+    .await
+    {
         Err(_) => return Err(Failure::Reject(Reject::Timeout)),
-        Ok(Err(_) | Ok(false)) => return Err(Failure::Reject(Reject::Malformed)),
-        Ok(Ok(true)) => {}
-    }
-    let chunk = upstream.take(need);
-    let plain_end = chunk.end - TAG_LEN;
-    let (request, reader) = head.open_variable(&mut upstream.buf[chunk])?;
-    let target = Target::from(&request.target);
-    let initial_payload = plain_end - request.initial_payload.len()..plain_end;
+        Ok(Ok(Some(opened))) => opened,
+        Ok(Ok(None) | Err(_)) => return Err(Failure::Reject(Reject::Malformed)),
+    };
+    let (target, initial_payload, reader) = opened;
     Ok(Accepted {
         target,
-        upstream,
         initial_payload,
+        leftover,
         reader,
         request_salt,
     })
 }
 
-async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
+async fn connect(live: &Live, plan: &Plan) -> io::Result<(TcpStream, SocketAddr)> {
     let tcp = &live.config.tcp;
     let block_private = live.config.route.block_private;
     let fallback_delay = plan.fallback_delay.unwrap_or(tcp.fallback_delay.get());
-    let stream = match (&plan.target, &plan.resolved) {
+    match (&plan.target, &plan.resolved) {
         (Target::Ip(addr), _) => {
             if block_private && route::is_forbidden(addr.ip()) {
                 return Err(LookupError::Forbidden.into());
             }
-            dial::connect_one(*addr, tcp.connect_timeout.get()).await?
+            dial::connect_one(*addr, tcp.connect_timeout.get()).await
         }
         (Target::Domain(_, port), Some(addrs)) => {
             let addrs = route::guard(block_private, addrs.clone())?;
@@ -353,7 +553,7 @@ async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
                 fallback_delay,
                 tcp.connect_timeout.get(),
             )
-            .await?
+            .await
         }
         (Target::Domain(host, port), None) => {
             dial::dial_name(
@@ -365,10 +565,9 @@ async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
                 tcp.connect_timeout.get(),
                 block_private,
             )
-            .await?
+            .await
         }
-    };
-    Ok(stream)
+    }
 }
 
 /// The access record of an authenticated connection: filled in as the
@@ -432,7 +631,7 @@ impl Drop for Record<'_> {
         access!(
             id = self.id,
             peer = %unmap(conn.peer),
-            target = conn.target().map(display),
+            target = Some(display(conn.target())),
             protocol = decided.and_then(Decided::protocol),
             sniffed = decided.and_then(Decided::host),
             rule = decided.map(|d| display(d.rule)),
@@ -449,9 +648,21 @@ impl Drop for Record<'_> {
     }
 }
 
-/// Holds the configuration generation only until the relay starts, so a
-/// long connection does not keep replaced rules in memory.
-async fn relay(
+/// Steady-state relay inputs handed from `route_and_dial` to `run_relay` once
+/// `live` and the initial payload have been dropped.
+struct Established {
+    client: TcpStream,
+    remote: TcpStream,
+    reader: ChunkReader,
+    leftover: Vec<u8>,
+    sealer: ResponseSealer,
+    idle_limit: Option<Duration>,
+    half_limit: Option<Duration>,
+}
+
+/// Sniffs if needed, runs route rules, dials the outbound connection, and
+/// sends the initial payload. Holds `live` only until `Established` is returned.
+async fn route_and_dial(
     server: &Server,
     live: Rc<Live>,
     conn: &TcpConn,
@@ -459,20 +670,20 @@ async fn relay(
     peer: SocketAddr,
     accepted: Accepted,
     record: &mut Record<'_>,
-) -> io::Result<End> {
+) -> io::Result<Result<Established, End>> {
     let Accepted {
         target,
-        mut upstream,
         initial_payload,
+        leftover,
         mut reader,
         request_salt,
     } = accepted;
     let mut sniffing = Peek {
-        upstream: &mut upstream,
+        server,
+        leftover,
         reader: &mut reader,
         client: &mut client,
-        initial: initial_payload.clone(),
-        peeked: None,
+        data: initial_payload,
         exhausted: false,
         scanned: 0,
     };
@@ -481,168 +692,612 @@ async fn relay(
         .await?
         .split();
     record.decided = Some(decided);
-    let peeked = sniffing.peeked;
+    let Peek {
+        data: first,
+        leftover,
+        ..
+    } = sniffing;
     let plan = match verdict {
         Verdict::Direct(plan) => plan,
-        Verdict::Block => return Ok(End::Rule),
+        Verdict::Block => return Ok(Err(End::Rule)),
         Verdict::Reject(RejectMethod::Default) => {
             let _ = ssp_net::set_linger_zero(&client);
-            return Ok(End::Rule);
+            return Ok(Err(End::Rule));
         }
         Verdict::Reject(RejectMethod::Drop) => {
             let until = Instant::now() + live.config.tcp.reject_hold.get();
             drop(live);
-            hold(client, until).await;
-            return Ok(End::Rule);
+            hold_unauth(server, UnauthStream::new(client), until).await;
+            return Ok(Err(End::Rule));
         }
-        Verdict::Unresolved(e) => return Ok(End::Dial(e.into())),
+        Verdict::Unresolved(e) => return Ok(Err(End::Dial(e.into()))),
     };
     let dialing = Instant::now();
     let connected = connect(&live, &plan).await;
     record.connect = Some(dialing.elapsed());
-    let mut remote = match connected {
-        Ok(remote) => remote,
-        Err(e) => return Ok(End::Dial(e)),
+    let (mut remote, remote_addr) = match connected {
+        Ok(pair) => pair,
+        Err(e) => return Ok(Err(End::Dial(e))),
     };
-    record.remote = remote.peer_addr().ok().map(unmap);
+    record.remote = Some(unmap(remote_addr));
     ssp_net::configure_tcp(&remote, &live.tcp_options)?;
-    let first = peeked.as_deref().unwrap_or(&upstream.buf[initial_payload]);
     if !first.is_empty() {
-        remote.write_all(first).await?;
+        remote.write_all(&first).await?;
         add(&server.stats.bytes_up, first.len());
         add(&conn.up, first.len());
     }
+    drop(first);
     let psk = &live.config.psk;
-    let mut sealer = ResponseSealer::new(psk, server.random_salt(psk.method())?, request_salt);
-    let mut down_buf = vec![0u8; response_fixed_len(psk.method()) + MAX_CHUNK_PAYLOAD + TAG_LEN];
-    let tcp = live.config.tcp.clone();
-    drop(live);
-
-    let (mut client_read, mut client_write) = client.split();
-    let (mut remote_read, mut remote_write) = remote.split();
-    let activity = Cell::new(Instant::now());
-    let half_closed = Notify::new();
-    let up = async {
-        pump_up(
-            server,
-            conn,
-            &mut upstream,
-            &mut reader,
-            &mut client_read,
-            &mut remote_write,
-            &activity,
-        )
-        .await?;
-        // The end of one direction starts the half-close clock.
-        activity.set(Instant::now());
-        half_closed.notify_one();
-        io::Result::Ok(())
-    };
-    let down = async {
-        pump_down(
-            server,
-            conn,
-            &mut sealer,
-            &mut down_buf,
-            &mut remote_read,
-            &mut client_write,
-            &activity,
-        )
-        .await?;
-        // The end of one direction starts the half-close clock.
-        activity.set(Instant::now());
-        half_closed.notify_one();
-        io::Result::Ok(())
-    };
-    tokio::select! {
-        result = async { tokio::try_join!(up, down) } => result.map(|_| End::Eof),
-        () = watchdog(&tcp, &activity, &half_closed) => Ok(End::Idle),
-    }
-}
-
-/// Resolves when the connection has been idle too long: `idle_timeout` while
-/// both directions are open; from the moment one ends, the shorter of
-/// `half_close_timeout` and `idle_timeout`.
-async fn watchdog(tcp: &TcpConfig, activity: &Cell<Instant>, half_closed: &Notify) {
-    tokio::select! {
-        () = expiry(tcp.idle_timeout.nonzero(), activity) => return,
-        () = half_closed.notified() => {}
-    }
+    let sealer = ResponseSealer::new(psk, server.random_salt(psk.method())?, request_salt);
+    let idle_limit = live.config.tcp.idle_timeout.nonzero();
     // The idle limit still applies after a half-close, whichever is shorter.
-    let limit = [tcp.half_close_timeout.nonzero(), tcp.idle_timeout.nonzero()]
+    let half_limit = [live.config.tcp.half_close_timeout.nonzero(), idle_limit]
         .into_iter()
         .flatten()
         .min();
-    expiry(limit, activity).await;
+    drop(live);
+    Ok(Ok(Established {
+        client,
+        remote,
+        reader,
+        leftover,
+        sealer,
+        idle_limit,
+        half_limit,
+    }))
 }
 
-/// Resolves once `limit` has passed without activity; never without a limit.
-async fn expiry(limit: Option<Duration>, activity: &Cell<Instant>) {
-    let Some(limit) = limit else {
-        return std::future::pending().await;
-    };
-    loop {
-        let expires = activity.get() + limit;
-        if Instant::now() >= expires {
-            return;
+/// Runs both relay directions and the idle/half-close watchdog in a single flat
+/// poll loop without nested `select!`, `try_join!`, or `Notify` overhead.
+async fn run_relay(server: &Server, conn: &TcpConn, est: Established) -> io::Result<End> {
+    let mut state = RelayState::new(server, conn, est);
+    // Sleep is not registered in the timer wheel until polled; reset on first arm.
+    let sleep = sleep(Duration::ZERO);
+    tokio::pin!(sleep);
+    poll_fn(|cx| state.poll(cx, sleep.as_mut())).await
+}
+
+struct UpState {
+    reader: ChunkReader,
+    /// Unconsumed encrypted bytes from a partial chunk or stopped batch;
+    /// freed to empty as soon as consumed.
+    raw_pending: Vec<u8>,
+    /// Decrypted plaintext awaiting outbound write readiness; freed when flushed.
+    plain_pending: Vec<u8>,
+    plain_pos: usize,
+    eof_pending: bool,
+    done: bool,
+}
+
+struct DownState {
+    sealer: ResponseSealer,
+    /// Sealed ciphertext awaiting client write readiness; freed when flushed.
+    pending: Vec<u8>,
+    pos: usize,
+    /// Plaintext bytes represented by `pending`, counted once fully delivered.
+    pending_plain: usize,
+    eof_pending: bool,
+    done: bool,
+}
+
+struct RelayState<'a> {
+    server: &'a Server,
+    conn: &'a TcpConn,
+    client: TcpStream,
+    remote: TcpStream,
+    up: UpState,
+    down: DownState,
+    idle_limit: Option<Duration>,
+    half_limit: Option<Duration>,
+    half_closed: bool,
+    activity: Instant,
+    sleep_armed: bool,
+    sleep_deadline: Instant,
+}
+
+impl<'a> RelayState<'a> {
+    fn new(server: &'a Server, conn: &'a TcpConn, est: Established) -> Self {
+        let now = Instant::now();
+        Self {
+            server,
+            conn,
+            client: est.client,
+            remote: est.remote,
+            up: UpState {
+                reader: est.reader,
+                raw_pending: est.leftover,
+                plain_pending: Vec::new(),
+                plain_pos: 0,
+                eof_pending: false,
+                done: false,
+            },
+            down: DownState {
+                sealer: est.sealer,
+                pending: Vec::new(),
+                pos: 0,
+                pending_plain: 0,
+                eof_pending: false,
+                done: false,
+            },
+            idle_limit: est.idle_limit,
+            half_limit: est.half_limit,
+            half_closed: false,
+            activity: now,
+            sleep_armed: false,
+            sleep_deadline: now,
         }
-        sleep_until(expires).await;
+    }
+
+    const fn active_limit(&self) -> Option<Duration> {
+        if self.half_closed {
+            self.half_limit
+        } else {
+            self.idle_limit
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>, mut timer: Pin<&mut Sleep>) -> Poll<io::Result<End>> {
+        let mut active = false;
+        let mut yield_needed = false;
+
+        if !self.up.done {
+            match self.poll_up(cx, &mut active, &mut yield_needed) {
+                Poll::Ready(Ok(())) => self.up.done = true,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {}
+            }
+        }
+        if !self.down.done {
+            match self.poll_down(cx, &mut active, &mut yield_needed) {
+                Poll::Ready(Ok(())) => self.down.done = true,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {}
+            }
+        }
+        if self.up.done && self.down.done {
+            return Poll::Ready(Ok(End::Eof));
+        }
+
+        // Entering half-close resets the activity clock and tightens the
+        // deadline if the half-close limit is shorter than what is armed.
+        if !self.half_closed && (self.up.done || self.down.done) {
+            self.half_closed = true;
+            if let Some(limit) = self.half_limit {
+                let now = Instant::now();
+                self.activity = now;
+                let deadline = now + limit;
+                if !self.sleep_armed || deadline < self.sleep_deadline {
+                    timer.as_mut().reset(deadline);
+                    self.sleep_deadline = deadline;
+                    self.sleep_armed = true;
+                }
+            }
+        } else if active && self.active_limit().is_some() {
+            self.activity = Instant::now();
+        }
+
+        if let Some(limit) = self.active_limit() {
+            loop {
+                if !self.sleep_armed {
+                    let deadline = self.activity + limit;
+                    timer.as_mut().reset(deadline);
+                    self.sleep_deadline = deadline;
+                    self.sleep_armed = true;
+                }
+                match timer.as_mut().poll(cx) {
+                    Poll::Pending => break,
+                    Poll::Ready(()) => {
+                        let expires = self.activity + limit;
+                        if Instant::now() >= expires {
+                            return Poll::Ready(Ok(End::Idle));
+                        }
+                        timer.as_mut().reset(expires);
+                        self.sleep_deadline = expires;
+                    }
+                }
+            }
+        }
+
+        if yield_needed {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+
+    fn flush_up_plain(&mut self, cx: &mut Context<'_>, active: &mut bool) -> Poll<io::Result<()>> {
+        while self.up.plain_pos < self.up.plain_pending.len() {
+            let n = ready!(
+                Pin::new(&mut self.remote)
+                    .poll_write(cx, &self.up.plain_pending[self.up.plain_pos..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.up.plain_pos += n;
+            add(&self.server.stats.bytes_up, n);
+            add(&self.conn.up, n);
+            *active = true;
+        }
+        if !self.up.plain_pending.is_empty() {
+            self.up.plain_pending = Vec::new();
+            self.up.plain_pos = 0;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn fill_up_scratch(
+        client: &mut TcpStream,
+        at_boundary: bool,
+        cx: &mut Context<'_>,
+        scratch: &mut [u8],
+        buf_start: &mut usize,
+        buf_end: &mut usize,
+        need: usize,
+    ) -> io::Result<Option<UpLoopOutcome>> {
+        if *buf_end - *buf_start >= need {
+            return Ok(None);
+        }
+        if *buf_start > 0 {
+            if *buf_start < *buf_end {
+                scratch.copy_within(*buf_start..*buf_end, 0);
+                *buf_end -= *buf_start;
+            } else {
+                *buf_end = 0;
+            }
+            *buf_start = 0;
+        }
+        while *buf_end < need {
+            let mut rb = ReadBuf::new(&mut scratch[*buf_end..]);
+            match Pin::new(&mut *client).poll_read(cx, &mut rb) {
+                Poll::Pending => return Ok(Some(UpLoopOutcome::Pending)),
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return if *buf_end == 0 && at_boundary {
+                            Ok(Some(UpLoopOutcome::Eof))
+                        } else {
+                            Err(io::ErrorKind::UnexpectedEof.into())
+                        };
+                    }
+                    *buf_end += n;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn poll_up(
+        &mut self,
+        cx: &mut Context<'_>,
+        active: &mut bool,
+        yield_needed: &mut bool,
+    ) -> Poll<io::Result<()>> {
+        // Drain any pending plaintext or EOF before borrowing the shared scratch.
+        ready!(self.flush_up_plain(cx, active))?;
+        if self.up.eof_pending {
+            ready!(Pin::new(&mut self.remote).poll_shutdown(cx))?;
+            return Poll::Ready(Ok(()));
+        }
+
+        // Keep `buf_start..buf_end` inside `up` scratch across batches so
+        // partial tail chunks compact in place without heap spill/refill churn.
+        let mut scratch = self.server.tcp_scratch.up.borrow_mut();
+        let mut buf_start = 0usize;
+        let mut buf_end = 0usize;
+        if !self.up.raw_pending.is_empty() {
+            let raw_rem = self.up.raw_pending.len();
+            scratch[..raw_rem].copy_from_slice(&self.up.raw_pending);
+            buf_end = raw_rem;
+            self.up.raw_pending = Vec::new();
+        }
+
+        let mut outcome = UpLoopOutcome::Yield;
+        for _ in 0..MAX_ITERS_PER_POLL {
+            let need = self.up.reader.needed();
+            if let Some(done) = Self::fill_up_scratch(
+                &mut self.client,
+                self.up.reader.at_boundary(),
+                cx,
+                &mut scratch,
+                &mut buf_start,
+                &mut buf_end,
+                need,
+            )? {
+                outcome = done;
+                break;
+            }
+
+            let mut ranges = [(0u32, 0u32); MAX_UP_BATCH];
+            let mut count = 0usize;
+            let mut total_plain = 0usize;
+            while count < MAX_UP_BATCH {
+                let need = self.up.reader.needed();
+                if buf_end - buf_start < need {
+                    break;
+                }
+                let chunk_start = buf_start;
+                buf_start += need;
+                match self
+                    .up
+                    .reader
+                    .open(&mut scratch[chunk_start..buf_start])
+                    .map_err(invalid)?
+                {
+                    Chunk::Length(_) => {}
+                    Chunk::Payload(payload) => {
+                        if !payload.is_empty() {
+                            let start = u32::try_from(chunk_start).unwrap_or(0);
+                            let end = start + u32::try_from(payload.len()).unwrap_or(0);
+                            ranges[count] = (start, end);
+                            total_plain += payload.len();
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+
+            match self.write_up_batch(cx, &scratch, &ranges[..count], total_plain, active)? {
+                UpStep::Continue if self.up.plain_pending.is_empty() => {}
+                UpStep::Continue => {
+                    outcome = UpLoopOutcome::FlushPlain;
+                    break;
+                }
+                UpStep::Pending => {
+                    outcome = UpLoopOutcome::Pending;
+                    break;
+                }
+            }
+        }
+
+        if buf_start < buf_end {
+            self.up.raw_pending = scratch[buf_start..buf_end].to_vec();
+        }
+        drop(scratch);
+
+        match outcome {
+            UpLoopOutcome::Pending => Poll::Pending,
+            UpLoopOutcome::Yield => {
+                *yield_needed = true;
+                Poll::Pending
+            }
+            UpLoopOutcome::Eof => {
+                self.up.eof_pending = true;
+                ready!(Pin::new(&mut self.remote).poll_shutdown(cx))?;
+                Poll::Ready(Ok(()))
+            }
+            UpLoopOutcome::FlushPlain => {
+                ready!(self.flush_up_plain(cx, active))?;
+                *yield_needed = true;
+                Poll::Pending
+            }
+        }
+    }
+
+    fn write_up_batch(
+        &mut self,
+        cx: &mut Context<'_>,
+        scratch: &[u8],
+        ranges: &[(u32, u32)],
+        total_plain: usize,
+        active: &mut bool,
+    ) -> io::Result<UpStep> {
+        let mut iovs = [IoSlice::new(&[]); MAX_UP_BATCH];
+        for (slot, &(s, e)) in iovs.iter_mut().zip(ranges) {
+            *slot = IoSlice::new(&scratch[s as usize..e as usize]);
+        }
+
+        let res = if ranges.len() == 1 {
+            Pin::new(&mut self.remote).poll_write(cx, &iovs[0])
+        } else {
+            Pin::new(&mut self.remote).poll_write_vectored(cx, &iovs[..ranges.len()])
+        };
+        match res {
+            Poll::Pending => {
+                spill_ranges(scratch, ranges, 0, total_plain, &mut self.up.plain_pending);
+                Ok(UpStep::Pending)
+            }
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Ready(Ok(0)) => Err(io::ErrorKind::WriteZero.into()),
+            Poll::Ready(Ok(w)) => {
+                add(&self.server.stats.bytes_up, w);
+                add(&self.conn.up, w);
+                *active = true;
+                if w < total_plain {
+                    spill_ranges(
+                        scratch,
+                        ranges,
+                        w,
+                        total_plain - w,
+                        &mut self.up.plain_pending,
+                    );
+                }
+                Ok(UpStep::Continue)
+            }
+        }
+    }
+
+    fn flush_down_pending(
+        &mut self,
+        cx: &mut Context<'_>,
+        active: &mut bool,
+    ) -> Poll<io::Result<()>> {
+        while self.down.pos < self.down.pending.len() {
+            let n = ready!(
+                Pin::new(&mut self.client).poll_write(cx, &self.down.pending[self.down.pos..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.down.pos += n;
+            *active = true;
+        }
+        if !self.down.pending.is_empty() {
+            add(&self.server.stats.bytes_down, self.down.pending_plain);
+            add(&self.conn.down, self.down.pending_plain);
+            self.down.pending_plain = 0;
+            self.down.pending = Vec::new();
+            self.down.pos = 0;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_down(
+        &mut self,
+        cx: &mut Context<'_>,
+        active: &mut bool,
+        yield_needed: &mut bool,
+    ) -> Poll<io::Result<()>> {
+        for _ in 0..MAX_ITERS_PER_POLL {
+            ready!(self.flush_down_pending(cx, active))?;
+            if self.down.eof_pending {
+                ready!(Pin::new(&mut self.client).poll_shutdown(cx))?;
+                return Poll::Ready(Ok(()));
+            }
+
+            let step = self.poll_down_batch(cx, active)?;
+            match step {
+                DownStep::Continue => {}
+                DownStep::Pending => return Poll::Pending,
+                DownStep::Eof => {
+                    self.down.eof_pending = true;
+                    ready!(Pin::new(&mut self.client).poll_shutdown(cx))?;
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+        *yield_needed = true;
+        Poll::Pending
+    }
+
+    /// Reads up to 64 KiB from `remote` directly into the shared `down`
+    /// scratch buffer, seals in place, opportunistically batches a second
+    /// chunk when the first read filled the 64 KiB maximum, and writes to
+    /// `client`. Uses `AsyncRead::poll_read` so short reads clear Tokio's
+    /// readiness cache without an extra `EAGAIN` syscall; spills to
+    /// `down.pending` only on client write backpressure.
+    fn poll_down_batch(&mut self, cx: &mut Context<'_>, active: &mut bool) -> io::Result<DownStep> {
+        let mut scratch = self.server.tcp_scratch.down.borrow_mut();
+        let prefix1 = self.down.sealer.prefix_len();
+        let n1 = {
+            let mut rb = ReadBuf::new(&mut scratch[prefix1..prefix1 + MAX_CHUNK_PAYLOAD]);
+            match Pin::new(&mut self.remote).poll_read(cx, &mut rb) {
+                Poll::Pending => return Ok(DownStep::Pending),
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return Ok(DownStep::Eof);
+                    }
+                    n
+                }
+            }
+        };
+
+        let ts = if self.down.sealer.needs_head() {
+            now()
+        } else {
+            0
+        };
+        let end1 = prefix1 + n1 + TAG_LEN;
+        self.down
+            .sealer
+            .seal(&mut scratch[..end1], ts)
+            .map_err(invalid)?;
+        let mut total_sealed = end1;
+        let mut total_plain = n1;
+
+        // Only probe for a second contiguous chunk when the first filled a full
+        // 64 KiB chunk, batching bulk downloads without adding EAGAIN syscalls
+        // to interactive responses.
+        if n1 == MAX_CHUNK_PAYLOAD {
+            let prefix2 = self.down.sealer.prefix_len();
+            let mut rb2 =
+                ReadBuf::new(&mut scratch[end1 + prefix2..end1 + prefix2 + MAX_CHUNK_PAYLOAD]);
+            match Pin::new(&mut self.remote).poll_read(cx, &mut rb2) {
+                Poll::Pending => {}
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(())) => {
+                    let n2 = rb2.filled().len();
+                    if n2 == 0 {
+                        self.down.eof_pending = true;
+                    } else {
+                        let end2 = end1 + prefix2 + n2 + TAG_LEN;
+                        self.down
+                            .sealer
+                            .seal(&mut scratch[end1..end2], 0)
+                            .map_err(invalid)?;
+                        total_sealed = end2;
+                        total_plain += n2;
+                    }
+                }
+            }
+        }
+
+        let mut written = 0usize;
+        while written < total_sealed {
+            match Pin::new(&mut self.client).poll_write(cx, &scratch[written..total_sealed]) {
+                Poll::Pending => {
+                    self.down.pending = scratch[written..total_sealed].to_vec();
+                    self.down.pos = 0;
+                    self.down.pending_plain = total_plain;
+                    return Ok(DownStep::Pending);
+                }
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                Poll::Ready(Ok(w)) => {
+                    written += w;
+                    *active = true;
+                }
+            }
+        }
+
+        add(&self.server.stats.bytes_down, total_plain);
+        add(&self.conn.down, total_plain);
+        Ok(DownStep::Continue)
     }
 }
 
-async fn pump_up(
-    server: &Server,
-    conn: &TcpConn,
-    upstream: &mut ReadAhead,
-    reader: &mut ChunkReader,
-    from: &mut ReadHalf<'_>,
-    to: &mut WriteHalf<'_>,
-    activity: &Cell<Instant>,
-) -> io::Result<()> {
-    loop {
-        let need = reader.needed();
-        if !upstream.fill(from, need).await? {
-            if reader.at_boundary() {
-                return to.shutdown().await;
-            }
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        let chunk = upstream.take(need);
-        match reader.open(&mut upstream.buf[chunk]).map_err(invalid)? {
-            Chunk::Length(_) => {}
-            Chunk::Payload(payload) => {
-                to.write_all(payload).await?;
-                add(&server.stats.bytes_up, payload.len());
-                add(&conn.up, payload.len());
-                activity.set(Instant::now());
-            }
-        }
-    }
+enum UpStep {
+    Continue,
+    Pending,
 }
 
-async fn pump_down(
-    server: &Server,
-    conn: &TcpConn,
-    sealer: &mut ResponseSealer,
-    buf: &mut [u8],
-    from: &mut ReadHalf<'_>,
-    to: &mut WriteHalf<'_>,
-    activity: &Cell<Instant>,
-) -> io::Result<()> {
-    loop {
-        let prefix = sealer.prefix_len();
-        let n = from
-            .read(&mut buf[prefix..prefix + MAX_CHUNK_PAYLOAD])
-            .await?;
-        if n == 0 {
-            return to.shutdown().await;
+enum UpLoopOutcome {
+    Pending,
+    Yield,
+    Eof,
+    FlushPlain,
+}
+
+enum DownStep {
+    Continue,
+    Pending,
+    Eof,
+}
+
+/// Copies the unwritten tail of decrypted chunk slices starting after `skip`
+/// bytes into `out`.
+fn spill_ranges(
+    scratch: &[u8],
+    ranges: &[(u32, u32)],
+    mut skip: usize,
+    remaining: usize,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve_exact(remaining);
+    for &(s, e) in ranges {
+        let slice = &scratch[s as usize..e as usize];
+        if skip >= slice.len() {
+            skip -= slice.len();
+            continue;
         }
-        let frame = &mut buf[..prefix + n + TAG_LEN];
-        sealer.seal(frame, now()).map_err(invalid)?;
-        to.write_all(frame).await?;
-        add(&server.stats.bytes_down, n);
-        add(&conn.down, n);
-        activity.set(Instant::now());
+        out.extend_from_slice(&slice[skip..]);
+        skip = 0;
     }
 }
 
@@ -650,13 +1305,13 @@ async fn pump_down(
 /// the request header (most clients send some), and further chunks read only
 /// while a sniffer needs them. Everything read goes upstream first.
 struct Peek<'a> {
-    upstream: &'a mut ReadAhead,
+    server: &'a Server,
+    /// Unconsumed encrypted bytes after the last parsed chunk.
+    leftover: Vec<u8>,
     reader: &'a mut ChunkReader,
     client: &'a mut TcpStream,
-    /// The request header's payload, in `upstream`.
-    initial: Range<usize>,
-    /// Everything sniffed, once more than the header's payload was needed.
-    peeked: Option<Vec<u8>>,
+    /// All decrypted initial/sniffed bytes so far, sent upstream before relay.
+    data: Vec<u8>,
     /// Nothing more came in time, the client closed, or the sniffers used up
     /// `MAX_SNIFF_SCAN`: later sniff rules use what is here without waiting
     /// again.
@@ -676,26 +1331,27 @@ impl Peek<'_> {
     async fn sniff(&mut self, rule: &Sniff) -> io::Result<Option<route::Sniffed>> {
         let deadline = Instant::now() + rule.timeout.unwrap_or(route::SNIFF_TIMEOUT);
         loop {
-            let data = self
-                .peeked
-                .as_deref()
-                .unwrap_or(&self.upstream.buf[self.initial.clone()]);
             // A protocol already recognized stands if nothing more comes.
-            let settled = match sniff_stream(data, &rule.sniffers) {
+            let settled = match sniff_stream(&self.data, &rule.sniffers) {
                 StreamProgress::Done(protocol, host) => return Ok(Some((protocol, host))),
                 StreamProgress::Unknown => return Ok(None),
                 StreamProgress::NeedMore(seen) => seen.map(|protocol| (protocol, None)),
             };
-            self.scanned += data.len();
+            self.scanned += self.data.len();
             if self.exhausted || self.scanned >= MAX_SNIFF_SCAN {
                 self.exhausted = true;
                 return Ok(settled);
             }
-            // Copied out before reading on: a read may move the buffer.
-            let peeked = self
-                .peeked
-                .get_or_insert_with(|| self.upstream.buf[self.initial.clone()].to_vec());
-            if !next_payload(self.upstream, self.reader, self.client, deadline, peeked).await? {
+            if !next_payload(
+                self.server,
+                &mut self.leftover,
+                self.reader,
+                self.client,
+                deadline,
+                &mut self.data,
+            )
+            .await?
+            {
                 self.exhausted = true;
                 return Ok(settled);
             }
@@ -704,10 +1360,11 @@ impl Peek<'_> {
 }
 
 /// Appends the client's next payload chunk to `out`. `Ok(false)`: none
-/// came before `deadline`, or the client closed. Chunk state carries over,
-/// so relaying resumes exactly where this stopped.
+/// came before `deadline`, or the client closed. Chunk state and any trailing
+/// encrypted bytes carry over, so relaying resumes exactly where this stopped.
 async fn next_payload(
-    upstream: &mut ReadAhead,
+    server: &Server,
+    leftover: &mut Vec<u8>,
     reader: &mut ChunkReader,
     from: &mut TcpStream,
     deadline: Instant,
@@ -715,15 +1372,24 @@ async fn next_payload(
 ) -> io::Result<bool> {
     loop {
         let need = reader.needed();
-        match timeout_at(deadline, upstream.fill(from, need)).await {
-            Err(_) | Ok(Ok(false)) => return Ok(false),
+        match timeout_at(
+            deadline,
+            read_and_open(server, from, leftover, need, |chunk| {
+                match reader.open(chunk)? {
+                    Chunk::Length(_) => Ok(false),
+                    Chunk::Payload(payload) => {
+                        out.extend_from_slice(payload);
+                        Ok(true)
+                    }
+                }
+            }),
+        )
+        .await
+        {
+            Err(_) | Ok(Ok(None)) => return Ok(false),
             Ok(Err(e)) => return Err(e),
-            Ok(Ok(true)) => {}
-        }
-        let chunk = upstream.take(need);
-        if let Chunk::Payload(payload) = reader.open(&mut upstream.buf[chunk]).map_err(invalid)? {
-            out.extend_from_slice(payload);
-            return Ok(true);
+            Ok(Ok(Some(true))) => return Ok(true),
+            Ok(Ok(Some(false))) => {}
         }
     }
 }
@@ -732,133 +1398,144 @@ fn invalid(e: ss2022::ProtocolError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
-/// Buffered reads of the request stream: one read can bring in several chunks.
-struct ReadAhead {
-    buf: Box<[u8]>,
-    start: usize,
-    end: usize,
-}
-
-impl ReadAhead {
-    fn new() -> Self {
-        Self {
-            buf: vec![0u8; READ_AHEAD].into_boxed_slice(),
-            start: 0,
-            end: 0,
-        }
-    }
-
-    /// Buffers at least `n` bytes. `Ok(false)` means EOF with nothing buffered;
-    /// EOF with a partial chunk buffered is an error.
-    async fn fill(&mut self, from: &mut (impl AsyncRead + Unpin), n: usize) -> io::Result<bool> {
-        if self.end - self.start >= n {
-            return Ok(true);
-        }
-        if self.start + n > self.buf.len() {
-            self.buf.copy_within(self.start..self.end, 0);
-            self.end -= self.start;
-            self.start = 0;
-        }
-        while self.end - self.start < n {
-            let read = from.read(&mut self.buf[self.end..]).await?;
-            if read == 0 {
-                return if self.end == self.start {
-                    Ok(false)
-                } else {
-                    Err(io::ErrorKind::UnexpectedEof.into())
-                };
-            }
-            self.end += read;
-        }
-        Ok(true)
-    }
-
-    /// Consumes `n` buffered bytes and returns where they are. They stay
-    /// valid until the next `fill`.
-    fn take(&mut self, n: usize) -> Range<usize> {
-        let range = self.start..self.start + n;
-        self.start += n;
-        if self.start == self.end {
-            self.start = 0;
-            self.end = 0;
-        }
-        range
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
-        pin::Pin,
-        task::{Context, Poll},
-    };
-
-    use tokio::io::ReadBuf;
-
     use super::*;
 
-    /// Hands out at most `step` bytes per read.
-    struct Trickle {
-        data: Vec<u8>,
-        at: usize,
-        step: usize,
-    }
-
-    impl AsyncRead for Trickle {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            let n = self
-                .step
-                .min(buf.remaining())
-                .min(self.data.len() - self.at);
-            let at = self.at;
-            buf.put_slice(&self.data[at..at + n]);
-            self.at += n;
-            Poll::Ready(Ok(()))
-        }
+    #[test]
+    fn unauth_stream_sends_rst_when_aborted_before_first_poll() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let (accepted, _) = listener.accept().await.unwrap();
+            let guarded = UnauthStream::new(accepted);
+            let task = tokio::task::spawn_local(async move {
+                let _held = guarded;
+                std::future::pending::<()>().await;
+            });
+            // Abort before yielding so the task is dropped without ever being polled.
+            task.abort();
+            let _ = task.await;
+            let mut buf = [0u8; 16];
+            let err = client.read(&mut buf).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        });
     }
 
     #[test]
-    fn read_ahead_returns_each_chunk_intact_however_reads_split() {
-        let largest = MAX_CHUNK_PAYLOAD + TAG_LEN;
-        let sizes = [18, 30_000, largest, 3, largest, 18, largest, 1];
-        let data: Vec<u8> = (0..sizes.iter().sum::<usize>())
-            .map(|i| u8::try_from(i % 251).unwrap())
-            .collect();
+    fn spill_ranges_skips_written_prefix_across_slices() {
+        let scratch = b"0123456789abcdefghij";
+        let ranges = [(0, 4), (6, 10), (12, 18)];
+        let mut out = Vec::new();
+        spill_ranges(scratch, &ranges, 0, 14, &mut out);
+        assert_eq!(out, b"01236789cdefgh");
+
+        spill_ranges(scratch, &ranges, 5, 9, &mut out);
+        assert_eq!(out, b"789cdefgh");
+
+        spill_ranges(scratch, &ranges, 8, 6, &mut out);
+        assert_eq!(out, b"cdefgh");
+    }
+
+    #[test]
+    fn relay_state_and_ciphers_stay_compact() {
+        assert!(
+            size_of::<ChunkReader>() <= 32,
+            "ChunkReader grew to {} B",
+            size_of::<ChunkReader>()
+        );
+        assert!(
+            size_of::<ResponseSealer>() <= 112,
+            "ResponseSealer grew to {} B",
+            size_of::<ResponseSealer>()
+        );
+        assert!(
+            size_of::<RelayState<'_>>() <= 384,
+            "RelayState grew to {} B",
+            size_of::<RelayState<'_>>()
+        );
+        assert!(
+            size_of::<Established>() <= 256,
+            "Established grew to {} B",
+            size_of::<Established>()
+        );
+    }
+
+    #[test]
+    fn read_and_open_handles_trickled_chunks_and_eof() {
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap();
-        for step in [7, 40_000, READ_AHEAD] {
-            runtime.block_on(async {
-                let mut from = Trickle {
-                    data: data.clone(),
-                    at: 0,
-                    step,
-                };
-                let mut ahead = ReadAhead::new();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let cfg = crate::config::Config::parse(
+                "listen = [\"127.0.0.1:0\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
+                 psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"\n[dns]\nservers = [\"127.0.0.1:53\"]\n",
+                std::path::Path::new("."),
+            )
+            .unwrap();
+            let resolver = Rc::new(crate::dns::Resolver::new(
+                &cfg.dns,
+                vec!["127.0.0.1:53".parse().unwrap()],
+            ));
+            let server = Server::for_test(Rc::new(Live::new(cfg, resolver)));
+
+            let sizes = [18, 300, 18, 4096, 18, 1];
+            let data: Vec<u8> = (0..sizes.iter().sum::<usize>())
+                .map(|i| u8::try_from(i % 251).unwrap())
+                .collect();
+
+            for step in [7usize, 500, READ_AHEAD] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let wire = data.clone();
+                let writer = tokio::task::spawn_local(async move {
+                    let mut tx = TcpStream::connect(addr).await.unwrap();
+                    for piece in wire.chunks(step) {
+                        tx.write_all(piece).await.unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                });
+                let (mut rx, _) = listener.accept().await.unwrap();
+                let mut leftover = Vec::new();
                 let mut offset = 0;
                 for n in sizes {
-                    assert!(ahead.fill(&mut from, n).await.unwrap(), "step {step}");
-                    let range = ahead.take(n);
-                    assert_eq!(&ahead.buf[range], &data[offset..offset + n], "step {step}");
+                    let got = read_and_open(&server, &mut rx, &mut leftover, n, |c| Ok(c.to_vec()))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(got, &data[offset..offset + n], "step {step}");
                     offset += n;
                 }
-                assert!(!ahead.fill(&mut from, 1).await.unwrap());
+                assert!(
+                    read_and_open(&server, &mut rx, &mut leftover, 1, |c| Ok(c.len()))
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(leftover, Vec::<u8>::new());
+                writer.await.unwrap();
+            }
+
+            // EOF inside a chunk is UnexpectedEof, not a clean end.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let writer = tokio::task::spawn_local(async move {
+                let mut tx = TcpStream::connect(addr).await.unwrap();
+                tx.write_all(&[0u8; 10]).await.unwrap();
             });
-        }
-        // A stream that ends inside a chunk is an error, not a clean end.
-        runtime.block_on(async {
-            let mut from = Trickle {
-                data: vec![0; 10],
-                at: 0,
-                step: 4,
-            };
-            let mut ahead = ReadAhead::new();
-            let end = ahead.fill(&mut from, 18).await.unwrap_err();
-            assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
+            let (mut rx, _) = listener.accept().await.unwrap();
+            let mut leftover = Vec::new();
+            let err = read_and_open(&server, &mut rx, &mut leftover, 18, |_| Ok(()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            writer.await.unwrap();
         });
     }
 
@@ -883,7 +1560,7 @@ mod tests {
                 key: keys[i],
             };
             // 1 authenticates and leaves, 2 is held, 0 and 3 are in handshake.
-            drop(entry(1));
+            assert!(entry(1).take_authenticated().is_some());
             let (_e0, e2, e3) = (entry(0), entry(2), entry(3));
             e2.held();
             assert_eq!(pending.evict(), Some(Stage::Held));

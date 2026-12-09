@@ -290,6 +290,62 @@ fn tcp_relays_both_ways_and_half_closes() {
     });
 }
 
+#[test]
+fn tcp_relays_small_chunk_batches_and_backpressured_bulk() {
+    run(async || {
+        let server = start();
+        let echo = tcp_echo().await;
+        // 64 small chunks (batched via writev upstream) followed by 4 MiB of
+        // full chunks (filling loopback buffers to force upstream & downstream
+        // write backpressure spilling and two-chunk downstream batching).
+        let small: Vec<u8> = (0..64 * 512u32).map(|i| (i % 241) as u8).collect();
+        let large: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 239) as u8).collect();
+        let mut chunks: Vec<&[u8]> = small.chunks(512).collect();
+        chunks.extend(large.chunks(65_535));
+        let wire = request(echo, 7, b"go", &chunks);
+
+        let total = 2 + small.len() + large.len();
+        let stream = TcpStream::connect(server.tcp).await.unwrap();
+        let writer = tokio::task::spawn_local({
+            // Write and read concurrently so full TCP buffers backpressure both sides.
+            let mut half = stream;
+            async move {
+                let (mut r, mut w) = half.split();
+                let write_fut = async {
+                    w.write_all(&wire).await.unwrap();
+                    w.shutdown().await.unwrap();
+                };
+                let read_fut = async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let mut head = vec![0u8; response_fixed_len(METHOD)];
+                    r.read_exact(&mut head).await.unwrap();
+                    let mut reader =
+                        open_response_head(&psk(), &mut head, &Salt::new(&[7; 16]), now()).unwrap();
+                    let mut out = Vec::with_capacity(total);
+                    let mut buf = vec![0u8; 65_535 + TAG_LEN];
+                    while out.len() < total {
+                        let need = reader.needed();
+                        r.read_exact(&mut buf[..need]).await.unwrap();
+                        if let Chunk::Payload(p) = reader.open(&mut buf[..need]).unwrap() {
+                            out.extend_from_slice(p);
+                        }
+                    }
+                    let mut tail = Vec::new();
+                    r.read_to_end(&mut tail).await.unwrap();
+                    assert_eq!(tail, Vec::<u8>::new());
+                    out
+                };
+                let ((), received) = tokio::join!(write_fut, read_fut);
+                received
+            }
+        });
+        let received = writer.await.unwrap();
+        assert_eq!(&received[..2], b"go");
+        assert_eq!(&received[2..2 + small.len()], &small[..]);
+        assert_eq!(&received[2 + small.len()..], &large[..]);
+    });
+}
+
 /// Outcome of a probe: bytes received before the server ended the connection, and how it ended.
 async fn probe(server: SocketAddr, bytes: &[u8]) -> (usize, &'static str) {
     let mut stream = TcpStream::connect(server).await.unwrap();
