@@ -18,10 +18,11 @@ use ssp_dns::{
     Answer, Cache, Family, Lookup, MAX_QUERY_LEN, ResponseError, encode_query, parse_response,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, Interest},
     net::{TcpStream, UdpSocket},
     sync::watch,
-    time::{Instant, timeout_at},
+    task::JoinSet,
+    time::{Instant, sleep_until, timeout_at},
 };
 use tracing::debug;
 
@@ -30,12 +31,24 @@ use crate::{config::DnsConfig, control::CacheState};
 /// Distinct names being queried at once; lookups beyond this fail fast
 /// instead of piling up tasks and sockets.
 const MAX_INFLIGHT: usize = 256;
-/// One try at one server; the lookup moves to the next server after it.
+/// One try at one server; a hedged attempt may start earlier.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Delay before hedging to another upstream server, bounding single-packet UDP
+/// loss without adding traffic on fast answers.
+const HEDGE_DELAY: Duration = Duration::from_millis(200);
+/// Longer delay before retrying a server that already has a query in flight,
+/// so slow recursive lookups on a single/local server are not amplified.
+const SAME_SERVER_HEDGE_DELAY: Duration = Duration::from_millis(500);
+/// Cap concurrent attempts per lookup so unreachable servers cannot pile up
+/// sockets beyond `MAX_INFLIGHT * MAX_CONCURRENT_ATTEMPTS`.
+const MAX_CONCURRENT_ATTEMPTS: usize = 3;
 /// Largest UDP answer read: room for any answer to an EDNS0 query
 /// advertising 1232 bytes. A longer datagram is cut short by the kernel, so
 /// the query is asked again over TCP.
 const MAX_RESPONSE: usize = 4096;
+/// Cap mismatched UDP datagrams drained per wakeup so a spoofed flood cannot
+/// starve the single-threaded runtime.
+const MAX_RECV_DRAIN: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum LookupError {
@@ -77,6 +90,9 @@ pub(crate) struct Resolver {
     timeout: Duration,
     cache: RefCell<Cache>,
     inflight: RefCell<HashMap<Key, watch::Receiver<Shared>>>,
+    /// Shared across concurrent UDP attempts on this single-threaded runtime;
+    /// borrowed only during synchronous `try_recv` + parse, never across `.await`.
+    recv_buf: Rc<RefCell<Box<[u8; MAX_RESPONSE + 1]>>>,
     rng: SystemRandom,
 }
 
@@ -95,6 +111,7 @@ impl Resolver {
             timeout: config.timeout.get(),
             cache: RefCell::new(Cache::new(config.cache())),
             inflight: RefCell::new(HashMap::new()),
+            recv_buf: Rc::new(RefCell::new(Box::new([0u8; MAX_RESPONSE + 1]))),
             rng: SystemRandom::new(),
         }
     }
@@ -156,7 +173,11 @@ impl Resolver {
         };
         let rx = self.start(name, family);
         if let Some(addrs) = stale {
-            return Ok(addrs);
+            return if addrs.is_empty() {
+                Err(LookupError::NotFound)
+            } else {
+                Ok(addrs)
+            };
         }
         let mut rx = rx?;
         let result = rx
@@ -217,19 +238,86 @@ impl Resolver {
         self.rng.fill(&mut id).map_err(|_| LookupError::Failed)?;
         let id = u16::from_ne_bytes(id);
         let len = encode_query(id, name, family, &mut query).ok_or(LookupError::NotFound)?;
-        let query = &query[..len];
+        let query: Rc<[u8]> = Rc::from(&query[..len]);
+        let name: Rc<str> = Rc::from(name);
         let deadline = Instant::now() + self.timeout;
+        let mut remaining = self
+            .servers
+            .iter()
+            .copied()
+            .cycle()
+            .take(self.servers.len() * 3);
+        let mut attempts: JoinSet<(SocketAddr, Result<Answer, AttemptError>)> = JoinSet::new();
+        let mut inflight: Vec<SocketAddr> = Vec::with_capacity(MAX_CONCURRENT_ATTEMPTS);
+        let mut next_at = Instant::now();
         let mut timed_out = false;
-        for &server in self.servers.iter().cycle().take(self.servers.len() * 3) {
+        let mut next_server = remaining.next();
+        loop {
             let now = Instant::now();
             if now >= deadline {
+                timed_out = true;
                 break;
             }
-            let attempt = deadline.min(now + ATTEMPT_TIMEOUT);
-            match timeout_at(attempt, exchange(server, query, id, name, family)).await {
-                Ok(Ok(answer)) => return Ok(answer),
-                Ok(Err(e)) => debug!(%server, error = %e, "dns attempt"),
-                Err(_) => timed_out = true,
+            let can_spawn = next_server.is_some() && attempts.len() < MAX_CONCURRENT_ATTEMPTS;
+            if can_spawn
+                && (attempts.is_empty() || now >= next_at)
+                && let Some(server) = next_server.take()
+            {
+                next_server = remaining.next();
+                inflight.push(server);
+                let attempt_deadline = deadline.min(now + ATTEMPT_TIMEOUT);
+                let q = Rc::clone(&query);
+                let n = Rc::clone(&name);
+                let recv_buf = Rc::clone(&self.recv_buf);
+                attempts.spawn_local(async move {
+                    let outcome = match timeout_at(
+                        attempt_deadline,
+                        exchange(server, &q, id, &n, family, recv_buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(answer)) => Ok(answer),
+                        Ok(Err(e)) => {
+                            debug!(%server, error = %e, "dns attempt");
+                            Err(AttemptError::Failed)
+                        }
+                        Err(_) => Err(AttemptError::TimedOut),
+                    };
+                    (server, outcome)
+                });
+                next_at =
+                    now + next_server.map_or(HEDGE_DELAY, |next| hedge_delay(next, &inflight));
+                continue;
+            }
+            if attempts.is_empty() && next_server.is_none() {
+                break;
+            }
+            tokio::select! {
+                Some(joined) = attempts.join_next(), if !attempts.is_empty() => {
+                    if let Ok((server, outcome)) = joined {
+                        if let Some(pos) = inflight.iter().position(|&s| s == server) {
+                            inflight.remove(pos);
+                        }
+                        match outcome {
+                            Ok(answer) => return Ok(answer),
+                            Err(AttemptError::TimedOut) => timed_out = true,
+                            Err(AttemptError::Failed) => {}
+                        }
+                    }
+                    // Advance immediately only when nothing is in flight or the next
+                    // server is not already being queried: a fast SERVFAIL from a
+                    // backup must not spam a slow primary with duplicate retries.
+                    if inflight.is_empty()
+                        || next_server.is_some_and(|next| !inflight.contains(&next))
+                    {
+                        next_at = Instant::now();
+                    }
+                }
+                () = sleep_until(next_at), if can_spawn => {}
+                () = sleep_until(deadline) => {
+                    timed_out = true;
+                    break;
+                }
             }
         }
         Err(if timed_out {
@@ -240,6 +328,20 @@ impl Resolver {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum AttemptError {
+    Failed,
+    TimedOut,
+}
+
+fn hedge_delay(next: SocketAddr, inflight: &[SocketAddr]) -> Duration {
+    if inflight.contains(&next) {
+        SAME_SERVER_HEDGE_DELAY
+    } else {
+        HEDGE_DELAY
+    }
+}
+
 /// One query to one server: UDP, then TCP if the answer was truncated.
 async fn exchange(
     server: SocketAddr,
@@ -247,6 +349,7 @@ async fn exchange(
     id: u16,
     name: &str,
     family: Family,
+    recv_buf: Rc<RefCell<Box<[u8; MAX_RESPONSE + 1]>>>,
 ) -> io::Result<Answer> {
     let local: SocketAddr = if server.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
@@ -256,19 +359,68 @@ async fn exchange(
     let socket = UdpSocket::bind(local).await?;
     socket.connect(server).await?;
     socket.send(query).await?;
-    // One byte over the limit tells a datagram that was cut short.
-    let mut buf = [0u8; MAX_RESPONSE + 1];
     loop {
-        let n = socket.recv(&mut buf).await?;
-        match parse_response(&buf[..n], id, name, family) {
-            // Stray or spoofed: keep listening until the attempt times out.
-            Err(ResponseError::Mismatch) => {}
-            _ if n > MAX_RESPONSE => break,
-            Ok(answer) => return Ok(answer),
-            Err(ResponseError::Truncated) => break,
-            Err(e) => return Err(io::Error::other(e)),
+        // Connected UDP sockets deliver ICMP unreachable via EPOLLERR without
+        // EPOLLIN, which `readable()` / `try_recv()` alone do not observe.
+        let ready = socket.ready(Interest::READABLE | Interest::ERROR).await?;
+        if ready.is_error() {
+            if let Some(err) = socket.take_error()? {
+                return Err(err);
+            }
+            let _ = socket.try_io(Interest::ERROR, || {
+                Err::<(), _>(io::ErrorKind::WouldBlock.into())
+            });
+        }
+        let mut retry_tcp = false;
+        let mut hit_cap = false;
+        {
+            let mut buf = recv_buf.borrow_mut();
+            let mut drained = 0usize;
+            loop {
+                if drained == MAX_RECV_DRAIN {
+                    hit_cap = true;
+                    break;
+                }
+                // One byte over the limit tells a datagram that was cut short.
+                let n = match socket.try_recv(&mut buf[..]) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
+                };
+                drained += 1;
+                match parse_response(&buf[..n], id, name, family) {
+                    // Stray or spoofed: keep listening until the attempt times out.
+                    Err(ResponseError::Mismatch) => {}
+                    _ if n > MAX_RESPONSE => {
+                        retry_tcp = true;
+                        break;
+                    }
+                    Ok(answer) => return Ok(answer),
+                    Err(ResponseError::Truncated) => {
+                        retry_tcp = true;
+                        break;
+                    }
+                    Err(e) => return Err(io::Error::other(e)),
+                }
+            }
+        }
+        if retry_tcp {
+            break;
+        }
+        if hit_cap {
+            tokio::task::yield_now().await;
         }
     }
+    exchange_tcp(server, query, id, name, family).await
+}
+
+async fn exchange_tcp(
+    server: SocketAddr,
+    query: &[u8],
+    id: u16,
+    name: &str,
+    family: Family,
+) -> io::Result<Answer> {
     let mut stream = TcpStream::connect(server).await?;
     let len = u16::try_from(query.len()).map_err(io::Error::other)?;
     // One write, so the prefix and the query share a segment; this path
@@ -314,6 +466,8 @@ mod tests {
     /// How the fake server answers every query.
     #[derive(Clone, Copy)]
     enum Mode {
+        /// 192.0.2.7 over UDP.
+        Ok,
         /// SERVFAIL.
         Fail,
         /// NOERROR without records.
@@ -324,6 +478,12 @@ mod tests {
         Padded(usize),
         /// Over UDP, an oversized datagram with another ID, then 192.0.2.7.
         Stray,
+        /// Never answers over UDP.
+        Blackhole,
+        /// Drops the first UDP packet, answers the second with 192.0.2.7.
+        DropFirst,
+        /// Waits `Duration` before answering 192.0.2.7.
+        Delay(Duration),
     }
 
     /// The reply to `query` (header, question, OPT) with `flags` and, if
@@ -358,18 +518,33 @@ mod tests {
         tokio::task::spawn_local(async move {
             let mut buf = [0u8; 512];
             while let Ok((n, from)) = udp.recv_from(&mut buf).await {
-                count.set(count.get() + 1);
+                let seen = count.get() + 1;
+                count.set(seen);
+                match mode {
+                    Mode::Blackhole => continue,
+                    Mode::DropFirst if seen == 1 => continue,
+                    Mode::Delay(wait) => tokio::time::sleep(wait).await,
+                    _ => {}
+                }
                 let mut out = match mode {
                     Mode::Fail => reply(&buf[..n], 0x8182, false),
                     Mode::NoData => reply(&buf[..n], 0x8180, false),
                     Mode::Truncated => reply(&buf[..n], 0x8380, false),
-                    Mode::Padded(_) | Mode::Stray => reply(&buf[..n], 0x8180, true),
+                    Mode::Ok | Mode::Padded(_) | Mode::Stray | Mode::DropFirst | Mode::Delay(_) => {
+                        reply(&buf[..n], 0x8180, true)
+                    }
+                    Mode::Blackhole => continue,
                 };
                 if let Mode::Stray = mode {
                     let mut stray = out.clone();
                     stray[0] ^= 0xFF;
                     stray.resize(MAX_RESPONSE + 100, 0);
-                    let _ = udp.send_to(&stray, from).await;
+                    for _ in 0..=MAX_RECV_DRAIN {
+                        let _ = udp.send_to(&stray, from).await;
+                    }
+                    // Pause so the receiver drains to WouldBlock and waits again
+                    // before the genuine answer arrives.
+                    tokio::time::sleep(Duration::from_millis(15)).await;
                 }
                 if let Mode::Padded(len) = mode {
                     out.resize(len, 0);
@@ -482,5 +657,162 @@ mod tests {
         );
         assert_eq!(literal("2001:db8::1", Family::V4), None);
         assert_eq!(literal("a.test", Family::V4), None);
+    }
+
+    #[test]
+    fn fast_primary_does_not_trigger_hedge() {
+        run(async || {
+            let (primary, p_count, _) = server(Mode::Ok).await;
+            let (backup, b_count, _) = server(Mode::Ok).await;
+            let addrs = resolver(&[primary, backup])
+                .lookup("fast.test", Family::V4)
+                .await
+                .unwrap();
+            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!((p_count.get(), b_count.get()), (1, 0));
+        });
+    }
+
+    #[test]
+    fn hedged_query_falls_back_before_attempt_timeout() {
+        run(async || {
+            let (blackhole, bh_count, _) = server(Mode::Blackhole).await;
+            let (healthy, ok_count, _) = server(Mode::Ok).await;
+            let started = Instant::now();
+            let addrs = resolver(&[blackhole, healthy])
+                .lookup("hedge.test", Family::V4)
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!((bh_count.get(), ok_count.get()), (1, 1));
+            assert!(elapsed >= HEDGE_DELAY, "elapsed {elapsed:?}");
+            assert!(elapsed < ATTEMPT_TIMEOUT / 2, "elapsed {elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn single_server_uses_conservative_retry_delay() {
+        run(async || {
+            // A slow single server (300 ms, like a cold local recursive query)
+            // completes without triggering a duplicate retry before 500 ms.
+            let (slow, slow_count, _) = server(Mode::Delay(Duration::from_millis(300))).await;
+            let addrs = resolver(&[slow])
+                .lookup("recursive.test", Family::V4)
+                .await
+                .unwrap();
+            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!(slow_count.get(), 1);
+
+            // A dropped first UDP packet still recovers at SAME_SERVER_HEDGE_DELAY,
+            // well before ATTEMPT_TIMEOUT.
+            let (flaky, count, _) = server(Mode::DropFirst).await;
+            let started = Instant::now();
+            let addrs = resolver(&[flaky])
+                .lookup("loss.test", Family::V4)
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!(count.get(), 2);
+            assert!(elapsed >= SAME_SERVER_HEDGE_DELAY, "elapsed {elapsed:?}");
+            assert!(elapsed < ATTEMPT_TIMEOUT / 2, "elapsed {elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn slow_primary_still_wins_and_fast_backup_failure_does_not_spam_it() {
+        run(async || {
+            // Primary answers at 280 ms; backup returns SERVFAIL immediately at
+            // 200 ms hedge. The backup failure must not reset the hedge delay
+            // to spam the slow primary with duplicate queries.
+            let (slow, slow_count, _) = server(Mode::Delay(Duration::from_millis(280))).await;
+            let (failing, fail_count, _) = server(Mode::Fail).await;
+            let addrs = resolver(&[slow, failing])
+                .lookup("no-spam.test", Family::V4)
+                .await
+                .unwrap();
+            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!((slow_count.get(), fail_count.get()), (1, 1));
+        });
+    }
+
+    #[test]
+    fn fast_backup_failure_immediately_advances_to_third_server() {
+        run(async || {
+            // Primary is a blackhole, second fails immediately on hedge at 200 ms,
+            // third is healthy and has no query in flight: it should start at once.
+            let (blackhole, bh_count, _) = server(Mode::Blackhole).await;
+            let (failing, fail_count, _) = server(Mode::Fail).await;
+            let (healthy, ok_count, _) = server(Mode::Ok).await;
+            let started = Instant::now();
+            let addrs = resolver(&[blackhole, failing, healthy])
+                .lookup("third.test", Family::V4)
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!(
+                (bh_count.get(), fail_count.get(), ok_count.get()),
+                (1, 1, 1)
+            );
+            assert!(elapsed >= HEDGE_DELAY, "elapsed {elapsed:?}");
+            assert!(
+                elapsed < HEDGE_DELAY + Duration::from_millis(150),
+                "elapsed {elapsed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn stale_negative_serves_not_found_and_refreshes_in_background() {
+        run(async || {
+            let (addr, count, _) = server(Mode::NoData).await;
+            let cfg = DnsConfig {
+                min_ttl: "0".parse().unwrap(),
+                negative_ttl: "0".parse().unwrap(),
+                stale: "10s".parse().unwrap(),
+                ..DnsConfig::default()
+            };
+            let resolver = Rc::new(Resolver::new(&cfg, vec![addr]));
+            let now = std::time::Instant::now();
+            resolver.cache.borrow_mut().insert(
+                "v4only.test",
+                Family::V4,
+                &Answer::Addresses {
+                    addrs: vec!["192.0.2.7".parse::<IpAddr>().unwrap()],
+                    ttl: 60,
+                },
+                now,
+            );
+            resolver.cache.borrow_mut().insert(
+                "v4only.test",
+                Family::V6,
+                &Answer::Negative { ttl: Some(0) },
+                now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+            );
+            let result = resolver.lookup("v4only.test", Family::V6).await;
+            assert_eq!(result, Err(LookupError::NotFound));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(count.get(), 1);
+        });
+    }
+
+    #[test]
+    fn hedged_attempts_respect_concurrency_cap() {
+        run(async || {
+            let (s1, c1, _) = server(Mode::Blackhole).await;
+            let (s2, c2, _) = server(Mode::Blackhole).await;
+            let (s3, c3, _) = server(Mode::Blackhole).await;
+            let (s4, c4, _) = server(Mode::Blackhole).await;
+            let cfg = DnsConfig {
+                timeout: "750ms".parse().unwrap(),
+                ..DnsConfig::default()
+            };
+            let resolver = Rc::new(Resolver::new(&cfg, vec![s1, s2, s3, s4]));
+            let result = resolver.lookup("cap.test", Family::V4).await;
+            assert_eq!(result, Err(LookupError::Timeout));
+            assert_eq!((c1.get(), c2.get(), c3.get(), c4.get()), (1, 1, 1, 0));
+        });
     }
 }

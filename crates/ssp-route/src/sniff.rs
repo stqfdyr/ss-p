@@ -68,14 +68,14 @@ const STREAM_SNIFFERS: [(Sniffer, Protocol, StreamSniffer); 2] = [
     (Sniffer::Http, Protocol::Http, http),
 ];
 
-/// Protocols where the server speaks first, by well-known port: FTP, SMTP
-/// and submission, POP3, IMAP, `MySQL`. The client sends nothing until it
-/// has heard from the server, so waiting to sniff would only delay it.
+/// Protocols where the server speaks first, or where waiting for client bytes
+/// would stall a banner exchange that cannot be TLS or HTTP, by well-known
+/// port: FTP, SSH, SMTP and submission, POP3, IMAP, `MySQL`.
 /// (sing-box also skips the implicit-TLS mail ports 465, 993 and 995, where
 /// the client does speak first with a `ClientHello`.)
 #[must_use]
 pub const fn server_speaks_first(port: u16) -> bool {
-    matches!(port, 21 | 25 | 110 | 143 | 587 | 3306)
+    matches!(port, 21 | 22 | 25 | 110 | 143 | 587 | 3306)
 }
 
 /// What one sniffer makes of the bytes so far.
@@ -721,10 +721,10 @@ mod tests {
 
     #[test]
     fn server_first_ports() {
-        for port in [21, 25, 110, 143, 587, 3306] {
+        for port in [21, 22, 25, 110, 143, 587, 3306] {
             assert!(server_speaks_first(port), "{port}");
         }
-        for port in [22, 80, 443, 465, 993, 995, 5432] {
+        for port in [80, 443, 465, 993, 995, 5432] {
             assert!(!server_speaks_first(port), "{port}");
         }
     }

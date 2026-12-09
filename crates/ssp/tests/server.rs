@@ -2691,14 +2691,21 @@ fn route_trace_shows_each_step() {
             "{out}"
         );
         assert!(out.contains("block_private refuses [10.0.0.2]"), "{out}");
-        // The server speaks first on SMTP: nothing to sniff, so no wait.
-        let out = trace(args(Tcp, Some("tls:mail.test"), "192.0.2.1:25")).await;
-        assert!(
-            out.starts_with(
-                "rules[0] sniff\n  not sniffed: the server speaks first on this port\n"
-            ),
-            "{out}"
-        );
+        // The server speaks first on SMTP and SSH: nothing to sniff, so no wait.
+        for port in [25, 22] {
+            let out = trace(args(
+                Tcp,
+                Some("tls:mail.test"),
+                &format!("192.0.2.1:{port}"),
+            ))
+            .await;
+            assert!(
+                out.starts_with(
+                    "rules[0] sniff\n  not sniffed: the server speaks first on this port\n"
+                ),
+                "{port}: {out}"
+            );
+        }
     });
 }
 

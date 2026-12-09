@@ -788,6 +788,7 @@ async fn get(
     // The URL comes from the operator's config: private addresses are fine.
     let stream = dial::dial_name(
         &live.resolver,
+        None,
         &url.host,
         url.port,
         live.config.dns.strategy.0,

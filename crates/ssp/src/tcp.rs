@@ -333,7 +333,7 @@ async fn handshake(
     })
 }
 
-async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
+async fn connect(server: &Server, live: &Live, plan: &Plan) -> io::Result<TcpStream> {
     let tcp = &live.config.tcp;
     let block_private = live.config.route.block_private;
     let fallback_delay = plan.fallback_delay.unwrap_or(tcp.fallback_delay.get());
@@ -347,6 +347,7 @@ async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
         (Target::Domain(_, port), Some(addrs)) => {
             let addrs = route::guard(block_private, addrs.clone())?;
             dial::dial_addrs(
+                Some(&server.dial_history),
                 &addrs,
                 *port,
                 plan.strategy,
@@ -358,6 +359,7 @@ async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
         (Target::Domain(host, port), None) => {
             dial::dial_name(
                 &live.resolver,
+                Some(&server.dial_history),
                 host,
                 *port,
                 plan.strategy,
@@ -498,7 +500,7 @@ async fn relay(
         Verdict::Unresolved(e) => return Ok(End::Dial(e.into())),
     };
     let dialing = Instant::now();
-    let connected = connect(&live, &plan).await;
+    let connected = connect(server, &live, &plan).await;
     record.connect = Some(dialing.elapsed());
     let mut remote = match connected {
         Ok(remote) => remote,
