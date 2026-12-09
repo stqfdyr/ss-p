@@ -88,7 +88,7 @@ const MAX_ENTRIES: usize = 1_000_000;
 /// Bytes of names, keywords and other strings held. Caps what long entries
 /// cost, which the entry count alone does not: a trie sharing one long
 /// prefix decodes into as many full-length names as it has keys.
-const MAX_ENTRY_BYTES: usize = 16 << 20;
+pub(crate) const MAX_ENTRY_BYTES: usize = 16 << 20;
 // Strings parsed from a JSON body need no separate byte cap.
 const _: () = assert!(MAX_ENTRY_BYTES >= MAX_BODY);
 /// Rules with `domain_regex`; each compiles to as much as the regex size limit.

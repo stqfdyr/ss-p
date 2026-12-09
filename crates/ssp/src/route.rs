@@ -11,7 +11,7 @@ use std::{
 
 use ssp_route::{
     Action, Destination, Host, MAX_DOMAIN_LEN, Metadata, Network, Protocol, RejectMethod, Resolve,
-    RouteOptions, Sniff, Sniffer, Strategy, normalize_domain, server_speaks_first,
+    RouteOptions, Router, Sniff, Sniffer, Strategy, normalize_domain, server_speaks_first,
 };
 use tokio::time::{Instant, timeout};
 
@@ -174,7 +174,6 @@ pub(crate) async fn decide<E>(
 ) -> Result<Decision, E> {
     let route = &live.config.route;
     let router = live.router();
-    let mut buf = [0u8; MAX_DOMAIN_LEN];
     let mut target = target.clone();
     let mut options = RouteOptions::default();
     let mut resolved: Option<Addrs> = None;
@@ -183,21 +182,15 @@ pub(crate) async fn decide<E>(
     let mut from = 0;
     let (verdict, rule) = 'decided: {
         let (outbound, rule) = loop {
-            let destination = match &target {
-                Target::Ip(addr) => Destination::Ip(*addr),
-                Target::Domain(host, port) => {
-                    Destination::Domain(normalize_domain(host, &mut buf).unwrap_or(host), *port)
-                }
-            };
-            let md = Metadata {
+            let Some((index, action)) = match_rule(
+                &router,
+                from,
                 network,
-                source: unmap(source),
-                destination,
-                sniffed_domain: sniffed.as_ref().and_then(|(_, d)| d.as_deref()),
-                protocol: sniffed.as_ref().map(|(p, _)| *p),
-                resolved: resolved.as_deref().unwrap_or(&[]),
-            };
-            let Some((index, action)) = router.first_match(from, &md) else {
+                source,
+                &target,
+                sniffed.as_ref(),
+                resolved.as_ref(),
+            ) else {
                 note(&mut trace, || {
                     format!("final: {}", OUTBOUNDS[route.final_outbound])
                 });
@@ -221,8 +214,14 @@ pub(crate) async fn decide<E>(
                     break 'decided (Verdict::Reject(method), Some(index));
                 }
                 Action::Resolve(r) => {
-                    if let Destination::Domain(name, _) = destination {
+                    if let Target::Domain(host, _) = &target {
                         strategy = r.strategy;
+                        // Strip final dots as `normalize_domain` does; the
+                        // resolver lowercases internally, avoiding an owned copy.
+                        let name = match host.trim_end_matches('.') {
+                            "" => host.as_ref(),
+                            trimmed => trimmed,
+                        };
                         match resolve(live, name, r).await {
                             Ok(addrs) => {
                                 note(&mut trace, || format!("  resolved: {addrs:?}"));
@@ -267,6 +266,35 @@ pub(crate) async fn decide<E>(
         rule: Decider(rule),
         sniffed,
     })
+}
+
+/// Evaluates rules synchronously so the domain normalization buffer stays on the
+/// call stack instead of inside `decide`'s async state machine.
+fn match_rule<'a>(
+    router: &'a Router,
+    from: usize,
+    network: Network,
+    source: SocketAddr,
+    target: &Target,
+    sniffed: Option<&Sniffed>,
+    resolved: Option<&Addrs>,
+) -> Option<(usize, &'a Action)> {
+    let mut buf = [0u8; MAX_DOMAIN_LEN];
+    let destination = match target {
+        Target::Ip(addr) => Destination::Ip(*addr),
+        Target::Domain(host, port) => {
+            Destination::Domain(normalize_domain(host, &mut buf).unwrap_or(host), *port)
+        }
+    };
+    let md = Metadata {
+        network,
+        source: unmap(source),
+        destination,
+        sniffed_domain: sniffed.and_then(|(_, d)| d.as_deref()),
+        protocol: sniffed.map(|(p, _)| *p),
+        resolved: resolved.map_or(&[], AsRef::as_ref),
+    };
+    router.first_match(from, &md)
 }
 
 /// Applies a matched rule's route options: the overrides to the target at

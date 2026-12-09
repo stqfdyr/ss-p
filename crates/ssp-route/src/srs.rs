@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::{
     Error, HeadlessRuleOptions, InterfaceAddresses, PlainRuleSet, Result,
-    domain::{DomainItems, DomainSet, compile_regex, keywords},
+    domain::{DomainItems, DomainSet, DomainSetBuilder, compile_regex, keywords},
     ip::{IpSet, IpSetBuilder, prefix_count, prefixes},
     rule::{DefaultRule, IpItems, LogicalRule, MAX_DEPTH, Matcher, network_bit, port_set},
     ruleset::{Budget, MAX_BODY, MAX_VERSION},
@@ -21,7 +21,7 @@ use crate::{
 
 pub(crate) const MAGIC: &[u8; 3] = b"SRS";
 /// Longest key in a domain trie: a 253-byte name plus a marker byte, with room.
-const MAX_KEY_LEN: usize = 300;
+pub(crate) const MAX_KEY_LEN: usize = 300;
 
 pub(crate) const ITEM_QUERY_TYPE: u8 = 0;
 pub(crate) const ITEM_NETWORK: u8 = 1;
@@ -433,21 +433,23 @@ impl<'a> Reader<'a, '_> {
 
     fn domain_set(&mut self) -> Result<DomainSet> {
         let trie = self.succinct()?;
-        self.budget.entries(trie.key_count())?;
-        let mut set = DomainSet::default();
+        let keys = trie.key_count();
+        self.budget.entries(keys)?;
+        // A valid trie has at most one key per label; bounding pre-allocation
+        // by `labels.len()` keeps malformed bitmaps from allocating early.
+        let mut builder = DomainSetBuilder::with_capacity(keys.min(trie.labels.len()));
         let budget = &mut self.budget;
         trie.for_each_key(|key| {
             budget.entry_bytes(stored_len(key))?;
             match key.first() {
-                Some(&PREFIX_LABEL) => set.add_string_suffix(utf8(&key[1..])?),
-                Some(&ROOT_LABEL) => set.add_root_suffix(utf8(&key[1..])?),
-                Some(_) => set.add_domain(utf8(key)?),
+                Some(&PREFIX_LABEL) => builder.add_string_suffix(utf8(&key[1..])?)?,
+                Some(&ROOT_LABEL) => builder.add_root_suffix(utf8(&key[1..])?)?,
+                Some(_) => builder.add_domain(utf8(key)?)?,
                 None => {}
             }
             Ok(())
         })?;
-        set.shrink();
-        Ok(set)
+        Ok(builder.build())
     }
 }
 
