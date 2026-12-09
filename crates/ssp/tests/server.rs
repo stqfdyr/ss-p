@@ -781,6 +781,41 @@ fn udp_relays_and_rejects_replays() {
 }
 
 #[test]
+fn udp_reply_burst_past_batch_cap_relays_all_packets() {
+    const BURST: u8 = 80;
+    run(async || {
+        let server = start();
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = responder.local_addr().unwrap();
+        tokio::task::spawn_local(async move {
+            let mut buf = [0u8; 64];
+            if let Ok((_, from)) = responder.recv_from(&mut buf).await {
+                for i in 0..BURST {
+                    let _ = responder.send_to(&[i; 8], from).await;
+                }
+            }
+        });
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let trigger = client_packet(77, 0, target, b"go");
+        client.send_to(&trigger, server.udp).await.unwrap();
+        let psk = psk();
+        let key = HeaderKey::new(&psk);
+        let mut buf = vec![0u8; 2048];
+        let mut seen = [false; BURST as usize];
+        for _ in 0..BURST {
+            let n = timeout(Duration::from_secs(2), client.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let reply = open_server_packet(&key, &psk, &mut buf[..n], now()).unwrap();
+            assert_eq!(reply.payload.len(), 8);
+            seen[usize::from(reply.payload[0])] = true;
+        }
+        assert!(seen.into_iter().all(|ok| ok));
+    });
+}
+
+#[test]
 fn udp_relays_to_ipv6_destinations() {
     run(async || {
         // Without IPv6 loopback the host has nothing to show here.

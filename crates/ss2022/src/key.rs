@@ -1,4 +1,7 @@
-use std::fmt;
+use std::{
+    fmt,
+    hash::{Hash, Hasher},
+};
 
 use base64::Engine as _;
 use thiserror::Error;
@@ -118,10 +121,17 @@ impl fmt::Debug for Psk {
 }
 
 /// A stream salt: 16 or 32 random bytes, matching the method's key length.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Salt {
     bytes: [u8; 32],
     len: u8,
+}
+
+impl Hash for Salt {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Hash only the active salt bytes rather than trailing zero padding.
+        state.write(self.as_bytes());
+    }
 }
 
 impl Salt {
@@ -174,8 +184,19 @@ mod tests {
 
     #[test]
     fn salts_keep_their_length() {
-        assert_eq!(Salt::new(&[7; 16]).as_bytes(), &[7; 16]);
-        assert_eq!(Salt::new(&[7; 32]).as_bytes(), &[7; 32]);
+        let s16 = Salt::new(&[7; 16]);
+        let s32 = Salt::new(&[7; 32]);
+        assert_eq!(s16.as_bytes(), &[7; 16]);
+        assert_eq!(s32.as_bytes(), &[7; 32]);
+
+        let hash_of = |s: Salt| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash_of(s16), hash_of(Salt::new(&[7; 16])));
+        assert_eq!(hash_of(s32), hash_of(Salt::new(&[7; 32])));
+        assert_ne!(hash_of(s16), hash_of(Salt::new(&[8; 16])));
     }
 
     #[test]

@@ -51,13 +51,19 @@ impl SaltPool {
     /// forgetting salts early would let replays through.
     pub fn check_and_insert(&mut self, salt: &Salt, now: u64) -> Result<(), ProtocolError> {
         self.rotate(now);
-        if self.current.contains(salt) || self.previous.contains(salt) {
+        if self.previous.contains(salt) {
             return Err(ProtocolError::Replay);
         }
         if self.len() >= self.capacity {
-            return Err(ProtocolError::ReplayPoolFull);
+            return Err(if self.current.contains(salt) {
+                ProtocolError::Replay
+            } else {
+                ProtocolError::ReplayPoolFull
+            });
         }
-        self.current.insert(*salt);
+        if !self.current.insert(*salt) {
+            return Err(ProtocolError::Replay);
+        }
         Ok(())
     }
 
@@ -87,8 +93,16 @@ impl SaltPool {
             // Everything in both generations is older than 60 seconds.
             self.previous.clear();
             self.current.clear();
+            self.previous.shrink_to_fit();
+            self.current.shrink_to_fit();
         } else {
-            self.previous = std::mem::take(&mut self.current);
+            std::mem::swap(&mut self.previous, &mut self.current);
+            self.current.clear();
+            // Release oversized buckets left behind by a past traffic spike
+            // while keeping steady-state capacity warm across rotations.
+            if self.current.capacity() > self.previous.len().saturating_mul(4).max(64) {
+                self.current.shrink_to_fit();
+            }
         }
         self.generation_start = now;
     }
@@ -281,6 +295,50 @@ mod tests {
             pool.check_and_insert(&salt(3), 0),
             Err(ProtocolError::ReplayPoolFull)
         );
+    }
+
+    #[test]
+    fn rotation_reuses_steady_capacity_and_shrinks_after_spike_or_idle() {
+        let make = |i: u16| {
+            let mut bytes = [0u8; 16];
+            bytes[..2].copy_from_slice(&i.to_le_bytes());
+            Salt::new(&bytes)
+        };
+        let mut pool = SaltPool::new(10_000, 0);
+        // Generation 0: 100 salts.
+        for i in 0..100 {
+            pool.check_and_insert(&make(i), 0).unwrap();
+        }
+        // Generation 1: another 100 salts so both tables hold steady-state capacity.
+        for i in 100..200 {
+            pool.check_and_insert(&make(i), 60).unwrap();
+        }
+        let steady_cap = pool.previous.capacity();
+        assert!(steady_cap >= 100);
+        // Generation 2: swaps and reuses `previous`'s allocation without shrinking.
+        pool.check_and_insert(&make(200), 120).unwrap();
+        assert_eq!(pool.current.capacity(), steady_cap);
+
+        // Spike in generation 3 (1000 salts), then quiet generation 4 (1 salt),
+        // then generation 5 shrinks the old spike table back down.
+        for i in 1000..2000 {
+            pool.check_and_insert(&make(i), 180).unwrap();
+        }
+        let spike_cap = pool.current.capacity();
+        assert!(spike_cap >= 1000);
+        pool.check_and_insert(&make(2001), 240).unwrap();
+        pool.check_and_insert(&make(2002), 300).unwrap();
+        assert!(pool.current.capacity() < spike_cap);
+
+        // Two-generation idle clears and shrinks both tables.
+        for i in 2100..2200 {
+            pool.check_and_insert(&make(i), 300).unwrap();
+        }
+        let pre_idle_cap = pool.current.capacity();
+        assert!(pre_idle_cap >= 100);
+        pool.check_and_insert(&make(2200), 500).unwrap();
+        assert_eq!(pool.previous.capacity(), 0);
+        assert!(pool.current.capacity() < pre_idle_cap);
     }
 
     /// The server's sequence: pre-check, then record; both must agree.
