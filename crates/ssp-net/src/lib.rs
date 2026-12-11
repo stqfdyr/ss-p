@@ -153,6 +153,25 @@ pub fn monotonic_usec() -> u64 {
     secs * 1_000_000 + nanos / 1000
 }
 
+/// Whether the kernel holds the system clock synchronized, as NTP daemons
+/// (chrony, ntpd, systemd-timesyncd) report it through `adjtimex`; this is
+/// what `timedatectl` shows.
+///
+/// # Errors
+/// `adjtimex` failed, as under a seccomp filter that leaves out `@clock`.
+pub fn clock_synchronized() -> io::Result<bool> {
+    // SAFETY: `timex` is plain integers, so all zeros is a valid value;
+    // with `modes` 0, adjtimex only reads the clock state into it.
+    let state = unsafe {
+        let mut timex: libc::timex = std::mem::zeroed();
+        libc::adjtimex(&raw mut timex)
+    };
+    if state == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(state != libc::TIME_ERROR)
+}
+
 /// A TCP congestion control algorithm by name, as `TCP_CONGESTION` reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Congestion {
@@ -225,6 +244,11 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn the_clock_state_is_readable() {
+        assert!(clock_synchronized().is_ok());
+    }
 
     /// `TCP_FASTOPEN` as the kernel reports it: the queue length, 0 when off.
     fn fast_open_queue(socket: &impl AsFd) -> libc::c_int {

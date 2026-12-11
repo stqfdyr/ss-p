@@ -51,7 +51,7 @@ use crate::{
     logging::{self, access},
     outbound::{self, Strategy},
     server::{AbortOnDrop, Live, Server, now as unix_time},
-    stats::{Counted, Reject, add},
+    stats::{Counted, Reject, Rejection, add},
     target::{Target, for_socket, unmap},
 };
 
@@ -436,9 +436,8 @@ pub(crate) async fn serve(server: Rc<Server>, listener: Rc<UdpSocket>) {
                 continue;
             }
         };
-        if let Err(reason) = handle(&server, &listener, &mut buf[..n], from) {
-            server.stats.udp_rejected.add(reason);
-            debug!(peer = %unmap(from), reason = reason.name(), "udp rejected");
+        if let Err(rejection) = handle(&server, &listener, &mut buf[..n], from) {
+            server.stats.udp_refused(from, rejection, n);
         }
     }
 }
@@ -480,7 +479,7 @@ fn handle(
     listener: &Rc<UdpSocket>,
     packet: &mut [u8],
     from: SocketAddr,
-) -> Result<(), Reject> {
+) -> Result<(), Rejection> {
     let relay = &server.udp;
     let live = server.live();
     let (wall, now) = clocks();
@@ -488,11 +487,11 @@ fn handle(
     let existing = relay.sessions.borrow().get(&header.session_id).cloned();
     let (session, request) = if let Some(session) = existing {
         if !session.window.borrow().check(header.packet_id) {
-            return Err(Reject::Replay);
+            return Err(Reject::Replay.into());
         }
         let request = open_client_packet(&session.key, packet, wall)?;
         if !session.window.borrow_mut().commit(header.packet_id) {
-            return Err(Reject::Replay);
+            return Err(Reject::Replay.into());
         }
         (session, request)
     } else {
@@ -503,7 +502,7 @@ fn handle(
             Some(closed) => {
                 let mut window = closed.window.clone();
                 if !window.commit(header.packet_id) {
-                    return Err(Reject::Replay);
+                    return Err(Reject::Replay.into());
                 }
                 window
             }
@@ -515,7 +514,7 @@ fn handle(
         // route task holds it has given up its place.
         if relay.sessions.borrow().len() >= live.config.limits.max_udp_sessions {
             if !relay.evict(now) {
-                return Err(Reject::Limit);
+                return Err(Reject::Limit.into());
             }
             server.stats.udp_rejected.add(Reject::Limit);
         }

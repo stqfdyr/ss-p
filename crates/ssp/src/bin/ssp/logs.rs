@@ -1,8 +1,9 @@
-//! `ssp log stats|top|conns|errors`: what the log says, read from the
+//! `ssp log stats|top|conns|errors|rejects`: what the log says, read from the
 //! journal or from a file.
 
 mod conns;
 mod errors;
+mod rejects;
 mod source;
 mod stats;
 mod top;
@@ -39,6 +40,7 @@ pub(crate) fn dispatch(out: Out, command: LogCommand) -> Result<(), Failure> {
             limit,
         } => conns::conns(out, &source, &filter, udp, limit),
         LogCommand::Errors { source } => errors::errors(out, &source),
+        LogCommand::Rejects { source, limit } => rejects::rejects(out, &source, limit),
     }
 }
 

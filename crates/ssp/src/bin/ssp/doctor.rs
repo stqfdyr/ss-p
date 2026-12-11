@@ -118,6 +118,7 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
         format!("{} is valid", path.display()),
     );
     psk(report, &checked, path);
+    clock(report);
     match &config.control {
         None => report.add(
             "server",
@@ -155,6 +156,26 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
             ),
             None => report.add(name, Status::Skip, "udp.enabled = false"),
         }
+    }
+}
+
+/// Clients whose timestamps are more than `MAX_TIME_DIFF` off the server's
+/// are refused (SIP022), so the server's clock has to be right too: one
+/// drifted that far refuses every client.
+fn clock(report: &mut Report) {
+    match ssp_net::clock_synchronized() {
+        Ok(true) => report.add("clock", Status::Pass, "the system clock is synchronized"),
+        Ok(false) => report.add(
+            "clock",
+            Status::Warn,
+            format!(
+                "the system clock is not synchronized: drifted more than {} s, it \
+                 refuses every client (reason=timestamp); turn on NTP, as with \
+                 timedatectl set-ntp true",
+                ss2022::MAX_TIME_DIFF
+            ),
+        ),
+        Err(e) => report.add("clock", Status::Skip, format!("adjtimex: {e}")),
     }
 }
 
