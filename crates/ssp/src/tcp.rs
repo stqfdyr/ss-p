@@ -46,10 +46,11 @@ const _: () = assert!(
     "ReadAhead::fill needs room for the largest chunk"
 );
 
-/// Bytes one relay direction moves before it lets other tasks run: one full
-/// chunk. The runtime is single-threaded, and tokio's per-task budget (128
-/// ready operations, some 4 MiB of relaying) would otherwise let a download
-/// whose sockets stay ready hold up every other connection, adding
+/// Bytes one relay direction moves before it yields: one full chunk. Both
+/// directions share a task, so a connection busy both ways holds the thread
+/// for up to two slices. The runtime is single-threaded, and tokio's per-task
+/// budget (128 ready operations, some 4 MiB of relaying) would otherwise let a
+/// download whose sockets stay ready hold up every other connection, adding
 /// milliseconds to tens of milliseconds to their requests under load.
 const RELAY_SLICE: usize = MAX_CHUNK_PAYLOAD;
 
@@ -748,26 +749,23 @@ mod tests {
         });
     }
 
-    /// Runs `pump` beside a task that yields in a loop; returns the most
-    /// bytes `conn` relayed between two turns of that task.
-    fn largest_run(
-        conn: &Rc<TcpConn>,
-        total: u64,
-        pump: impl Future<Output = io::Result<()>>,
-    ) -> u64 {
+    /// Runs `pump` to its end beside a task that yields in a loop; returns
+    /// the most bytes `conn` relayed between two turns of that task.
+    fn largest_run(conn: &Rc<TcpConn>, pump: impl Future<Output = io::Result<()>>) -> u64 {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
+            let done = Rc::new(Cell::new(false));
             let watcher = tokio::task::spawn_local({
-                let conn = Rc::clone(conn);
+                let (conn, done) = (Rc::clone(conn), Rc::clone(&done));
                 async move {
                     let (mut last, mut largest) = (0, 0);
                     loop {
                         let relayed = conn.up.get() + conn.down.get();
                         largest = largest.max(relayed - last);
                         last = relayed;
-                        if last >= total {
+                        if done.get() {
                             return largest;
                         }
                         tokio::task::yield_now().await;
@@ -775,6 +773,7 @@ mod tests {
                 }
             });
             pump.await.unwrap();
+            done.set(true);
             watcher.await.unwrap()
         })
     }
@@ -803,7 +802,8 @@ mod tests {
             &mut to,
             &activity,
         );
-        let largest = largest_run(&conn, total, pump);
+        let largest = largest_run(&conn, pump);
+        assert_eq!(conn.down.get(), total);
         assert!(largest < SLICE_BOUND, "{largest} bytes without yielding");
     }
 
@@ -840,8 +840,8 @@ mod tests {
             &mut to,
             &activity,
         );
-        let total = (chunks * MAX_CHUNK_PAYLOAD) as u64;
-        let largest = largest_run(&conn, total, pump);
+        let largest = largest_run(&conn, pump);
+        assert_eq!(conn.up.get(), (chunks * MAX_CHUNK_PAYLOAD) as u64);
         assert!(largest < SLICE_BOUND, "{largest} bytes without yielding");
     }
 
