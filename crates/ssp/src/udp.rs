@@ -780,24 +780,30 @@ pub(crate) fn host_is_dual_stack() -> bool {
 enum Unreachable {
     #[error(transparent)]
     Lookup(LookupError),
-    /// Every address found is forbidden or of a family the socket lacks.
+    /// Every address found is of a family the socket lacks, or no family
+    /// is left to try.
     #[error("no usable address")]
     NoAddress,
 }
 
-/// What `route_target` passed over, kept to say why nothing was sent: an
-/// address found but unusable explains more than a family whose lookup
-/// failed.
+/// What `route_target` passed over, kept to say why nothing was sent: a
+/// forbidden address explains the most, then one of a family the socket
+/// lacks, then a family whose lookup failed. A forbidden destination reads
+/// as it does for TCP.
 #[derive(Debug, Default)]
 struct Passed {
     lookup: Option<LookupError>,
-    unusable: bool,
+    /// An address the socket could reach, refused by `outbound.block_private`.
+    forbidden: bool,
+    /// An address of a family the socket lacks.
+    foreign: bool,
 }
 
 impl Passed {
     const fn why(&self) -> Unreachable {
         match self.lookup {
-            Some(e) if !self.unusable => Unreachable::Lookup(e),
+            _ if self.forbidden => Unreachable::Lookup(LookupError::Forbidden),
+            Some(e) if !self.foreign => Unreachable::Lookup(e),
             _ => Unreachable::NoAddress,
         }
     }
@@ -856,15 +862,16 @@ fn first_usable(
     passed: &mut Passed,
 ) -> Option<IpAddr> {
     addrs.into_iter().find(|&ip| {
-        let ok = usable(ip, dual_stack, block_private);
-        passed.unusable |= !ok;
-        ok
+        if !dual_stack && ip.is_ipv6() {
+            passed.foreign = true;
+            false
+        } else if block_private && outbound::is_forbidden(ip) {
+            passed.forbidden = true;
+            false
+        } else {
+            true
+        }
     })
-}
-
-/// Whether an outbound socket may send to `ip`.
-fn usable(ip: IpAddr, dual_stack: bool, block_private: bool) -> bool {
-    (dual_stack || ip.is_ipv4()) && !(block_private && outbound::is_forbidden(ip))
 }
 
 /// Families to try for a UDP domain destination, in order. A socket that is
@@ -958,13 +965,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unusable_address_explains_more_than_a_failed_lookup() {
+    fn a_forbidden_address_explains_the_most_then_a_foreign_one() {
         let mut passed = Passed::default();
         assert_eq!(passed.why(), Unreachable::NoAddress);
         passed.lookup = Some(LookupError::NotFound);
         assert_eq!(passed.why(), Unreachable::Lookup(LookupError::NotFound));
-        passed.unusable = true;
+        passed.foreign = true;
         assert_eq!(passed.why(), Unreachable::NoAddress);
+        passed.forbidden = true;
+        assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Forbidden));
+        let forbidden = Passed {
+            forbidden: true,
+            ..Passed::default()
+        };
+        assert_eq!(forbidden.why().to_string(), "private destination");
+    }
+
+    #[test]
+    fn addresses_are_passed_over_by_family_before_the_guard() {
+        let private_v4: IpAddr = "10.0.0.1".parse().unwrap();
+        let private_v6: IpAddr = "fd00::1".parse().unwrap();
+        let mut passed = Passed::default();
+        assert_eq!(
+            first_usable([private_v6, private_v4], false, true, &mut passed),
+            None
+        );
+        assert!(passed.foreign && passed.forbidden);
+        let mut passed = Passed::default();
+        assert_eq!(first_usable([private_v6], false, true, &mut passed), None);
+        assert!(passed.foreign && !passed.forbidden);
+        let mut passed = Passed::default();
+        assert_eq!(
+            first_usable([private_v4], true, false, &mut passed),
+            Some(private_v4)
+        );
+        assert!(!passed.foreign && !passed.forbidden);
     }
 
     /// A pending route that waits, its first datagram charged if it fits.
@@ -1172,6 +1207,9 @@ mod tests {
         let public4: IpAddr = "8.8.8.8".parse().unwrap();
         let public6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
         let private: IpAddr = "10.0.0.1".parse().unwrap();
+        let usable = |ip, dual_stack, block_private| {
+            first_usable([ip], dual_stack, block_private, &mut Passed::default()).is_some()
+        };
         assert!(usable(public4, false, true));
         assert!(!usable(public6, false, false));
         assert!(usable(public6, true, true));
