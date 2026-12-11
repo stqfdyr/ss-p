@@ -15,6 +15,8 @@ level = "info"
 format = "text"
 # One line per TCP connection, UDP session and UDP destination, with client
 # addresses and destinations, at info; off, they are only seen at debug.
+# Refused connections and packets get a line with the client address at info
+# either way, at most 20 a minute each for TCP and UDP.
 access = false
 
 [outbound]

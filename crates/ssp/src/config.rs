@@ -377,7 +377,8 @@ pub struct LogConfig {
     pub level: LogLevel,
     pub format: LogFormat,
     /// One record per TCP connection, UDP session and UDP destination at
-    /// info; off, they are logged at debug.
+    /// info; off, they are logged at debug. Rejections are logged with their
+    /// client either way.
     pub access: bool,
 }
 

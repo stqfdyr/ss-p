@@ -153,23 +153,33 @@ pub fn monotonic_usec() -> u64 {
     secs * 1_000_000 + nanos / 1000
 }
 
-/// Whether the kernel holds the system clock synchronized, as NTP daemons
-/// (chrony, ntpd, systemd-timesyncd) report it through `adjtimex`; this is
-/// what `timedatectl` shows.
+/// The kernel's ceiling on its estimate of the clock's maximum error, in
+/// microseconds (`NTP_PHASE_LIMIT`): the estimate grows every second and
+/// stays at this once no NTP daemon has brought it down for long enough.
+const MAX_ERROR_LIMIT_US: libc::c_long = 16_000_000;
+
+/// Whether the system clock is synchronized, judged as `timedatectl` does
+/// (systemd's `ntp_synced`): the kernel's maximum-error estimate, which NTP
+/// daemons keep low, is under its ceiling. `STA_UNSYNC` and the `TIME_ERROR`
+/// state are not consulted: chrony leaves them set unless `rtcsync` is on.
 ///
 /// # Errors
 /// `adjtimex` failed, as under a seccomp filter that leaves out `@clock`.
 pub fn clock_synchronized() -> io::Result<bool> {
     // SAFETY: `timex` is plain integers, so all zeros is a valid value;
     // with `modes` 0, adjtimex only reads the clock state into it.
-    let state = unsafe {
+    let (state, timex) = unsafe {
         let mut timex: libc::timex = std::mem::zeroed();
-        libc::adjtimex(&raw mut timex)
+        (libc::adjtimex(&raw mut timex), timex)
     };
     if state == -1 {
         return Err(io::Error::last_os_error());
     }
-    Ok(state != libc::TIME_ERROR)
+    Ok(synchronized(timex.maxerror))
+}
+
+fn synchronized(max_error_us: libc::c_long) -> bool {
+    max_error_us < MAX_ERROR_LIMIT_US
 }
 
 /// A TCP congestion control algorithm by name, as `TCP_CONGESTION` reports it.
@@ -248,6 +258,13 @@ mod tests {
     #[test]
     fn the_clock_state_is_readable() {
         assert!(clock_synchronized().is_ok());
+    }
+
+    #[test]
+    fn the_clock_is_synchronized_while_its_error_is_under_the_ceiling() {
+        assert!(synchronized(0));
+        assert!(synchronized(MAX_ERROR_LIMIT_US - 1));
+        assert!(!synchronized(MAX_ERROR_LIMIT_US));
     }
 
     /// `TCP_FASTOPEN` as the kernel reports it: the queue length, 0 when off.

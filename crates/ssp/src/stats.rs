@@ -2,8 +2,8 @@
 //! rejection lines.
 //!
 //! Probes and replays are routine on the open internet: every rejection is
-//! counted, but only the first [`REJECT_LINES`] of each [`REJECT_WINDOW`] get a
-//! line of their own, so a scan cannot flood the log.
+//! counted, but at info only the first [`REJECT_LINES`] of each
+//! [`REJECT_WINDOW`] get a line of their own, so a scan cannot flood the log.
 
 use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
 
@@ -13,7 +13,8 @@ use tracing::{Level, info};
 
 use crate::{control::Counts, target::unmap};
 
-/// Rejection lines logged per [`REJECT_WINDOW`], TCP and UDP together.
+/// Rejection lines logged per [`REJECT_WINDOW`], for TCP and for UDP each:
+/// spoofed UDP sources cannot crowd out the TCP lines.
 const REJECT_LINES: u32 = 20;
 const REJECT_WINDOW: Duration = Duration::from_secs(60);
 
@@ -113,6 +114,20 @@ struct RejectLines {
 }
 
 impl RejectLines {
+    /// `Some` when a rejection now gets a line, with how many were left out
+    /// since the last one.
+    fn line(&self) -> Option<u64> {
+        // Debug is for finding out why a client is refused: every line.
+        if tracing::enabled!(Level::DEBUG) {
+            return Some(self.skipped.replace(0));
+        }
+        // A line the level filters out must not spend the budget.
+        if !tracing::enabled!(Level::INFO) {
+            return None;
+        }
+        self.admit(Instant::now())
+    }
+
     /// `Some` when the rejection at `now` gets a line, with how many were
     /// left out since the last one.
     fn admit(&self, now: Instant) -> Option<u64> {
@@ -214,22 +229,14 @@ pub(crate) struct Stats {
     pub(crate) udp_rejected: Counter,
     pub(crate) bytes_up: Cell<u64>,
     pub(crate) bytes_down: Cell<u64>,
-    reject_lines: RejectLines,
+    tcp_lines: RejectLines,
+    udp_lines: RejectLines,
 }
 
 impl Stats {
-    /// `Some` when a rejection now gets a line, with how many the budget left
-    /// out since the last one.
-    fn reject_line(&self) -> Option<u64> {
-        // A line the level filters out must not spend the budget.
-        if !tracing::enabled!(Level::INFO) {
-            return None;
-        }
-        self.reject_lines.admit(Instant::now())
-    }
-
     /// Counts a refused TCP connection and, within the line budget, logs it:
-    /// `bytes` is what arrived before the decision, none for a connection
+    /// `bytes` is what the handshake read before the decision (it reads the
+    /// fixed header in one read of at most its length), none for a connection
     /// refused at accept.
     pub(crate) fn tcp_refused(
         &self,
@@ -239,7 +246,7 @@ impl Stats {
         bytes: Option<usize>,
     ) {
         self.tcp_rejected.add(rejection.reason);
-        if let Some(skipped) = self.reject_line() {
+        if let Some(skipped) = self.tcp_lines.line() {
             let unlogged = (skipped > 0).then_some(skipped);
             info!(
                 id,
@@ -257,7 +264,7 @@ impl Stats {
     /// logs it.
     pub(crate) fn udp_refused(&self, peer: SocketAddr, rejection: Rejection, bytes: usize) {
         self.udp_rejected.add(rejection.reason);
-        if let Some(skipped) = self.reject_line() {
+        if let Some(skipped) = self.udp_lines.line() {
             let unlogged = (skipped > 0).then_some(skipped);
             info!(
                 peer = %unmap(peer),
@@ -374,7 +381,7 @@ mod tests {
             stats.udp_rejected.totals().get("auth"),
             u64::from(REJECT_LINES) + 1
         );
-        assert_eq!(stats.reject_lines.admit(Instant::now()), Some(0));
+        assert_eq!(stats.udp_lines.admit(Instant::now()), Some(0));
     }
 
     /// What a subscriber writes, kept for the test to read.
@@ -400,46 +407,70 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn rejection_lines_keep_to_the_budget_and_report_what_it_left_out() {
+    /// Logs at `level` into what it returns, on this thread, until the guard
+    /// goes.
+    fn capture(level: Level) -> (Written, tracing::subscriber::DefaultGuard) {
         let written = Written::default();
-        let info = tracing_subscriber::fmt()
-            .with_max_level(Level::INFO)
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
             .with_ansi(false)
             .without_time()
             .with_writer(written.clone())
             .finish();
-        let _default = tracing::subscriber::set_default(info);
+        (written, tracing::subscriber::set_default(subscriber))
+    }
+
+    impl Written {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejection_lines_keep_to_the_budget_and_report_what_it_left_out() {
+        let (written, _default) = capture(Level::INFO);
         let stats = Stats::default();
         let peer = "192.0.2.1:1".parse().unwrap();
         let over = REJECT_LINES + 2;
+        // TCP and UDP each have a budget: one cannot crowd out the other.
         for _ in 0..over {
             stats.udp_refused(peer, Reject::Auth.into(), 1);
-        }
-        tokio::time::advance(REJECT_WINDOW).await;
-        for _ in 0..over {
             stats.tcp_refused(Some(7), peer, Reject::Auth.into(), Some(1));
         }
         tokio::time::advance(REJECT_WINDOW).await;
+        stats.tcp_refused(Some(8), peer, Reject::Auth.into(), Some(1));
         stats.udp_refused(peer, Reject::Auth.into(), 1);
 
-        let text = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        let text = written.text();
         let lines: Vec<&str> = text.lines().collect();
-        let per_window = REJECT_LINES as usize;
-        assert_eq!(lines.len(), 2 * per_window + 1, "{text}");
+        let budget = 2 * REJECT_LINES as usize;
+        assert_eq!(lines.len(), budget + 2, "{text}");
         let reported: Vec<usize> = lines
             .iter()
             .enumerate()
             .filter(|(_, line)| line.contains("unlogged"))
             .map(|(i, _)| i)
             .collect();
-        assert_eq!(reported, [per_window, 2 * per_window], "{text}");
-        assert!(lines[per_window].contains("tcp rejected"), "{text}");
-        assert!(lines[2 * per_window].contains("udp rejected"), "{text}");
+        assert_eq!(reported, [budget, budget + 1], "{text}");
+        assert!(lines[budget].contains("tcp rejected"), "{text}");
+        assert!(lines[budget + 1].contains("udp rejected"), "{text}");
         assert!(
-            reported.iter().all(|&i| lines[i].contains("unlogged=2")),
+            reported.iter().all(|&i| lines[i].ends_with("unlogged=2")),
             "{text}"
         );
+    }
+
+    #[test]
+    fn at_debug_every_rejection_gets_a_line() {
+        let (written, _default) = capture(Level::DEBUG);
+        let stats = Stats::default();
+        let peer = "192.0.2.1:1".parse().unwrap();
+        for _ in 0..REJECT_LINES + 2 {
+            stats.udp_refused(peer, Reject::Auth.into(), 1);
+        }
+        let text = written.text();
+        assert_eq!(text.lines().count(), REJECT_LINES as usize + 2, "{text}");
+        assert!(!text.contains("unlogged"), "{text}");
     }
 
     #[test]

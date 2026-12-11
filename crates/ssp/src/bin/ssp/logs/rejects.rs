@@ -38,8 +38,9 @@ struct Row {
 struct Report {
     /// Rejection lines read.
     lines: u64,
-    /// Rejections the line budget left out, as the next line reports them: a
-    /// lower bound, since none follows the last line.
+    /// Rejections the line budget left out, as the lines report them: each
+    /// line carries those since the line before it, which may fall before
+    /// the range, and none follow the last line, so this only estimates.
     unlogged: u64,
     rows: Vec<Row>,
 }
