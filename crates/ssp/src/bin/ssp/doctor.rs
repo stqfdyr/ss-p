@@ -169,9 +169,9 @@ fn clock(report: &mut Report) {
             "clock",
             Status::Warn,
             format!(
-                "the system clock is not synchronized: drifted more than {} s, it \
-                 refuses every client (reason=timestamp); turn on NTP, as with \
-                 timedatectl set-ntp true",
+                "the kernel does not mark the system clock synchronized: once it \
+                 drifts more than {} s every client is refused (reason=timestamp); \
+                 turn on NTP, as with timedatectl set-ntp true",
                 ss2022::MAX_TIME_DIFF
             ),
         ),

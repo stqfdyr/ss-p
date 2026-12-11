@@ -38,7 +38,8 @@ struct Row {
 struct Report {
     /// Rejection lines read.
     lines: u64,
-    /// Rejections the server counted but gave no line, as the lines say.
+    /// Rejections the line budget left out, as the next line reports them: a
+    /// lower bound, since none follows the last line.
     unlogged: u64,
     rows: Vec<Row>,
 }
