@@ -49,12 +49,12 @@ ssp run -c config.toml
 ## 常用命令
 
 ```sh
-ssp run / check / reload              # 运行、校验配置、热重载
-ssp status / conns                    # 服务状态与活跃连接
-ssp config show|get|set|diff          # 查看、修改配置或对比生效差异
-ssp dns lookup|flush                  # DNS 缓存查询与清空
-ssp log level|stats|top|conns|errors  # 调整日志级别或分析日志
-ssp probe / doctor / share            # 自检、诊断与生成 ss:// 链接
+ssp run / check / reload                      # 运行、校验配置、热重载
+ssp status / conns                            # 服务状态与活跃连接
+ssp config show|get|set|diff                  # 查看、修改配置或对比生效差异
+ssp dns lookup|flush                          # DNS 缓存查询与清空
+ssp log level|stats|top|conns|errors|rejects  # 调整日志级别或分析日志
+ssp probe / doctor / share                    # 自检、诊断与生成 ss:// 链接
 ```
 
 完整命令与选项见 `ssp commands` 和 `ssp help <命令>`；所有命令支持 `--json`，默认配置路径为 `SSP_CONFIG` 或 `/etc/ssp/config.toml`。

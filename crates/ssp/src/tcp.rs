@@ -34,7 +34,7 @@ use crate::{
     logging::{self, access},
     outbound,
     server::{Live, Server, now},
-    stats::{Reject, Stats, add},
+    stats::{Reject, Rejection, Stats, add},
     target::{Target, unmap},
 };
 
@@ -78,7 +78,7 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
                 // Already counted under the reason it was rejected for.
                 Some(Stage::Held) => {}
                 None => {
-                    stats.tcp_rejected.add(Reject::Limit);
+                    stats.tcp_refused(None, peer, Reject::Limit.into(), None);
                     continue;
                 }
             }
@@ -207,7 +207,7 @@ impl Drop for PendingEntry<'_> {
 enum Failure {
     /// The peer went away before sending anything: nothing to hide.
     Closed,
-    Reject(Reject),
+    Reject(Rejection),
 }
 
 impl From<ss2022::ProtocolError> for Failure {
@@ -239,7 +239,8 @@ async fn serve(
         pending: &server.tcp_pending,
         key: pending_key,
     };
-    match handshake(server, &live, &mut stream).await {
+    let mut received = 0;
+    match handshake(server, &live, &mut stream, &mut received).await {
         Ok(accepted) => {
             drop(pending);
             if let Err(e) = ssp_net::clear_linger(&stream) {
@@ -266,10 +267,11 @@ async fn serve(
                 .unwrap_or_else(End::Error);
         }
         Err(Failure::Closed) => {}
-        Err(Failure::Reject(reason)) => {
+        Err(Failure::Reject(rejection)) => {
             pending.held();
-            server.stats.tcp_rejected.add(reason);
-            debug!(id, peer = %unmap(peer), reason = reason.name(), "tcp rejected");
+            server
+                .stats
+                .tcp_refused(Some(id), peer, rejection, Some(received));
             drop(live);
             hold(stream, accepted_at + reject_hold).await;
         }
@@ -292,10 +294,12 @@ async fn hold(mut stream: TcpStream, until: Instant) {
     .await;
 }
 
+/// `received` counts the bytes read, for the log when the handshake fails.
 async fn handshake(
     server: &Server,
     live: &Live,
     stream: &mut TcpStream,
+    received: &mut usize,
 ) -> Result<Accepted, Failure> {
     let deadline = Instant::now() + live.config.tcp.handshake_timeout.get();
     let psk = &live.config.psk;
@@ -303,10 +307,11 @@ async fn handshake(
     let fixed = &mut fixed[..request_fixed_len(psk.method())];
     // SIP022 3.1.4: exactly one read for the salt and fixed header.
     let n = match timeout_at(deadline, stream.read(fixed)).await {
-        Err(_) => return Err(Failure::Reject(Reject::Timeout)),
+        Err(_) => return Err(Failure::Reject(Reject::Timeout.into())),
         Ok(Err(_) | Ok(0)) => return Err(Failure::Closed),
         Ok(Ok(n)) => n,
     };
+    *received = n;
     let head = RequestHead::open(psk, &mut fixed[..n], now())?;
     server
         .salts
@@ -316,9 +321,11 @@ async fn handshake(
 
     let mut upstream = ReadAhead::new();
     let need = head.variable_chunk_len();
-    match timeout_at(deadline, upstream.fill(stream, need)).await {
-        Err(_) => return Err(Failure::Reject(Reject::Timeout)),
-        Ok(Err(_) | Ok(false)) => return Err(Failure::Reject(Reject::Malformed)),
+    let filled = timeout_at(deadline, upstream.fill(stream, need)).await;
+    *received = n + upstream.end;
+    match filled {
+        Err(_) => return Err(Failure::Reject(Reject::Timeout.into())),
+        Ok(Err(_) | Ok(false)) => return Err(Failure::Reject(Reject::Malformed.into())),
         Ok(Ok(true)) => {}
     }
     let chunk = upstream.take(need);

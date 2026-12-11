@@ -32,6 +32,11 @@ fn doctor_follows_the_running_server(dir: &Path, file: &Path) {
         "{report}"
     );
     assert_eq!(status("dns").as_deref(), Some("pass"), "{report}");
+    // Whether this host's clock is synchronized is not the test's to say.
+    assert!(
+        matches!(status("clock").as_deref(), Some("pass" | "warn")),
+        "{report}"
+    );
     assert_eq!(status("probe tcp"), None, "--no-probe");
     assert_eq!(status("log level"), None, "{report}");
     assert_eq!(report["fail"], 0);

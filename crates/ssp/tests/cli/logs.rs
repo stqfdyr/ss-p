@@ -3,12 +3,20 @@
 use std::{
     fs,
     io::Write as _,
+    net::{SocketAddr, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
+use ss2022::{
+    Address, Method, Psk, Salt,
+    client::{RequestSealer, seal_client_packet},
+    tcp::request_fixed_len,
+    udp::{HeaderKey, SeparateHeader, SessionKey},
+};
+
 use crate::{
-    Server,
+    PSK, Server,
     common::{Scratch, free_port},
     config, dns_responder, fails, json, log_file, misused, read, scratch, ssp, stderr, stdout,
 };
@@ -158,6 +166,178 @@ fn log_reads_back(log: &Path, tcp: &serde_json::Value, routed: &serde_json::Valu
     assert!(
         problems.iter().all(|p| p["msg"] == "log level changed"),
         "{errors}"
+    );
+}
+
+/// Each rejection gets a line with its client, what arrived and, for a
+/// timestamp out of range, by how much; `ssp log rejects` groups them.
+#[test]
+fn rejections_are_logged_with_their_client() {
+    let dir = scratch("rejects");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    let text = config(port, "info", "").replace(
+        "[log]\nlevel = \"info\"\n",
+        "[log]\nlevel = \"info\"\nformat = \"json\"\n",
+    );
+    fs::write(&file, text).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+
+    let method = Method::Aes128Gcm;
+    let psk = Psk::from_base64(method, PSK).unwrap();
+    let target = Address::Ip("192.0.2.1:80".parse().unwrap());
+    let stale = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 120;
+    let mut head = Vec::new();
+    RequestSealer::new(&psk, Salt::new(&[7; 16]))
+        .seal_head(&target, 0, b"x", stale, &mut head)
+        .unwrap();
+    let packet = seal_client_packet(
+        &HeaderKey::new(&psk),
+        &SessionKey::new(&psk, 9),
+        SeparateHeader {
+            session_id: 9,
+            packet_id: 0,
+        },
+        &target,
+        0,
+        b"x",
+        stale,
+    );
+    let server_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    for bytes in [&head[..], &[0x5a][..]] {
+        TcpStream::connect(server_addr)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+    UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .send_to(&packet, server_addr)
+        .unwrap();
+    server.wait_until("the rejection lines", || {
+        records(&log, "tcp rejected").len() == 2 && records(&log, "udp rejected").len() == 1
+    });
+
+    let tcp = records(&log, "tcp rejected");
+    let by_reason = |reason: &str| tcp.iter().find(|r| r["reason"] == reason).unwrap();
+    let late = by_reason("timestamp");
+    assert!(late["id"].is_u64(), "{late}");
+    assert_eq!(late["bytes"], request_fixed_len(method), "{late}");
+    let skew = late["skew_s"].as_i64().unwrap();
+    assert!((-125..=-119).contains(&skew), "{late}");
+    let garbage = by_reason("malformed");
+    assert_eq!(garbage["bytes"], 1, "{garbage}");
+    assert!(garbage.get("skew_s").is_none(), "{garbage}");
+    let udp = &records(&log, "udp rejected")[0];
+    assert_eq!(udp["reason"], "timestamp", "{udp}");
+    assert_eq!(udp["bytes"], packet.len(), "{udp}");
+    assert!(udp["skew_s"].as_i64().is_some_and(|s| s <= -119), "{udp}");
+    for line in tcp.iter().chain([udp]) {
+        assert_eq!(line["level"], "info", "{line}");
+        assert!(
+            line["peer"].as_str().unwrap().starts_with("127.0.0.1:"),
+            "{line}"
+        );
+        assert!(line.get("unlogged").is_none(), "{line}");
+    }
+    server.terminate();
+
+    let report = json(&ssp(&[
+        "log",
+        "rejects",
+        "--file",
+        log.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(report["lines"], 3, "{report}");
+    assert_eq!(report["unlogged"], 0, "{report}");
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{report}");
+    assert!(
+        rows.iter()
+            .all(|r| r["client"] == "127.0.0.1" && r["count"] == 1)
+    );
+    let row = rows
+        .iter()
+        .find(|r| r["net"] == "tcp" && r["reason"] == "timestamp")
+        .unwrap();
+    assert_eq!(row["skew_min"], skew, "{row}");
+    assert_eq!(row["skew_max"], skew, "{row}");
+}
+
+/// Rejection lines from two clients, in both formats.
+const REJECTED: &str = r#"2026-12-09T18:32:30Z INFO tcp rejected id=7 peer=[2408:823c:e17:5ae0::1]:5000 reason=timestamp bytes=48 skew_s=-1834
+2026-12-09T20:42:30Z INFO tcp rejected id=9 peer=[2408:823c:e17:5ae0::2]:5001 reason=timestamp bytes=48 skew_s=-60
+{"time":"2026-12-10T09:19:57Z","level":"info","msg":"tcp rejected","id":12,"peer":"198.51.100.4:3000","reason":"auth","bytes":221,"unlogged":5}
+2026-12-10T09:20:00Z INFO udp rejected peer=198.51.100.4:3001 reason=auth bytes=80
+2026-12-10T09:21:00Z INFO tcp rejected id=13 peer=198.51.100.4:3002 reason=auth bytes=7
+2026-12-10T09:22:00Z INFO tcp closed id=14 peer=198.51.100.4:3003 target=a.test:443 up=0 down=0 duration_ms=1 end=eof
+"#;
+
+#[test]
+fn log_rejects_groups_by_client_and_reason() {
+    let dir = scratch("log-rejects");
+    let file = dir.join("ssp.log");
+    fs::write(&file, REJECTED).unwrap();
+    let f = file.to_str().unwrap();
+    let report = json(&ssp(&["log", "rejects", "--file", f, "--json"]));
+    assert_eq!(report["lines"], 5, "{report}");
+    assert_eq!(report["unlogged"], 5, "{report}");
+    let rows: Vec<_> = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["client"].as_str().unwrap(),
+                r["net"].as_str().unwrap(),
+                r["reason"].as_str().unwrap(),
+                r["count"].as_u64().unwrap(),
+                r["skew_min"].as_i64(),
+                r["skew_max"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("198.51.100.4", "tcp", "auth", 2, None, None),
+            (
+                "2408:823c:e17:5ae0::/64",
+                "tcp",
+                "timestamp",
+                2,
+                Some(-1834),
+                Some(-60)
+            ),
+            ("198.51.100.4", "udp", "auth", 1, None, None),
+        ]
+    );
+    assert_eq!(report["rows"][0]["first"], 1_796_894_397, "{report}");
+    assert_eq!(report["rows"][0]["last"], 1_796_894_460, "{report}");
+
+    let text = stdout(&ssp(&["log", "rejects", "-n", "2", "--file", f]));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{text}");
+    assert!(lines[2].starts_with("2408:823c:e17:5ae0::/64"), "{text}");
+    assert!(lines[2].ends_with(" -1834..-60"), "{text}");
+    assert!(lines[1].ends_with(" -"), "{text}");
+    assert_eq!(
+        lines[3],
+        "5 lines, 5 more rejections not logged (ssp log stats counts them all)"
+    );
+
+    let none = dir.join("none.log");
+    fs::write(&none, "2026-12-10T09:22:00Z INFO stopped\n").unwrap();
+    assert_eq!(
+        stdout(&ssp(&["log", "rejects", "--file", none.to_str().unwrap()])),
+        "no rejection lines in range\n"
     );
 }
 

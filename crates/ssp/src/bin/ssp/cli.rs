@@ -389,6 +389,14 @@ pub(crate) enum LogCommand {
         #[command(flatten)]
         source: LogSource,
     },
+    /// Refused connections and packets by client (IPv6 by /64) and reason, the most frequent first
+    Rejects {
+        #[command(flatten)]
+        source: LogSource,
+        /// Rows to show
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 /// Where `ssp log` reads from, and which part.
