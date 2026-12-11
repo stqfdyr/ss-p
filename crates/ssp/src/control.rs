@@ -40,9 +40,11 @@ const MAX_REQUEST: usize = 4096;
 /// Bytes read and dropped after an overlong request.
 const MAX_DISCARD: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// Client side: a reload or a DNS lookup, `dns.timeout` per family, can
-/// take a while.
-const REPLY_TIMEOUT: Duration = Duration::from_mins(1);
+/// Client side: past a DNS lookup of both families in turn, each up to
+/// `dns.timeout`.
+const REPLY_TIMEOUT: Duration = crate::config::MAX_DNS_TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(Duration::from_secs(20));
 
 /// Binds the control socket, replacing the file a previous run left behind.
 ///

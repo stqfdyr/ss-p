@@ -95,7 +95,7 @@ pub struct DnsConfig {
     /// `ip` or `ip:port`, a link-local one with its interface index
     /// (`[fe80::1%2]:53`); empty means the nameservers in /etc/resolv.conf.
     pub servers: Vec<DnsServer>,
-    /// Whole lookup, across servers and retries.
+    /// Whole lookup, across servers and retries; at most `MAX_DNS_TIMEOUT`.
     pub timeout: Span,
     /// Default address family policy for domain destinations.
     pub strategy: DnsStrategy,
@@ -126,10 +126,20 @@ impl Default for DnsConfig {
     }
 }
 
+/// Longest `dns.timeout`: a control client waits for a lookup of both
+/// families in turn, and a client gives up on a connection long before.
+pub const MAX_DNS_TIMEOUT: Duration = Duration::from_secs(20);
+
 impl DnsConfig {
     fn check(&self) -> Result<(), String> {
         if self.timeout.get().is_zero() || self.cache_size == 0 {
             return Err("dns: timeout and cache_size must be positive".into());
+        }
+        if self.timeout.get() > MAX_DNS_TIMEOUT {
+            return Err(format!(
+                "dns.timeout must be at most {}s",
+                MAX_DNS_TIMEOUT.as_secs()
+            ));
         }
         if self.min_ttl.get() > self.max_ttl.get() {
             return Err("dns.min_ttl must not exceed dns.max_ttl".into());
@@ -1168,6 +1178,10 @@ mod tests {
             ("[limits]\nsalt_pool = 0\n", "limits"),
             ("[dns]\ntimeout = \"0\"\n", "dns: timeout"),
             ("[dns]\ncache_size = 0\n", "dns: timeout"),
+            (
+                "[dns]\ntimeout = \"20001ms\"\n",
+                "dns.timeout must be at most 20s",
+            ),
             ("[dns]\nmin_ttl = \"2m\"\nmax_ttl = \"1m\"\n", "min_ttl"),
             ("[dns]\nservers = [\"1.1.1.1:0\"]\n", "other than 0"),
             ("[dns]\nservers = [\"fe80::1\"]\n", "interface index"),
@@ -1180,7 +1194,7 @@ mod tests {
             "[tcp]\nreject_hold = \"10s\"\nkeepalive = \"1s\"\nkeepalive_interval = \"32767s\"\nkeepalive_retries = 127\n",
             "[tcp]\nkeepalive_retries = 1\n",
             "[tcp]\nkeepalive = \"0\"\nkeepalive_interval = \"0\"\nkeepalive_retries = 0\n",
-            "[dns]\nmin_ttl = \"1m\"\nmax_ttl = \"1m\"\n",
+            "[dns]\nmin_ttl = \"1m\"\nmax_ttl = \"1m\"\ntimeout = \"20s\"\n",
             "[udp]\nenabled = false\ntimeout = \"0\"\n[limits]\nmax_udp_sessions = 0\n",
             "[dns]\nservers = [\"[fe80::1%2]:53\", \"169.254.0.1\"]\n",
         ] {

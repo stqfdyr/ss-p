@@ -433,6 +433,12 @@ fn descend<'a>(
                 let Some(item) = t.get_mut(k) else {
                     return Ok(None);
                 };
+                if item.is_array_of_tables() {
+                    return Err(format!(
+                        "{} is an array of tables, which no setting uses: unset it whole",
+                        at(depth + 1)
+                    ));
+                }
                 item_node(item)
                     .ok_or_else(|| format!("{} is a value: nothing is under it", at(depth + 1)))?
             }
@@ -924,6 +930,13 @@ mod tests {
             unset_("tcp").unwrap().unwrap(),
             "listen = [\"a\", \"b\"]\n[dns]\nservers = [\"x\", \"y\"]\n"
         );
+        // No setting is an array of tables: one left in a file goes whole.
+        let tables = "[[route.rules]]\naction = \"x\"\n";
+        assert_eq!(
+            unset(tables, &key("route.rules[0]")).unwrap_err(),
+            "route.rules is an array of tables, which no setting uses: unset it whole"
+        );
+        assert_eq!(unset(tables, &key("route.rules")).unwrap().unwrap(), "");
         for absent in [
             "tcp.fast_open",
             "log.level",
