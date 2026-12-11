@@ -6,21 +6,18 @@ mod conns;
 pub mod control;
 mod dial;
 mod dns;
-pub mod fetch;
 pub mod format;
 pub mod keys;
 pub mod logging;
 pub mod notify;
-mod route;
+pub mod outbound;
 #[cfg(test)]
 mod scratch;
 mod server;
 mod stats;
 mod target;
 mod tcp;
-pub mod trace;
 mod udp;
-mod upkeep;
 
-pub use route::is_forbidden;
+pub use outbound::is_forbidden;
 pub use server::{Listeners, Reloader, Reloads, reloader};

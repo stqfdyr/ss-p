@@ -8,21 +8,18 @@ use std::{
     path::PathBuf,
     pin::pin,
     rc::Rc,
-    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ring::rand::{SecureRandom, SystemRandom};
 use ss2022::{Method, Salt, replay::SaltPool, udp::HeaderKey};
 use ssp_net::TcpOptions;
-use ssp_route::{Router, RuleSet};
 use tokio::{
     net::{TcpListener, UdpSocket, UnixListener},
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, sleep},
 };
-use tokio_rustls::TlsConnector;
 use tracing::{error, info, warn};
 
 use crate::{
@@ -31,10 +28,8 @@ use crate::{
     control::{self, Control, ReloadStatus},
     dns::Resolver,
     logging, notify,
-    route::FloodGuard,
     stats::{self, Stats, Totals},
     tcp, udp,
-    upkeep::{self, SetHandle},
 };
 
 /// How long shutdown waits for open TCP connections to finish.
@@ -72,45 +67,22 @@ pub(crate) struct Live {
     pub(crate) tcp_options: TcpOptions,
     /// Kept across reloads that leave the DNS settings alone, cache included.
     pub(crate) resolver: Rc<Resolver>,
-    /// Counts by rule index, so it belongs to one rule list.
-    pub(crate) flood: FloodGuard,
-    /// Rules with their rule-sets; replaced whole when a set updates.
-    router: RefCell<Rc<Router>>,
-    /// Each rule-set's upkeep state, by index in the router; filled when
-    /// the generation's upkeep starts.
-    pub(crate) sets: RefCell<Vec<SetHandle>>,
 }
 
 impl Live {
-    pub(crate) fn new(mut config: Config, resolver: Rc<Resolver>) -> Self {
+    pub(crate) fn new(config: Config, resolver: Rc<Resolver>) -> Self {
         let tcp = &config.tcp;
         let tcp_options = TcpOptions {
             keepalive: tcp.keepalive.nonzero(),
             keepalive_interval: tcp.keepalive_interval.get(),
             keepalive_retries: tcp.keepalive_retries,
         };
-        // Taken out so the config does not keep replaced rule-sets alive.
-        let router = std::mem::take(&mut config.route.router);
         Self {
             header_key: HeaderKey::new(&config.psk),
             tcp_options,
             resolver,
-            flood: FloodGuard::default(),
-            router: RefCell::new(Rc::new(router)),
-            sets: RefCell::new(Vec::new()),
             config,
         }
-    }
-
-    /// The rules in force; a decision keeps the snapshot it started with.
-    pub(crate) fn router(&self) -> Rc<Router> {
-        Rc::clone(&self.router.borrow())
-    }
-
-    pub(crate) fn set_rule_set(&self, index: usize, set: RuleSet) {
-        let mut router = (**self.router.borrow()).clone();
-        router.set_rule_set(index, Arc::new(set));
-        *self.router.borrow_mut() = Rc::new(router);
     }
 }
 
@@ -330,13 +302,11 @@ impl Listeners {
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
         let resolver = Rc::new(Resolver::new(&config.dns, dns_servers(&config)?));
-        let tls = upkeep::tls_for(&config)?;
         let live = Rc::new(Live::new(config, resolver));
         let server = Rc::new(Server::new(Rc::clone(&live)));
         let mut running = Running {
             server: Rc::clone(&server),
             slots: Vec::new(),
-            upkeep: upkeep::start(&live, tls.as_ref()),
             control: None,
             reloader: Reloader(reloads.tx.clone()),
         };
@@ -416,8 +386,6 @@ struct Slot {
 struct Running {
     server: Rc<Server>,
     slots: Vec<Slot>,
-    /// Rule-set downloads and file watches for the generation in force.
-    upkeep: Vec<AbortOnDrop>,
     control: Option<Control>,
     /// Handed to the control socket.
     reloader: Reloader,
@@ -467,16 +435,10 @@ impl Running {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        let warnings = config.route.warnings.clone();
-        self.reload(config)?;
-        // In the format the reload may have just switched to.
-        for warning in &warnings {
-            warn!("{warning}");
-        }
-        Ok(())
+        self.reload(config)
     }
 
-    /// Everything that can fail (DNS servers, TLS roots, binding new
+    /// Everything that can fail (DNS servers, binding new
     /// addresses and the control socket) happens before anything changes.
     /// Closing a listen address leaves its accepted TCP connections open;
     /// its UDP sessions end.
@@ -488,7 +450,6 @@ impl Running {
 
     fn prepare(&self, config: Config) -> io::Result<Prepared> {
         let servers = dns_servers(&config)?;
-        let tls = upkeep::tls_for(&config)?;
         let mut tcp = Vec::new();
         let mut udp = Vec::new();
         for &addr in &config.listen {
@@ -528,7 +489,6 @@ impl Running {
         Ok(Prepared {
             config,
             servers,
-            tls,
             tcp,
             udp,
             control,
@@ -539,7 +499,6 @@ impl Running {
         let Prepared {
             config,
             servers,
-            tls,
             tcp,
             udp,
             control,
@@ -592,7 +551,6 @@ impl Running {
             ControlChange::Close => self.control = None,
             ControlChange::Keep => {}
         }
-        self.upkeep = upkeep::start(&live, tls.as_ref());
         info!(
             listen = ?live.config.listen,
             udp = live.config.udp.enabled,
@@ -606,7 +564,6 @@ impl Running {
 struct Prepared {
     config: Config,
     servers: Vec<SocketAddr>,
-    tls: Option<TlsConnector>,
     /// Listeners for new addresses.
     tcp: Vec<(SocketAddr, Rc<TcpListener>)>,
     udp: Vec<(SocketAddr, Rc<UdpSocket>)>,

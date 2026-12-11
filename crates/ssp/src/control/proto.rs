@@ -1,6 +1,6 @@
 //! Control protocol, version [`PROTOCOL`]: one JSON request per connection,
-//! `{"v":1,"op":"status"}`, answered by one JSON reply, `{"v":1,"ok":…}` or
-//! `{"v":1,"error":"…"}`. Client and server are the same binary, so a version
+//! `{"v":2,"op":"status"}`, answered by one JSON reply, `{"v":2,"ok":…}` or
+//! `{"v":2,"error":"…"}`. Client and server are the same binary, so a version
 //! mismatch is reported rather than bridged.
 
 use std::{
@@ -17,9 +17,8 @@ use serde::{
     ser::SerializeMap as _,
 };
 
-/// Bumped on any change a client of another version would misread, from
-/// the first release on; until then every change stays version 1.
-pub const PROTOCOL: u32 = 1;
+/// Bumped on any change a client of another version would misread.
+pub const PROTOCOL: u32 = 2;
 
 /// IDs per [`Request::Close`]: this many of the longest still fit in a
 /// request; a client sends more in batches.
@@ -37,12 +36,6 @@ pub enum Request {
     Conns,
     /// Close connections by ID; answered with [`Closed`].
     Close { ids: Vec<u64> },
-    /// Answered with [`RuleSets`].
-    RuleSets,
-    /// Download remote rule-sets and reread local ones now, all of them
-    /// when `tags` is empty; answered with [`RuleSetUpdates`] once each
-    /// has finished.
-    UpdateRuleSets { tags: Vec<String> },
     /// Look a name up through the server's resolver and cache; answered
     /// with [`DnsAnswer`].
     DnsLookup {
@@ -58,14 +51,6 @@ pub enum Request {
     /// Answered with the configuration in force as
     /// [`crate::keys::Effective`].
     Config,
-    /// Run the rules in force for one destination; answered with
-    /// [`crate::trace::Trace`].
-    Trace {
-        udp: bool,
-        source: Option<SocketAddr>,
-        sniff: Option<String>,
-        target: String,
-    },
 }
 
 /// Counters since start and the configuration in force.
@@ -94,7 +79,6 @@ pub struct Status {
     /// Salts remembered for replay protection.
     pub salts: usize,
     pub dns: Vec<SocketAddr>,
-    pub rule_sets: Vec<RuleSetStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,13 +119,6 @@ pub struct UdpStatus {
 pub struct Traffic {
     pub up: u64,
     pub down: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleSetStatus {
-    pub tag: String,
-    pub rules: usize,
-    pub entries: usize,
 }
 
 /// Counts by name, every name present and in a fixed order; a JSON object.
@@ -253,90 +230,6 @@ pub struct Closed {
     pub closed: Vec<u64>,
     /// IDs with no open connection: closed already, or never used.
     pub unknown: Vec<u64>,
-}
-
-/// Every rule-set, in configuration order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleSets {
-    pub rule_sets: Vec<RuleSetInfo>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RuleSetKind {
-    Inline,
-    Local,
-    Remote,
-}
-
-impl fmt::Display for RuleSetKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Inline => "inline",
-            Self::Local => "local",
-            Self::Remote => "remote",
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleSetInfo {
-    pub tag: String,
-    pub kind: RuleSetKind,
-    /// The file or URL.
-    pub source: Option<String>,
-    /// Top-level rules in force.
-    pub rules: usize,
-    /// List entries in those rules.
-    pub entries: usize,
-    /// Unix seconds: when the rules in force were installed.
-    pub loaded_at: Option<u64>,
-    /// Unix seconds: the last download, or reread of a changed file.
-    pub checked_at: Option<u64>,
-    /// Remote: unix seconds when the next download is due.
-    pub next_check_at: Option<u64>,
-    /// How the last check went.
-    pub last_result: Option<UpdateResult>,
-    /// Why the last check failed.
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UpdateResult {
-    /// New rules installed.
-    Updated,
-    /// The server answered 304: the copy is current.
-    Unchanged,
-    /// The rules in force were kept.
-    Failed,
-}
-
-impl fmt::Display for UpdateResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Updated => "updated",
-            Self::Unchanged => "unchanged",
-            Self::Failed => "failed",
-        })
-    }
-}
-
-/// The outcome of [`Request::UpdateRuleSets`], one per set.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleSetUpdates {
-    pub results: Vec<RuleSetUpdate>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleSetUpdate {
-    pub tag: String,
-    pub result: UpdateResult,
-    /// Top-level rules in force afterwards.
-    pub rules: usize,
-    /// List entries in those rules.
-    pub entries: usize,
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

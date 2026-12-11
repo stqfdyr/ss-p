@@ -122,8 +122,8 @@ mod tests {
         let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
         assert!(names.contains(&"conns"), "{names:?}");
         assert!(names.contains(&"conns close"), "{names:?}");
-        assert!(names.contains(&"rule-set match"), "{names:?}");
-        assert!(!names.contains(&"rule-set"), "a group only: {names:?}");
+        assert!(names.contains(&"dns lookup"), "{names:?}");
+        assert!(!names.contains(&"dns"), "a group only: {names:?}");
         assert!(!names.iter().any(|n| n.contains("help")), "{names:?}");
         let close = commands.iter().find(|c| c.name == "conns close").unwrap();
         assert!(
@@ -134,9 +134,9 @@ mod tests {
         let ids = close.args.iter().find(|a| a.name == "ids").unwrap();
         // Required unless --peer is given.
         assert!(!ids.required && ids.multiple && ids.long.is_none());
-        let trace = commands.iter().find(|c| c.name == "route trace").unwrap();
-        let target = trace.args.iter().find(|a| a.name == "target").unwrap();
-        assert!(target.required && !target.multiple);
+        let lookup = commands.iter().find(|c| c.name == "dns lookup").unwrap();
+        let name = lookup.args.iter().find(|a| a.name == "name").unwrap();
+        assert!(name.required && !name.multiple);
         let socket = close.args.iter().find(|a| a.name == "socket").unwrap();
         assert_eq!(socket.short.as_deref(), Some("-s"));
         let config = close.args.iter().find(|a| a.name == "config").unwrap();

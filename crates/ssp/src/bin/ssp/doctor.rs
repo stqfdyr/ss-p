@@ -10,11 +10,7 @@ use std::{
 use serde::Serialize;
 use ssp::{
     config::{self, Checked, Config},
-    control::{
-        self, DnsAnswer, LogLevels, Request, RuleSetKind, RuleSets, Status as ServerStatus,
-        UpdateResult,
-    },
-    fetch,
+    control::{self, DnsAnswer, LogLevels, Request, Status as ServerStatus},
     keys::{self, Effective},
 };
 
@@ -121,11 +117,7 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
         Status::Pass,
         format!("{} is valid", path.display()),
     );
-    for warning in &config.route.warnings {
-        report.add("config", Status::Warn, warning.clone());
-    }
     psk(report, &checked, path);
-    tls(report, config);
     match &config.control {
         None => report.add(
             "server",
@@ -300,22 +292,7 @@ fn is_credential(file: &Path) -> bool {
     ) && parts.next().is_none()
 }
 
-/// The CA bundle, when a rule-set is downloaded over HTTPS.
-fn tls(report: &mut Report, config: &Config) {
-    if !config.route.remotes.iter().any(|r| r.url.https) {
-        return;
-    }
-    match fetch::tls_connector(fetch::CA_BUNDLE) {
-        Ok(_) => report.add("tls", Status::Pass, format!("{} loads", fetch::CA_BUNDLE)),
-        Err(e) => report.add(
-            "tls",
-            Status::Fail,
-            format!("{e}: remote rule-sets cannot be downloaded"),
-        ),
-    }
-}
-
-/// The running server: alive, on this file, rule-sets current, DNS working.
+/// The running server: alive, on this file, DNS working.
 fn server(report: &mut Report, socket: &Path, path: &Path, text: &str) {
     let status: ServerStatus = match control::request(socket, &Request::Status) {
         Ok(status) => status,
@@ -356,10 +333,6 @@ fn server(report: &mut Report, socket: &Path, path: &Path, text: &str) {
                 path.display()
             ),
         );
-    }
-    match control::request::<RuleSets>(socket, &Request::RuleSets) {
-        Ok(sets) => rule_sets(report, &sets),
-        Err(e) => report.add("rule-sets", Status::Fail, e.to_string()),
     }
     let lookup = Request::DnsLookup {
         name: "example.com".to_owned(),
@@ -462,8 +435,7 @@ fn config_in_force(report: &mut Report, socket: &Path, text: &str, levels: Optio
         report.add(
             "config in force",
             Status::Pass,
-            "the server runs this file as it is (the contents of psk_file and of local \
-             rule-set files are not compared)",
+            "the server runs this file as it is (the contents of psk_file are not compared)",
         );
     } else {
         let keys: Vec<&str> = changes.iter().map(|c| c.key.as_str()).collect();
@@ -476,41 +448,6 @@ fn config_in_force(report: &mut Report, socket: &Path, text: &str, levels: Optio
                 keys.len(),
                 keys.join(", ")
             ),
-        );
-    }
-}
-
-fn rule_sets(report: &mut Report, sets: &RuleSets) {
-    let mut fine = 0;
-    for set in &sets.rule_sets {
-        let name = format!("rule-set {}", set.tag);
-        match (set.kind, set.last_result, &set.error, set.loaded_at) {
-            (_, Some(UpdateResult::Failed), error, loaded) => report.add(
-                name,
-                Status::Warn,
-                format!(
-                    "the last check failed: {}; {}",
-                    error.as_deref().unwrap_or("no reason given"),
-                    if loaded.is_some() {
-                        "the rules loaded before stay in force"
-                    } else {
-                        "matching nothing"
-                    }
-                ),
-            ),
-            (RuleSetKind::Remote, _, _, None) => report.add(
-                name,
-                Status::Warn,
-                "not downloaded yet: matching nothing (ssp rule-set update)",
-            ),
-            _ => fine += 1,
-        }
-    }
-    if fine > 0 {
-        report.add(
-            "rule-sets",
-            Status::Pass,
-            format!("{fine} of {} in force", sets.rule_sets.len()),
         );
     }
 }

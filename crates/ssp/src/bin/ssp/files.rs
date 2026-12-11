@@ -1,17 +1,10 @@
-//! Commands on files: `format` and the rule-set tools.
+//! `ssp format`, and replacing a file in one step.
 
-use std::{
-    fmt::Write as _,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use ssp_route::{Destination, Metadata, Network, PlainRuleSet, RuleSet};
 
-use crate::{
-    cli::RuleSetFormat,
-    out::{Failure, Out},
-};
+use crate::out::{Failure, Out};
 
 /// `ssp format`: prints the formatted configuration, or with -w rewrites
 /// the file when it changes.
@@ -96,124 +89,4 @@ pub(crate) fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()
         let _ = std::fs::File::open(dir).and_then(|dir| dir.sync_all());
     }
     Ok(())
-}
-
-/// Paths as text: JSON has no other form, and the file is written by then.
-#[derive(Serialize)]
-struct Saved {
-    output: String,
-}
-
-/// `ssp rule-set compile`.
-pub(crate) fn compile(out: Out, source: &Path, output: Option<PathBuf>) -> Result<(), Failure> {
-    let plain = PlainRuleSet::from_json(&read(source)?).map_err(|e| at(source, e))?;
-    let binary = plain.to_binary().map_err(|e| at(source, e))?;
-    let output = output.unwrap_or_else(|| other_extension(source, "json", "srs"));
-    std::fs::write(&output, binary).map_err(|e| at(&output, e))?;
-    let output = output.to_string_lossy().into_owned();
-    out.emit(&Saved { output }, |_| String::new())
-}
-
-/// `ssp rule-set decompile`.
-pub(crate) fn decompile(out: Out, binary: &Path, output: Option<PathBuf>) -> Result<(), Failure> {
-    let plain = PlainRuleSet::from_binary(&read(binary)?).map_err(|e| at(binary, e))?;
-    let output = output.unwrap_or_else(|| other_extension(binary, "srs", "json"));
-    std::fs::write(&output, plain.to_json()).map_err(|e| at(&output, e))?;
-    let output = output.to_string_lossy().into_owned();
-    out.emit(&Saved { output }, |_| String::new())
-}
-
-/// `ssp rule-set match`: which top-level rules of a rule-set a domain or an
-/// address matches.
-pub(crate) fn rule_set_match(
-    out: Out,
-    path: &Path,
-    target: &str,
-    format: Option<RuleSetFormat>,
-) -> Result<(), Failure> {
-    #[derive(Serialize)]
-    struct Matched {
-        /// Indexes into the set's `rules`.
-        matched: Vec<usize>,
-    }
-    let binary = match format {
-        Some(RuleSetFormat::Binary) => true,
-        Some(RuleSetFormat::Source) => false,
-        None => path.extension().is_some_and(|e| e == "srs"),
-    };
-    let bytes = read(path)?;
-    let set = if binary {
-        RuleSet::from_binary(&bytes)
-    } else {
-        RuleSet::from_json(&bytes)
-    }
-    .map_err(|e| at(path, e))?;
-    let mut buf = [0u8; ssp_route::MAX_DOMAIN_LEN];
-    let destination = match target.parse::<std::net::IpAddr>() {
-        Ok(ip) => Destination::Ip(std::net::SocketAddr::new(ip.to_canonical(), 0)),
-        Err(_) => Destination::Domain(
-            ssp_route::normalize_domain(target, &mut buf)
-                .ok_or_else(|| format!("{target:?} is too long for a domain"))?,
-            0,
-        ),
-    };
-    let md = Metadata {
-        network: Network::Tcp,
-        source: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-        destination,
-        sniffed_domain: None,
-        protocol: None,
-        resolved: &[],
-    };
-    let matched = Matched {
-        matched: set.matching_rules(&md),
-    };
-    out.emit(&matched, |m| {
-        if m.matched.is_empty() {
-            return "no match\n".to_owned();
-        }
-        m.matched.iter().fold(String::new(), |mut text, i| {
-            let _ = writeln!(text, "match rules[{i}]");
-            text
-        })
-    })
-}
-
-fn read(path: &Path) -> Result<Vec<u8>, Failure> {
-    std::fs::read(path).map_err(|e| at(path, e))
-}
-
-fn at(path: &Path, e: impl std::fmt::Display) -> Failure {
-    Failure::Failed(format!("{}: {e}", path.display()))
-}
-
-/// `path` with extension `from` swapped for `to`, or `to` appended.
-fn other_extension(path: &Path, from: &str, to: &str) -> PathBuf {
-    if path.extension().is_some_and(|e| e == from) {
-        path.with_extension(to)
-    } else {
-        let mut name = path.as_os_str().to_owned();
-        name.push(format!(".{to}"));
-        PathBuf::from(name)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn output_names_swap_or_add_the_extension() {
-        for (path, want) in [
-            ("a/set.json", "a/set.srs"),
-            ("set", "set.srs"),
-            ("set.txt", "set.txt.srs"),
-            ("dir.json/set", "dir.json/set.srs"),
-        ] {
-            assert_eq!(
-                other_extension(Path::new(path), "json", "srs"),
-                Path::new(want)
-            );
-        }
-    }
 }

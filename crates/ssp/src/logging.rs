@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn what_is_written_reads_back() {
         let mut quoted = sample();
-        quoted.message = "rule-set \"a b=c\": \u{202e}gone\n".to_owned();
+        quoted.message = "config \"a b=c\": \u{202e}gone\n".to_owned();
         for (fields, json) in [(sample(), false), (sample(), true), (quoted, false)] {
             let entry = read::parse(&record(&fields, json)).unwrap();
             assert_eq!(entry.msg, fields.message, "json: {json}");
@@ -541,12 +541,12 @@ mod tests {
         };
         let start = "2026-12-08T00:00:00.000000Z INFO ";
         assert_eq!(
-            line("rule-set \"x\": no TLS"),
-            format!("{start}rule-set \"x\": no TLS id=1\n")
+            line("config \"x\": unreadable"),
+            format!("{start}config \"x\": unreadable id=1\n")
         );
         assert_eq!(
-            line("rule-set \"a b=c\": no TLS"),
-            format!("{start}\"rule-set \\\"a b=c\\\": no TLS\" id=1\n")
+            line("config \"a b=c\": unreadable"),
+            format!("{start}\"config \\\"a b=c\\\": unreadable\" id=1\n")
         );
         assert_eq!(
             line("\"x\" gone"),

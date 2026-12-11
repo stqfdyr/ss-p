@@ -1,4 +1,4 @@
-//! The configuration as key paths (`tcp.idle_timeout`, `route.rules[0].action`):
+//! The configuration as key paths (`tcp.idle_timeout`, `dns.servers[0]`):
 //! the values in force with defaults filled in, lookups, edits that keep the
 //! file's comments and layout, and the differences between two
 //! configurations. Only TOML is checked here; `Config::check` validates.
@@ -6,7 +6,7 @@
 use std::{fmt, fmt::Write as _, str::FromStr};
 
 use serde::{Deserialize, Serialize};
-use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 /// One step of a key path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +35,8 @@ impl FromStr for KeyPath {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        let bad = |why: &str| {
-            format!("key {s:?}: {why}; write it as tcp.idle_timeout or route.rules[0].action")
-        };
+        let bad =
+            |why: &str| format!("key {s:?}: {why}; write it as tcp.idle_timeout or dns.servers[0]");
         let mut segments = Vec::new();
         for part in s.split('.') {
             let (name, mut rest) = part.split_at(part.find('[').unwrap_or(part.len()));
@@ -82,14 +81,7 @@ impl fmt::Display for KeyPath {
 
 /// Keys that have no default; a lookup says they are unset rather than
 /// unknown.
-const NO_DEFAULT: [&str; 6] = [
-    "listen",
-    "method",
-    "psk",
-    "psk_file",
-    "control.socket",
-    "route.cache_dir",
-];
+const NO_DEFAULT: [&str; 5] = ["listen", "method", "psk", "psk_file", "control.socket"];
 
 /// The values of a configuration: what the file sets, then every default it
 /// leaves out.
@@ -238,8 +230,7 @@ pub struct Change {
 }
 
 /// What differs from `from` to `to`, key by key, in the order of
-/// `from` and then of what only `to` has. Arrays of tables (`route.rules`)
-/// are compared element by element, other arrays whole.
+/// `from` and then of what only `to` has. Arrays are compared whole.
 #[must_use]
 pub fn diff(from: &toml::Table, to: &toml::Table) -> Vec<Change> {
     let (mut old, mut new) = (Vec::new(), Vec::new());
@@ -270,19 +261,15 @@ pub fn diff(from: &toml::Table, to: &toml::Table) -> Vec<Change> {
                 to: Some((*value).clone()),
             }),
     );
-    // An empty array or table against what is under it on the other side:
-    // those keys tell it.
+    // An empty table against what is under it on the other side: those
+    // keys tell it.
     let under = |side: &[(String, &toml::Value)], key: &str| {
         side.iter().any(|(k, _)| {
             k.strip_prefix(key)
-                .is_some_and(|rest| rest.starts_with(['[', '.']))
+                .is_some_and(|rest| rest.starts_with('.'))
         })
     };
-    let hollow = |value: &toml::Value| match value {
-        toml::Value::Array(a) => a.is_empty(),
-        toml::Value::Table(t) => t.is_empty(),
-        _ => false,
-    };
+    let hollow = |value: &toml::Value| matches!(value, toml::Value::Table(t) if t.is_empty());
     changes.retain(|c| match (&c.from, &c.to) {
         (Some(value), None) if hollow(value) => !under(&new, &c.key),
         (None, Some(value)) if hollow(value) => !under(&old, &c.key),
@@ -307,14 +294,7 @@ fn leaves<'a>(table: &'a toml::Table, prefix: &str, out: &mut Vec<(String, &'a t
         } else {
             format!("{prefix}.{key}")
         };
-        match value {
-            toml::Value::Array(a) if !a.is_empty() && a.iter().all(toml::Value::is_table) => {
-                for (i, element) in a.iter().enumerate() {
-                    branch(element, format!("{path}[{i}]"), out);
-                }
-            }
-            _ => branch(value, path, out),
-        }
+        branch(value, path, out);
     }
 }
 
@@ -392,20 +372,18 @@ enum Form {
     Lines,
 }
 
-/// A table, array or array of tables inside a document.
+/// A table or array inside a document.
 enum Node<'a> {
     /// A table and how it is written.
     Table(&'a mut dyn TableLike, Form),
     Array(&'a mut Array),
-    Tables(&'a mut ArrayOfTables),
 }
 
 fn item_node(item: &mut Item) -> Option<Node<'_>> {
     match item {
         Item::Table(t) => Some(Node::Table(t, Form::Section)),
-        Item::ArrayOfTables(a) => Some(Node::Tables(a)),
         Item::Value(v) => value_node(v),
-        Item::None => None,
+        Item::ArrayOfTables(_) | Item::None => None,
     }
 }
 
@@ -468,21 +446,13 @@ fn descend<'a>(
                     None => return Ok(None),
                 }
             }
-            (Node::Tables(a), Segment::Index(i)) => {
-                let len = a.len();
-                match a.get_mut(*i) {
-                    Some(t) => Node::Table(t, Form::Section),
-                    None if create => return Err(no_element(&at(depth), len)),
-                    None => return Ok(None),
-                }
-            }
             (Node::Table(..), Segment::Index(_)) => {
                 return Err(format!(
                     "{} is a table, not an array",
                     display_or_top(&at(depth))
                 ));
             }
-            (Node::Array(_) | Node::Tables(_), Segment::Key(_)) => {
+            (Node::Array(_), Segment::Key(_)) => {
                 return Err(format!("{} is an array: give an index", at(depth)));
             }
         };
@@ -510,8 +480,8 @@ fn no_element(at: &str, len: usize) -> String {
 /// comment. Missing tables are made; an index one past the end of an array
 /// appends, and an array the file leaves out counts as empty, so index 0
 /// makes it. An index inside the path must name an element that exists:
-/// only a whole element is appended. A table given inline is written as a section where the file has
-/// sections, `[[route.rules]]` included.
+/// only a whole element is appended. A table given inline is written as a
+/// section where the file has sections.
 ///
 /// # Errors
 /// The text is not TOML, or the path runs through a value or past the end
@@ -533,8 +503,8 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
 /// `value` at `key` in `root`, as `set` describes.
 fn place(root: &mut Table, key: &KeyPath, value: Value) -> Result<(), String> {
     let (last, parent) = key.0.split_last().ok_or("empty key")?;
-    // An array the file leaves out, such as `route.rules` before the first
-    // rule, is empty: index 0 makes it.
+    // An array the file leaves out, such as `dns.servers`, is empty: index 0
+    // makes it.
     let absent_array = matches!(last, Segment::Index(_))
         && matches!(parent.last(), Some(Segment::Key(_)))
         && descend(root, parent, false)?.is_none();
@@ -578,27 +548,10 @@ fn place(root: &mut Table, key: &KeyPath, value: Value) -> Result<(), String> {
                 return Err(out_of_range(&at, a.len()));
             }
         }
-        (Node::Tables(a), Segment::Index(i)) => {
-            let Value::InlineTable(table) = value else {
-                return Err(format!(
-                    "each element of {at} is a table: give {{ key = value, ... }}"
-                ));
-            };
-            let mut table = table.into_table();
-            table.fmt();
-            if let Some(old) = a.get_mut(*i) {
-                *table.decor_mut() = old.decor().clone();
-                *old = table;
-            } else if *i == a.len() {
-                a.push(table);
-            } else {
-                return Err(out_of_range(&at, a.len()));
-            }
-        }
         (Node::Table(..), Segment::Index(_)) => {
             return Err(format!("{} is a table, not an array", display_or_top(&at)));
         }
-        (Node::Array(_) | Node::Tables(_), Segment::Key(_)) => {
+        (Node::Array(_), Segment::Key(_)) => {
             return Err(format!("{at} is an array: give an index"));
         }
     }
@@ -625,27 +578,13 @@ fn replace(old: &mut Item, value: Value) {
 }
 
 /// An item for `value`: in a standard table, an inline table becomes a
-/// section and an array of inline tables an array of tables.
+/// section.
 fn fresh(value: Value, inline_parent: bool) -> Item {
-    if inline_parent {
-        return Item::Value(value);
-    }
     match value {
-        Value::InlineTable(t) => {
+        Value::InlineTable(t) if !inline_parent => {
             let mut table = t.into_table();
             table.fmt();
             Item::Table(table)
-        }
-        Value::Array(a) if !a.is_empty() && a.iter().all(Value::is_inline_table) => {
-            let mut tables = ArrayOfTables::new();
-            for element in a {
-                if let Value::InlineTable(t) = element {
-                    let mut table = t.into_table();
-                    table.fmt();
-                    tables.push(table);
-                }
-            }
-            Item::ArrayOfTables(tables)
         }
         value => Item::Value(value),
     }
@@ -694,17 +633,10 @@ pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, String> {
             }
             present
         }
-        (Node::Tables(a), Segment::Index(i)) => {
-            let present = *i < a.len();
-            if present {
-                a.remove(*i);
-            }
-            present
-        }
         (Node::Table(..), Segment::Index(_)) => {
             return Err(format!("{} is a table, not an array", display_or_top(&at)));
         }
-        (Node::Array(_) | Node::Tables(_), Segment::Key(_)) => {
+        (Node::Array(_), Segment::Key(_)) => {
             return Err(format!("{at} is an array: give an index"));
         }
     };
@@ -730,16 +662,16 @@ mod tests {
         for text in [
             "psk",
             "tcp.idle_timeout",
-            "route.rules[0].action",
+            "dns.servers[0]",
             "a[1][22].b-c_d",
         ] {
             assert_eq!(key(text).to_string(), text);
         }
         assert_eq!(
-            key("route.rules[2]").segments(),
+            key("dns.servers[2]").segments(),
             [
-                Segment::Key("route".into()),
-                Segment::Key("rules".into()),
+                Segment::Key("dns".into()),
+                Segment::Key("servers".into()),
                 Segment::Index(2)
             ]
         );
@@ -780,7 +712,11 @@ mod tests {
             Some("5s")
         );
         assert!(values.defaults.contains(&"tcp.connect_timeout".to_owned()));
-        assert!(values.defaults.contains(&"route.final".to_owned()));
+        assert!(
+            values
+                .defaults
+                .contains(&"outbound.block_private".to_owned())
+        );
         assert!(!values.defaults.contains(&"tcp.idle_timeout".to_owned()));
         assert!(!values.defaults.iter().any(|k| k == "tcp" || k == "listen"));
         // A section the file leaves out is a default as a whole.
@@ -815,17 +751,15 @@ mod tests {
     #[test]
     fn lookups_say_what_is_there_instead() {
         let values = effective(
-            &format!("{MINIMAL}[[route.rules]]\naction = \"sniff\"\n"),
+            &format!("{MINIMAL}[dns]\nservers = [\"192.0.2.1\"]\n"),
             false,
         )
         .unwrap()
         .config;
         let err = |text: &str| get(&values, &key(text)).unwrap_err();
         assert_eq!(
-            get(&values, &key("route.rules[0].action"))
-                .unwrap()
-                .as_str(),
-            Some("sniff")
+            get(&values, &key("dns.servers[0]")).unwrap().as_str(),
+            Some("192.0.2.1")
         );
         assert!(err("tcp.nope").starts_with("tcp has no key \"nope\"; it has connect_timeout,"));
         assert!(err("nope").starts_with("the top level has no key"));
@@ -835,10 +769,10 @@ mod tests {
         );
         assert_eq!(err("psk_file"), "psk_file is not set, and has no default");
         assert_eq!(
-            err("route.rules[1]"),
-            "route.rules has 1 element(s), indexed from 0"
+            err("dns.servers[1]"),
+            "dns.servers has 1 element(s), indexed from 0"
         );
-        assert!(err("route.rules.action").starts_with("route.rules is an array"));
+        assert!(err("dns.servers.x").starts_with("dns.servers is an array"));
         assert_eq!(err("tcp[0]"), "tcp is a table, not an array");
         assert_eq!(err("method.x"), "method is a value: nothing is under it");
     }
@@ -878,8 +812,7 @@ mod tests {
 
     #[test]
     fn set_keeps_comments_and_the_layout() {
-        let text = "# top\nmethod = \"m\"\nlisten = [\"[::]:8388\"]\n\n[tcp] # timeouts\n# idle\nidle_timeout = \"5m\" # clients\n\n\
-                    # sniff first\n[[route.rules]]\naction = \"sniff\"\n";
+        let text = "# top\nmethod = \"m\"\nlisten = [\"[::]:8388\"]\n\n[tcp] # timeouts\n# idle\nidle_timeout = \"5m\" # clients\n";
         let set_ = |text: &str, k: &str, v: &str| set(text, &key(k), parse_value(v).unwrap());
         // A replaced value keeps its comments.
         let (out, landed) = set_(text, "tcp.idle_timeout", "10m").unwrap();
@@ -893,34 +826,7 @@ mod tests {
         );
         let (out, _) = set_(text, "log.level", "debug").unwrap();
         assert!(
-            out.ends_with("action = \"sniff\"\n\n[log]\nlevel = \"debug\"\n"),
-            "{out}"
-        );
-        // Arrays of tables: replace in place under the same comments, or
-        // append one past the end; an inline table becomes a section.
-        let (out, _) = set_(text, "route.rules[0]", "{ action = \"reject\", port = 25 }").unwrap();
-        assert!(
-            out.ends_with("# sniff first\n[[route.rules]]\naction = \"reject\"\nport = 25\n"),
-            "{out}"
-        );
-        let (out, _) = set_(text, "route.rules[1]", "{ action = \"reject\" }").unwrap();
-        assert!(
-            out.ends_with("action = \"sniff\"\n\n[[route.rules]]\naction = \"reject\"\n"),
-            "{out}"
-        );
-        assert!(
-            set_(text, "route.rules[2]", "{}")
-                .unwrap_err()
-                .contains("give an index below 1, or 1 to append")
-        );
-        assert!(
-            set_(text, "route.rules[0]", "1")
-                .unwrap_err()
-                .contains("is a table")
-        );
-        let (out, _) = set_(text, "route.rules[0].port", "[25, 465]").unwrap();
-        assert!(
-            out.ends_with("action = \"sniff\"\nport = [25, 465]\n"),
+            out.ends_with("# clients\n\n[log]\nlevel = \"debug\"\n"),
             "{out}"
         );
         // Elements of a plain array.
@@ -964,59 +870,32 @@ mod tests {
     #[test]
     fn set_makes_an_array_the_file_leaves_out() {
         let set_ = |text: &str, k: &str, v: &str| set(text, &key(k), parse_value(v).unwrap());
-        let rule = "{ action = \"reject\", port = 25 }";
-        let (out, landed) = set_("method = \"m\"\n", "route.rules[0]", rule).unwrap();
-        assert_eq!(
-            out,
-            "method = \"m\"\n\n[[route.rules]]\naction = \"reject\"\nport = 25\n"
-        );
-        assert_eq!(landed["action"].as_str(), Some("reject"));
-        let (out, _) = set_("[route]\nfinal = \"block\"\n", "route.rules[0]", rule).unwrap();
-        assert_eq!(
-            out,
-            "[route]\nfinal = \"block\"\n\n[[route.rules]]\naction = \"reject\"\nport = 25\n"
-        );
+        let (out, landed) = set_("method = \"m\"\n", "dns.servers[0]", "192.0.2.1").unwrap();
+        assert_eq!(out, "method = \"m\"\n\n[dns]\nservers = [\"192.0.2.1\"]\n");
+        assert_eq!(landed.as_str(), Some("192.0.2.1"));
+        let (out, _) = set_("[dns]\ntimeout = \"5s\"\n", "dns.servers[0]", "192.0.2.1").unwrap();
+        assert_eq!(out, "[dns]\ntimeout = \"5s\"\nservers = [\"192.0.2.1\"]\n");
         let (out, _) = set_("method = \"m\"\n", "listen[0]", "127.0.0.1:1").unwrap();
         assert_eq!(out, "method = \"m\"\nlisten = [\"127.0.0.1:1\"]\n");
-        let (out, _) = set_("route = { final = \"block\" }\n", "route.rules[0]", rule).unwrap();
+        let (out, _) = set_(
+            "dns = { timeout = \"5s\" }\n",
+            "dns.servers[0]",
+            "192.0.2.1",
+        )
+        .unwrap();
         assert_eq!(
             out,
-            "route = { final = \"block\", rules = [{ action = \"reject\", port = 25 }] }\n"
+            "dns = { timeout = \"5s\", servers = [\"192.0.2.1\"] }\n"
         );
-        let (out, _) = set_("[route]\nrules = []\n", "route.rules[0]", rule).unwrap();
+        let (out, _) = set_("[dns]\nservers = []\n", "dns.servers[0]", "192.0.2.1").unwrap();
+        assert_eq!(out, "[dns]\nservers = [\"192.0.2.1\"]\n");
         assert_eq!(
-            out,
-            "[route]\nrules = [{ action = \"reject\", port = 25 }]\n"
-        );
-        assert_eq!(
-            set_("", "route.rules[1]", rule).unwrap_err(),
-            "route.rules is empty: give index 0 to append"
+            set_("", "dns.servers[1]", "192.0.2.1").unwrap_err(),
+            "dns.servers is empty: give index 0 to append"
         );
         assert_eq!(
-            set_("", "route.rules[0].action", "reject").unwrap_err(),
-            "route.rules has 0 element(s); to add one, set route.rules[0] whole"
-        );
-        assert_eq!(
-            set_(
-                "[[route.rules]]\naction = \"sniff\"\n",
-                "route.rules[1].action",
-                "reject"
-            )
-            .unwrap_err(),
-            "route.rules has 1 element(s); to add one, set route.rules[1] whole"
-        );
-        assert_eq!(
-            set_(
-                "[[route.rules]]\naction = \"sniff\"\n",
-                "route.rules[2].domain[1]",
-                "x"
-            )
-            .unwrap_err(),
-            "route.rules has 1 element(s); to add one, set route.rules[1] whole"
-        );
-        assert_eq!(
-            set_("[[route.rules]]\n", "route.rules[0].domain[1]", "x").unwrap_err(),
-            "route.rules[0].domain is empty: give index 0 to append"
+            set_("", "dns.servers[0].x", "1").unwrap_err(),
+            "dns.servers has 0 element(s); to add one, set dns.servers[0] whole"
         );
         assert_eq!(
             set_("listen = [\"a\"]\n", "listen[1].x", "1").unwrap_err(),
@@ -1027,7 +906,7 @@ mod tests {
     #[test]
     fn unset_removes_keys_and_elements() {
         let text = "listen = [\"a\", \"b\"]\n[tcp]\n# idle\nidle_timeout = \"5m\"\nkeepalive = 0\n\
-                    [[route.rules]]\naction = \"sniff\"\n[[route.rules]]\naction = \"reject\"\n";
+                    [dns]\nservers = [\"x\", \"y\"]\n";
         let unset_ = |k: &str| unset(text, &key(k));
         assert_eq!(
             unset_("tcp.idle_timeout").unwrap().unwrap(),
@@ -1038,20 +917,19 @@ mod tests {
             text.replace("[\"a\", \"b\"]", "[\"b\"]")
         );
         assert_eq!(
-            unset_("route.rules[0]").unwrap().unwrap(),
-            text.replace("[[route.rules]]\naction = \"sniff\"\n", "")
+            unset_("dns.servers[1]").unwrap().unwrap(),
+            text.replace("[\"x\", \"y\"]", "[\"x\"]")
         );
         assert_eq!(
             unset_("tcp").unwrap().unwrap(),
-            "listen = [\"a\", \"b\"]\n[[route.rules]]\naction = \"sniff\"\n[[route.rules]]\naction = \"reject\"\n"
+            "listen = [\"a\", \"b\"]\n[dns]\nservers = [\"x\", \"y\"]\n"
         );
         for absent in [
             "tcp.fast_open",
-            "dns.servers",
-            "dns",
+            "log.level",
+            "log",
             "listen[2]",
-            "route.rules[2]",
-            "route.rules[5].action",
+            "dns.servers[2]",
             "listen[2].x",
         ] {
             assert_eq!(unset_(absent).unwrap(), None, "{absent}");
@@ -1122,13 +1000,13 @@ mod tests {
             "[tcp]\nidle_timeout=\"5m\"\n"
         );
         assert!(unset_("listen.x").is_err());
-        assert!(unset_("route.rules.action").is_err());
+        assert!(unset_("dns.servers.x").is_err());
     }
 
     #[test]
-    fn diff_goes_key_by_key_and_element_by_element() {
-        let from = table("a = 1\nlist = [1, 2]\n[t]\nb = \"x\"\n[[r]]\nc = 1\n[[r]]\nc = 2\n");
-        let to = table("a = 1\nlist = [1, 3]\n[t]\nb = \"y\"\nnew = true\n[[r]]\nc = 1\n");
+    fn diff_goes_key_by_key() {
+        let from = table("a = 1\nlist = [1, 2]\n[t]\nb = \"x\"\n");
+        let to = table("a = 1\nlist = [1, 3]\n[t]\nb = \"y\"\nnew = true\n");
         let changes: Vec<(String, Option<String>, Option<String>)> = diff(&from, &to)
             .into_iter()
             .map(|c| {
@@ -1144,43 +1022,20 @@ mod tests {
             changes,
             [
                 ("list".into(), some("[1, 2]"), some("[1, 3]")),
-                ("r[1].c".into(), some("2"), None),
                 ("t.b".into(), some("\"x\""), some("\"y\"")),
                 ("t.new".into(), None, some("true")),
             ]
         );
         assert_eq!(diff(&from, &from), []);
-        // The first rule against none: its keys, not the empty array.
-        let none = table("[route]\nrules = []\n");
-        let one = table("[[route.rules]]\naction = \"sniff\"\n");
         let keys = |changes: Vec<Change>| changes.into_iter().map(|c| c.key).collect::<Vec<_>>();
-        assert_eq!(keys(diff(&none, &one)), ["route.rules[0].action"]);
-        assert_eq!(keys(diff(&one, &none)), ["route.rules[0].action"]);
-        assert_eq!(
-            keys(diff(&none, &table("[route]\nrules = [1]\n"))),
-            ["route.rules"]
-        );
-        // Elements with no keys still show.
-        let blank = table("[[route.rules]]\n");
-        assert_eq!(keys(diff(&none, &blank)), ["route.rules[0]"]);
-        assert_eq!(keys(diff(&blank, &none)), ["route.rules[0]"]);
+        // An array is one value, empty or not.
+        assert_eq!(keys(diff(&table("a = []\n"), &table("a = [1]\n"))), ["a"]);
+        // An empty table still shows, and gives way to the keys under it.
         assert_eq!(keys(diff(&table("[t]\n"), &table(""))), ["t"]);
-        assert_eq!(keys(diff(&blank, &one)), ["route.rules[0].action"]);
-        assert_eq!(keys(diff(&one, &blank)), ["route.rules[0].action"]);
         assert_eq!(keys(diff(&table("[t]\n"), &table("[t]\na = 1\n"))), ["t.a"]);
         assert_eq!(
             keys(diff(&table("t = 1\n"), &table("[t]\na = 1\n"))),
             ["t", "t.a"]
-        );
-        // Only an empty array gives way to the elements.
-        let plain = table("[route]\nrules = [1]\n");
-        assert_eq!(
-            keys(diff(&plain, &one)),
-            ["route.rules", "route.rules[0].action"]
-        );
-        assert_eq!(
-            keys(diff(&one, &plain)),
-            ["route.rules[0].action", "route.rules"]
         );
     }
 
@@ -1193,7 +1048,7 @@ mod tests {
         );
         assert!(text.contains("\nidle_timeout = \"5m\"\n"), "{text}");
         assert!(
-            text.contains("\n[route]\nblock_private = true # default\n"),
+            text.contains("\n[outbound]\nblock_private = true # default\n"),
             "{text}"
         );
         // What it prints reads back as the same values.

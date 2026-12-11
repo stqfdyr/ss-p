@@ -5,11 +5,7 @@ use std::{fmt::Write as _, path::PathBuf, time::SystemTime};
 use serde::Serialize;
 use ssp::{
     config::{Config, LogLevel},
-    control::{
-        self, Closed, Conns, DnsAnswer, DnsFlushed, IpFamily, LogLevels, Request, RuleSetUpdates,
-        RuleSets, Status, UpdateResult,
-    },
-    trace::Trace,
+    control::{self, Closed, Conns, DnsAnswer, DnsFlushed, IpFamily, LogLevels, Request, Status},
 };
 
 use crate::{
@@ -106,13 +102,6 @@ fn status_text(s: &Status) -> String {
         l.max_connections, l.max_udp_sessions, l.salt_pool
     );
     let _ = writeln!(text, "dns {}", join(&s.dns));
-    for set in &s.rule_sets {
-        let _ = writeln!(
-            text,
-            "rule-set {} rules={} entries={}",
-            set.tag, set.rules, set.entries
-        );
-    }
     text
 }
 
@@ -266,73 +255,6 @@ pub(crate) fn close(
     out.emit(&closed, |c| format!("closed {}\n", list(&c.closed)))
 }
 
-/// `ssp rule-set status`.
-pub(crate) fn rule_sets(out: Out, args: &ControlArgs) -> Result<(), Failure> {
-    let sets: RuleSets = ask(args, &Request::RuleSets)?;
-    out.emit(&sets, |s| {
-        let mut text = String::new();
-        for set in &s.rule_sets {
-            let _ = write!(
-                text,
-                "{} {} rules={} entries={}",
-                set.tag, set.kind, set.rules, set.entries
-            );
-            if let Some(at) = set.loaded_at {
-                let _ = write!(text, " loaded {}", ago(at));
-            }
-            if let (Some(at), Some(result)) = (set.checked_at, set.last_result) {
-                let _ = write!(text, ", checked {} ({result})", ago(at));
-            }
-            if let Some(at) = set.next_check_at {
-                let _ = write!(text, ", next {}", ahead(at));
-            }
-            if let Some(source) = &set.source {
-                let _ = write!(text, ": {source}");
-            }
-            text.push('\n');
-            if let Some(error) = &set.error {
-                let _ = writeln!(text, "  error: {error}");
-            }
-        }
-        text
-    })
-}
-
-/// `ssp rule-set update`: the results, and exit 1 when any failed.
-pub(crate) fn update_rule_sets(
-    out: Out,
-    args: &ControlArgs,
-    tags: Vec<String>,
-) -> Result<(), Failure> {
-    let updates: RuleSetUpdates = ask(args, &Request::UpdateRuleSets { tags })?;
-    out.emit(&updates, |u| {
-        let mut text = String::new();
-        for r in &u.results {
-            let _ = write!(
-                text,
-                "{} {} rules={} entries={}",
-                r.tag, r.result, r.rules, r.entries
-            );
-            if let Some(error) = &r.error {
-                let _ = write!(text, ": {error}");
-            }
-            text.push('\n');
-        }
-        if u.results.is_empty() {
-            text.push_str("no remote or local rule-set\n");
-        }
-        text
-    })?;
-    if updates
-        .results
-        .iter()
-        .any(|r| r.result == UpdateResult::Failed)
-    {
-        return Err(Failure::Reported);
-    }
-    Ok(())
-}
-
 /// `ssp dns lookup`: exit 1 when no family found an address.
 pub(crate) fn dns_lookup(
     out: Out,
@@ -392,11 +314,6 @@ pub(crate) fn log_level(out: Out, args: &ControlArgs, level: Option<&str>) -> Re
     })
 }
 
-/// `ssp route trace --live`.
-pub(crate) fn trace(args: &ControlArgs, request: &Request) -> Result<Trace, Failure> {
-    ask(args, request)
-}
-
 /// Bytes as MiB with one decimal.
 fn mebibytes(bytes: u64) -> String {
     let tenths = bytes.saturating_mul(10).saturating_add(1 << 19) / (1 << 20);
@@ -412,14 +329,6 @@ fn unix_now() -> u64 {
 /// `3h ago` for a past unix time.
 fn ago(at: u64) -> String {
     format!("{} ago", span(unix_now().saturating_sub(at)))
-}
-
-/// `in 3h` for a future unix time; `now` once it is due.
-fn ahead(at: u64) -> String {
-    match at.saturating_sub(unix_now()) {
-        0 => "now".to_owned(),
-        secs => format!("in {}", span(secs)),
-    }
 }
 
 /// Whole seconds in the largest unit that keeps the count at least one.
@@ -492,6 +401,5 @@ mod tests {
         }
         assert_eq!(mebibytes(0), "0.0 MiB");
         assert_eq!(mebibytes(2_516_582), "2.4 MiB");
-        assert_eq!(ahead(0), "now");
     }
 }

@@ -21,10 +21,7 @@ use ss2022::{
 use ssp::{
     Listeners, Reloader,
     config::{Config, DnsServer},
-    control::{
-        Closed, Conns, Request, RuleSetKind, RuleSetUpdates, RuleSets, Status, Transport,
-        UpdateResult,
-    },
+    control::{Closed, Conns, Request, Status, Transport},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -64,20 +61,20 @@ struct Running {
 
 /// Test targets live on loopback, so the private-address guard is off
 /// unless a test turns it on.
-const OPEN_ROUTE: &str = "[route]\nblock_private = false\n";
+const OPEN: &str = "[outbound]\nblock_private = false\n";
 
 fn start() -> Running {
     start_with_dns("127.0.0.1:9".parse().unwrap())
 }
 
 fn start_with_dns(dns: SocketAddr) -> Running {
-    start_with(dns, OPEN_ROUTE)
+    start_with(dns, OPEN)
 }
 
 /// Port 9 (discard) as the DNS server: nothing answers, so a test that
 /// needs DNS must bring its own.
-fn start_with(dns: SocketAddr, route: &str) -> Running {
-    start_config(config_with(&["127.0.0.1:0"], dns, route))
+fn start_with(dns: SocketAddr, extra: &str) -> Running {
+    start_config(config_with(&["127.0.0.1:0"], dns, extra))
 }
 
 /// Extra `[tcp]` settings on top of the test defaults.
@@ -86,7 +83,7 @@ fn start_tcp(tcp: &str) -> Running {
         &["127.0.0.1:0"],
         "127.0.0.1:9".parse().unwrap(),
         tcp,
-        OPEN_ROUTE,
+        OPEN,
     ))
 }
 
@@ -115,17 +112,18 @@ fn start_config(config: Config) -> Running {
     }
 }
 
-fn config_with(listen: &[&str], dns: SocketAddr, route: &str) -> Config {
-    config_with_tcp(listen, dns, "", route)
+/// `extra` follows the `[dns]` section: keys there go into it.
+fn config_with(listen: &[&str], dns: SocketAddr, extra: &str) -> Config {
+    config_with_tcp(listen, dns, "", extra)
 }
 
-fn config_with_tcp(listen: &[&str], dns: SocketAddr, tcp: &str, route: &str) -> Config {
+fn config_with_tcp(listen: &[&str], dns: SocketAddr, tcp: &str, extra: &str) -> Config {
     let listen: Vec<String> = listen.iter().map(|a| format!("\"{a}\"")).collect();
     Config::parse(
         &format!(
             "listen = [{}]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
              [tcp]\nhandshake_timeout = \"1s\"\nreject_hold = \"2s\"\n{tcp}\
-             [dns]\nservers = [\"{dns}\"]\ntimeout = \"1s\"\n{route}",
+             [dns]\nservers = [\"{dns}\"]\ntimeout = \"1s\"\n{extra}",
             listen.join(", "),
             METHOD.name()
         ),
@@ -207,22 +205,6 @@ fn request_to(target: &Address<'_>, salt_fill: u8, payload: &[u8], extra: &[&[u8
         .seal_head(target, 0, payload, now(), &mut wire)
         .unwrap();
     for chunk in extra {
-        let start = wire.len();
-        wire.resize(start + ChunkSealer::PREFIX_LEN + chunk.len() + TAG_LEN, 0);
-        wire[start + ChunkSealer::PREFIX_LEN..start + ChunkSealer::PREFIX_LEN + chunk.len()]
-            .copy_from_slice(chunk);
-        sealer.seal(&mut wire[start..]).unwrap();
-    }
-    wire
-}
-
-/// A request whose header carries padding and no payload; data follows in chunks.
-fn padded_request(target: SocketAddr, salt_fill: u8, chunks: &[&[u8]]) -> Vec<u8> {
-    let mut wire = Vec::new();
-    let mut sealer = RequestSealer::new(&psk(), Salt::new(&[salt_fill; 16]))
-        .seal_head(&Address::Ip(target), 16, b"", now(), &mut wire)
-        .unwrap();
-    for chunk in chunks {
         let start = wire.len();
         wire.resize(start + ChunkSealer::PREFIX_LEN + chunk.len() + TAG_LEN, 0);
         wire[start + ChunkSealer::PREFIX_LEN..start + ChunkSealer::PREFIX_LEN + chunk.len()]
@@ -388,7 +370,7 @@ fn held_probes_do_not_lock_out_users() {
     run(async || {
         let server = start_with(
             "127.0.0.1:9".parse().unwrap(),
-            "[route]\nblock_private = false\n[limits]\nmax_connections = 8\n",
+            "[outbound]\nblock_private = false\n[limits]\nmax_connections = 8\n",
         );
         let echo = tcp_echo().await;
         let mut probes = Vec::new();
@@ -422,7 +404,7 @@ fn held_probes_are_evicted_before_older_handshakes() {
     run(async || {
         let server = start_with(
             "127.0.0.1:9".parse().unwrap(),
-            "[route]\nblock_private = false\n[limits]\nmax_connections = 2\n",
+            "[outbound]\nblock_private = false\n[limits]\nmax_connections = 2\n",
         );
         let echo = tcp_echo().await;
         // Older, still in handshake: it has sent nothing.
@@ -455,7 +437,7 @@ fn authenticated_connections_are_never_evicted() {
     run(async || {
         let server = start_with(
             "127.0.0.1:9".parse().unwrap(),
-            "[route]\nblock_private = false\n[limits]\nmax_connections = 2\n",
+            "[outbound]\nblock_private = false\n[limits]\nmax_connections = 2\n",
         );
         let echo = tcp_echo().await;
         let mut users = Vec::new();
@@ -486,15 +468,10 @@ fn authenticated_connections_are_never_evicted() {
 }
 
 #[test]
-fn slow_clients_finish_the_handshake_and_sniff_in_time() {
+fn slow_clients_finish_the_handshake_in_time() {
     run(async || {
         let echo = tcp_echo().await;
-        let route = format!(
-            "{OPEN_ROUTE}\
-             [[route.rules]]\naction = \"sniff\"\ntimeout = \"5s\"\n\
-             [[route.rules]]\ndomain = \"sniffed.test\"\naction = \"reject\"\n"
-        );
-        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
+        let server = start();
         // The variable header may trail the fixed one within the handshake timeout.
         let wire = request(echo, 31, b"late", &[]);
         let (fixed, rest) = wire.split_at(request_fixed_len(METHOD));
@@ -503,48 +480,6 @@ fn slow_clients_finish_the_handshake_and_sniff_in_time() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         stream.write_all(rest).await.unwrap();
         assert_eq!(read_response(&mut stream, 31, 4).await, b"late");
-        // A first chunk that trails a payload-less header is still sniffed.
-        let http = b"GET / HTTP/1.1\r\nHost: sniffed.test\r\n\r\n";
-        let wire = padded_request(echo, 32, &[http]);
-        let head_len = request_fixed_len(METHOD) + (wire.len() - request_fixed_len(METHOD))
-            - (ChunkSealer::PREFIX_LEN + http.len() + TAG_LEN);
-        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
-        stream.write_all(&wire[..head_len]).await.unwrap();
-        // Well inside the rule's sniff wait, so a busy machine does not flake.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        stream.write_all(&wire[head_len..]).await.unwrap();
-        let mut buf = [0u8; 16];
-        let end = timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-        assert_eq!(
-            end.unwrap().unwrap_err().kind(),
-            std::io::ErrorKind::ConnectionReset
-        );
-    });
-}
-
-#[test]
-fn rule_drop_holds_the_connection() {
-    run(async || {
-        let echo = tcp_echo().await;
-        let route = format!(
-            "{OPEN_ROUTE}\
-             [[route.rules]]\naction = \"sniff\"\n\
-             [[route.rules]]\ndomain = \"dropped.test\"\naction = \"reject\"\nmethod = \"drop\"\n"
-        );
-        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
-        let http = b"GET / HTTP/1.1\r\nHost: dropped.test\r\n\r\n";
-        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
-        stream
-            .write_all(&request(echo, 33, http, &[]))
-            .await
-            .unwrap();
-        // Held silently until reject_hold (2 s), then reset.
-        ends_between(
-            &mut stream,
-            Duration::from_millis(1500),
-            Duration::from_secs(4),
-        )
-        .await;
     });
 }
 
@@ -904,11 +839,8 @@ fn udp_route_outlives_its_outbound_closing_meanwhile() {
     run_paused(async || {
         let (dns, _) = slow_dns(Duration::from_millis(800)).await;
         let started = tokio::time::Instant::now();
-        let route = format!(
-            "[udp]\ntimeout = \"1s\"\n{OPEN_ROUTE}\
-             [[route.rules]]\ndomain = \"echo.test\"\naction = \"resolve\"\nstrategy = \"ipv4_only\"\n"
-        );
-        let server = start_with(dns, &route);
+        let extra = format!("strategy = \"ipv4_only\"\n[udp]\ntimeout = \"1s\"\n{OPEN}");
+        let server = start_with(dns, &extra);
         let echo = udp_echo().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut buf = vec![0u8; 2048];
@@ -944,7 +876,7 @@ fn udp_route_outlives_its_outbound_closing_meanwhile() {
 fn udp_holds_up_to_four_waiting_destinations() {
     run_paused(async || {
         let (dns, asked) = slow_dns(Duration::from_millis(800)).await;
-        let server = start_with(dns, OPEN_ROUTE);
+        let server = start_with(dns, OPEN);
         let echo = udp_echo().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut buf = vec![0u8; 2048];
@@ -987,7 +919,7 @@ fn start_two_listeners(max_udp_sessions: usize, dns: SocketAddr) -> Running {
     start_config(config_with(
         &[&listen[0], &listen[1]],
         dns,
-        &format!("[limits]\nmax_udp_sessions = {max_udp_sessions}\n{OPEN_ROUTE}"),
+        &format!("[limits]\nmax_udp_sessions = {max_udp_sessions}\n{OPEN}"),
     ))
 }
 
@@ -1008,7 +940,7 @@ fn udp_session_ended_while_its_route_waits_sends_nothing() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         // The listener goes while the lookup runs, and can come straight
         // back: the session waiting on its route does not keep it bound.
-        let config = |listen: &[&str]| config_with(listen, dns, OPEN_ROUTE);
+        let config = |listen: &[&str]| config_with(listen, dns, OPEN);
         let (a, b) = (a.to_string(), b.to_string());
         server.reloader.reload(config(&[&a])).await.unwrap();
         tokio::task::yield_now().await;
@@ -1085,13 +1017,13 @@ fn udp_sessions_span_listeners() {
 
         // Closing that listener ends the session, releasing the socket so
         // the address can come back, but keeps its window.
-        let only_a = config_with(&[&a.to_string()], NO_DNS.parse().unwrap(), OPEN_ROUTE);
+        let only_a = config_with(&[&a.to_string()], NO_DNS.parse().unwrap(), OPEN);
         server.reloader.reload(only_a).await.unwrap();
         tokio::task::yield_now().await;
         let both = config_with(
             &[&a.to_string(), &b.to_string()],
             NO_DNS.parse().unwrap(),
-            OPEN_ROUTE,
+            OPEN,
         );
         server.reloader.reload(both).await.unwrap();
         socket
@@ -1120,7 +1052,7 @@ fn udp_outbound_closes_once_idle() {
     run_paused(async || {
         let server = start_with(
             NO_DNS.parse().unwrap(),
-            &format!("[udp]\ntimeout = \"1s\"\n{OPEN_ROUTE}"),
+            &format!("[udp]\ntimeout = \"1s\"\n{OPEN}"),
         );
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1158,7 +1090,7 @@ fn udp_session_limit_evicts_only_silent_clients() {
             &format!(
                 "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
                  [limits]\nmax_udp_sessions = 1\n\
-                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n{OPEN_ROUTE}",
+                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n{OPEN}",
                 METHOD.name(),
                 control.display()
             ),
@@ -1194,69 +1126,6 @@ fn udp_session_limit_evicts_only_silent_clients() {
         assert!(answered(62, 1).await);
         assert_eq!(status().await, "udp sessions=1 rejected: auth=1 limit=2");
         assert!(!answered(61, 1).await);
-    });
-}
-
-#[test]
-fn udp_sniff_waits_only_for_quic_and_only_once() {
-    run_paused(async || {
-        let echo = udp_echo().await;
-        let chrome = quic_datagrams("chrome");
-        // The first half of a ClientHello: a QUIC sniff waits its 300 ms out.
-        // A second sniff rule does not wait again; one for HTTP only does not wait.
-        let sniff_twice = format!(
-            "{OPEN_ROUTE}[[route.rules]]\naction = \"sniff\"\n[[route.rules]]\naction = \"sniff\"\n"
-        );
-        let http_only =
-            format!("{OPEN_ROUTE}[[route.rules]]\naction = \"sniff\"\nsniffer = [\"http\"]\n");
-        for (route, waits) in [(sniff_twice, true), (http_only, false)] {
-            let server = start_with(NO_DNS.parse().unwrap(), &route);
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let started = tokio::time::Instant::now();
-            socket
-                .send_to(&client_packet(55, 0, echo, &chrome[0]), server.udp)
-                .await
-                .unwrap();
-            timeout(Duration::from_secs(2), socket.recv(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
-            let took = started.elapsed();
-            if waits {
-                assert!(took >= Duration::from_millis(300), "{took:?}");
-                assert!(took < Duration::from_millis(600), "waited twice: {took:?}");
-            } else {
-                assert!(took < Duration::from_millis(300), "{took:?}");
-            }
-        }
-    });
-}
-
-#[test]
-fn udp_override_port_redirects_the_destination() {
-    run(async || {
-        let echo = udp_echo().await;
-        let route = format!(
-            "{OPEN_ROUTE}[[route.rules]]\nport = 9\naction = \"route-options\"\noverride_port = {}\n",
-            echo.port()
-        );
-        let server = start_with(NO_DNS.parse().unwrap(), &route);
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = vec![0u8; 2048];
-        let discard: SocketAddr = "127.0.0.1:9".parse().unwrap();
-        socket
-            .send_to(&client_packet(56, 0, discard, b"moved"), server.udp)
-            .await
-            .unwrap();
-        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            open_reply(&mut buf[..n]),
-            (Address::Ip(echo), &b"moved"[..])
-        );
     });
 }
 
@@ -1311,7 +1180,7 @@ fn a_server_that_does_not_recurse_is_skipped() {
     run(async || {
         let (lame, lame_queries) = fake_dns_server(true).await;
         let (good, good_queries) = fake_dns().await;
-        let mut config = config_with(&["127.0.0.1:0"], lame, OPEN_ROUTE);
+        let mut config = config_with(&["127.0.0.1:0"], lame, OPEN);
         config.dns.servers.push(DnsServer(good));
         let server = start_config(config);
         let echo = tcp_echo().await;
@@ -1422,665 +1291,6 @@ fn private_destinations_are_blocked_by_default() {
 }
 
 #[test]
-fn rules_reject_block_and_sniff() {
-    run(async || {
-        let echo = tcp_echo().await;
-        let route = format!(
-            "{OPEN_ROUTE}\
-             [[route.rules]]\naction = \"sniff\"\n\
-             [[route.rules]]\ndomain = \"sniffed.test\"\naction = \"reject\"\n\
-             [[route.rules]]\nnetwork = \"udp\"\nrule_set = \"loopback\"\noutbound = \"block\"\n\
-             [[route.rule_set]]\ntag = \"loopback\"\ntype = \"inline\"\nrules = [{{ ip_cidr = \"127.0.0.0/8\" }}]\n"
-        );
-        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
-        // Plain data passes.
-        assert_eq!(
-            tcp_outcome(server.tcp, &Address::Ip(echo), 22, b"plain")
-                .await
-                .unwrap(),
-            b"plain"
-        );
-        // An HTTP request naming a rejected host gets a reset.
-        let http = b"GET / HTTP/1.1\r\nHost: Sniffed.Test\r\n\r\n";
-        assert_eq!(
-            tcp_outcome(server.tcp, &Address::Ip(echo), 23, http).await,
-            Err(std::io::ErrorKind::ConnectionReset)
-        );
-        let other = b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n";
-        assert_eq!(
-            tcp_outcome(server.tcp, &Address::Ip(echo), 24, other)
-                .await
-                .unwrap(),
-            other
-        );
-        // A header with only padding: the first chunk is what gets sniffed,
-        // and it still reaches the target exactly once.
-        let wire = padded_request(echo, 25, &[http]);
-        assert_eq!(
-            wire_outcome(server.tcp, &wire, 25, http.len()).await,
-            Err(std::io::ErrorKind::ConnectionReset)
-        );
-        let wire = padded_request(echo, 26, &[other, b"more"]);
-        assert_eq!(
-            wire_outcome(server.tcp, &wire, 26, other.len() + 4)
-                .await
-                .unwrap(),
-            [&other[..], b"more"].concat()
-        );
-        // UDP to loopback is blocked by the rule-set: no reply.
-        let udp_echo = udp_echo().await;
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket
-            .send_to(&client_packet(5, 0, udp_echo, b"x"), server.udp)
-            .await
-            .unwrap();
-        let mut buf = [0u8; 2048];
-        assert!(
-            timeout(Duration::from_millis(300), socket.recv(&mut buf))
-                .await
-                .is_err()
-        );
-    });
-}
-
-/// A target that speaks first: it greets, then echoes.
-async fn tcp_greeter() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::task::spawn_local(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::task::spawn_local(async move {
-                let (mut r, mut w) = stream.split();
-                if w.write_all(b"220 hello\r\n").await.is_ok() {
-                    let _ = tokio::io::copy(&mut r, &mut w).await;
-                }
-                let _ = w.shutdown().await;
-            });
-        }
-    });
-    addr
-}
-
-#[test]
-fn tcp_sniff_reads_on_while_the_head_is_incomplete() {
-    run(async || {
-        let echo = tcp_echo().await;
-        let route = format!(
-            "{OPEN_ROUTE}\
-             [[route.rules]]\naction = \"sniff\"\ntimeout = \"2s\"\n\
-             [[route.rules]]\ndomain = \"split.test\"\naction = \"reject\"\n"
-        );
-        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
-        // The request head arrives over three chunks, the Host header split.
-        let parts: [&[u8]; 3] = [b"GET / HTTP/1.1\r\nHo", b"st: Split.", b"Test\r\n\r\n"];
-        let wire = padded_request(echo, 41, &parts);
-        assert_eq!(
-            wire_outcome(server.tcp, &wire, 41, 0).await,
-            Err(std::io::ErrorKind::ConnectionReset)
-        );
-        // The same split for another host: every chunk reaches the target once, in order.
-        let parts: [&[u8]; 3] = [b"GET / HTTP/1.1\r\nHo", b"st: other.", b"test\r\n\r\n"];
-        let wire = padded_request(echo, 42, &parts);
-        assert_eq!(
-            wire_outcome(server.tcp, &wire, 42, parts.concat().len())
-                .await
-                .unwrap(),
-            parts.concat()
-        );
-    });
-}
-
-#[test]
-fn tcp_sniff_keeps_a_recognized_protocol_when_the_rest_is_late() {
-    run(async || {
-        let echo = tcp_echo().await;
-        let route = format!(
-            "{OPEN_ROUTE}\
-             [[route.rules]]\naction = \"sniff\"\ntimeout = \"100ms\"\n\
-             [[route.rules]]\nprotocol = \"http\"\naction = \"reject\"\n"
-        );
-        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
-        // A request line, and neither Host nor the end of the head in time.
-        let wire = padded_request(echo, 44, &[b"GET / HTTP/1.1\r\nUser-Agent: x\r\n"]);
-        assert_eq!(
-            wire_outcome(server.tcp, &wire, 44, 0).await,
-            Err(std::io::ErrorKind::ConnectionReset)
-        );
-    });
-}
-
-#[test]
-fn tcp_sniff_work_is_bounded() {
-    run(async || {
-        let echo = tcp_echo().await;
-        let route = format!(
-            "{OPEN_ROUTE}\
-             [[route.rules]]\naction = \"sniff\"\ntimeout = \"2s\"\n\
-             [[route.rules]]\ndomain = \"split.test\"\naction = \"reject\"\n"
-        );
-        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
-        let head = |pad: usize| {
-            format!(
-                "GET / HTTP/1.1\r\nX-Pad: {}\r\nHost: split.test\r\n\r\n",
-                "x".repeat(pad)
-            )
-        };
-        // 8 bytes a chunk, about 80 chunks: sniffed.
-        let small = head(600);
-        let parts: Vec<&[u8]> = small.as_bytes().chunks(8).collect();
-        let wire = padded_request(echo, 45, &parts);
-        assert_eq!(
-            wire_outcome(server.tcp, &wire, 45, 0).await,
-            Err(std::io::ErrorKind::ConnectionReset)
-        );
-        // A byte a chunk: the sniffers' budget runs out about 1.4 KiB in,
-        // before the Host header, and the head is relayed as it came.
-        let tiny = head(2000);
-        let parts: Vec<&[u8]> = tiny.as_bytes().chunks(1).collect();
-        let wire = padded_request(echo, 46, &parts);
-        assert_eq!(
-            wire_outcome(server.tcp, &wire, 46, tiny.len())
-                .await
-                .unwrap(),
-            tiny.as_bytes()
-        );
-    });
-}
-
-#[test]
-fn tcp_waits_for_data_only_when_a_sniff_rule_is_reached() {
-    run(async || {
-        let greeter = tcp_greeter().await;
-        // A sniff rule this connection never reaches, with a long timeout.
-        let route = format!(
-            "{OPEN_ROUTE}\
-             [[route.rules]]\nport = 1\naction = \"sniff\"\ntimeout = \"30s\"\n"
-        );
-        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
-        let started = tokio::time::Instant::now();
-        let greeting = b"220 hello\r\n";
-        let wire = padded_request(greeter, 43, &[]);
-        assert_eq!(
-            wire_outcome(server.tcp, &wire, 43, greeting.len())
-                .await
-                .unwrap(),
-            greeting
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
-    });
-}
-
-/// Datagrams of one client from the sniffer's QUIC test vectors.
-fn quic_datagrams(name: &str) -> Vec<Vec<u8>> {
-    let data = include_str!("../../ssp-route/tests/data/quic.json");
-    let case = &data[data.find(&format!("\"name\": \"{name}\"")).unwrap()..];
-    let list = &case[case.find("\"datagrams\"").unwrap()..];
-    let list = &list[..list.find(']').unwrap()];
-    list.split('"')
-        .skip(3)
-        .step_by(2)
-        .map(|hex| {
-            (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-                .collect()
-        })
-        .collect()
-}
-
-#[test]
-fn udp_sniffs_quic_across_datagrams() {
-    run(async || {
-        let blocked = udp_echo().await;
-        let open = udp_echo().await;
-        let route = format!(
-            "{OPEN_ROUTE}\
-             [[route.rules]]\naction = \"sniff\"\n\
-             [[route.rules]]\nprotocol = \"quic\"\ndomain = \"quic-sniff.test\"\nport = {}\naction = \"reject\"\n",
-            blocked.port()
-        );
-        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
-        let chrome = quic_datagrams("chrome");
-        assert_eq!(chrome.len(), 6);
-        let psk = psk();
-        let key = HeaderKey::new(&psk);
-        let mut buf = vec![0u8; 4096];
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        // The ClientHello spans two datagrams; the rule needs both to match.
-        for (id, datagram) in chrome.iter().enumerate() {
-            let packet = client_packet(11, id as u64, blocked, datagram);
-            socket.send_to(&packet, server.udp).await.unwrap();
-        }
-        assert!(
-            timeout(Duration::from_millis(500), socket.recv(&mut buf))
-                .await
-                .is_err()
-        );
-        // To another port the same flow passes, every datagram in order.
-        for (id, datagram) in chrome.iter().enumerate() {
-            let packet = client_packet(12, id as u64, open, datagram);
-            socket.send_to(&packet, server.udp).await.unwrap();
-        }
-        for datagram in &chrome {
-            let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
-            let reply = open_server_packet(&key, &psk, &mut buf[..n], now()).unwrap();
-            assert_eq!(reply.payload, &datagram[..]);
-        }
-        // Not QUIC: no wait, no match.
-        let start = std::time::Instant::now();
-        socket
-            .send_to(&client_packet(13, 0, blocked, b"plain"), server.udp)
-            .await
-            .unwrap();
-        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let reply = open_server_packet(&key, &psk, &mut buf[..n], now()).unwrap();
-        assert_eq!(reply.payload, b"plain");
-        assert!(start.elapsed() < Duration::from_millis(200));
-        // A hello whose second half never comes still counts as QUIC once
-        // the sniff times out, but without a host the rule does not match.
-        let start = std::time::Instant::now();
-        socket
-            .send_to(&client_packet(14, 0, blocked, &chrome[0]), server.udp)
-            .await
-            .unwrap();
-        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let reply = open_server_packet(&key, &psk, &mut buf[..n], now()).unwrap();
-        assert_eq!(reply.payload, &chrome[0][..]);
-        assert!(start.elapsed() >= Duration::from_millis(300));
-    });
-}
-
-/// Serves one JSON rule-set, with `etag` when given, and answers 304 to a
-/// request naming it.
-async fn rule_set_server(body: &'static str, etag: Option<&'static str>) -> RuleSetServer {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream = RuleSetServer {
-        addr: listener.local_addr().unwrap(),
-        full: Rc::default(),
-        revalidated: Rc::default(),
-        requests: Rc::default(),
-    };
-    let (full, revalidated, requests) = (
-        Rc::clone(&upstream.full),
-        Rc::clone(&upstream.revalidated),
-        Rc::clone(&upstream.requests),
-    );
-    tokio::task::spawn_local(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut request = Vec::new();
-            let mut buf = [0u8; 1024];
-            while !request.ends_with(b"\r\n\r\n") {
-                let n = stream.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buf[..n]);
-            }
-            let text = String::from_utf8_lossy(&request).into_owned();
-            let header = etag.map_or_else(String::new, |e| format!("ETag: {e}\r\n"));
-            let reply = if etag.is_some_and(|e| text.contains(&format!("If-None-Match: {e}"))) {
-                revalidated.set(revalidated.get() + 1);
-                format!("HTTP/1.1 304 Not Modified\r\n{header}\r\n")
-            } else {
-                full.set(full.get() + 1);
-                format!(
-                    "HTTP/1.1 200 OK\r\n{header}Content-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-            };
-            requests.borrow_mut().push(text);
-            let _ = stream.write_all(reply.as_bytes()).await;
-        }
-    });
-    upstream
-}
-
-struct RuleSetServer {
-    addr: SocketAddr,
-    /// 200 answers.
-    full: Rc<Cell<u32>>,
-    /// 304 answers.
-    revalidated: Rc<Cell<u32>>,
-    /// Every request head, in order.
-    requests: Rc<RefCell<Vec<String>>>,
-}
-
-const LOOPBACK_SET: &str = r#"{"version":3,"rules":[{"ip_cidr":"127.0.0.0/8"}]}"#;
-const OTHER_SET: &str = r#"{"version":3,"rules":[{"domain":"other.test"}]}"#;
-
-/// A remote set `loopback` from `http`, cached in `dir`, that rejects
-/// connections to loopback.
-fn loopback_route(dir: &Path, http: SocketAddr, update_interval: &str) -> String {
-    format!(
-        "[route]\nblock_private = false\ncache_dir = \"{}\"\n\
-         [[route.rules]]\nrule_set = \"loopback\"\naction = \"reject\"\n\
-         [[route.rule_set]]\ntag = \"loopback\"\ntype = \"remote\"\n\
-         url = \"http://{http}/loopback.json\"\nupdate_interval = \"{update_interval}\"\n",
-        dir.display()
-    )
-}
-
-/// Whether a connection to `echo` is rejected within about 3 s; each try
-/// takes the next salt from `salts`.
-async fn rejected_soon(server: SocketAddr, echo: SocketAddr, salts: std::ops::Range<u8>) -> bool {
-    for salt in salts.take(30) {
-        if tcp_outcome(server, &Address::Ip(echo), salt, b"x").await
-            == Err(std::io::ErrorKind::ConnectionReset)
-        {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    false
-}
-
-#[test]
-fn remote_rule_sets_download_revalidate_and_apply() {
-    run(async || {
-        let dir = Scratch::new("remote");
-        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
-        let (http, full, revalidated) = (upstream.addr, upstream.full, upstream.revalidated);
-        let echo = tcp_echo().await;
-        let route = format!(
-            "[route]\nblock_private = false\ncache_dir = \"{}\"\n\
-             [[route.rules]]\nrule_set = \"loopback\"\naction = \"reject\"\n\
-             [[route.rule_set]]\ntag = \"loopback\"\ntype = \"remote\"\n\
-             url = \"http://{http}/loopback.json\"\nupdate_interval = \"300ms\"\n",
-            dir.display()
-        );
-        let server = start_with("127.0.0.1:9".parse().unwrap(), &route);
-        // Until the download lands the set matches nothing; then loopback is rejected.
-        let mut rejected = false;
-        for salt in 30..60 {
-            if tcp_outcome(server.tcp, &Address::Ip(echo), salt, b"x").await
-                == Err(std::io::ErrorKind::ConnectionReset)
-            {
-                rejected = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(rejected, "the downloaded rule-set never applied");
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        assert_eq!(full.get(), 1);
-        assert!(revalidated.get() >= 1, "no revalidation");
-        assert!(
-            std::fs::read(dir.join("loopback.json"))
-                .unwrap()
-                .starts_with(b"{")
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("loopback.json.etag")).unwrap(),
-            "\"v1\""
-        );
-    });
-}
-
-#[test]
-fn remote_rule_sets_without_a_usable_copy_download_at_once() {
-    run(async || {
-        let echo = tcp_echo().await;
-        for (round, (case, cache, origin)) in [
-            ("corrupt", "garbage", true),
-            ("unrecorded", OTHER_SET, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let dir = Scratch::new(&format!("remote-{case}"));
-            let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
-            let url = format!("http://{}/loopback.json", upstream.addr);
-            // Fresh copies: by their age alone none would be downloaded for an hour.
-            std::fs::write(dir.join("loopback.json"), cache).unwrap();
-            if origin {
-                std::fs::write(dir.join("loopback.json.url"), &url).unwrap();
-            }
-            let server = start_with(
-                NO_DNS.parse().unwrap(),
-                &loopback_route(&dir, upstream.addr, "1h"),
-            );
-            let salts = u8::try_from(round * 40 + 10).unwrap()..200;
-            assert!(
-                rejected_soon(server.tcp, echo, salts).await,
-                "{case}: never downloaded"
-            );
-            assert_eq!(upstream.full.get(), 1, "{case}");
-            assert_eq!(
-                std::fs::read_to_string(dir.join("loopback.json.url")).unwrap(),
-                url
-            );
-        }
-
-        // A copy from the URL the configuration named before.
-        let dir = Scratch::new("remote-moved");
-        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
-        std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
-        std::fs::write(
-            dir.join("loopback.json.url"),
-            "http://127.0.0.1:1/loopback.json",
-        )
-        .unwrap();
-        let server = start_with(
-            NO_DNS.parse().unwrap(),
-            &loopback_route(&dir, upstream.addr, "1h"),
-        );
-        assert!(
-            rejected_soon(server.tcp, echo, 100..200).await,
-            "moved: never downloaded"
-        );
-        assert_eq!(upstream.full.get(), 1);
-    });
-}
-
-#[test]
-fn remote_rule_set_saved_while_loading_is_read_at_start() {
-    run(async || {
-        let echo = tcp_echo().await;
-        let dir = Scratch::new("remote-raced");
-        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
-        std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
-        std::fs::write(
-            dir.join("loopback.json.url"),
-            format!("http://{}/loopback.json", upstream.addr),
-        )
-        .unwrap();
-        let config = config_with(
-            &["127.0.0.1:0"],
-            NO_DNS.parse().unwrap(),
-            &loopback_route(&dir, upstream.addr, "1h"),
-        );
-        // A download lands between loading the configuration and serving it.
-        std::fs::write(dir.join("loopback.json"), LOOPBACK_SET).unwrap();
-        let server = start_config(config);
-        assert!(rejected_soon(server.tcp, echo, 10..60).await);
-        assert_eq!(upstream.full.get(), 0, "read from disk, not downloaded");
-    });
-}
-
-#[test]
-fn rule_set_update_downloads_now_and_reports_each_check() {
-    run(async || {
-        let dir = Scratch::new("remote-update");
-        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
-        let socket = dir.join("control.sock");
-        let route = format!(
-            "{}[control]\nsocket = \"{}\"\n",
-            loopback_route(&dir, upstream.addr, "1h"),
-            socket.display()
-        );
-        let _server = start_config(config_with(
-            &["127.0.0.1:0"],
-            NO_DNS.parse().unwrap(),
-            &route,
-        ));
-        // No copy yet: downloaded at once.
-        let mut set = None;
-        for _ in 0..100 {
-            let sets: RuleSets = control(&socket, Request::RuleSets).await.unwrap();
-            if sets.rule_sets[0].last_result.is_some() {
-                set = Some(sets.rule_sets[0].clone());
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let set = set.expect("never checked");
-        assert_eq!(set.kind, RuleSetKind::Remote);
-        assert_eq!(set.last_result, Some(UpdateResult::Updated), "{set:?}");
-        assert_eq!(
-            set.source,
-            Some(format!("http://{}/loopback.json", upstream.addr))
-        );
-        assert_eq!(set.rules, 1);
-        let next = set.next_check_at.unwrap() - set.checked_at.unwrap();
-        assert!((3_599..=3_601).contains(&next), "{set:?}");
-
-        // Forced: revalidated with the stored ETag, long before the hour is up.
-        let updates: RuleSetUpdates = control(&socket, Request::UpdateRuleSets { tags: vec![] })
-            .await
-            .unwrap();
-        assert_eq!(updates.results.len(), 1);
-        assert_eq!(updates.results[0].result, UpdateResult::Unchanged);
-        assert_eq!((upstream.full.get(), upstream.revalidated.get()), (1, 1));
-        let updates: RuleSetUpdates = control(
-            &socket,
-            Request::UpdateRuleSets {
-                tags: vec!["loopback".into()],
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(updates.results[0].result, UpdateResult::Unchanged);
-        assert_eq!(upstream.revalidated.get(), 2);
-        let err = control::<RuleSetUpdates>(
-            &socket,
-            Request::UpdateRuleSets {
-                tags: vec!["nope".into()],
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("no rule-set"), "{err}");
-    });
-}
-
-#[test]
-fn remote_rule_sets_send_only_a_stored_etag() {
-    run(async || {
-        let echo = tcp_echo().await;
-        let dir = Scratch::new("remote-etag");
-        let upstream = rule_set_server(LOOPBACK_SET, None).await;
-        std::fs::write(dir.join("loopback.json"), OTHER_SET).unwrap();
-        std::fs::write(
-            dir.join("loopback.json.url"),
-            format!("http://{}/loopback.json", upstream.addr),
-        )
-        .unwrap();
-        std::fs::write(dir.join("loopback.json.etag"), " \n").unwrap();
-        let server = start_with(
-            NO_DNS.parse().unwrap(),
-            &loopback_route(&dir, upstream.addr, "300ms"),
-        );
-        assert!(rejected_soon(server.tcp, echo, 10..60).await);
-        let first = upstream.requests.borrow()[0].clone();
-        assert!(!first.contains("If-None-Match"), "{first}");
-        // The answer had no ETag, so none is kept.
-        assert!(!dir.join("loopback.json.etag").exists());
-    });
-}
-
-#[test]
-fn remote_rule_set_copy_gone_after_loading_is_downloaded_without_its_etag() {
-    run(async || {
-        let echo = tcp_echo().await;
-        let dir = Scratch::new("remote-gone");
-        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
-        std::fs::write(dir.join("loopback.json"), LOOPBACK_SET).unwrap();
-        std::fs::write(
-            dir.join("loopback.json.url"),
-            format!("http://{}/loopback.json", upstream.addr),
-        )
-        .unwrap();
-        std::fs::write(dir.join("loopback.json.etag"), "\"v1\"").unwrap();
-        let config = config_with(
-            &["127.0.0.1:0"],
-            NO_DNS.parse().unwrap(),
-            &loopback_route(&dir, upstream.addr, "1h"),
-        );
-        // The copy goes between loading the configuration and serving it: a
-        // 304 would leave nothing on disk.
-        std::fs::remove_file(dir.join("loopback.json")).unwrap();
-        let server = start_config(config);
-        // The rules loaded with the configuration stay in force meanwhile.
-        assert!(rejected_soon(server.tcp, echo, 10..60).await);
-        for _ in 0..100 {
-            if upstream.full.get() > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(upstream.full.get() > 0, "never downloaded");
-        let first = upstream.requests.borrow()[0].clone();
-        assert!(!first.contains("If-None-Match"), "{first}");
-        assert_eq!(upstream.full.get(), 1);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("loopback.json")).unwrap(),
-            LOOPBACK_SET
-        );
-    });
-}
-
-#[test]
-fn remote_rule_set_copy_deleted_while_running_is_downloaded_again() {
-    run(async || {
-        let echo = tcp_echo().await;
-        let dir = Scratch::new("remote-deleted");
-        let upstream = rule_set_server(LOOPBACK_SET, Some("\"v1\"")).await;
-        let server = start_with(
-            NO_DNS.parse().unwrap(),
-            &loopback_route(&dir, upstream.addr, "300ms"),
-        );
-        assert!(rejected_soon(server.tcp, echo, 10..60).await);
-        let copy = dir.join("loopback.json");
-        assert!(copy.exists());
-        std::fs::remove_file(&copy).unwrap();
-        for _ in 0..30 {
-            if copy.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(copy.exists(), "revalidated instead of downloading");
-        assert_eq!(upstream.full.get(), 2);
-    });
-}
-
-#[test]
-fn remote_rule_set_copy_of_unknown_origin_is_used_until_replaced() {
-    run(async || {
-        let echo = tcp_echo().await;
-        let dir = Scratch::new("remote-legacy");
-        // Kept from before origins were recorded; its URL does not answer.
-        std::fs::write(dir.join("loopback.json"), LOOPBACK_SET).unwrap();
-        let dead = "127.0.0.1:1".parse().unwrap();
-        let server = start_with(NO_DNS.parse().unwrap(), &loopback_route(&dir, dead, "1h"));
-        assert!(rejected_soon(server.tcp, echo, 10..60).await);
-    });
-}
-
-#[test]
 fn reload_keeps_the_dns_cache_unless_dns_changes() {
     run(async || {
         let (dns, queries) = fake_dns().await;
@@ -2094,10 +1304,10 @@ fn reload_keeps_the_dns_cache_unless_dns_changes() {
         };
         connect(81).await;
         assert_eq!(queries.get(), 2);
-        let reject = format!("{OPEN_ROUTE}[[route.rules]]\nport = 1\naction = \"reject\"\n");
+        let longer = format!("[limits]\nmax_connections = 100\n{OPEN}");
         server
             .reloader
-            .reload(config_with(&["127.0.0.1:0"], dns, &reject))
+            .reload(config_with(&["127.0.0.1:0"], dns, &longer))
             .await
             .unwrap();
         connect(82).await;
@@ -2106,7 +1316,7 @@ fn reload_keeps_the_dns_cache_unless_dns_changes() {
         let (other, other_queries) = fake_dns().await;
         server
             .reloader
-            .reload(config_with(&["127.0.0.1:0"], other, OPEN_ROUTE))
+            .reload(config_with(&["127.0.0.1:0"], other, OPEN))
             .await
             .unwrap();
         connect(83).await;
@@ -2120,15 +1330,11 @@ fn reload_names_a_closing_listener_it_clashes_with() {
     run(async || {
         let port = free_port();
         let v4 = format!("0.0.0.0:{port}");
-        let server = start_config(config_with(&[&v4], NO_DNS.parse().unwrap(), OPEN_ROUTE));
+        let server = start_config(config_with(&[&v4], NO_DNS.parse().unwrap(), OPEN));
         let narrower = format!("127.0.0.1:{port}");
         let err = server
             .reloader
-            .reload(config_with(
-                &[&narrower],
-                NO_DNS.parse().unwrap(),
-                OPEN_ROUTE,
-            ))
+            .reload(config_with(&[&narrower], NO_DNS.parse().unwrap(), OPEN))
             .await
             .unwrap_err();
         assert!(err.contains(&format!("clashes with {v4}")), "{err}");
@@ -2149,7 +1355,7 @@ fn an_ipv4_wildcard_joins_an_ipv6_one_on_its_port() {
     run(async || {
         let port = free_port();
         let v6 = format!("[::]:{port}");
-        let server = start_config(config_with(&[&v6], NO_DNS.parse().unwrap(), OPEN_ROUTE));
+        let server = start_config(config_with(&[&v6], NO_DNS.parse().unwrap(), OPEN));
         // The IPv6 wildcard serves IPv6 only.
         let local4: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         assert!(TcpStream::connect(local4).await.is_err());
@@ -2157,11 +1363,7 @@ fn an_ipv4_wildcard_joins_an_ipv6_one_on_its_port() {
         let v4 = format!("0.0.0.0:{port}");
         server
             .reloader
-            .reload(config_with(
-                &[&v6, &v4],
-                NO_DNS.parse().unwrap(),
-                OPEN_ROUTE,
-            ))
+            .reload(config_with(&[&v6, &v4], NO_DNS.parse().unwrap(), OPEN))
             .await
             .unwrap();
         let echo = tcp_echo().await;
@@ -2181,10 +1383,10 @@ fn an_ipv4_wildcard_joins_an_ipv6_one_on_its_port() {
 const NO_DNS: &str = "127.0.0.1:9";
 
 #[test]
-fn reload_swaps_rules_and_listeners_without_dropping_connections() {
+fn reload_swaps_settings_and_listeners_without_dropping_connections() {
     run(async || {
         let echo = tcp_echo().await;
-        let server = start_with(NO_DNS.parse().unwrap(), OPEN_ROUTE);
+        let server = start_with(NO_DNS.parse().unwrap(), OPEN);
         let dns = NO_DNS.parse().unwrap();
 
         // A connection opened before the reload, mid-stream across it.
@@ -2212,31 +1414,22 @@ fn reload_swaps_rules_and_listeners_without_dropping_connections() {
         };
         assert_eq!(read_payload(&mut stream, 6).await, b"before");
 
-        // New rules reject the echo port; a second address opens.
+        // The private-address guard comes on; a second address opens under it.
         let port = free_port();
-        let reject = format!(
-            "{OPEN_ROUTE}[[route.rules]]\nport = {}\naction = \"reject\"\n",
-            echo.port()
-        );
         let second = format!("127.0.0.1:{port}");
         server
             .reloader
-            .reload(config_with(&["127.0.0.1:0", &second], dns, &reject))
+            .reload(config_with(&["127.0.0.1:0", &second], dns, ""))
             .await
             .unwrap();
-        assert_eq!(
-            tcp_outcome(server.tcp, &Address::Ip(echo), 42, b"x").await,
-            Err(std::io::ErrorKind::ConnectionReset)
-        );
-        let other = tcp_echo().await;
         let second: SocketAddr = second.parse().unwrap();
-        assert_eq!(
-            tcp_outcome(second, &Address::Ip(other), 43, b"new")
-                .await
-                .unwrap(),
-            b"new"
-        );
-        // The old connection keeps relaying under the rules it started with.
+        for (listener, salt) in [(server.tcp, 42), (second, 43)] {
+            assert_eq!(
+                tcp_outcome(listener, &Address::Ip(echo), salt, b"x").await,
+                Err(std::io::ErrorKind::UnexpectedEof)
+            );
+        }
+        // The old connection keeps relaying under the settings it started with.
         let chunk = b"after";
         let mut more = vec![0u8; ChunkSealer::PREFIX_LEN + chunk.len() + TAG_LEN];
         more[ChunkSealer::PREFIX_LEN..ChunkSealer::PREFIX_LEN + chunk.len()].copy_from_slice(chunk);
@@ -2247,7 +1440,7 @@ fn reload_swaps_rules_and_listeners_without_dropping_connections() {
         // Dropping the first address closes its listener, not its connections.
         server
             .reloader
-            .reload(config_with(&[&second.to_string()], dns, OPEN_ROUTE))
+            .reload(config_with(&[&second.to_string()], dns, OPEN))
             .await
             .unwrap();
         assert!(TcpStream::connect(server.tcp).await.is_err());
@@ -2279,20 +1472,17 @@ fn reload_swaps_rules_and_listeners_without_dropping_connections() {
 fn failed_reload_changes_nothing() {
     run(async || {
         let echo = tcp_echo().await;
-        let server = start_with(NO_DNS.parse().unwrap(), OPEN_ROUTE);
+        let server = start_with(NO_DNS.parse().unwrap(), OPEN);
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let taken = taken.local_addr().map(|a| (taken, a)).unwrap();
-        let reject = format!(
-            "{OPEN_ROUTE}[[route.rules]]\nport = {}\naction = \"reject\"\n",
-            echo.port()
-        );
+        // Had it applied, the guard would refuse the loopback echo.
         let busy = taken.1.to_string();
         let err = server
             .reloader
             .reload(config_with(
                 &["127.0.0.1:0", &busy],
                 NO_DNS.parse().unwrap(),
-                &reject,
+                "",
             ))
             .await
             .unwrap_err();
@@ -2302,54 +1492,6 @@ fn failed_reload_changes_nothing() {
                 .await
                 .unwrap(),
             b"still"
-        );
-    });
-}
-
-#[test]
-fn local_rule_set_files_reload_when_changed() {
-    run(async || {
-        let echo = tcp_echo().await;
-        let dir = Scratch::new("local");
-        let file = dir.join("ports.json");
-        let set = |port: u16| format!("{{\"version\": 3, \"rules\": [{{\"port\": [{port}]}}]}}");
-        std::fs::write(&file, set(1)).unwrap();
-        let route = format!(
-            "{OPEN_ROUTE}[[route.rules]]\nrule_set = \"ports\"\naction = \"reject\"\n\
-             [[route.rule_set]]\ntag = \"ports\"\ntype = \"local\"\npath = \"{}\"\n",
-            file.display()
-        );
-        let server = start_with(NO_DNS.parse().unwrap(), &route);
-        assert!(
-            tcp_outcome(server.tcp, &Address::Ip(echo), 61, b"a")
-                .await
-                .is_ok()
-        );
-
-        // Replaced by rename, as editors and deploy tools do.
-        let tmp = dir.join("ports.json.tmp");
-        std::fs::write(&tmp, set(echo.port())).unwrap();
-        std::fs::rename(&tmp, &file).unwrap();
-        let mut salt = 62;
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
-        loop {
-            let outcome = tcp_outcome(server.tcp, &Address::Ip(echo), salt, b"b").await;
-            salt += 1;
-            if outcome == Err(std::io::ErrorKind::ConnectionReset) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "file change not picked up"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        // A broken file keeps the rules in force.
-        std::fs::write(&file, "{ not json").unwrap();
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert_eq!(
-            tcp_outcome(server.tcp, &Address::Ip(echo), salt, b"c").await,
-            Err(std::io::ErrorKind::ConnectionReset)
         );
     });
 }
@@ -2388,11 +1530,11 @@ async fn refuses_other_requests(socket: &Path) {
     // A request of another protocol version, or none at all, is refused.
     for line in [
         "status\n",
-        "{\"v\":2,\"op\":\"status\"}\n",
-        "{\"v\":1,\"op\":\"restart\"}\n",
+        "{\"v\":1,\"op\":\"status\"}\n",
+        "{\"v\":2,\"op\":\"restart\"}\n",
     ] {
         let reply = control_line(socket, line.to_owned()).await;
-        assert_eq!(reply["v"], 1, "{reply}");
+        assert_eq!(reply["v"], 2, "{reply}");
         assert!(reply["error"].is_string(), "{line}: {reply}");
     }
     let reply = control_line(socket, "{\"v\":1.0,\"op\":\"status\"}\n".to_owned()).await;
@@ -2401,16 +1543,16 @@ async fn refuses_other_requests(socket: &Path) {
     // A repeated ID counts once; what follows the newline is ignored.
     let reply = control_line(
         socket,
-        "{\"v\":1,\"op\":\"close\",\"ids\":[7,7]}\nrest".to_owned(),
+        "{\"v\":2,\"op\":\"close\",\"ids\":[7,7]}\nrest".to_owned(),
     )
     .await;
     assert_eq!(reply["ok"]["unknown"], serde_json::json!([7]), "{reply}");
     // A request may end at EOF instead of a newline, and may fill the
     // buffer exactly.
-    let status = control_line(socket, "{\"v\":1,\"op\":\"status\"}".to_owned()).await;
+    let status = control_line(socket, "{\"v\":2,\"op\":\"status\"}".to_owned()).await;
     assert!(status["ok"]["tcp"].is_object(), "{status}");
     let padded = |len: usize| {
-        let line = "{\"v\":1,\"op\":\"status\",\"x\":\"\"}\n";
+        let line = "{\"v\":2,\"op\":\"status\",\"x\":\"\"}\n";
         line.replace("\"\"}", &format!("\"{}\"}}", "x".repeat(len - line.len())))
     };
     let full = padded(4096);
@@ -2452,14 +1594,14 @@ fn control_socket_reports_status_and_reloads_from_disk() {
         let dir = Scratch::new("control");
         let socket = dir.join("control.sock");
         let file = dir.join("config.toml");
-        let text = |route: &str| {
+        let text = |outbound: &str| {
             format!(
                 "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"control.sock\"\n{route}",
+                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"control.sock\"\n{outbound}",
                 METHOD.name()
             )
         };
-        std::fs::write(&file, text(OPEN_ROUTE)).unwrap();
+        std::fs::write(&file, text(OPEN)).unwrap();
         let config = Config::load(&file).unwrap();
         let listeners = Listeners::bind(&config).unwrap();
         let tcp = listeners.tcp_addrs().unwrap()[0];
@@ -2492,18 +1634,11 @@ fn control_socket_reports_status_and_reloads_from_disk() {
         assert_eq!(status["tcp"]["open"], 0, "{status}");
         assert_eq!(status["tcp"]["accepted"], 1, "{status}");
 
-        std::fs::write(
-            &file,
-            text(&format!(
-                "{OPEN_ROUTE}[[route.rules]]\nport = {}\naction = \"reject\"\n",
-                echo.port()
-            )),
-        )
-        .unwrap();
+        std::fs::write(&file, text("")).unwrap();
         ask(Request::Reload).await.unwrap();
         assert_eq!(
             tcp_outcome(tcp, &Address::Ip(echo), 72, b"y").await,
-            Err(std::io::ErrorKind::ConnectionReset)
+            Err(std::io::ErrorKind::UnexpectedEof)
         );
         std::fs::write(&file, "listen = [").unwrap();
         let err = ask(Request::Reload).await.unwrap_err();
@@ -2512,17 +1647,13 @@ fn control_socket_reports_status_and_reloads_from_disk() {
 
         // The socket moves, then goes.
         let moved = dir.join("control2.sock");
-        std::fs::write(
-            &file,
-            text(OPEN_ROUTE).replace("control.sock", "control2.sock"),
-        )
-        .unwrap();
+        std::fs::write(&file, text(OPEN).replace("control.sock", "control2.sock")).unwrap();
         ask(Request::Reload).await.unwrap();
         assert!(!socket.exists());
         control::<Status>(&moved, Request::Status).await.unwrap();
         std::fs::write(
             &file,
-            text(OPEN_ROUTE).replace("[control]\nsocket = \"control.sock\"\n", ""),
+            text(OPEN).replace("[control]\nsocket = \"control.sock\"\n", ""),
         )
         .unwrap();
         control::<()>(&moved, Request::Reload).await.unwrap();
@@ -2552,7 +1683,7 @@ fn conns_lists_and_closes_connections_and_sessions() {
         let config = Config::parse(
             &format!(
                 "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n{OPEN_ROUTE}",
+                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n{OPEN}",
                 METHOD.name(),
                 socket.display()
             ),
@@ -2646,99 +1777,5 @@ fn conns_lists_and_closes_connections_and_sessions() {
             .unwrap();
         let closed = close(999_999).await;
         assert_eq!((closed.closed, closed.unknown), (vec![], vec![999_999]));
-    });
-}
-
-#[test]
-fn route_trace_shows_each_step() {
-    use ssp_route::Network::{Tcp, Udp};
-    run(async || {
-        let (dns, _) = fake_dns().await;
-        let route = "[[route.rules]]\naction = \"sniff\"\n\
-             [[route.rules]]\nnetwork = \"udp\"\nprotocol = \"quic\"\naction = \"reject\"\n\
-             [[route.rules]]\ndomain = \"echo.test\"\naction = \"resolve\"\nstrategy = \"ipv4_only\"\n\
-             [[route.rules]]\nip_cidr = \"127.0.0.0/8\"\noutbound = \"block\"\n";
-        let config = || config_with(&["127.0.0.1:0"], dns, route);
-        let trace = async |args: ssp::trace::TraceArgs| {
-            ssp::trace::trace(config(), &args)
-                .await
-                .unwrap()
-                .to_string()
-        };
-        let args = |network, sniff: Option<&str>, target: &str| ssp::trace::TraceArgs {
-            network,
-            source: None,
-            sniff: sniff.map(Into::into),
-            target: target.into(),
-        };
-
-        let out = trace(args(Tcp, None, "echo.test:80")).await;
-        assert_eq!(
-            out,
-            "rules[0] sniff\n  sniffed: nothing\nrules[2] resolve ipv4_only\n  resolved: [127.0.0.1]\n\
-             rules[3] route block\n=> block\n"
-        );
-        let out = trace(args(Udp, Some("quic:Any.test"), "192.0.2.1:443")).await;
-        assert!(
-            out.ends_with("rules[1] reject default\n=> reject (reset)\n"),
-            "{out}"
-        );
-        // QUIC is not sniffed over TCP; the guard refuses private addresses.
-        let out = trace(args(Tcp, Some("quic"), "10.0.0.2:443")).await;
-        assert!(out.contains("sniffed: nothing\n"), "{out}");
-        assert!(
-            out.contains("final: direct\n=> direct to 10.0.0.2:443\n"),
-            "{out}"
-        );
-        assert!(out.contains("block_private refuses [10.0.0.2]"), "{out}");
-        // The server speaks first on SMTP: nothing to sniff, so no wait.
-        let out = trace(args(Tcp, Some("tls:mail.test"), "192.0.2.1:25")).await;
-        assert!(
-            out.starts_with(
-                "rules[0] sniff\n  not sniffed: the server speaks first on this port\n"
-            ),
-            "{out}"
-        );
-    });
-}
-
-#[test]
-fn route_options_apply_as_soon_as_matched() {
-    use ssp_route::Network::Tcp;
-    run(async || {
-        let (dns, _) = fake_dns().await;
-        // Later rules see the overridden destination, as in sing-box.
-        let route = "[[route.rules]]\ndomain = \"ip.test\"\naction = \"route-options\"\noverride_address = \"192.0.2.9\"\noverride_port = 8443\n\
-             [[route.rules]]\nip_cidr = \"192.0.2.9/32\"\nport = 8443\noutbound = \"block\"\n\
-             [[route.rules]]\ndomain = \"name.test\"\naction = \"route-options\"\noverride_address = \"Echo.Test\"\n\
-             [[route.rules]]\ndomain = \"echo.test\"\naction = \"resolve\"\nstrategy = \"ipv4_only\"\n\
-             [[route.rules]]\nip_cidr = \"127.0.0.0/8\"\nport = 80\noutbound = \"block\"\n";
-        let trace = async |target: &str| {
-            let args = ssp::trace::TraceArgs {
-                network: Tcp,
-                source: None,
-                sniff: None,
-                target: target.into(),
-            };
-            ssp::trace::trace(config_with(&["127.0.0.1:0"], dns, route), &args)
-                .await
-                .unwrap()
-                .to_string()
-        };
-        let out = trace("ip.test:80").await;
-        assert!(out.ends_with("rules[1] route block\n=> block\n"), "{out}");
-        // A resolve after the override looks up the new name.
-        let out = trace("name.test:80").await;
-        assert!(
-            out.contains("rules[3] resolve ipv4_only\n  resolved: [127.0.0.1]\n"),
-            "{out}"
-        );
-        assert!(out.ends_with("rules[4] route block\n=> block\n"), "{out}");
-        // Untouched destinations go on as before.
-        let out = trace("other.test:80").await;
-        assert!(
-            out.starts_with("final: direct\n=> direct to other.test:80\n"),
-            "{out}"
-        );
     });
 }

@@ -46,8 +46,6 @@ const NUMERIC: &[&str] = &[
     "udp_open",
     "udp_new",
     "rss",
-    "rules",
-    "entries",
     "bytes",
 ];
 
@@ -496,13 +494,9 @@ pub(crate) fn top(
 /// for one without an error).
 fn key_of(entry: &Entry, by: TopBy) -> Option<&str> {
     match by {
-        TopBy::Host => entry
-            .get("sniffed")
-            .or_else(|| entry.get("target").map(host_of)),
+        TopBy::Host => entry.get("target").map(host_of),
         TopBy::Target => entry.get("target"),
         TopBy::Peer => entry.get("peer").map(host_of),
-        TopBy::Rule => entry.get("rule"),
-        TopBy::Action => entry.get("action"),
         TopBy::Remote => entry.get("remote").map(host_of),
         TopBy::End => entry.get("end"),
         TopBy::Error => entry.get("error"),
@@ -510,7 +504,7 @@ fn key_of(entry: &Entry, by: TopBy) -> Option<&str> {
 }
 
 /// A TCP connection whose destination failed or that failed while relaying;
-/// a UDP destination nothing could be sent to although the rules allowed it.
+/// a UDP destination nothing could be sent to.
 fn failed(entry: &Entry) -> bool {
     match entry.get("end") {
         Some(end) => matches!(end, "dial" | "error"),
@@ -608,22 +602,20 @@ fn no_records(msg: &str) -> String {
 fn matches(entry: &Entry, filter: &RecordFilter, host: Option<&str>) -> bool {
     let has = |key, want: &str| entry.get(key) == Some(want);
     host.is_none_or(|h| {
-        [entry.get("target").map(host_of), entry.get("sniffed")]
-            .into_iter()
-            .flatten()
-            .any(|v| v.to_ascii_lowercase().contains(h))
+        entry
+            .get("target")
+            .is_some_and(|t| host_of(t).to_ascii_lowercase().contains(h))
     }) && filter.peer.is_none_or(|ip| {
         entry
             .get("peer")
             .and_then(|p| host_of(p).parse::<IpAddr>().ok())
             .is_some_and(|p| p.to_canonical() == ip.to_canonical())
-    }) && filter.rule.as_deref().is_none_or(|rule| has("rule", rule))
-        && (filter.end.is_empty() || filter.end.iter().any(|end| has("end", end)))
+    }) && (filter.end.is_empty() || filter.end.iter().any(|end| has("end", end)))
         && (!filter.failed || failed(entry))
         && filter.id.is_none_or(|id| entry.number("id") == Some(id))
 }
 
-/// `time #id peer target (sniffed) rule action -> remote end up/down duration`.
+/// `time #id peer target -> remote end up/down duration`.
 fn record_line(text: &mut String, entry: &Entry) {
     let get = |key| visible(entry.get(key).unwrap_or("-"));
     let _ = write!(
@@ -634,10 +626,6 @@ fn record_line(text: &mut String, entry: &Entry) {
         get("peer"),
         get("target")
     );
-    if let Some(host) = entry.get("sniffed") {
-        let _ = write!(text, " ({} {})", get("protocol"), visible(host));
-    }
-    let _ = write!(text, " rule={} {}", get("rule"), get("action"));
     if let Some(remote) = entry.get("remote") {
         let _ = write!(text, " -> {}", visible(remote));
     }
@@ -828,17 +816,17 @@ mod tests {
     fn what_a_client_sent_is_shown_escaped() {
         let entry = read::parse(
             "INFO tcp closed id=1 peer=192.0.2.7:1 target=\"a\\u{1b}[2J.test:443\" \
-             rule=final action=direct end=error error=\"\\u{202e}x\\ny\"",
+             end=error error=\"\\u{202e}x\\ny\"",
         )
         .unwrap();
         let mut text = String::new();
         record_line(&mut text, &entry);
         assert_eq!(
             text,
-            "- #1 192.0.2.7:1 a\\u{1b}[2J.test:443 rule=final direct error 0 B/0 B 0.0s: \\u{202e}x\\ny\n"
+            "- #1 192.0.2.7:1 a\\u{1b}[2J.test:443 error 0 B/0 B 0.0s: \\u{202e}x\\ny\n"
         );
         assert_eq!(logfmt(&entry.fields[2..3]), r"target=a\u{1b}[2J.test:443");
-        assert_eq!(logfmt(&entry.fields[6..]), r#"error="\u{202e}x\ny""#);
+        assert_eq!(logfmt(&entry.fields[4..]), r#"error="\u{202e}x\ny""#);
         // Typed out rather than hidden: told apart by the doubled backslash.
         assert_eq!(visible(r"a\u{202e}"), r"a\\u{202e}");
         let quoted = [("m".to_owned(), "say \"hi\" \\".to_owned())];

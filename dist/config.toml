@@ -17,25 +17,11 @@ format = "text"
 # addresses and destinations, at info; off, they are only seen at debug.
 access = false
 
-[route]
+[outbound]
 # Destinations the IANA special-purpose registries mark not globally
 # reachable (loopback, private, link local, CGNAT, documentation,
 # benchmarking, ...), unallocated IPv6, multicast, and IPv6 forms embedding
-# such IPv4 addresses are refused, whatever the rules say. If this host runs
-# a fake-IP DNS (often 198.18.0.0/15), point [dns] servers at a real
-# resolver it does not intercept rather than turning this off.
+# such IPv4 addresses are refused. If this host runs a fake-IP DNS (often
+# 198.18.0.0/15), point [dns] servers at a real resolver it does not
+# intercept rather than turning this off.
 block_private = true
-cache_dir = "/var/lib/ssp/rule-sets"
-
-[[route.rules]]
-action = "sniff"
-
-[[route.rules]]
-rule_set = "ads"
-action = "reject"
-
-[[route.rule_set]]
-tag = "ads"
-type = "remote"
-url = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
-update_interval = "24h"

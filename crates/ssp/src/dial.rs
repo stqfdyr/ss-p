@@ -7,17 +7,10 @@
 //! dropped.
 
 use std::{
-    collections::VecDeque,
-    future::Future,
-    io,
-    net::{IpAddr, SocketAddr},
-    pin::pin,
-    rc::Rc,
-    time::Duration,
+    collections::VecDeque, future::Future, io, net::SocketAddr, pin::pin, rc::Rc, time::Duration,
 };
 
 use ssp_dns::Family;
-use ssp_route::Strategy;
 use tokio::{
     net::TcpStream,
     task::JoinSet,
@@ -26,7 +19,7 @@ use tokio::{
 
 use crate::{
     dns::{Addrs, LookupError, Resolver},
-    route::guard,
+    outbound::{Strategy, guard},
 };
 
 /// RFC 8305 Resolution Delay: wait this long for the preferred family once
@@ -41,11 +34,6 @@ pub(crate) fn families(strategy: Strategy) -> (Family, Option<Family>) {
         Strategy::Ipv4Only => (Family::V4, None),
         Strategy::Ipv6Only => (Family::V6, None),
     }
-}
-
-/// Whether `ip` belongs to `family`.
-pub(crate) fn is_of(ip: IpAddr, family: Family) -> bool {
-    ip.is_ipv4() == (family == Family::V4)
 }
 
 /// Connects to `name:port`. Each attempt is bounded by `connect_timeout`;
@@ -73,39 +61,6 @@ pub(crate) async fn dial_name(
         port,
         fallback_delay,
         connect,
-    )
-    .await
-}
-
-/// Connects to one of `addrs` (already resolved, e.g. by a `resolve` rule),
-/// with the same alternation and staggering.
-pub(crate) async fn dial_addrs(
-    addrs: &[IpAddr],
-    port: u16,
-    strategy: Strategy,
-    fallback_delay: Duration,
-    connect_timeout: Duration,
-) -> io::Result<TcpStream> {
-    let (preferred, other) = families(strategy);
-    let pick = |family: Family| -> Result<Addrs, LookupError> {
-        let picked: Addrs = addrs
-            .iter()
-            .copied()
-            .filter(|ip| is_of(*ip, family))
-            .collect();
-        if picked.is_empty() {
-            Err(LookupError::NotFound)
-        } else {
-            Ok(picked)
-        }
-    };
-    let (a, b) = (pick(preferred), other.map(pick));
-    race(
-        async { a },
-        b.map(|b| async { b }),
-        port,
-        fallback_delay,
-        move |addr| connect_one(addr, connect_timeout),
     )
     .await
 }
@@ -214,7 +169,7 @@ where
 mod tests {
     use std::{
         cell::RefCell,
-        net::{Ipv4Addr, Ipv6Addr},
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
         sync::Arc,
     };
 
@@ -346,25 +301,5 @@ mod tests {
         ));
         assert_eq!(won.unwrap_err().to_string(), "refused");
         assert_eq!(order.len(), 2);
-    }
-
-    #[test]
-    fn resolved_addresses_are_split_by_family() {
-        local(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let addrs = [
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-            ];
-            let limit = Duration::from_secs(1);
-            let stream = dial_addrs(&addrs, port, Strategy::Ipv4Only, Duration::ZERO, limit)
-                .await
-                .unwrap();
-            assert_eq!(stream.peer_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
-            let none =
-                dial_addrs(&addrs[..1], port, Strategy::Ipv4Only, Duration::ZERO, limit).await;
-            assert_eq!(none.unwrap_err().kind(), io::ErrorKind::NotFound);
-        });
     }
 }

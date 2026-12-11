@@ -12,7 +12,7 @@ mod out;
 mod probe;
 mod share;
 
-use std::{fmt::Write as _, path::Path, process::ExitCode};
+use std::{path::Path, process::ExitCode};
 
 use base64::Engine as _;
 use clap::{FromArgMatches as _, error::ErrorKind};
@@ -22,19 +22,14 @@ use ss2022::Method;
 use ssp::{
     Listeners, Reloader,
     config::{Config, ConfigError},
-    control::{IpFamily, Request},
+    control::IpFamily,
     logging,
-    trace::{self, Trace, TraceArgs},
 };
-use ssp_route::Network;
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tracing::{Level, info, warn};
+use tracing::info;
 
 use crate::{
-    cli::{
-        Cli, Command, ConnsAction, ControlArgs, DnsCommand, GenerateCommand, RouteCommand,
-        RuleSetCommand,
-    },
+    cli::{Cli, Command, ConnsAction, DnsCommand, GenerateCommand},
     out::{Failure, Out},
 };
 
@@ -107,39 +102,6 @@ fn dispatch(out: Out, command: Command) -> Result<(), Failure> {
         }
         Command::Dns(DnsCommand::Flush(control)) => live::dns_flush(out, &control),
         Command::Log(command) => logs::dispatch(out, command),
-        Command::Route(RouteCommand::Trace {
-            control,
-            live,
-            udp,
-            source,
-            sniff,
-            target,
-        }) => route_trace(
-            out,
-            &control,
-            live,
-            TraceArgs {
-                network: if udp { Network::Udp } else { Network::Tcp },
-                source,
-                sniff,
-                target,
-            },
-        ),
-        Command::RuleSet(RuleSetCommand::Status(control)) => live::rule_sets(out, &control),
-        Command::RuleSet(RuleSetCommand::Update { control, tags }) => {
-            live::update_rule_sets(out, &control, tags)
-        }
-        Command::RuleSet(RuleSetCommand::Compile { output, source }) => {
-            files::compile(out, &source, output)
-        }
-        Command::RuleSet(RuleSetCommand::Decompile { output, binary }) => {
-            files::decompile(out, &binary, output)
-        }
-        Command::RuleSet(RuleSetCommand::Match {
-            format,
-            rule_set,
-            target,
-        }) => files::rule_set_match(out, &rule_set, &target, format),
         Command::Generate(GenerateCommand::Psk { method }) => generate_psk(out, &method),
         Command::Version => {
             #[derive(Serialize)]
@@ -191,80 +153,9 @@ pub(crate) fn config_hint(e: &std::io::Error) -> &'static str {
 /// `ssp check`: runs as `ExecStartPre`, whose output goes to the journal.
 fn check(out: Out, path: &Path) -> Result<(), Failure> {
     #[derive(Serialize)]
-    struct Checked<'a> {
-        warnings: &'a [String],
-    }
-    let config = load(path)?;
-    out.emit(
-        &Checked {
-            warnings: &config.route.warnings,
-        },
-        |c| {
-            let prefix = logging::line_prefix(std::io::stdout(), Level::WARN);
-            let mut text = String::new();
-            for warning in c.warnings {
-                let _ = writeln!(text, "{prefix}warning: {warning}");
-            }
-            text + "ok\n"
-        },
-    )
-}
-
-/// `ssp route trace`: offline, with the configuration and rule-sets on
-/// disk, or inside the running server.
-fn route_trace(
-    out: Out,
-    control: &ControlArgs,
-    live: bool,
-    args: TraceArgs,
-) -> Result<(), Failure> {
-    #[derive(Serialize)]
-    struct Traced {
-        warnings: Vec<String>,
-        #[serde(flatten)]
-        trace: Trace,
-    }
-    #[derive(Serialize)]
-    struct Warned<'a> {
-        warnings: &'a [String],
-    }
-    let (warnings, trace) = if live {
-        let request = Request::Trace {
-            udp: args.network == Network::Udp,
-            source: args.source,
-            sniff: args.sniff,
-            target: args.target,
-        };
-        (Vec::new(), live::trace(control, &request)?)
-    } else {
-        if control.socket.is_some() {
-            return Err(Failure::Usage(
-                "--socket asks the running server: add --live".to_owned(),
-            ));
-        }
-        let mut config = load(&control.config)?;
-        let warnings = std::mem::take(&mut config.route.warnings);
-        // Before the trace, which may fail: the warnings may say why.
-        if !out.json {
-            for warning in &warnings {
-                out::print(&format!("warning: {warning}\n"));
-            }
-        }
-        let warned = |e: String| {
-            Failure::Failed(e).with(detail(&Warned {
-                warnings: &warnings,
-            }))
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| warned(format!("runtime: {e}")))?;
-        let trace = tokio::task::LocalSet::new()
-            .block_on(&runtime, trace::trace(config, &args))
-            .map_err(warned)?;
-        (warnings, trace)
-    };
-    out.emit(&Traced { warnings, trace }, |t| t.trace.to_string())
+    struct Checked {}
+    load(path)?;
+    out.emit(&Checked {}, |_| "ok\n".to_owned())
 }
 
 /// The fields of `value`, to go with an error; empty if it is not an object.
@@ -299,9 +190,6 @@ fn generate_psk(out: Out, method: &str) -> Result<(), Failure> {
 fn run(path: &Path) -> Result<(), Failure> {
     let config = load(path)?;
     logging::init(&config.log);
-    for warning in &config.route.warnings {
-        warn!("{warning}");
-    }
     let listeners = Listeners::bind(&config).map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

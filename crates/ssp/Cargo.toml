@@ -19,7 +19,6 @@ path = "src/bin/ssp/main.rs"
 ss2022.workspace = true
 ssp-dns.workspace = true
 ssp-net.workspace = true
-ssp-route.workspace = true
 # Single-threaded runtime: both hosts have one vCPU. `sync`: watch channels
 # share one DNS query among concurrent lookups.
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "signal", "macros", "sync"] }
@@ -31,7 +30,7 @@ toml = { version = "1", default-features = false, features = ["parse", "display"
 # Command line: some twenty subcommands, each with help an agent can list
 # (`ssp commands`). No colour, no terminal-width probing.
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "env"] }
-# Control protocol and `--json` output; already in the tree through ssp-route.
+# Control protocol and `--json` output.
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # Logging.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
@@ -41,9 +40,6 @@ ring = { version = "0.17", default-features = false }
 # `ssp generate psk` prints base64.
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 thiserror = "2"
-# HTTPS for remote rule-sets; ring is already the crypto backend of ss2022.
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # `ssp format` rewrites the configuration's layout and keeps its comments.
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 
