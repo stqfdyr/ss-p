@@ -133,10 +133,10 @@ mod tests {
     fn layout_is_normalized_and_comments_kept() {
         let messy = "\n\n  # Server\n  listen=[\"0.0.0.0:8388\"]   # all\nmethod   =  \"x\"\n\n\n\n\
                      # DNS settings\n  [dns]  # resolver\n    servers = [\n  \"1.1.1.1\",\n]\n\
-                     [tcp]\n  idle_timeout = \"5m\"\n[udp]\nenabled=true   \n# end\n\n";
+                     [tcp]\n  idle_timeout = \"5m\"\n[udp]\nenabled=true\n[[x]]\n  a = 1\n[[x]]\nb=2   \n# end\n\n";
         let want = "# Server\nlisten = [\"0.0.0.0:8388\"] # all\nmethod = \"x\"\n\n\
                     # DNS settings\n[dns] # resolver\nservers = [\n  \"1.1.1.1\",\n]\n\n\
-                    [tcp]\nidle_timeout = \"5m\"\n\n[udp]\nenabled = true\n# end\n";
+                    [tcp]\nidle_timeout = \"5m\"\n\n[udp]\nenabled = true\n\n[[x]]\na = 1\n\n[[x]]\nb = 2\n# end\n";
         let got = format(messy).unwrap();
         assert_eq!(got, want);
         assert_eq!(format(&got).unwrap(), got);
