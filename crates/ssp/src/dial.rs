@@ -10,11 +10,12 @@
 //! gets a second, oldest first, each `fallback_delay` after the attempt
 //! before it. They keep their own pace: they do not hold back an address from
 //! a late lookup, and a failure, which hurries the next address, does not
-//! hurry them. A lost SYN is resent by the kernel only after its 1 s initial
+//! hurry them, and an address from a late lookup may start right after one.
+//! A lost SYN is resent by the kernel only after its 1 s initial
 //! RTO (RFC 6298); the second attempt sends a fresh one after
 //! `fallback_delay`. Beyond RFC 8305, which only moves on to other
 //! addresses, so a target with one address otherwise waits out the full RTO.
-//! IP targets skip this module and get no second attempt.
+//! IP targets skip `race` for a single `connect_one`: no second attempt.
 
 use std::{
     collections::VecDeque, future::Future, io, net::SocketAddr, pin::pin, rc::Rc, time::Duration,

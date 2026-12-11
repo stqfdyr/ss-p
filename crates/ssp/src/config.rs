@@ -229,8 +229,8 @@ pub struct TcpConfig {
     pub connect_timeout: Span,
     /// Happy Eyeballs: start the next address after this long without an
     /// answer; once each has had one, a second attempt to those still waiting
-    /// at the same pace. Targets slower than this get two handshakes; 0
-    /// starts all at once and never a second.
+    /// at the same pace. Domain targets slower than this get a second handshake
+    /// per address; 0 starts all at once and never a second.
     pub fallback_delay: Span,
     /// 0 disables keepalive.
     pub keepalive: Span,
