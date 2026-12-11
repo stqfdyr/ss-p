@@ -1,0 +1,415 @@
+//! `ssp run` and the commands that ask the running server.
+
+use std::{
+    fs,
+    net::{SocketAddr, UdpSocket},
+    path::Path,
+    process::Command,
+};
+
+use ss2022::{
+    Address, Method, Psk,
+    client::seal_client_packet,
+    udp::{HeaderKey, SeparateHeader, SessionKey},
+};
+
+use crate::{
+    PSK, Server, common::free_port, config, fails, json, log_file, misused, read, read_log,
+    scratch, ssp, stdout, try_notification,
+};
+
+/// A control socket that closes the IDs of one request. Then it goes away,
+/// or, given `second`, takes one more request and answers it with that
+/// text, none if empty.
+fn fake_control(socket: &Path, second: Option<&'static str>) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead as _, Write as _};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let path = socket.to_owned();
+    std::thread::spawn(move || {
+        let request = |stream: &std::os::unix::net::UnixStream| {
+            let mut line = String::new();
+            std::io::BufReader::new(stream)
+                .read_line(&mut line)
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
+        let (stream, _) = listener.accept().unwrap();
+        let ids = request(&stream)["ids"].clone();
+        let reply = serde_json::json!({"v": 2, "ok": {"closed": ids, "unknown": []}});
+        let reply = format!("{reply}\n");
+        if let Some(answer) = second {
+            (&stream).write_all(reply.as_bytes()).unwrap();
+            drop(stream);
+            let (stream, _) = listener.accept().unwrap();
+            request(&stream);
+            (&stream).write_all(answer.as_bytes()).unwrap();
+        } else {
+            // Gone before the reply, so the next request cannot reach it.
+            drop(listener);
+            fs::remove_file(&path).unwrap();
+            (&stream).write_all(reply.as_bytes()).unwrap();
+        }
+    })
+}
+
+#[test]
+fn conns_close_names_what_earlier_batches_did() {
+    let dir = scratch("close-batches");
+    let socket = dir.join("control.sock");
+    let ids: Vec<String> = (1..=200).map(|id: u32| id.to_string()).collect();
+    let mut args = vec!["--json", "conns", "close", "-s", socket.to_str().unwrap()];
+    args.extend(ids.iter().map(String::as_str));
+    let run = |second| {
+        let server = fake_control(&socket, second);
+        let out = ssp(&args);
+        // Unblocks the fake if ssp never came, so the test fails, not hangs.
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
+        let _ = fs::remove_file(&socket);
+        (out, server)
+    };
+
+    // The server is gone: still exit 3, with what was done before.
+    let (out, server) = run(None);
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(3), "{error}");
+    assert_eq!(error["kind"], "unreachable", "{error}");
+    assert_eq!(error["closed"].as_array().unwrap().len(), 128, "{error}");
+    assert_eq!(error["unknown"], serde_json::json!([]), "{error}");
+    assert_eq!(error["unconfirmed"], serde_json::json!([]), "{error}");
+    assert_eq!(error["pending"].as_array().unwrap().len(), 72, "{error}");
+    assert_eq!(error["pending"][0], 129, "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("earlier batches closed 1 2 3"), "{error}");
+    assert!(message.contains("not sent: 129 130"), "{error}");
+    assert!(!message.contains("found no connection"), "{error}");
+    server.join().unwrap();
+
+    // A single batch sent and not answered: all of it may have been done.
+    let one = [
+        "--json",
+        "conns",
+        "close",
+        "-s",
+        socket.to_str().unwrap(),
+        "5",
+        "6",
+    ];
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
+    });
+    let out = ssp(&one);
+    let _ = std::os::unix::net::UnixStream::connect(&socket);
+    server.join().unwrap();
+    fs::remove_file(&socket).unwrap();
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert_eq!(error["unconfirmed"], serde_json::json!([5, 6]), "{error}");
+    assert_eq!(error["pending"], serde_json::json!([]), "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.ends_with("; unconfirmed: 5 6"), "{error}");
+    assert!(!message.contains("earlier batches"), "{error}");
+    assert!(!message.contains("not sent"), "{error}");
+
+    // The second batch was sent and not answered: it may have been done.
+    let (out, server) = run(Some(""));
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert_eq!(error["closed"].as_array().unwrap().len(), 128, "{error}");
+    assert_eq!(
+        error["unconfirmed"].as_array().unwrap().len(),
+        72,
+        "{error}"
+    );
+    assert_eq!(error["pending"], serde_json::json!([]), "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("unconfirmed: 129 130"), "{error}");
+    server.join().unwrap();
+
+    // The second batch was refused: not done.
+    let (out, server) = run(Some("{\"v\":2,\"error\":\"bad request\"}\n"));
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert_eq!(error["unconfirmed"], serde_json::json!([]), "{error}");
+    assert_eq!(error["pending"].as_array().unwrap().len(), 72, "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("bad request; earlier batches closed 1 2"),
+        "{error}"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn systemd_hears_ready_reloading_and_stopping_and_sighup_reloads() {
+    use std::os::linux::net::SocketAddrExt as _;
+    let dir = scratch("notify");
+    let file = dir.join("config.toml");
+    fs::write(&file, config(free_port(), "info", "")).unwrap();
+    let (log, _) = log_file(&dir);
+    let path = dir.join("notify");
+    let abstract_name = format!("ssp-test-notify-{}", std::process::id());
+    let by_path = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+    let by_name = std::os::unix::net::UnixDatagram::bind_addr(
+        &std::os::unix::net::SocketAddr::from_abstract_name(&abstract_name).unwrap(),
+    )
+    .unwrap();
+    by_path.set_nonblocking(true).unwrap();
+    by_name.set_nonblocking(true).unwrap();
+    for (socket, value) in [
+        (&by_path, path.to_str().unwrap().to_owned()),
+        (&by_name, format!("@{abstract_name}")),
+    ] {
+        let mut server = Server::start_with_env(&file, &log, &[("NOTIFY_SOCKET", &value)]);
+        assert_eq!(server.notifications(socket, 1), ["READY=1"]);
+        let pid = server.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let reload = server.notifications(socket, 2);
+        let usec = reload[0]
+            .strip_prefix("RELOADING=1\nMONOTONIC_USEC=")
+            .unwrap();
+        assert!(usec.parse::<u64>().unwrap() > 0, "{}", reload[0]);
+        assert_eq!(reload[1], "READY=1");
+        server.terminate();
+        assert_eq!(
+            try_notification(socket).as_deref(),
+            Some("STOPPING=1"),
+            "the server's log:\n{}",
+            read_log(&log)
+        );
+    }
+    let log = read(&log);
+    assert_eq!(log.matches("configuration reloaded").count(), 2, "{log}");
+}
+
+/// Opens a UDP session with client session ID `session` to 127.0.0.1:9;
+/// the socket keeps its address.
+fn open_udp_session(port: u16, session: u64) -> UdpSocket {
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
+    let target = SocketAddr::from(([127, 0, 0, 1], 9));
+    let packet = seal_client_packet(
+        &HeaderKey::new(&psk),
+        &SessionKey::new(&psk, session),
+        SeparateHeader {
+            session_id: session,
+            packet_id: 0,
+        },
+        &Address::Ip(target),
+        0,
+        b"x",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    );
+    client.send_to(&packet, ("127.0.0.1", port)).unwrap();
+    client
+}
+
+// One server walked through every runtime command: starting one per
+// command would cost more than the length.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn runtime_commands_ask_the_running_server() {
+    let dir = scratch("runtime");
+    let port = free_port();
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    fs::write(&file, config(port, "info", "")).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let run = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["-c", cfg]);
+        ssp(&all)
+    };
+
+    let status = json(&run(&["status", "--json"]));
+    assert_eq!(status["pid"], server.id());
+    assert_eq!(status["config"], cfg);
+    assert_eq!(status["log_level"], "info");
+    assert_eq!(status["reloads"]["count"], 0);
+    assert_eq!(status["limits"]["max_connections"], 4096);
+    assert!(status["rss_bytes"].as_u64().unwrap() > 0, "{status}");
+
+    // DNS through the server: a literal answers itself; port 9 refuses.
+    let answer = json(&run(&["dns", "lookup", "-4", "192.0.2.7", "--json"]));
+    assert_eq!(answer["answers"][0]["addrs"][0], "192.0.2.7");
+    assert_eq!(answer["answers"][0]["cache"], "miss");
+    assert_eq!(answer["answers"].as_array().unwrap().len(), 1, "{answer}");
+    let answer = json(&run(&["dns", "lookup", "-6", "192.0.2.7", "--json"]));
+    assert_eq!(answer["answers"].as_array().unwrap().len(), 1, "{answer}");
+    assert_eq!(answer["answers"][0]["family"], "ipv6", "{answer}");
+    let out = run(&["dns", "lookup", "name.test"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out).lines().count(), 2, "{}", stdout(&out));
+    assert!(
+        stdout(&out).starts_with("A    dns failed (cache: miss)"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&run(&["dns", "flush"])).starts_with("flushed "));
+
+    // A log level until the next reload.
+    assert_eq!(
+        stdout(&run(&["log", "level", "debug"])),
+        "debug (configured info, until the next reload)\n"
+    );
+    assert_eq!(json(&run(&["status", "--json"]))["log_level"], "debug");
+    misused(&["log", "level", "loud", "-c", cfg], "invalid value 'loud'");
+    // Going quieter is logged too, before it takes effect.
+    run(&["log", "level", "error"]);
+    assert_eq!(
+        read(&log).matches("log level changed").count(),
+        2,
+        "{}",
+        read(&log)
+    );
+    assert_eq!(stdout(&run(&["reload"])), "reloaded\n");
+    assert_eq!(stdout(&run(&["log", "level"])), "info\n");
+    // Setting the level in force changes nothing, and logs nothing.
+    run(&["log", "level", "info"]);
+    assert_eq!(read(&log).matches("log level changed").count(), 2);
+    let status = json(&run(&["status", "--json"]));
+    assert_eq!(status["reloads"]["count"], 1);
+    assert!(status["reloads"]["last_error"].is_null(), "{status}");
+
+    // Listing filters and closing by client.
+    let _client = open_udp_session(port, 7);
+    server.wait_until("the UDP session", || !stdout(&run(&["conns"])).is_empty());
+    let count = |args: &[&str]| {
+        let mut all = vec!["conns", "--json"];
+        all.extend(args);
+        json(&run(&all))["conns"].as_array().unwrap().len()
+    };
+    assert_eq!(count(&[]), 1);
+    assert_eq!(count(&["--tcp"]), 0);
+    assert_eq!(
+        count(&["--udp", "--peer", "127.0.0.1", "--sort", "traffic"]),
+        1
+    );
+    assert_eq!(count(&["--peer", "::ffff:127.0.0.1"]), 1);
+    assert_eq!(count(&["--peer", "127.0.0.2"]), 0);
+    assert_eq!(count(&["--target", "127.0.0.1:9"]), 1);
+    assert_eq!(count(&["--limit", "0"]), 0);
+    // A UDP session has no congestion control.
+    assert_eq!(count(&["--cc", "reno"]), 0);
+    misused(
+        &["conns", "--tcp", "--udp", "-c", cfg],
+        "cannot be used with",
+    );
+    misused(
+        &["conns", "--cc", "bbr", "--udp", "-c", cfg],
+        "cannot be used with",
+    );
+    let id = json(&run(&["conns", "--json"]))["conns"][0]["id"].clone();
+    assert_eq!(
+        stdout(&run(&["conns", "close", "--peer", "127.0.0.1"])),
+        format!("closed {id}\n")
+    );
+    fails(
+        &["conns", "close", "--peer", "127.0.0.1", "-c", cfg],
+        "no connection from 127.0.0.1",
+    );
+    misused(
+        &["conns", "close", "1", "--peer", "127.0.0.1", "-c", cfg],
+        "cannot be used with",
+    );
+    server.terminate();
+}
+
+#[test]
+fn run_serves_reloads_and_stops_on_sigterm() {
+    let dir = scratch("run");
+    let port = free_port();
+    let file = dir.join("config.toml");
+    let path = file.to_str().unwrap();
+    let socket = dir.join("control.sock");
+    let socket = socket.to_str().unwrap();
+    fs::write(&file, config(port, "warn", "")).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || Path::new(socket).exists());
+
+    let status = stdout(&ssp(&["status", "-c", path]));
+    assert!(status.starts_with("version "), "{status}");
+    assert!(
+        status.contains("tcp open=0 accepted=0 rejected: none"),
+        "{status}"
+    );
+    assert!(!status.contains("tcp cc"), "{status}");
+    let status = json(&ssp(&["status", "-c", path, "--json"]));
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(status["listen"][0], format!("127.0.0.1:{port}"));
+    assert_eq!(status["tcp"]["open"], 0);
+    // Every reason, in a fixed order, zeros included.
+    let reasons: Vec<&String> = status["tcp"]["rejected"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(reasons.len(), 7, "{status}");
+    assert!(!read(&log).contains("serving"), "info line at warn level");
+
+    // A UDP session to list and close.
+    let _client = open_udp_session(port, 5);
+    let mut listing = String::new();
+    server.wait_until("the UDP session", || {
+        listing = stdout(&ssp(&["conns", "-s", socket]));
+        !listing.is_empty()
+    });
+    assert!(listing.contains(" udp 127.0.0.1:"), "{listing}");
+    assert!(listing.contains("-> 127.0.0.1:9 "), "{listing}");
+    assert!(listing.contains(" session=0000000000000005"), "{listing}");
+    let id = listing.split_whitespace().next().unwrap();
+    let conns = json(&ssp(&["conns", "-s", socket, "--json"]));
+    assert_eq!(conns["conns"][0]["id"].to_string(), id);
+    assert_eq!(conns["conns"][0]["transport"], "udp");
+    assert_eq!(
+        stdout(&ssp(&["conns", "close", id, "-s", socket])),
+        format!("closed {id}\n")
+    );
+    fails(
+        &["conns", "close", id, "-s", socket],
+        &format!("no connection {id}"),
+    );
+    // More IDs than one request holds go in batches; a repeat counts once.
+    let ids: Vec<String> = (1_000_000..1_000_300_u64)
+        .chain([1_000_000])
+        .map(|id| id.to_string())
+        .collect();
+    let mut args = vec!["--json", "conns", "close", "-s", socket];
+    args.extend(ids.iter().map(String::as_str));
+    let out = ssp(&args);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let error = &json(&out)["error"];
+    assert_eq!(error["kind"], "failed", "{error}");
+    assert_eq!(error["unknown"].as_array().unwrap().len(), 300, "{error}");
+    assert_eq!(error["closed"], serde_json::json!([]), "{error}");
+
+    fs::write(&file, config(port, "info", "")).unwrap();
+    assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+    assert_eq!(
+        json(&ssp(&["reload", "-c", path, "--json"]))["reloaded"],
+        true
+    );
+    server.wait_until("the reload log line", || {
+        read(&log).contains("configuration reloaded")
+    });
+    server.terminate();
+    assert!(read(&log).contains("stopped"));
+    assert!(!Path::new(socket).exists());
+}

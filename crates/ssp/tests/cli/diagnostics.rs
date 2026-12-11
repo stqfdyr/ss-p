@@ -1,0 +1,303 @@
+//! `ssp probe` and `ssp doctor`.
+
+use std::{fs, path::Path, process::Command};
+
+use crate::{
+    PSK, Server, common::free_port, config, dns_responder, json, log_file, read, scratch, ssp,
+    stdout,
+};
+
+/// The status of doctor's check `name`, if it ran.
+fn check_status(report: &serde_json::Value, name: &str) -> Option<String> {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .map(|c| c["status"].as_str().unwrap().to_owned())
+}
+
+/// Doctor against a running server on `file`, whose level is info.
+fn doctor_follows_the_running_server(dir: &Path, file: &Path) {
+    let cfg = file.to_str().unwrap();
+    // Doctor: the server, the file it runs, the PSK's file mode.
+    let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+    let status = |name: &str| check_status(&report, name);
+    assert_eq!(status("config").as_deref(), Some("pass"), "{report}");
+    assert_eq!(status("psk").as_deref(), Some("pass"), "{report}");
+    assert_eq!(status("server").as_deref(), Some("pass"), "{report}");
+    assert_eq!(
+        status("config in force").as_deref(),
+        Some("pass"),
+        "{report}"
+    );
+    assert_eq!(status("dns").as_deref(), Some("pass"), "{report}");
+    assert_eq!(status("probe tcp"), None, "--no-probe");
+    assert_eq!(status("log level"), None, "{report}");
+    assert_eq!(report["fail"], 0);
+    // A temporary log level is not a file the server lags behind.
+    ssp(&["log", "level", "debug", "-c", cfg]);
+    let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+    let status = |name: &str| check_status(&report, name);
+    assert_eq!(status("log level").as_deref(), Some("warn"), "{report}");
+    assert_eq!(
+        status("config in force").as_deref(),
+        Some("pass"),
+        "{report}"
+    );
+    // Another file naming the same socket is not the one the server reloads.
+    let other = dir.join("other.toml");
+    fs::copy(file, &other).unwrap();
+    let report = json(&ssp(&[
+        "doctor",
+        "-c",
+        other.to_str().unwrap(),
+        "--no-probe",
+        "--json",
+    ]));
+    assert_eq!(
+        check_status(&report, "config in force").as_deref(),
+        Some("warn"),
+        "{report}"
+    );
+    assert!(
+        report
+            .to_string()
+            .contains("a reload re-reads its own file"),
+        "{report}"
+    );
+    assert_eq!(check_status(&report, "log level").as_deref(), Some("warn"));
+    ssp(&["log", "level", "info", "-c", cfg]);
+    fs::write(
+        file,
+        read(file).replace("level = \"info\"", "level = \"debug\""),
+    )
+    .unwrap();
+    let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+    assert!(
+        report
+            .to_string()
+            .contains("1 key(s) differ from the file (log.level)"),
+        "{report}"
+    );
+}
+
+#[test]
+fn probe_and_doctor_go_through_the_running_server() {
+    let dir = scratch("probe");
+    let port = free_port();
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let dns = dns_responder().to_string();
+    fs::write(&file, config(port, "info", "").replace("127.0.0.1:9", &dns)).unwrap();
+    fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+
+    let probed = json(&ssp(&["probe", "-c", cfg, "--target", &dns, "--json"]));
+    for transport in ["tcp", "udp"] {
+        assert_eq!(probed[transport]["ok"], true, "{probed}");
+        assert_eq!(probed[transport]["addrs"], serde_json::json!(["192.0.2.1"]));
+    }
+    assert_eq!(probed["server"], format!("127.0.0.1:{port}"));
+    let out = ssp(&["probe", "-c", cfg, "--target", &dns, "--udp"]);
+    assert_eq!(
+        stdout(&out)
+            .lines()
+            .skip(1)
+            .map(|l| l.split(':').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["tcp not probed", "udp ok"]
+    );
+
+    // A key the server does not know gets no answer at all.
+    let wrong = dir.join("wrong.toml");
+    fs::write(&wrong, read(&file).replace(PSK, "AAAAAAAAAAAAAAAAAAAAAA==")).unwrap();
+    let out = ssp(&[
+        "probe",
+        "-c",
+        wrong.to_str().unwrap(),
+        "--target",
+        &dns,
+        "--timeout",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let failed = json(&out);
+    assert_eq!(failed["tcp"]["ok"], false);
+    assert!(
+        failed["udp"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("PSK that does not match"),
+        "{failed}"
+    );
+
+    doctor_follows_the_running_server(&dir, &file);
+
+    server.terminate();
+    let out = ssp(&["doctor", "-c", cfg, "--no-probe"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("FAIL  server"), "{}", stdout(&out));
+}
+
+#[test]
+fn doctor_checks_who_can_open_the_psk() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("doctor-psk");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let psk = |mode| {
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+        check_status(&report, "psk").unwrap()
+    };
+    fs::write(&file, config(free_port(), "info", "")).unwrap();
+    assert_eq!(psk(0o600), "pass");
+    assert_eq!(psk(0o640), "warn");
+    assert_eq!(psk(0o620), "warn");
+    let key = dir.join("psk");
+    fs::write(
+        &file,
+        config(free_port(), "info", "").replace(&format!("psk = \"{PSK}\""), "psk_file = \"psk\""),
+    )
+    .unwrap();
+    fs::write(&key, PSK).unwrap();
+    for (mode, status) in [
+        (0o600, "pass"),
+        (0o400, "pass"),
+        (0o640, "warn"),
+        (0o604, "warn"),
+    ] {
+        fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(psk(0o644), status, "{mode:o}");
+    }
+    // A missing key file stops the server too, whoever runs doctor.
+    fs::remove_file(&key).unwrap();
+    let out = ssp(&["doctor", "-c", cfg, "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let report = json(&out);
+    assert_eq!(
+        check_status(&report, "psk").as_deref(),
+        Some("fail"),
+        "{report}"
+    );
+    assert_eq!(
+        check_status(&report, "probe").as_deref(),
+        Some("skip"),
+        "{report}"
+    );
+    // A non-regular psk_file (such as a FIFO) fails without hanging.
+    let fifo = dir.join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        &file,
+        config(free_port(), "info", "").replace(&format!("psk = \"{PSK}\""), "psk_file = \"fifo\""),
+    )
+    .unwrap();
+    let out = ssp(&["doctor", "-c", cfg, "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let report = json(&out);
+    assert_eq!(
+        check_status(&report, "psk").as_deref(),
+        Some("fail"),
+        "{report}"
+    );
+    assert!(
+        report.to_string().contains("not a regular file"),
+        "{report}"
+    );
+    assert_eq!(
+        check_status(&report, "probe").as_deref(),
+        Some("skip"),
+        "{report}"
+    );
+    let credential = "/run/credentials/ssp-test-none.service/psk";
+    fs::write(
+        &file,
+        read(&file).replace(
+            "psk_file = \"fifo\"",
+            &format!("psk_file = \"{credential}\""),
+        ),
+    )
+    .unwrap();
+    let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+    assert!(
+        report.to_string().contains("only while the unit runs"),
+        "{report}"
+    );
+    assert_eq!(check_status(&report, "psk").as_deref(), Some("skip"));
+}
+
+#[test]
+fn probe_explains_a_silent_or_closing_server() {
+    let dir = scratch("probe-fail");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    fs::write(&file, config(free_port(), "info", "")).unwrap();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closing_at = closing.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in closing.incoming() {
+            drop(stream);
+        }
+    });
+    let error = |server: &str| {
+        let out = ssp(&[
+            "probe",
+            "-c",
+            cfg,
+            "--tcp",
+            "--server",
+            server,
+            "--timeout",
+            "1",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(1));
+        json(&out)["tcp"]["error"].as_str().unwrap().to_owned()
+    };
+    let said = error(&silent.local_addr().unwrap().to_string());
+    assert!(said.starts_with("no reply within 1s"), "{said}");
+    let text = stdout(&ssp(&[
+        "probe",
+        "-c",
+        cfg,
+        "--tcp",
+        "--server",
+        &closing_at,
+        "--timeout",
+        "1",
+    ]));
+    assert!(text.contains("\ntcp failed: "), "{text}");
+    // A wildcard listen address is probed on loopback.
+    for (listen, server) in [
+        ("0.0.0.0:7", "127.0.0.1:7"),
+        ("[::]:7", "[::1]:7"),
+        ("192.0.2.7:7", "192.0.2.7:7"),
+    ] {
+        let listened = dir.join("listen.toml");
+        fs::write(
+            &listened,
+            config(7, "info", "").replace("127.0.0.1:7", listen),
+        )
+        .unwrap();
+        let listened = listened.to_str().unwrap();
+        let out = ssp(&["probe", "-c", listened, "--tcp", "--timeout", "1", "--json"]);
+        assert_eq!(json(&out)["server"], server, "{listen}");
+    }
+    let said = error(&closing_at);
+    assert!(
+        said.starts_with("the server closed the connection without a reply"),
+        "{said}"
+    );
+}
