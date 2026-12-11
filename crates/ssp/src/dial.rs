@@ -5,6 +5,12 @@
 //! alternate families and start every `fallback_delay`, or at once when the
 //! previous attempt failed; the first connection wins and the rest are
 //! dropped.
+//!
+//! Once every address has an attempt open, the same schedule starts a second
+//! attempt to each, oldest first. A lost SYN is resent by the kernel only
+//! after its 1 s initial RTO (RFC 6298); the second attempt sends a fresh one
+//! after `fallback_delay`. Beyond RFC 8305, which only moves on to other
+//! addresses, so a target with one address otherwise waits out the full RTO.
 
 use std::{
     collections::VecDeque, future::Future, io, net::SocketAddr, pin::pin, rc::Rc, time::Duration,
@@ -101,7 +107,12 @@ where
     let mut may_start = false;
     let mut delay_until: Option<Instant> = None;
     let mut next_at = Instant::now();
-    let mut attempts: JoinSet<io::Result<S>> = JoinSet::new();
+    let mut attempts = JoinSet::new();
+    // Addresses with a first attempt open and no second one yet, oldest
+    // first. With no fallback delay all start at once, and a second attempt
+    // at once would resend nothing late.
+    let mut retries: VecDeque<SocketAddr> = VecDeque::new();
+    let retry = !fallback_delay.is_zero();
     let mut last_error: Option<io::Error> = None;
     loop {
         if !may_start && delay_until.is_some_and(|t| Instant::now() >= t) {
@@ -113,9 +124,19 @@ where
             } else {
                 turn
             };
-            if let Some(addr) = queues[pick].pop_front() {
-                turn = 1 - pick;
-                attempts.spawn_local(connect(addr));
+            let next = match queues[pick].pop_front() {
+                Some(addr) => {
+                    turn = 1 - pick;
+                    if retry {
+                        retries.push_back(addr);
+                    }
+                    Some((addr, false))
+                }
+                None => retries.pop_front().map(|addr| (addr, true)),
+            };
+            if let Some((addr, second)) = next {
+                let attempt = connect(addr);
+                attempts.spawn_local(async move { (addr, second, attempt.await) });
                 next_at = Instant::now() + fallback_delay;
                 continue;
             }
@@ -124,7 +145,7 @@ where
         {
             return Err(last_error.unwrap_or_else(|| LookupError::NotFound.into()));
         }
-        let any_queued = queues.iter().any(|q| !q.is_empty());
+        let any_queued = queues.iter().any(|q| !q.is_empty()) || !retries.is_empty();
         tokio::select! {
             result = &mut preferred, if pending.0 => {
                 pending.0 = false;
@@ -152,8 +173,14 @@ where
             }
             Some(joined) = attempts.join_next(), if !attempts.is_empty() => {
                 match joined {
-                    Ok(Ok(stream)) => return Ok(stream),
-                    Ok(Err(e)) => last_error = Some(e),
+                    Ok((_, _, Ok(stream))) => return Ok(stream),
+                    Ok((addr, second, Err(e))) => {
+                        // A refused or unreachable address is not asked twice.
+                        if !second {
+                            retries.retain(|&a| a != addr);
+                        }
+                        last_error = Some(e);
+                    }
                     Err(e) => last_error = Some(io::Error::other(e)),
                 }
                 // A failure starts the next attempt at once.
@@ -190,12 +217,27 @@ mod tests {
         r.map(Arc::from)
     }
 
-    /// Runs `race` where connecting to an address takes `delay(addr)` ms and
-    /// succeeds if `ok(addr)`; returns the winner and the attempt order.
+    type Answer = (u64, Result<Vec<IpAddr>, LookupError>);
+
+    /// Runs `race` with a 100 ms fallback delay where connecting to an
+    /// address takes `delay(addr)` ms and succeeds if `ok(addr)`; returns
+    /// the winner and the attempt order.
     async fn run(
-        preferred: (u64, Result<Vec<IpAddr>, LookupError>),
-        other: (u64, Result<Vec<IpAddr>, LookupError>),
+        preferred: Answer,
+        other: Answer,
         delay: fn(IpAddr) -> u64,
+        ok: fn(IpAddr) -> bool,
+    ) -> (io::Result<IpAddr>, Vec<IpAddr>) {
+        run_with(100, preferred, other, move |ip, _| delay(ip), ok).await
+    }
+
+    /// `run` with the fallback delay in ms, and `delay` also given how many
+    /// attempts to the address came before.
+    async fn run_with(
+        fallback_ms: u64,
+        preferred: Answer,
+        other: Answer,
+        delay: impl Fn(IpAddr, usize) -> u64 + Copy + 'static,
         ok: fn(IpAddr) -> bool,
     ) -> (io::Result<IpAddr>, Vec<IpAddr>) {
         let order = Rc::new(RefCell::new(Vec::new()));
@@ -204,11 +246,12 @@ mod tests {
             after(preferred.0, preferred.1),
             Some(after(other.0, other.1)),
             1,
-            Duration::from_millis(100),
+            Duration::from_millis(fallback_ms),
             move |addr: SocketAddr| {
+                let before = log.borrow().iter().filter(|&&ip| ip == addr.ip()).count();
                 log.borrow_mut().push(addr.ip());
                 async move {
-                    sleep(Duration::from_millis(delay(addr.ip()))).await;
+                    sleep(Duration::from_millis(delay(addr.ip(), before))).await;
                     if ok(addr.ip()) {
                         Ok(addr.ip())
                     } else {
@@ -301,5 +344,90 @@ mod tests {
         ));
         assert_eq!(won.unwrap_err().to_string(), "refused");
         assert_eq!(order.len(), 2);
+    }
+
+    /// The first attempt to each address loses its SYN: it would connect
+    /// only after a long retransmission; a second attempt connects at once.
+    fn first_syn_lost(_: IpAddr, before: usize) -> u64 {
+        if before == 0 { 1000 } else { 5 }
+    }
+
+    #[test]
+    fn a_lone_address_is_tried_again_after_the_fallback_delay() {
+        let started = Instant::now();
+        let (won, order) = local(run_with(
+            100,
+            (0, Ok(vec![v6(1)])),
+            (0, Err(LookupError::NotFound)),
+            first_syn_lost,
+            |_| true,
+        ));
+        assert_eq!(won.unwrap(), v6(1));
+        assert_eq!(order, [v6(1), v6(1)]);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn second_attempts_come_after_every_address_oldest_first() {
+        let (won, order) = local(run_with(
+            100,
+            (0, Ok(vec![v6(1)])),
+            (0, Ok(vec![v4(1)])),
+            first_syn_lost,
+            |_| true,
+        ));
+        assert_eq!(won.unwrap(), v6(1));
+        assert_eq!(order, [v6(1), v4(1), v6(1)]);
+    }
+
+    #[test]
+    fn a_failed_address_is_not_tried_again() {
+        // v6(1) is refused at once; v4(1) hangs: only v4(1) gets a second try.
+        let (won, order) = local(run_with(
+            100,
+            (0, Ok(vec![v6(1)])),
+            (0, Ok(vec![v4(1)])),
+            |ip, before| if ip == v4(1) && before == 0 { 1000 } else { 5 },
+            |ip| ip == v4(1),
+        ));
+        assert_eq!(won.unwrap(), v4(1));
+        assert_eq!(order, [v6(1), v4(1), v4(1)]);
+        // Both refused: one attempt each, then the error.
+        let (won, order) = local(run_with(
+            100,
+            (0, Ok(vec![v6(1)])),
+            (0, Ok(vec![v4(1)])),
+            |_, _| 1,
+            |_| false,
+        ));
+        assert_eq!(won.unwrap_err().to_string(), "refused");
+        assert_eq!(order, [v6(1), v4(1)]);
+    }
+
+    #[test]
+    fn no_fallback_delay_means_no_second_attempts() {
+        let (won, order) = local(run_with(
+            0,
+            (0, Ok(vec![v6(1)])),
+            (0, Ok(vec![v4(1)])),
+            |ip, _| if ip == v6(1) { 50 } else { 30 },
+            |_| true,
+        ));
+        assert_eq!(won.unwrap(), v4(1));
+        assert_eq!(order, [v6(1), v4(1)]);
+    }
+
+    #[test]
+    fn each_address_gets_one_second_attempt() {
+        // Every attempt hangs past the test's patience: two per address, no more.
+        let (won, order) = local(run_with(
+            50,
+            (0, Ok(vec![v6(1)])),
+            (0, Ok(vec![v4(1)])),
+            |_, _| 400,
+            |ip| ip == v4(1),
+        ));
+        assert_eq!(won.unwrap(), v4(1));
+        assert_eq!(order, [v6(1), v4(1), v6(1), v4(1)]);
     }
 }
