@@ -46,9 +46,10 @@ const _: () = assert!(
     "ReadAhead::fill needs room for the largest chunk"
 );
 
-/// Bytes one relay direction moves before it yields: one full chunk. Both
-/// directions share a task, so a connection busy both ways holds the thread
-/// for up to two slices. The runtime is single-threaded, and tokio's per-task
+/// Bytes one relay direction moves before it yields: one full chunk. The
+/// check follows each write, so a direction moves under two slices between
+/// yields; both directions share a task, so a connection busy both ways holds
+/// the thread for under four. The runtime is single-threaded, and tokio's per-task
 /// budget (128 ready operations, some 4 MiB of relaying) would otherwise let a
 /// download whose sockets stay ready hold up every other connection, adding
 /// milliseconds to tens of milliseconds to their requests under load.
@@ -599,7 +600,8 @@ async fn pump_down(
     }
 }
 
-/// Counts the bytes a relay direction has moved since it last yielded.
+/// Counts the bytes a relay direction has moved since its last forced yield;
+/// waiting on a socket does not reset it.
 #[derive(Default)]
 struct Slice(usize);
 
