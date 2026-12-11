@@ -615,7 +615,7 @@ fn matches(entry: &Entry, filter: &RecordFilter, host: Option<&str>) -> bool {
         && filter.id.is_none_or(|id| entry.number("id") == Some(id))
 }
 
-/// `time #id peer target -> remote end up/down duration`.
+/// `time #id peer target -> remote connect ms end up/down duration`.
 fn record_line(text: &mut String, entry: &Entry) {
     let get = |key| visible(entry.get(key).unwrap_or("-"));
     let _ = write!(
@@ -628,6 +628,9 @@ fn record_line(text: &mut String, entry: &Entry) {
     );
     if let Some(remote) = entry.get("remote") {
         let _ = write!(text, " -> {}", visible(remote));
+    }
+    if let Some(ms) = entry.number("connect_ms") {
+        let _ = write!(text, " connect {ms} ms");
     }
     if let Some(end) = entry.get("end").map(visible) {
         let n = |key| entry.number(key).unwrap_or(0);
@@ -831,6 +834,29 @@ mod tests {
         assert_eq!(visible(r"a\u{202e}"), r"a\\u{202e}");
         let quoted = [("m".to_owned(), "say \"hi\" \\".to_owned())];
         assert_eq!(logfmt(&quoted), r#"m="say \"hi\" \\""#);
+    }
+
+    #[test]
+    fn a_record_shows_how_long_the_connect_took() {
+        let line = |record| {
+            let mut text = String::new();
+            record_line(&mut text, &read::parse(record).unwrap());
+            text
+        };
+        assert_eq!(
+            line(
+                "INFO tcp closed id=2 peer=192.0.2.7:1 target=a.test:443 \
+                 remote=198.51.100.1:443 connect_ms=142 up=0 down=0 duration_ms=1500 end=eof"
+            ),
+            "- #2 192.0.2.7:1 a.test:443 -> 198.51.100.1:443 connect 142 ms eof 0 B/0 B 1.5s\n"
+        );
+        assert_eq!(
+            line(
+                "INFO tcp closed id=3 peer=192.0.2.7:1 target=a.test:443 \
+                 connect_ms=5000 duration_ms=5000 end=dial error=\"timed out\""
+            ),
+            "- #3 192.0.2.7:1 a.test:443 connect 5000 ms dial 0 B/0 B 5.0s: timed out\n"
+        );
     }
 
     #[test]
