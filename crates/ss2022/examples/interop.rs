@@ -110,7 +110,7 @@ fn main() -> Result<()> {
                 &config,
                 format!(
                     "listen = [\"127.0.0.1:{port}\"]\nmethod = \"{method}\"\npsk = \"{encoded}\"\n\n\
-                     # The echo servers are on loopback.\n[route]\nblock_private = false\n"
+                     # The echo servers are on loopback.\n[outbound]\nblock_private = false\n"
                 ),
             )?;
             let _ssp = Guard(

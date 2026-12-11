@@ -50,7 +50,7 @@ pub(crate) enum LookupError {
     /// Too many lookups in flight.
     #[error("too many dns lookups")]
     Busy,
-    /// Every address is private and `route.block_private` is on.
+    /// Every address is private and `outbound.block_private` is on.
     #[error("private destination")]
     Forbidden,
 }

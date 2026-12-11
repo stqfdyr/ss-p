@@ -29,13 +29,6 @@ impl Target {
             Self::Domain(_, port) => *port,
         }
     }
-
-    pub(crate) fn set_port(&mut self, new: u16) {
-        match self {
-            Self::Ip(addr) => addr.set_port(new),
-            Self::Domain(_, port) => *port = new,
-        }
-    }
 }
 
 impl fmt::Display for Target {

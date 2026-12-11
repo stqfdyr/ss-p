@@ -76,7 +76,7 @@ fn config(port: u16, level: &str, extra: &str) -> String {
     format!(
         "listen = [\"127.0.0.1:{port}\"]\nmethod = \"{AES_128}\"\npsk = \"{PSK}\"\n\
          [control]\nsocket = \"control.sock\"\n[dns]\nservers = [\"127.0.0.1:9\"]\n\
-         [log]\nlevel = \"{level}\"\n[route]\nblock_private = false\n{extra}"
+         [log]\nlevel = \"{level}\"\n[outbound]\nblock_private = false\n{extra}"
     )
 }
 
@@ -342,11 +342,7 @@ fn errors_name_their_kind() {
     );
     // The default configuration is /etc/ssp/config.toml, or $SSP_CONFIG.
     let missing = "/nonexistent/config.toml";
-    for args in [
-        &["check"][..],
-        &["status"],
-        &["route", "trace", "a.test:80"],
-    ] {
+    for args in [&["check"][..], &["status"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
             .args(args)
             .env("SSP_CONFIG", missing)
@@ -411,8 +407,8 @@ fn commands_lists_every_command() {
     for name in [
         "run",
         "conns close",
-        "route trace",
-        "rule-set match",
+        "dns lookup",
+        "log top",
         "generate psk",
     ] {
         assert!(
@@ -457,7 +453,7 @@ fn fake_control(socket: &Path, second: Option<&'static str>) -> std::thread::Joi
         };
         let (stream, _) = listener.accept().unwrap();
         let ids = request(&stream)["ids"].clone();
-        let reply = serde_json::json!({"v": 1, "ok": {"closed": ids, "unknown": []}});
+        let reply = serde_json::json!({"v": 2, "ok": {"closed": ids, "unknown": []}});
         let reply = format!("{reply}\n");
         if let Some(answer) = second {
             (&stream).write_all(reply.as_bytes()).unwrap();
@@ -554,7 +550,7 @@ fn conns_close_names_what_earlier_batches_did() {
     server.join().unwrap();
 
     // The second batch was refused: not done.
-    let (out, server) = run(Some("{\"v\":1,\"error\":\"bad request\"}\n"));
+    let (out, server) = run(Some("{\"v\":2,\"error\":\"bad request\"}\n"));
     let error = &json(&out)["error"];
     assert_eq!(out.status.code(), Some(1), "{error}");
     assert_eq!(error["unconfirmed"], serde_json::json!([]), "{error}");
@@ -568,84 +564,15 @@ fn conns_close_names_what_earlier_batches_did() {
 }
 
 #[test]
-fn route_trace_arguments() {
-    let dir = scratch("route-trace");
-    let path = dir.join("c.toml");
-    fs::write(&path, config(free_port(), "info", "")).unwrap();
-    let cfg = path.to_str().unwrap();
-    misused(&["route"], "Usage: ssp route");
-    misused(
-        &["route", "bogus", "-c", cfg, "192.0.2.1:80"],
-        "unrecognized subcommand",
-    );
-    misused(&["route", "trace", "-c", cfg], "<TARGET>");
-    misused(
-        &["route", "trace", "-c", cfg, "192.0.2.1:80", "192.0.2.2:80"],
-        "192.0.2.2:80",
-    );
-    misused(
-        &["route", "trace", "-c", cfg, "--source", "x", "192.0.2.1:80"],
-        "invalid value 'x'",
-    );
-    misused(&["route", "trace", "-c", cfg, "192.0.2.1"], "use ip:port");
-    misused(
-        &[
-            "route",
-            "trace",
-            "-c",
-            cfg,
-            "--sniff",
-            "ftp",
-            "192.0.2.1:80",
-        ],
-        "use tls, http or quic",
-    );
-    let out = ssp(&["route", "trace", "-c", cfg, "--udp", "192.0.2.1:80"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(
-        stdout(&out).contains("   send to 192.0.2.1:80 "),
-        "{}",
-        stdout(&out)
-    );
-    let traced = json(&ssp(&[
-        "route",
-        "trace",
-        "-c",
-        cfg,
-        "--json",
-        "192.0.2.1:80",
-    ]));
-    assert_eq!(traced["outcome"], "direct");
-    assert_eq!(traced["verdict"], "direct to 192.0.2.1:80");
-    assert_eq!(traced["steps"], serde_json::json!(["final: direct"]));
-    assert_eq!(traced["warnings"], serde_json::json!([]));
-    assert_eq!(traced["plan"][0], "dial [192.0.2.1] (as_is)");
-}
-
-#[test]
-fn check_prints_warnings_and_rejects_invalid_files() {
+fn check_accepts_valid_files_and_rejects_invalid_ones() {
     let dir = scratch("check");
     let file = dir.join("config.toml");
     let path = file.to_str().unwrap();
     fs::write(&file, config(8388, "info", "")).unwrap();
     assert_eq!(stdout(&ssp(&["check", "-c", path])), "ok\n");
-    let remote = "cache_dir = \".\"\n[[route.rule_set]]\ntag = \"x\"\ntype = \"remote\"\n\
-                  url = \"http://127.0.0.1:9/x.srs\"\n";
-    fs::write(&file, config(8388, "info", remote)).unwrap();
-    let out = stdout(&ssp(&["check", "-c", path]));
-    assert!(
-        out.contains("warning: rule-set \"x\": downloaded without TLS"),
-        "{out}"
-    );
-    assert!(out.ends_with("ok\n"), "{out}");
-    let checked = json(&ssp(&["check", "-c", path, "--json"]));
-    assert!(
-        checked["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().unwrap().contains("downloaded without TLS")),
-        "{checked}"
+    assert_eq!(
+        json(&ssp(&["check", "-c", path, "--json"])),
+        serde_json::json!({})
     );
     // The default path, from the environment.
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
@@ -863,8 +790,8 @@ fn config_reads_and_edits_the_file() {
         "expected a string",
     );
     fails(
-        &["config", "set", "route.final", "proxy", "-c", cfg],
-        "use direct or block",
+        &["config", "set", "dns.strategy", "proxy", "-c", cfg],
+        "use as_is, prefer_ipv4",
     );
     fails(
         &["config", "set", "listen.x", "1", "-c", cfg],
@@ -1040,8 +967,8 @@ fn config_compares_with_and_reloads_the_running_server() {
         "config",
         "set",
         "--reload",
-        "route.final",
-        "block",
+        "dns.strategy",
+        "prefer_ipv4",
         "--json",
     ]));
     assert_eq!(
@@ -1053,12 +980,12 @@ fn config_compares_with_and_reloads_the_running_server() {
         "debug\n"
     );
     assert_eq!(
-        stdout(&run(&["config", "get", "--live", "route.final"])),
-        "block\n"
+        stdout(&run(&["config", "get", "--live", "dns.strategy"])),
+        "prefer_ipv4\n"
     );
     assert_eq!(stdout(&run(&["config", "diff"])), "no changes\n");
     let live = json(&run(&["config", "show", "--live", "--json"]));
-    assert_eq!(live["config"]["route"]["final"], "block");
+    assert_eq!(live["config"]["dns"]["strategy"], "prefer_ipv4");
     assert!(!live.to_string().contains(PSK));
     // A file that would not load: the diff says so and fails.
     fs::write(&file, read(&file).replace(AES_128, AES_256)).unwrap();
@@ -1264,8 +1191,6 @@ fn access_records_tell_what_became_of_each_destination() {
     );
     for (key, want) in [
         ("target", dns.as_str()),
-        ("rule", "final"),
-        ("action", "direct"),
         ("remote", dns.as_str()),
         ("end", "eof"),
     ] {
@@ -1285,12 +1210,7 @@ fn access_records_tell_what_became_of_each_destination() {
         routed["peer"].as_str().unwrap().split(':').next(),
         Some("127.0.0.1")
     );
-    for (key, want) in [
-        ("target", dns.as_str()),
-        ("rule", "final"),
-        ("action", "direct"),
-        ("remote", dns.as_str()),
-    ] {
+    for (key, want) in [("target", dns.as_str()), ("remote", dns.as_str())] {
         assert_eq!(routed[key], want, "{key}: {routed}");
     }
     // A session's record comes when it ends.
@@ -1353,20 +1273,20 @@ fn log_reads_back(log: &Path, tcp: &serde_json::Value, routed: &serde_json::Valu
 }
 
 /// A log in both formats, as a server that changed `[log] format` leaves it.
-const ANALYSED: &str = r#"WARN rule-set download failed tag=ads error="untimed"
+const ANALYSED: &str = r#"WARN dns server failed server=ads error="untimed"
 WARN b untimed
 WARN a untimed
 2026-12-08T01:00:00Z INFO serving listen=[::1]:18885
 2026-12-08T01:10:00Z INFO stats interval_s=600 tcp_open=3 tcp_new=10 udp_open=1 udp_new=2 up=1000 down=50000 tcp_rejected="auth=2" udp_rejected=none rss=10485760
 {"time":"2026-12-08T01:20:00Z","level":"info","msg":"stats","interval_s":600,"tcp_open":5,"tcp_new":4,"udp_open":0,"udp_new":0,"up":24,"down":1024,"tcp_rejected":"auth=1 limit=1","udp_rejected":"none","rss":20971520}
-2026-12-08T01:30:00Z INFO tcp closed id=1 peer=192.0.2.7:5000 target=example.com:443 protocol=tls sniffed=www.example.com rule=0 action=direct remote=203.0.113.1:443 connect_ms=12 up=100 down=2000 duration_ms=1500 end=eof
-2026-12-08T01:31:00Z INFO tcp closed id=2 peer=192.0.2.7:5001 target=bad.test:443 rule=final action=direct up=0 down=0 duration_ms=5 end=dial error="no address"
-2026-12-08T01:31:30Z WARN rule-set download failed tag=ads error="timed out"
-{"time":"2026-12-08T01:32:00Z","level":"info","msg":"tcp closed","id":3,"peer":"[2001:db8::2]:6000","target":"203.0.113.9:80","rule":"1","action":"block","up":0,"down":0,"duration_ms":0,"end":"rule"}
+2026-12-08T01:30:00Z INFO tcp closed id=1 peer=192.0.2.7:5000 target=example.com:443 remote=203.0.113.1:443 connect_ms=12 up=100 down=2000 duration_ms=1500 end=eof
+2026-12-08T01:31:00Z INFO tcp closed id=2 peer=192.0.2.7:5001 target=bad.test:443 up=0 down=0 duration_ms=5 end=dial error="no address"
+2026-12-08T01:31:30Z WARN dns server failed server=ads error="timed out"
+{"time":"2026-12-08T01:32:00Z","level":"info","msg":"tcp closed","id":3,"peer":"[2001:db8::2]:6000","target":"203.0.113.9:80","up":0,"down":0,"duration_ms":0,"end":"aborted"}
 not a record
-2026-12-08T01:42:00Z WARN rule-set download failed tag=ads error="dns failed"
-2026-12-08T01:05:00Z WARN rule-set download failed tag=ads error="early"
-2026-12-08T01:33:00Z INFO udp routed id=4 peer=192.0.2.7:5002 target=dns.test:53 rule=final action=direct remote=203.0.113.53:53
+2026-12-08T01:42:00Z WARN dns server failed server=ads error="dns failed"
+2026-12-08T01:05:00Z WARN dns server failed server=ads error="early"
+2026-12-08T01:33:00Z INFO udp routed id=4 peer=192.0.2.7:5002 target=dns.test:53 remote=203.0.113.53:53
 2026-12-08T01:50:00Z ERROR control socket failed
 2026-12-08T02:05:00Z INFO stats interval_s=600 tcp_open=0 tcp_new=1 udp_open=0 udp_new=0 up=1 down=2 tcp_rejected=none udp_rejected=none rss=10485760
 "#;
@@ -1443,7 +1363,7 @@ fn log_stats_and_top_read_both_formats() {
             .map(|r| r["key"].as_str().unwrap().to_owned())
             .collect()
     };
-    assert_eq!(keys(&top), ["www.example.com", "203.0.113.9", "bad.test"]);
+    assert_eq!(keys(&top), ["example.com", "203.0.113.9", "bad.test"]);
     assert_eq!(
         (&top["rows"][0]["up"], &top["rows"][0]["down"]),
         (&100.into(), &2000.into())
@@ -1477,8 +1397,7 @@ fn log_conns_and_errors_read_both_formats() {
         (&["--peer", "::ffff:192.0.2.7"], &[1, 2]),
         (&["--host", "EXAMPLE"], &[1]),
         (&["--host", "443"], &[]),
-        (&["--end", "rule,eof"], &[1, 3]),
-        (&["--rule", "final"], &[2]),
+        (&["--end", "aborted,eof"], &[1, 3]),
         (&["--id", "3"], &[3]),
         (&["-n", "1"], &[3]),
         (
@@ -1499,7 +1418,7 @@ fn log_conns_and_errors_read_both_formats() {
     ]));
     assert_eq!(
         text,
-        "2026-12-08 01:31:00 #2 192.0.2.7:5001 bad.test:443 rule=final direct dial 0 B/0 B 0.0s: no address\n"
+        "2026-12-08 01:31:00 #2 192.0.2.7:5001 bad.test:443 dial 0 B/0 B 0.0s: no address\n"
     );
 
     // Untimed lines count without a range; ties go by level, then message;
@@ -1508,8 +1427,8 @@ fn log_conns_and_errors_read_both_formats() {
     assert_eq!(
         errors["problems"],
         serde_json::json!([
-            {"level": "warn", "msg": "rule-set download failed", "count": 4,
-             "first": 1_796_691_900, "last": 1_796_694_120, "example": "tag=ads error=\"dns failed\""},
+            {"level": "warn", "msg": "dns server failed", "count": 4,
+             "first": 1_796_691_900, "last": 1_796_694_120, "example": "server=ads error=\"dns failed\""},
             {"level": "error", "msg": "control socket failed", "count": 1,
              "first": 1_796_694_600, "last": 1_796_694_600, "example": ""},
             {"level": "warn", "msg": "a untimed", "count": 1,
@@ -1522,7 +1441,7 @@ fn log_conns_and_errors_read_both_formats() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 5, "{text}");
     assert!(
-        lines[1].ends_with(r#"rule-set download failed  [tag=ads error="dns failed"]"#),
+        lines[1].ends_with(r#"dns server failed  [server=ads error="dns failed"]"#),
         "{text}"
     );
     assert!(lines[2].ends_with(" control socket failed"), "{text}");
@@ -1581,7 +1500,7 @@ fn log_analysis_reads_the_journal_through_journalctl() {
     // What `journalctl --output json` prints: ssp's lines without time,
     // one that is not ssp's, and a message journald kept as bytes.
     let records = [
-        r#"{"MESSAGE":"INFO tcp closed id=9 peer=192.0.2.1:1 target=a.test:443 rule=final action=direct up=1 down=2 duration_ms=3 end=eof","PRIORITY":"6","__REALTIME_TIMESTAMP":"1796691600000000"}"#,
+        r#"{"MESSAGE":"INFO tcp closed id=9 peer=192.0.2.1:1 target=a.test:443 up=1 down=2 duration_ms=3 end=eof","PRIORITY":"6","__REALTIME_TIMESTAMP":"1796691600000000"}"#,
         r#"{"MESSAGE":"Started ssp.service - Shadowsocks 2022 server.","PRIORITY":"6","__REALTIME_TIMESTAMP":"1796691600000001"}"#,
         r#"{"MESSAGE":[69,82,82,79,82,32,98,97,100,32,255],"PRIORITY":"3","__REALTIME_TIMESTAMP":"1796691600000002"}"#,
     ];
@@ -1959,15 +1878,7 @@ fn runtime_commands_ask_the_running_server() {
     let port = free_port();
     let file = dir.join("config.toml");
     let cfg = file.to_str().unwrap();
-    fs::write(
-        dir.join("local.json"),
-        r#"{"version":3,"rules":[{"ip_cidr":"192.0.2.0/24"}]}"#,
-    )
-    .unwrap();
-    let sets = "[[route.rules]]\nrule_set = \"local\"\naction = \"reject\"\n\
-                [[route.rule_set]]\ntag = \"local\"\ntype = \"local\"\npath = \"local.json\"\n\
-                [[route.rule_set]]\ntag = \"inl\"\ntype = \"inline\"\nrules = [{ domain = [\"a.test\"] }]\n";
-    fs::write(&file, config(port, "info", sets)).unwrap();
+    fs::write(&file, config(port, "info", "")).unwrap();
     let (log, _) = log_file(&dir);
     let mut server = Server::start(&file, &log, None);
     server.wait_until("the control socket", || dir.join("control.sock").exists());
@@ -1984,89 +1895,6 @@ fn runtime_commands_ask_the_running_server() {
     assert_eq!(status["reloads"]["count"], 0);
     assert_eq!(status["limits"]["max_connections"], 4096);
     assert!(status["rss_bytes"].as_u64().unwrap() > 0, "{status}");
-
-    // Rule-sets: what each is, and a forced reread.
-    let sets = json(&run(&["rule-set", "status", "--json"]));
-    assert_eq!(sets["rule_sets"][0]["kind"], "local");
-    assert_eq!(sets["rule_sets"][0]["rules"], 1);
-    assert_eq!(sets["rule_sets"][1]["kind"], "inline");
-    assert!(sets["rule_sets"][0]["loaded_at"].is_u64(), "{sets}");
-    // A request refused for one tag starts no check of the others.
-    fails(
-        &["rule-set", "update", "local", "inl", "-c", cfg],
-        "inline: nothing to update",
-    );
-    for _ in 0..20 {
-        std::thread::sleep(Duration::from_millis(25));
-        let sets = json(&run(&["rule-set", "status", "--json"]));
-        assert!(sets["rule_sets"][0]["checked_at"].is_null(), "{sets}");
-    }
-    assert_eq!(
-        stdout(&run(&["rule-set", "update"])),
-        "local updated rules=1 entries=1\n"
-    );
-    let sets = json(&run(&["rule-set", "status", "--json"]));
-    assert_eq!(sets["rule_sets"][0]["last_result"], "updated");
-    // A failed check is printed, and fails the command.
-    let good = fs::read(dir.join("local.json")).unwrap();
-    fs::write(dir.join("local.json"), "{").unwrap();
-    let out = run(&["rule-set", "update", "local"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stdout(&out).starts_with("local failed rules=1 entries=1: "),
-        "{}",
-        stdout(&out)
-    );
-    fs::write(dir.join("local.json"), &good).unwrap();
-
-    // A forced update answers with a check begun after it, not with one
-    // already running: the poll is held reading a FIFO swapped in for the
-    // file, and the update arrives meanwhile.
-    let path = dir.join("local.json");
-    let fifo = dir.join("fifo");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::rename(&fifo, &path).unwrap();
-    // Opening the write end waits for the poll to open the read end; on a
-    // thread, so that a poll that never comes fails the test, not hangs it.
-    let (opened, writer) = std::sync::mpsc::channel();
-    let fifo_path = path.clone();
-    std::thread::spawn(move || {
-        let _ = opened.send(fs::File::options().write(true).open(&fifo_path));
-    });
-    let mut writer = writer
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the poll opens the FIFO")
-        .unwrap();
-    fs::write(dir.join("next.json"), &good).unwrap();
-    fs::rename(dir.join("next.json"), &path).unwrap();
-    // Requests are taken in the order they come: once a later one is
-    // answered, the update has kicked.
-    let mut update = std::os::unix::net::UnixStream::connect(dir.join("control.sock")).unwrap();
-    std::io::Write::write_all(
-        &mut update,
-        b"{\"v\":1,\"op\":\"update-rule-sets\",\"tags\":[\"local\"]}\n",
-    )
-    .unwrap();
-    assert!(run(&["rule-set", "status"]).status.success());
-    std::io::Write::write_all(&mut writer, b"{").unwrap();
-    drop(writer);
-    let mut reply = String::new();
-    std::io::Read::read_to_string(&mut update, &mut reply).unwrap();
-    assert!(reply.contains(r#""result":"updated""#), "{reply}");
-    fails(
-        &["rule-set", "update", "inl", "-c", cfg],
-        "inline: nothing to update",
-    );
-    fails(
-        &["rule-set", "update", "nope", "-c", cfg],
-        "no rule-set \"nope\"",
-    );
 
     // DNS through the server: a literal answers itself; port 9 refuses.
     let answer = json(&run(&["dns", "lookup", "-4", "192.0.2.7", "--json"]));
@@ -2109,21 +1937,6 @@ fn runtime_commands_ask_the_running_server() {
     let status = json(&run(&["status", "--json"]));
     assert_eq!(status["reloads"]["count"], 1);
     assert!(status["reloads"]["last_error"].is_null(), "{status}");
-
-    // Tracing inside the server, with the rules in force.
-    let traced = json(&run(&[
-        "route",
-        "trace",
-        "--live",
-        "--json",
-        "192.0.2.1:80",
-    ]));
-    assert_eq!(traced["outcome"], "reject");
-    assert_eq!(traced["steps"][0], "rules[0] reject default");
-    misused(
-        &["route", "trace", "-s", "x.sock", "192.0.2.1:80"],
-        "add --live",
-    );
 
     // Listing filters and closing by client.
     let _client = open_udp_session(port, 7);
@@ -2257,22 +2070,11 @@ fn under_journald_lines_carry_their_priority() {
     let dir = scratch("journal");
     let file = dir.join("config.toml");
     let path = file.to_str().unwrap();
-    let remote = "cache_dir = \".\"\n[[route.rule_set]]\ntag = \"x\"\ntype = \"remote\"\n\
-                  url = \"http://127.0.0.1:9/x.srs\"\n";
-    fs::write(&file, config(free_port(), "info", remote)).unwrap();
+    fs::write(&file, config(free_port(), "info", "")).unwrap();
     let (log, stream) = log_file(&dir);
     let mut server = Server::start(&file, &log, Some(&stream));
     server.wait_until("the serving line", || read(&log).contains("serving"));
     let socket = dir.join("control.sock");
-    // No copy and no download: nothing was ever loaded.
-    let sets = json(&ssp(&[
-        "rule-set",
-        "status",
-        "--json",
-        "-s",
-        socket.to_str().unwrap(),
-    ]));
-    assert!(sets["rule_sets"][0]["loaded_at"].is_null(), "{sets}");
     // A syntax error spans several lines; the event stays one entry.
     fs::write(&file, "listen = [").unwrap();
     assert_eq!(
@@ -2285,14 +2087,7 @@ fn under_journald_lines_carry_their_priority() {
     server.terminate();
     let text = read(&log);
     assert!(text.contains("<6>INFO serving listen="), "{text}");
-    assert!(text.contains("<4>WARN rule-set \"x\""), "{text}");
     assert!(text.contains("<3>ERROR reload failed"), "{text}");
-    // A set not downloaded yet is news, not a problem.
-    assert!(
-        text.contains("<6>INFO rule-set downloading; matching nothing until it arrives tag=x"),
-        "{text}"
-    );
-    assert!(!text.contains("not downloaded"), "{text}");
     assert!(
         text.contains("<3>ERROR reload failed, keeping the running configuration error=\"parse: ")
             && text.contains("\\n1 | listen = [\\n"),
@@ -2300,20 +2095,6 @@ fn under_journald_lines_carry_their_priority() {
     );
     // No timestamps: journald adds its own.
     assert!(text.lines().all(|line| line.starts_with('<')), "{text}");
-
-    // `ssp check` runs as ExecStartPre; its warnings go to stdout.
-    fs::write(&file, config(free_port(), "info", remote)).unwrap();
-    fs::write(&log, "").unwrap();
-    let status = Command::new(env!("CARGO_BIN_EXE_ssp"))
-        .args(["check", "-c", path])
-        .env("JOURNAL_STREAM", &stream)
-        .stdout(fs::File::options().append(true).open(&log).unwrap())
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let text = read(&log);
-    assert!(text.starts_with("<4>warning: rule-set \"x\""), "{text}");
-    assert!(text.ends_with("\nok\n"), "{text}");
 
     // Errors printed on the way out: every line of a multi-line one.
     fs::write(&file, "listen = [").unwrap();
@@ -2341,100 +2122,4 @@ fn under_journald_lines_carry_their_priority() {
             "{stream}: {text}"
         );
     }
-}
-
-#[test]
-fn rule_set_tools() {
-    let dir = scratch("rule-set");
-    let source = dir.join("set.json");
-    fs::write(
-        &source,
-        r#"{"version":3,"rules":[{"domain_suffix":"example.com"},{"ip_cidr":"10.0.0.0/8"}]}"#,
-    )
-    .unwrap();
-    let source = source.to_str().unwrap();
-    let out = ssp(&["rule-set", "compile", source]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let binary = dir.join("set.srs");
-    let binary = binary.to_str().unwrap();
-    let decompiled = dir.join("back.json");
-    let out = ssp(&[
-        "rule-set",
-        "decompile",
-        "-o",
-        decompiled.to_str().unwrap(),
-        binary,
-    ]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(
-        fs::read_to_string(&decompiled)
-            .unwrap()
-            .contains("example.com")
-    );
-    for (path, target, expected) in [
-        (binary, "www.example.com", "match rules[0]"),
-        (binary, "::ffff:10.1.2.3", "match rules[1]"),
-        (source, "10.1.2.3", "match rules[1]"),
-        (binary, "example.org", "no match"),
-    ] {
-        let out = ssp(&["rule-set", "match", path, target]);
-        assert_eq!(stdout(&out).trim(), expected, "{path} {target}");
-    }
-    let out = ssp(&[
-        "rule-set",
-        "match",
-        "-f",
-        "binary",
-        binary,
-        "www.example.com",
-    ]);
-    assert_eq!(stdout(&out).trim(), "match rules[0]");
-    fails(
-        &["rule-set", "match", "-f", "source", binary, "a.com"],
-        "rule-set JSON",
-    );
-    assert_eq!(
-        json(&ssp(&[
-            "rule-set",
-            "match",
-            binary,
-            "www.example.com",
-            "--json"
-        ]))["matched"],
-        serde_json::json!([0])
-    );
-    assert_eq!(
-        json(&ssp(&[
-            "rule-set",
-            "match",
-            binary,
-            "example.org",
-            "--json"
-        ]))["matched"],
-        serde_json::json!([])
-    );
-    misused(
-        &["rule-set", "match", "-f", "text", binary, "a.com"],
-        "invalid value 'text'",
-    );
-    misused(
-        &["rule-set", "compile", "-f", "source", source],
-        "unexpected argument '-f'",
-    );
-    misused(
-        &["rule-set", "decompile", "-f", "binary", binary],
-        "unexpected argument '-f'",
-    );
-    misused(
-        &["rule-set", "match", "-o", "x", binary, "a.com"],
-        "unexpected argument '-o'",
-    );
-    fails(
-        &[
-            "rule-set",
-            "compile",
-            &dir.join("missing.json").to_string_lossy(),
-        ],
-        "missing.json",
-    );
 }

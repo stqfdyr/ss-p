@@ -3,16 +3,16 @@
 [![CI](https://github.com/stqfdyr/ss-p/actions/workflows/ci.yml/badge.svg)](https://github.com/stqfdyr/ss-p/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-Rust 实现的 Shadowsocks 2022（[SIP022](https://github.com/Shadowsocks-NET/shadowsocks-specs/blob/main/2022-1-shadowsocks-2022-edition.md)）单用户服务端，支持规则分流，仅面向 Linux。
+Rust 实现的 Shadowsocks 2022（[SIP022](https://github.com/Shadowsocks-NET/shadowsocks-specs/blob/main/2022-1-shadowsocks-2022-edition.md)）单用户服务端，直连出站，仅面向 Linux。
 
 ## 特性
 
 - 协议：`2022-blake3-aes-128-gcm` 与 `2022-blake3-aes-256-gcm`，支持 TCP 与 UDP；握手失败静默保持后 RST。
-- 分流：兼容 sing-box 格式的路由规则与规则集（JSON / `.srs` v1–v5），支持 TLS、HTTP、QUIC 嗅探；默认拒绝非公网出站地址。
+- 出站：直连，默认拒绝非公网目的地址。
 - DNS：内置解析器与缓存，支持 stale、负缓存与 Happy Eyeballs。
-- 运维：热重载、控制 socket、状态/连接/路由追踪/诊断命令、结构化日志与日志分析、systemd 沙箱单元。
+- 运维：热重载、控制 socket、状态/连接/DNS/诊断命令、结构化日志与日志分析、systemd 沙箱单元。
 
-不计划支持：chacha20、SIP023 多用户、UDP over TCP、多路复用、代理出站。
+不计划支持：chacha20、SIP023 多用户、UDP over TCP、多路复用、规则分流、代理出站。
 
 ## 安装
 
@@ -52,8 +52,6 @@ ssp run -c config.toml
 ssp run / check / reload              # 运行、校验配置、热重载
 ssp status / conns                    # 服务状态与活跃连接
 ssp config show|get|set|diff          # 查看、修改配置或对比生效差异
-ssp route trace <目标>                # 追踪目的地址命中的规则
-ssp rule-set status|update            # 规则集状态与更新
 ssp dns lookup|flush                  # DNS 缓存查询与清空
 ssp log level|stats|top|conns|errors  # 调整日志级别或分析日志
 ssp probe / doctor / share            # 自检、诊断与生成 ss:// 链接
@@ -73,4 +71,4 @@ cargo xtask ci
 
 [GPL-3.0-or-later](LICENSE)。
 
-实现时参照了 [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) 与 [sing-box](https://github.com/SagerNet/sing-box)。ss-p 读写 sing-box 的规则与规则集格式，但与 sing-box 项目没有关联，也未经其认可。
+实现时参照了 [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) 与 [sing-box](https://github.com/SagerNet/sing-box)。ss-p 与 sing-box 项目没有关联，也未经其认可。

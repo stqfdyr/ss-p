@@ -362,14 +362,14 @@ mod tests {
         assert_eq!(entry.get("empty"), Some(""));
         assert_eq!(entry.number("up"), Some(0));
         // Under journald: no time; a message without fields.
-        let entry = parse("WARN rule-set file is gone; keeping the rules in force").unwrap();
+        let entry = parse("WARN reload failed, keeping the running configuration").unwrap();
         assert_eq!((entry.time, entry.level), (None, LogLevel::Warn));
         assert_eq!(
             entry.msg,
-            "rule-set file is gone; keeping the rules in force"
+            "reload failed, keeping the running configuration"
         );
         assert_eq!(entry.fields, Vec::<(String, String)>::new());
-        for other in ["", "ok", "1 | listen = [", "warning: rule-set \"x\": y"] {
+        for other in ["", "ok", "1 | listen = [", "warning: config \"x\": y"] {
             assert_eq!(parse(other), None, "{other}");
         }
     }

@@ -38,7 +38,7 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Serve; SIGHUP or `ssp reload` re-reads the configuration
     Run(ConfigArg),
-    /// Validate the configuration and print its warnings
+    /// Validate the configuration
     Check(ConfigArg),
     /// Print the configuration in one layout, comments kept
     Format {
@@ -57,7 +57,7 @@ pub(crate) enum Command {
     Status(ControlArgs),
     /// Send a DNS query through the local server with its PSK, as a client would, over TCP and UDP
     Probe(ProbeArgs),
-    /// Check the configuration, the PSK file, the running server, rule-sets, DNS, and probe
+    /// Check the configuration, the PSK file, the running server, DNS, and probe
     Doctor {
         #[command(flatten)]
         config: ConfigArg,
@@ -80,12 +80,6 @@ pub(crate) enum Command {
     /// The running server's log level, and what its log says
     #[command(subcommand)]
     Log(LogCommand),
-    /// Routing rules
-    #[command(subcommand)]
-    Route(RouteCommand),
-    /// sing-box rule-set files
-    #[command(subcommand)]
-    RuleSet(RuleSetCommand),
     /// The ss:// link (SIP002) clients import; the PSK hidden unless --reveal
     Share(ShareArgs),
     /// Keys
@@ -143,14 +137,6 @@ pub(crate) struct ConfigArg {
         default_value = DEFAULT_CONFIG
     )]
     pub(crate) config: PathBuf,
-}
-
-fn target(text: &str) -> Result<String, String> {
-    ssp::trace::check_target(text).map(|()| text.to_owned())
-}
-
-fn sniff(text: &str) -> Result<String, String> {
-    ssp::trace::check_sniff(text).map(|()| text.to_owned())
 }
 
 /// `ssp share`.
@@ -273,15 +259,15 @@ pub(crate) enum ConnsAction {
     },
 }
 
-const KEY_HELP: &str = "Key path: tcp.idle_timeout, route.rules[0].action";
-const VALUE_HELP: &str = "A TOML value (5, true, [\"a\", \"b\"], { action = \"reject\" }); \
+const KEY_HELP: &str = "Key path: tcp.idle_timeout, dns.servers[0]";
+const VALUE_HELP: &str = "A TOML value (5, true, [\"a\", \"b\"]); \
                           other text is a string (10s). At an index one past the end of an \
                           array, appended. - reads it from a pipe, keeping a PSK off the \
                           command line";
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
-    /// Every value, defaults filled in and marked (rule-set entries as written); the PSK as a short hash
+    /// Every value, defaults filled in and marked; the PSK as a short hash
     Show {
         #[command(flatten)]
         control: ControlArgs,
@@ -327,7 +313,7 @@ pub(crate) enum ConfigCommand {
         #[arg(help = KEY_HELP)]
         key: String,
     },
-    /// What a reload would change: the running server's values against the file's, as written; the contents of the PSK file and of local rule-set files are not compared
+    /// What a reload would change: the running server's values against the file's, as written; the contents of the PSK file are not compared
     Diff(ControlArgs),
 }
 
@@ -368,11 +354,11 @@ pub(crate) enum LogCommand {
         #[arg(long, value_name = "SPAN", default_value = "1h", value_parser = span)]
         every: Duration,
     },
-    /// The busiest or most failing destinations, clients, rules or errors, from access records
+    /// The busiest or most failing destinations, clients or errors, from access records
     Top {
         #[command(flatten)]
         source: LogSource,
-        /// What to group by; host is the sniffed name, else the requested one
+        /// What to group by; host is the destination without its port
         #[arg(long, value_enum, default_value_t = TopBy::Host)]
         by: TopBy,
         /// What to rank by
@@ -425,16 +411,13 @@ pub(crate) struct LogSource {
 /// Which access records `ssp log conns` shows.
 #[derive(Debug, Args)]
 pub(crate) struct RecordFilter {
-    /// Requested (without its port) or sniffed host name containing this, any case
+    /// Destination host (without its port) containing this, any case
     #[arg(long)]
     pub(crate) host: Option<String>,
     /// From this client IP
     #[arg(long, value_name = "IP")]
     pub(crate) peer: Option<std::net::IpAddr>,
-    /// Decided by this rule: its index, or final
-    #[arg(long)]
-    pub(crate) rule: Option<String>,
-    /// TCP: ended this way (eof, idle, rule, dial, error, aborted); repeat or comma-separate
+    /// TCP: ended this way (eof, idle, dial, error, aborted); repeat or comma-separate
     #[arg(long, value_delimiter = ',', conflicts_with = "failed")]
     pub(crate) end: Vec<String>,
     /// Only those that failed: TCP ended in dial or error; UDP not sent
@@ -450,8 +433,6 @@ pub(crate) enum TopBy {
     Host,
     Target,
     Peer,
-    Rule,
-    Action,
     Remote,
     End,
     Error,
@@ -488,75 +469,6 @@ fn when(text: &str) -> Result<u64, String> {
         "use a duration before now (30m, 24h) or a UTC time (2026-12-08T01:00, 2026-12-08 01:00:00)"
             .to_owned()
     })
-}
-
-#[derive(Debug, Subcommand)]
-pub(crate) enum RouteCommand {
-    /// The rules a destination goes through: offline with the rule-sets on disk, or --live
-    Trace {
-        #[command(flatten)]
-        control: ControlArgs,
-        /// Ask the running server: the rules, rule-sets and DNS cache in force
-        #[arg(long)]
-        live: bool,
-        /// Trace a UDP datagram instead of a TCP connection
-        #[arg(long)]
-        udp: bool,
-        /// Client address the source_* rules see
-        #[arg(long, value_name = "IP:PORT")]
-        source: Option<std::net::SocketAddr>,
-        /// What a sniff would find: tls, http or quic, optionally with :domain
-        #[arg(long, value_name = "PROTOCOL[:DOMAIN]", value_parser = sniff)]
-        sniff: Option<String>,
-        /// Destination: ip:port, [ipv6]:port or domain:port
-        #[arg(value_parser = target)]
-        target: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub(crate) enum RuleSetCommand {
-    /// Compile a source (JSON) rule-set to binary (.srs), as sing-box does
-    Compile {
-        /// Output file; default: the source with .srs for .json
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Source rule-set (JSON)
-        source: PathBuf,
-    },
-    /// Decompile a binary (.srs) rule-set to source (JSON)
-    Decompile {
-        /// Output file; default: the binary with .json for .srs
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Binary rule-set (.srs)
-        binary: PathBuf,
-    },
-    /// Which top-level rules of a rule-set match a domain or an address
-    Match {
-        /// Format of the file; default: binary for .srs, else source
-        #[arg(short, long)]
-        format: Option<RuleSetFormat>,
-        /// Rule-set file, source or binary
-        rule_set: PathBuf,
-        /// Domain or IP address
-        target: String,
-    },
-    /// Rule-sets of the running server: source, rules, last and next check
-    Status(ControlArgs),
-    /// Download remote rule-sets and reread local ones now; waits for each
-    Update {
-        #[command(flatten)]
-        control: ControlArgs,
-        /// Tags; default: every remote and local set
-        tags: Vec<String>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum RuleSetFormat {
-    Source,
-    Binary,
 }
 
 #[derive(Debug, Subcommand)]

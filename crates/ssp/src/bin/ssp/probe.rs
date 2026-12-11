@@ -1,6 +1,6 @@
 //! `ssp probe`: a DNS query sent through the local server with its PSK, over
-//! TCP and over UDP, as a client would send it: listener, key, rules and the
-//! way out, all in one round trip.
+//! TCP and over UDP, as a client would send it: listener, key and the way
+//! out, all in one round trip.
 
 use std::{
     fmt::Write as _,
@@ -81,7 +81,9 @@ impl Options {
             .servers
             .iter()
             .map(|s| s.0)
-            .find(|s| nameable(*s) && (!config.route.block_private || !ssp::is_forbidden(s.ip())))
+            .find(|s| {
+                nameable(*s) && (!config.outbound.block_private || !ssp::is_forbidden(s.ip()))
+            })
             .unwrap_or(FALLBACK_TARGET);
         Ok(Self {
             server,
@@ -250,13 +252,11 @@ fn now() -> u64 {
 }
 
 /// What a silent server most likely means.
-fn no_reply(options: &Options, udp: bool) -> String {
+fn no_reply(options: &Options) -> String {
     format!(
         "no reply within {}s: the server answers nothing to a PSK that does not match, \
-         the rules may drop it (ssp route trace{} {}), or {} did not answer",
+         or {} did not answer",
         options.timeout.as_secs(),
-        if udp { " --udp" } else { "" },
-        options.target,
         options.target
     )
 }
@@ -320,7 +320,7 @@ fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
                 options.target,
                 options.timeout.as_secs()
             ),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => no_reply(options, false),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => no_reply(options),
             io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset if replied => {
                 format!(
                     "the reply stopped partway: {} closed the connection",
@@ -329,9 +329,8 @@ fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
             }
             io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => format!(
                 "the server closed the connection without a reply: it could not reach {}, \
-                 the rules reject it (ssp route trace {}), or, after tcp.reject_hold, \
-                 the PSK does not match",
-                options.target, options.target
+                 or, after tcp.reject_hold, the PSK does not match",
+                options.target
             ),
             _ => e.to_string(),
         })
@@ -399,7 +398,7 @@ fn udp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(no_reply(options, true));
+            return Err(no_reply(options));
         }
         socket
             .set_read_timeout(Some(left))
@@ -412,7 +411,7 @@ fn udp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                return Err(no_reply(options, true));
+                return Err(no_reply(options));
             }
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                 return Err(format!(
@@ -448,7 +447,7 @@ mod tests {
                 &format!(
                     "listen = [\"127.0.0.1:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
                      psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"\n[dns]\nservers = [{servers}]\n\
-                     [route]\nblock_private = {block_private}\n"
+                     [outbound]\nblock_private = {block_private}\n"
                 ),
                 Path::new("/"),
             )

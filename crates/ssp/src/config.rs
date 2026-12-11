@@ -13,9 +13,8 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use ss2022::{Method, Psk};
 use ssp_dns::CacheConfig;
-use ssp_route::{HeadlessRuleOptions, Router, RuleOptions, RuleSet, Strategy};
 
-use crate::fetch::{self, Url};
+use crate::outbound::Strategy;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -41,7 +40,7 @@ pub struct Config {
     pub limits: Limits,
     pub log: LogConfig,
     pub dns: DnsConfig,
-    pub route: Route,
+    pub outbound: OutboundConfig,
     /// Unix socket for `ssp status` and `ssp reload`; none when unset.
     pub control: Option<PathBuf>,
     /// The file this was loaded from; reloads read it again.
@@ -51,126 +50,20 @@ pub struct Config {
     pub text: Text,
 }
 
-/// Outbound tags rules may name, by index.
-pub const OUTBOUNDS: [&str; 2] = ["direct", "block"];
-pub const OUTBOUND_BLOCK: usize = 1;
-
-/// Compiled routing: rules with their rule-sets loaded.
-#[derive(Debug)]
-pub struct Route {
-    pub router: Router,
-    /// Rule-set tags, by index in the router.
-    pub tags: Vec<String>,
-    /// Outbound used when no rule decides.
-    pub final_outbound: usize,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OutboundConfig {
     /// Refuse to connect to loopback, private, link-local and similar
-    /// addresses, whatever the rules say (a domain can resolve to them).
+    /// addresses (see [`crate::is_forbidden`]): a domain can resolve to them.
     pub block_private: bool,
-    /// Rule-sets downloaded and kept up to date at run time.
-    pub remotes: Vec<Remote>,
-    /// Rule-sets read from files, reloaded when the file changes.
-    pub locals: Vec<Local>,
-    /// Problems worth a warning that do not stop the server.
-    pub warnings: Vec<String>,
 }
 
-/// A remote rule-set: where it comes from and where its copy is kept.
-#[derive(Debug, Clone)]
-pub struct Remote {
-    /// Index of the set in the router.
-    pub index: usize,
-    pub tag: String,
-    pub url: Url,
-    pub binary: bool,
-    pub update_interval: Duration,
-    /// The last good download; loaded at start so the server does not wait
-    /// for the network.
-    pub cache: PathBuf,
-    /// The `ETag` of `cache`, for revalidation.
-    pub etag: PathBuf,
-    /// The URL `cache` was downloaded from: a copy from another URL, after
-    /// the configuration changed it, is not this set.
-    pub origin: PathBuf,
-    /// `cache` as it was when loaded; a later copy is read again. `None`
-    /// when no usable copy was loaded, so the download starts at once.
-    pub loaded: Option<Stamp>,
-}
-
-/// Why a remote rule-set's kept copy was not loaded.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CacheError {
-    /// Nothing downloaded yet: the download starts at once.
-    #[error("not downloaded yet")]
-    Missing,
-    #[error("{0}")]
-    Unusable(String),
-}
-
-/// Where the cached copy of a remote rule-set came from, by its `origin` file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    /// This set's URL.
-    Url,
-    /// No record: a copy kept from before origins were recorded. It is used
-    /// as before but downloaded again at once.
-    Unknown,
-    /// Another URL, or a download from this URL over another URL's copy
-    /// that did not finish storing.
-    Other,
-}
-
-impl Remote {
-    /// The cached copy, when it parses and `origin` vouches for it the same
-    /// way before and after the read: a download over another URL's copy
-    /// empties the origin before it replaces the copy, and one over this
-    /// URL's copy leaves it, as both copies are from this URL. Records the
-    /// version read in `loaded`, taken before the read.
-    ///
-    /// # Errors
-    /// No copy, one this set cannot use, or one that does not parse.
-    pub fn load_cache(&mut self) -> Result<RuleSet, CacheError> {
-        self.loaded = None;
-        let origin = self.origin();
-        let stamp = Stamp::of(&self.cache);
-        let bytes = read_capped(&self.cache).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => CacheError::Missing,
-            _ => CacheError::Unusable(e.to_string()),
-        })?;
-        if origin == Origin::Other || self.origin() != origin {
-            return Err(CacheError::Unusable(
-                "cached copy is not from this url".to_owned(),
-            ));
-        }
-        let set = parse_set(&bytes, self.binary)
-            .map_err(|e| CacheError::Unusable(format!("cached copy unusable ({e})")))?;
-        self.loaded = stamp;
-        Ok(set)
-    }
-
-    /// What `origin` says about the cached copy. The recorded URL is parsed
-    /// before it is compared, so one that differs only where `Url::parse`
-    /// normalizes (scheme and host case, IPv6 form, bytes it percent-encodes)
-    /// still counts.
-    #[must_use]
-    pub fn origin(&self) -> Origin {
-        match std::fs::read_to_string(&self.origin) {
-            Ok(s) if Url::parse(s.trim()).is_ok_and(|url| url == self.url) => Origin::Url,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Origin::Unknown,
-            _ => Origin::Other,
+impl Default for OutboundConfig {
+    fn default() -> Self {
+        Self {
+            block_private: true,
         }
     }
-}
-
-/// A rule-set file and the version of it that was loaded.
-#[derive(Debug, Clone)]
-pub struct Local {
-    /// Index of the set in the router.
-    pub index: usize,
-    pub tag: String,
-    pub path: PathBuf,
-    pub binary: bool,
-    /// Taken before reading, so a change during the read is seen later.
-    pub loaded: Option<Stamp>,
 }
 
 /// What identifies a version of a file without reading it: editors either
@@ -196,293 +89,13 @@ impl Stamp {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-struct RawRoute {
-    rules: Vec<RuleOptions>,
-    rule_set: Vec<RawRuleSet>,
-    #[serde(rename = "final")]
-    final_outbound: String,
-    block_private: bool,
-    /// Directory for downloaded rule-sets; needed when any is remote.
-    cache_dir: Option<String>,
-}
-
-impl Default for RawRoute {
-    fn default() -> Self {
-        Self {
-            rules: Vec::new(),
-            rule_set: Vec::new(),
-            final_outbound: OUTBOUNDS[0].into(),
-            block_private: true,
-            cache_dir: None,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRuleSet {
-    tag: String,
-    #[serde(rename = "type")]
-    kind: SetKind,
-    /// Defaults from the file extension.
-    format: Option<SetFormat>,
-    path: Option<String>,
-    url: Option<String>,
-    update_interval: Option<Span>,
-    #[serde(default)]
-    rules: Vec<HeadlessRuleOptions>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum SetKind {
-    /// Rules written in the configuration.
-    Inline,
-    /// A file, reloaded when it changes.
-    Local,
-    /// Downloaded and kept up to date.
-    Remote,
-}
-
-impl fmt::Display for SetKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Inline => "inline",
-            Self::Local => "local",
-            Self::Remote => "remote",
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum SetFormat {
-    /// sing-box `.srs`.
-    Binary,
-    /// sing-box JSON.
-    Source,
-}
-
-const DEFAULT_UPDATE_INTERVAL: Duration = Duration::from_hours(24);
-
-impl RawRoute {
-    fn compile(self, base: &Path) -> Result<Route, ConfigError> {
-        let invalid = |msg: String| ConfigError::Invalid(msg);
-        let mut tags: Vec<&str> = Vec::new();
-        for set in &self.rule_set {
-            if tags.contains(&set.tag.as_str()) {
-                return Err(invalid(format!(
-                    "route.rule_set: duplicate tag {:?}",
-                    set.tag
-                )));
-            }
-            tags.push(&set.tag);
-        }
-        let mut router = Router::compile(&self.rules, &tags, &OUTBOUNDS)
-            .map_err(|e| invalid(format!("route.{e}")))?;
-        let cache_dir = self.cache_dir.as_deref().map(|d| base.join(d));
-        let mut warnings = Vec::new();
-        let mut remotes = Vec::new();
-        let mut locals = Vec::new();
-        for (index, raw) in self.rule_set.iter().enumerate() {
-            let context = |e: String| invalid(format!("route.rule_set {:?}: {e}", raw.tag));
-            let set = match raw.kind {
-                SetKind::Remote => {
-                    let mut remote = raw.remote(index, cache_dir.as_deref()).map_err(context)?;
-                    // A missing copy is not worth a warning: the download
-                    // starts with the server, and fails loudly if it fails.
-                    let set = match remote.load_cache() {
-                        Ok(set) => Some(set),
-                        Err(CacheError::Missing) => None,
-                        Err(why) => {
-                            warnings.push(format!(
-                                "rule-set {:?}: {why}; matching nothing until downloaded",
-                                raw.tag
-                            ));
-                            None
-                        }
-                    };
-                    if !remote.url.https {
-                        warnings.push(format!(
-                            "rule-set {:?}: downloaded without TLS, anyone on the path can change it",
-                            raw.tag
-                        ));
-                    }
-                    remotes.push(remote);
-                    set
-                }
-                SetKind::Local => {
-                    let local = raw.local(index, base).map_err(context)?;
-                    let bytes = read_capped(&local.path)
-                        .map_err(|e| context(format!("read {}: {e}", local.path.display())))?;
-                    let set = parse_set(&bytes, local.binary)
-                        .map_err(|e| context(format!("{}: {e}", local.path.display())))?;
-                    locals.push(local);
-                    Some(set)
-                }
-                SetKind::Inline => Some(raw.inline().map_err(context)?),
-            };
-            let Some(set) = set else { continue };
-            warnings.extend(client_only_warning(&raw.tag, &set));
-            router.set_rule_set(index, std::sync::Arc::new(set));
-        }
-        let final_outbound = OUTBOUNDS
-            .iter()
-            .position(|t| *t == self.final_outbound)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "route.final {:?}: use direct or block",
-                    self.final_outbound
-                ))
-            })?;
-        Ok(Route {
-            router,
-            tags: self.rule_set.into_iter().map(|s| s.tag).collect(),
-            final_outbound,
-            block_private: self.block_private,
-            remotes,
-            locals,
-            warnings,
-        })
-    }
-}
-
-/// Reads a rule-set file, refusing one larger than a download may be
-/// before reading it all: the parser would refuse it anyway.
-///
-/// # Errors
-/// The file cannot be read or is too large.
-pub fn read_capped(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(u64::try_from(fetch::MAX_BODY + 1).unwrap_or(u64::MAX))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > fetch::MAX_BODY {
-        return Err(std::io::Error::other(format!(
-            "larger than {} bytes",
-            fetch::MAX_BODY
-        )));
-    }
-    Ok(bytes)
-}
-
-/// A warning for a rule-set with conditions that only a client can evaluate.
-#[must_use]
-pub fn client_only_warning(tag: &str, set: &RuleSet) -> Option<String> {
-    let fields = set.client_only_fields();
-    (!fields.is_empty()).then(|| {
-        format!(
-            "rule-set {tag:?}: conditions on {} never match on a server",
-            fields.join(", ")
-        )
-    })
-}
-
-/// Parses rule-set bytes in either format.
-///
-/// # Errors
-/// The content is not a valid rule-set.
-pub fn parse_set(bytes: &[u8], binary: bool) -> Result<RuleSet, String> {
-    if binary {
-        RuleSet::from_binary(bytes)
-    } else {
-        RuleSet::from_json(bytes)
-    }
-    .map_err(|e| e.to_string())
-}
-
-impl RawRuleSet {
-    fn check_fields(&self, wanted: &[&str]) -> Result<(), String> {
-        let fields = [
-            ("path", self.path.is_some()),
-            ("url", self.url.is_some()),
-            ("rules", !self.rules.is_empty()),
-            ("format", self.format.is_some()),
-            ("update_interval", self.update_interval.is_some()),
-        ];
-        match fields.iter().find(|(f, set)| *set && !wanted.contains(f)) {
-            Some((field, _)) => Err(format!("{field} does not apply to type \"{}\"", self.kind)),
-            None => Ok(()),
-        }
-    }
-
-    /// `binary` from the `format` field, else from the extension of `name`.
-    fn binary(&self, name: &str) -> Result<bool, String> {
-        match self.format {
-            Some(SetFormat::Binary) => Ok(true),
-            Some(SetFormat::Source) => Ok(false),
-            None => match Path::new(name).extension().and_then(|e| e.to_str()) {
-                Some(e) if e.eq_ignore_ascii_case("srs") => Ok(true),
-                Some(e) if e.eq_ignore_ascii_case("json") => Ok(false),
-                _ => Err("set format to binary or source".into()),
-            },
-        }
-    }
-
-    fn inline(&self) -> Result<RuleSet, String> {
-        self.check_fields(&["rules"])?;
-        RuleSet::from_rules(&self.rules).map_err(|e| e.to_string())
-    }
-
-    fn local(&self, index: usize, base: &Path) -> Result<Local, String> {
-        self.check_fields(&["path", "format"])?;
-        let path = base.join(self.path.as_deref().ok_or("type \"local\" needs a path")?);
-        let binary = self.binary(&path.to_string_lossy())?;
-        Ok(Local {
-            index,
-            tag: self.tag.clone(),
-            loaded: Stamp::of(&path),
-            path,
-            binary,
-        })
-    }
-
-    fn remote(&self, index: usize, cache_dir: Option<&Path>) -> Result<Remote, String> {
-        self.check_fields(&["url", "format", "update_interval"])?;
-        let url = Url::parse(self.url.as_deref().ok_or("type \"remote\" needs a url")?)?;
-        let binary = self.binary(url.path.split('?').next().unwrap_or_default())?;
-        let dir = cache_dir.ok_or("remote rule-sets need route.cache_dir")?;
-        if self.tag.is_empty()
-            || !self
-                .tag
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-            || self.tag.starts_with('.')
-        {
-            return Err("tags of remote rule-sets name files: use letters, digits, - _ .".into());
-        }
-        let update_interval = self
-            .update_interval
-            .map_or(DEFAULT_UPDATE_INTERVAL, Span::get);
-        if update_interval.is_zero() {
-            return Err("update_interval must be positive".into());
-        }
-        // The ETag and origin belong to one copy, so each format has its own.
-        let name = format!("{}.{}", self.tag, if binary { "srs" } else { "json" });
-        Ok(Remote {
-            index,
-            tag: self.tag.clone(),
-            binary,
-            update_interval,
-            cache: dir.join(&name),
-            etag: dir.join(format!("{name}.etag")),
-            origin: dir.join(format!("{name}.url")),
-            loaded: None,
-            url,
-        })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DnsConfig {
     /// `ip` or `ip:port`, a link-local one with its interface index
     /// (`[fe80::1%2]:53`); empty means the nameservers in /etc/resolv.conf.
     pub servers: Vec<DnsServer>,
-    /// Whole lookup, across servers and retries.
+    /// Whole lookup, across servers and retries; at most `MAX_DNS_TIMEOUT`.
     pub timeout: Span,
     /// Default address family policy for domain destinations.
     pub strategy: DnsStrategy,
@@ -513,10 +126,20 @@ impl Default for DnsConfig {
     }
 }
 
+/// Longest `dns.timeout`: a control client waits for a lookup of both
+/// families in turn, and a client gives up on a connection long before.
+pub const MAX_DNS_TIMEOUT: Duration = Duration::from_secs(20);
+
 impl DnsConfig {
     fn check(&self) -> Result<(), String> {
         if self.timeout.get().is_zero() || self.cache_size == 0 {
             return Err("dns: timeout and cache_size must be positive".into());
+        }
+        if self.timeout.get() > MAX_DNS_TIMEOUT {
+            return Err(format!(
+                "dns.timeout must be at most {}s",
+                MAX_DNS_TIMEOUT.as_secs()
+            ));
         }
         if self.min_ttl.get() > self.max_ttl.get() {
             return Err("dns.min_ttl must not exceed dns.max_ttl".into());
@@ -849,10 +472,80 @@ impl FromStr for Span {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        ssp_route::parse_duration(s)
+        parse_duration(s)
             .map(Self)
             .map_err(|e| format!("{e}: write it as 300ms, 1.5s, 10s, 5m or 1h30m"))
     }
+}
+
+/// Parses Go `time.ParseDuration` syntax: `300ms`, `1.5s`, `1h30m`; `0`
+/// alone is zero. Units: ns, us (or µs, μs), ms, s, m, h. A negative
+/// duration is rejected; `-0` is zero, as in Go.
+fn parse_duration(text: &str) -> Result<Duration, String> {
+    let bad = || format!("invalid duration {text:?}");
+    let (negative, mut rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if rest == "0" {
+        return Ok(Duration::ZERO);
+    }
+    if rest.is_empty() {
+        return Err(bad());
+    }
+    let mut total: u128 = 0;
+    while !rest.is_empty() {
+        let int_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let (int_part, after) = rest.split_at(int_end);
+        let (frac_part, after) = match after.strip_prefix('.') {
+            Some(frac) => {
+                let end = frac
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(frac.len());
+                frac.split_at(end)
+            }
+            None => ("", after),
+        };
+        if int_part.is_empty() && frac_part.is_empty() {
+            return Err(bad());
+        }
+        let unit_end = after
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(after.len());
+        let (unit, after) = after.split_at(unit_end);
+        let scale: u128 = match unit {
+            "ns" => 1,
+            "us" | "\u{b5}s" | "\u{3bc}s" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60_000_000_000,
+            "h" => 3_600_000_000_000,
+            _ => return Err(bad()),
+        };
+        let int: u128 = if int_part.is_empty() {
+            0
+        } else {
+            int_part.parse().map_err(|_| bad())?
+        };
+        let mut value = int.checked_mul(scale).ok_or_else(bad)?;
+        // Fraction digits beyond nanosecond precision are dropped, as Go does.
+        let mut unit_scale = scale;
+        for digit in frac_part.bytes() {
+            unit_scale /= 10;
+            value = value
+                .checked_add(u128::from(digit - b'0') * unit_scale)
+                .ok_or_else(bad)?;
+        }
+        total = total.checked_add(value).ok_or_else(bad)?;
+        rest = after;
+    }
+    if negative && total != 0 {
+        return Err(format!("invalid duration {text:?}: negative"));
+    }
+    let nanos = u64::try_from(total).map_err(|_| bad())?;
+    Ok(Duration::from_nanos(nanos))
 }
 
 /// A form `FromStr` reads back, whole units from the largest down: `0s`,
@@ -918,7 +611,7 @@ struct RawConfig {
     #[serde(default)]
     dns: DnsConfig,
     #[serde(default)]
-    route: RawRoute,
+    outbound: OutboundConfig,
     #[serde(default)]
     control: RawControl,
 }
@@ -929,7 +622,7 @@ struct RawControl {
     socket: Option<String>,
 }
 
-/// Only the control section, for clients: they need not read the PSK or rule-sets.
+/// Only the control section, for clients: they need not read the PSK.
 #[derive(Deserialize)]
 struct ControlOnly {
     #[serde(default)]
@@ -941,16 +634,15 @@ struct ControlOnly {
 pub struct Checked {
     /// Holds a stand-in key when `key_checked` is false: not for serving.
     pub config: Config,
-    /// The PSK file's, then the configuration's.
+    /// An unreadable PSK file.
     pub warnings: Vec<String>,
     /// The key was read and checked against `method`: false when
     /// `psk_file` could not be read, and then neither were checked.
     pub key_checked: bool,
 }
 
-/// Every key that has a default, with its default: the sections and the
-/// scalar keys of `route`. Keys without one (`listen`, `method`, `psk`,
-/// `psk_file`, `control.socket`, `route.cache_dir`) are absent.
+/// Every key that has a default, with its default. Keys without one
+/// (`listen`, `method`, `psk`, `psk_file`, `control.socket`) are absent.
 ///
 /// # Errors
 /// A section does not serialize; a bug.
@@ -958,19 +650,13 @@ pub(crate) fn defaults() -> Result<toml::Table, String> {
     fn section(value: impl Serialize) -> Result<toml::Value, String> {
         toml::Value::try_from(value).map_err(|e| format!("default values: {e}"))
     }
-    let route = RawRoute::default();
     let mut table = toml::Table::new();
     table.insert("tcp".into(), section(TcpConfig::default())?);
     table.insert("udp".into(), section(UdpConfig::default())?);
     table.insert("limits".into(), section(Limits::default())?);
     table.insert("log".into(), section(LogConfig::default())?);
     table.insert("dns".into(), section(DnsConfig::default())?);
-    let mut routing = toml::Table::new();
-    routing.insert("final".into(), route.final_outbound.into());
-    routing.insert("block_private".into(), route.block_private.into());
-    routing.insert("rules".into(), toml::Value::Array(Vec::new()));
-    routing.insert("rule_set".into(), toml::Value::Array(Vec::new()));
-    table.insert("route".into(), routing.into());
+    table.insert("outbound".into(), section(OutboundConfig::default())?);
     Ok(table)
 }
 
@@ -1033,11 +719,9 @@ impl Config {
     pub fn check(text: &str, path: &Path) -> Result<Checked, ConfigError> {
         let (config, unread) = Self::build(text, base_of(path), true)?;
         let key_checked = unread.is_none();
-        let mut warnings = Vec::from_iter(unread);
-        warnings.extend(config.route.warnings.iter().cloned());
         Ok(Checked {
             config,
-            warnings,
+            warnings: Vec::from_iter(unread),
             key_checked,
         })
     }
@@ -1095,7 +779,7 @@ impl Config {
             limits: raw.limits,
             log: raw.log,
             dns: raw.dns,
-            route: raw.route.compile(base)?,
+            outbound: raw.outbound,
             control: raw.control.socket.map(|s| base.join(s)),
             source: None,
             text: Text(text.into()),
@@ -1221,9 +905,7 @@ mod tests {
         assert_eq!(config.limits, Limits::default());
         assert_eq!(config.log, LogConfig::default());
         assert_eq!(config.dns, DnsConfig::default());
-        let route = RawRoute::default();
-        assert_eq!(OUTBOUNDS[config.route.final_outbound], route.final_outbound);
-        assert_eq!(config.route.block_private, route.block_private);
+        assert_eq!(config.outbound, OutboundConfig::default());
         // Every key of every section, so `config show` lists them all.
         let tcp = toml::Table::try_from(TcpConfig::default()).unwrap();
         assert_eq!(tcp.len(), 10);
@@ -1301,7 +983,7 @@ mod tests {
             &format!("psk = \"{PSK16}\""),
         );
         let config = parse(&text).unwrap();
-        assert_eq!(config.route.remotes.len(), 1);
+        assert!(config.outbound.block_private);
         assert!(config.control.is_some());
     }
 
@@ -1496,6 +1178,10 @@ mod tests {
             ("[limits]\nsalt_pool = 0\n", "limits"),
             ("[dns]\ntimeout = \"0\"\n", "dns: timeout"),
             ("[dns]\ncache_size = 0\n", "dns: timeout"),
+            (
+                "[dns]\ntimeout = \"20001ms\"\n",
+                "dns.timeout must be at most 20s",
+            ),
             ("[dns]\nmin_ttl = \"2m\"\nmax_ttl = \"1m\"\n", "min_ttl"),
             ("[dns]\nservers = [\"1.1.1.1:0\"]\n", "other than 0"),
             ("[dns]\nservers = [\"fe80::1\"]\n", "interface index"),
@@ -1508,7 +1194,7 @@ mod tests {
             "[tcp]\nreject_hold = \"10s\"\nkeepalive = \"1s\"\nkeepalive_interval = \"32767s\"\nkeepalive_retries = 127\n",
             "[tcp]\nkeepalive_retries = 1\n",
             "[tcp]\nkeepalive = \"0\"\nkeepalive_interval = \"0\"\nkeepalive_retries = 0\n",
-            "[dns]\nmin_ttl = \"1m\"\nmax_ttl = \"1m\"\n",
+            "[dns]\nmin_ttl = \"1m\"\nmax_ttl = \"1m\"\ntimeout = \"20s\"\n",
             "[udp]\nenabled = false\ntimeout = \"0\"\n[limits]\nmax_udp_sessions = 0\n",
             "[dns]\nservers = [\"[fe80::1%2]:53\", \"169.254.0.1\"]\n",
         ] {
@@ -1575,152 +1261,31 @@ mod tests {
         );
     }
 
-    fn rule_set(toml: &str) -> RawRuleSet {
-        toml::from_str(toml).unwrap()
-    }
-
     #[test]
-    fn rule_set_format_follows_the_field_then_the_extension() {
-        let set = |extra: &str| rule_set(&format!("tag = \"t\"\ntype = \"local\"\n{extra}"));
-        assert_eq!(set("").binary("a.srs"), Ok(true));
-        assert_eq!(set("").binary("a.SRS"), Ok(true));
-        assert_eq!(set("").binary("a.json"), Ok(false));
-        assert_eq!(set("").binary("a.JSON"), Ok(false));
-        assert!(set("").binary("a.txt").is_err());
-        assert_eq!(set("format = \"source\"").binary("a.srs"), Ok(false));
-        assert_eq!(set("format = \"binary\"").binary("a.json"), Ok(true));
-        assert!(toml::from_str::<RawRuleSet>("tag = \"t\"\ntype = \"x\"\n").is_err());
-        assert!(
-            toml::from_str::<RawRuleSet>("tag = \"t\"\ntype = \"local\"\nformat = \"x\"\n")
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn rule_set_fields_must_fit_the_type() {
-        let inline = rule_set("tag = \"t\"\ntype = \"inline\"\npath = \"a.srs\"\n");
-        assert!(
-            inline
-                .inline()
-                .unwrap_err()
-                .contains("path does not apply to type \"inline\"")
-        );
-        let local = rule_set(
-            "tag = \"t\"\ntype = \"local\"\npath = \"a.srs\"\nurl = \"https://h/a.srs\"\n",
-        );
-        assert!(
-            local
-                .local(0, Path::new("."))
-                .unwrap_err()
-                .contains("url does not apply")
-        );
-        let local =
-            rule_set("tag = \"t\"\ntype = \"local\"\npath = \"a.srs\"\nformat = \"binary\"\n");
-        assert!(local.local(0, Path::new(".")).unwrap().binary);
-    }
-
-    #[test]
-    fn remote_rule_sets_need_a_cache_and_a_file_name_tag() {
-        let remote = |tag: &str, extra: &str| {
-            rule_set(&format!(
-                "tag = {tag:?}\ntype = \"remote\"\nurl = \"https://h/a.srs\"\n{extra}"
-            ))
-            .remote(0, Some(Path::new("/cache")))
-        };
-        let ok = remote("a-b_c.1", "").unwrap();
-        assert_eq!(ok.cache, Path::new("/cache/a-b_c.1.srs"));
-        assert_eq!(ok.etag, Path::new("/cache/a-b_c.1.srs.etag"));
-        assert_eq!(ok.origin, Path::new("/cache/a-b_c.1.srs.url"));
-        assert_eq!(ok.update_interval, DEFAULT_UPDATE_INTERVAL);
-        assert_eq!(ok.loaded, None);
-        for bad in ["", ".hidden", "a/b", "a b"] {
-            assert!(remote(bad, "").unwrap_err().contains("tags"), "{bad:?}");
+    fn durations_parse_as_go_writes_them() {
+        let ms = Duration::from_millis;
+        assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("+0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("+2s").unwrap(), ms(2000));
+        for zero in ["-0", "-0s", "-0.0h"] {
+            assert_eq!(parse_duration(zero).unwrap(), Duration::ZERO, "{zero}");
         }
-        assert!(
-            remote("t", "update_interval = \"0\"")
-                .unwrap_err()
-                .contains("positive")
-        );
-        let set = rule_set("tag = \"t\"\ntype = \"remote\"\nurl = \"https://h/a.srs\"\n");
-        assert!(set.remote(0, None).unwrap_err().contains("cache_dir"));
-    }
-
-    #[test]
-    fn remote_copies_are_used_by_what_their_origin_says() {
-        let dir = scratch("origin");
-        let url = "https://h/a.srs";
-        let mut remote = rule_set(&format!(
-            "tag = \"t\"\ntype = \"remote\"\nurl = \"{url}\"\n"
-        ))
-        .remote(0, Some(&dir))
-        .unwrap();
-        assert_eq!(remote.load_cache().unwrap_err(), CacheError::Missing);
-        let set = br#"{"version":3,"rules":[{"domain":"a.test"}]}"#;
-        std::fs::write(dir.join("t.srs"), set).unwrap();
-        remote.binary = false;
-        // Unknown: kept from before origins were recorded.
-        assert_eq!(remote.origin(), Origin::Unknown);
-        assert!(remote.load_cache().is_ok());
-        assert!(remote.loaded.is_some());
-        // A download that did not finish storing, or another URL's copy.
-        for other in ["", "https://h/b.srs"] {
-            std::fs::write(dir.join("t.srs.url"), other).unwrap();
-            assert_eq!(remote.origin(), Origin::Other);
-            assert!(
-                remote
-                    .load_cache()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("not from this url")
-            );
-            assert!(remote.loaded.is_none());
-        }
-        std::fs::write(dir.join("t.srs.url"), format!("{url}\n")).unwrap();
-        assert_eq!(remote.origin(), Origin::Url);
-        assert!(remote.load_cache().is_ok());
-    }
-
-    #[test]
-    fn an_origin_in_another_spelling_of_the_url_counts() {
-        let dir = scratch("origin-spelling");
-        let mut remote =
-            rule_set("tag = \"t\"\ntype = \"remote\"\nurl = \"https://[0:0::1]/a b.srs\"\n")
-                .remote(0, Some(&dir))
-                .unwrap();
-        remote.binary = false;
-        std::fs::write(dir.join("t.srs"), br#"{"version":3,"rules":[]}"#).unwrap();
-        // Unencoded, with an IPv6 address in a longer form.
-        std::fs::write(dir.join("t.srs.url"), "https://[0:0::1]/a b.srs\n").unwrap();
-        assert_eq!(remote.origin(), Origin::Url);
-        assert!(remote.load_cache().is_ok());
-        std::fs::write(dir.join("t.srs.url"), "https://[::1]/a%20b.srs").unwrap();
-        assert_eq!(remote.origin(), Origin::Url);
-    }
-
-    #[test]
-    fn client_only_conditions_are_warned_about() {
-        let config = with(
-            "[[route.rule_set]]\ntag = \"apps\"\ntype = \"inline\"\n\
-             [[route.rule_set.rules]]\nprocess_name = [\"x\"]\n\
-             [[route.rule_set]]\ntag = \"plain\"\ntype = \"inline\"\n\
-             [[route.rule_set.rules]]\ndomain = [\"a.example\"]\n",
-        )
-        .unwrap();
+        assert_eq!(parse_duration(".5s").unwrap(), ms(500));
         assert_eq!(
-            config.route.warnings,
-            ["rule-set \"apps\": conditions on process_name never match on a server"]
+            parse_duration("1h1m1s1ms1us1ns").unwrap(),
+            Duration::new(3661, 1_001_001)
         );
-    }
-
-    #[test]
-    fn rule_set_files_are_read_up_to_the_download_limit() {
-        let dir = scratch("capped");
-        let path = dir.join("set.srs");
-        std::fs::write(&path, vec![0u8; fetch::MAX_BODY]).unwrap();
-        assert_eq!(read_capped(&path).unwrap().len(), fetch::MAX_BODY);
-        std::fs::write(&path, vec![0u8; fetch::MAX_BODY + 1]).unwrap();
-        let e = read_capped(&path).unwrap_err();
-        assert!(e.to_string().contains("larger than"), "{e}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            parse_duration("10\u{b5}s").unwrap(),
+            Duration::from_micros(10)
+        );
+        for bad in ["", "+", "s", "-", "-+1s", "+-0", "1.s.", "99999999999999h"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+        // The largest whole hour count that fits u128 nanoseconds: its
+        // fraction overflows the sum, which must fail rather than wrap.
+        let hours = u128::MAX / 3_600_000_000_000;
+        assert!(parse_duration(&format!("{hours}.9h")).is_err());
+        assert!(parse_duration(&format!("{hours}h")).is_err());
     }
 }

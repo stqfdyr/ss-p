@@ -13,9 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 ss2022 = { path = "../crates/ss2022" }
-ssp = { path = "../crates/ssp" }
 ssp-dns = { path = "../crates/ssp-dns" }
-ssp-route = { path = "../crates/ssp-route" }
 libfuzzer-sys = "0.4"
 # An encoder independent of ss2022's own, so the fuzzer reaches the parsers
 # behind authentication.
@@ -45,20 +43,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "sniff"
-path = "fuzz_targets/sniff.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "quic"
-path = "fuzz_targets/quic.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "tcp_chunks"
 path = "fuzz_targets/tcp_chunks.rs"
 test = false
@@ -82,20 +66,6 @@ bench = false
 [[bin]]
 name = "dns_response"
 path = "fuzz_targets/dns_response.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "http_response"
-path = "fuzz_targets/http_response.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "rule_set"
-path = "fuzz_targets/rule_set.rs"
 test = false
 doc = false
 bench = false

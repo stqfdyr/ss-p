@@ -13,16 +13,14 @@
 //! which anyone can send to an outbound port, never hold a slot against a
 //! new client.
 //!
-//! A destination is routed when a session first sends to it. Most routes are
-//! decided on the spot; one that waits for a lookup or a sniff holds later
-//! datagrams to the destination in a short queue and sends them in order once
-//! it is known. A `sniff` rule reads them too, since a QUIC `ClientHello`
-//! can span several.
+//! A destination is routed when a session first sends to it: an address on
+//! the spot, a domain once looked up. While the lookup runs, later datagrams
+//! to the destination wait in a short queue and go out in order once its
+//! address is known.
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    convert::Infallible,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     rc::{Rc, Weak},
@@ -39,21 +37,19 @@ use ss2022::{
     },
 };
 use ssp_dns::Family;
-use ssp_route::{Network, Protocol, QuicProgress, QuicSniffer, Sniff, Sniffer, Strategy};
 use tokio::{
     net::UdpSocket,
-    sync::Notify,
-    time::{Instant, sleep, timeout_at},
+    time::{Instant, sleep},
 };
 use tracing::debug;
 
 use crate::{
     conns::{Conn, Registration},
     control::{ConnInfo, Transport},
-    dial::{families, is_of},
+    dial::families,
     dns::LookupError,
     logging::{self, access},
-    route::{self, Decided, Plan, Sniffed, Verdict},
+    outbound::{self, Strategy},
     server::{AbortOnDrop, Live, Server, now as unix_time},
     stats::{Counted, Reject, add},
     target::{Target, for_socket, unmap},
@@ -69,25 +65,24 @@ use crate::{
 /// step back.
 const SESSION_KEEP: Duration = Duration::from_secs(2 * MAX_TIME_DIFF + 1);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
-/// Destinations one session may have waiting on a lookup or a sniff at once;
+/// Destinations one session may have waiting on a lookup at once;
 /// packets to further destinations that would wait are dropped, as a
 /// congested network would, instead of queueing unbounded tasks.
 const MAX_PENDING_ROUTES: usize = 4;
-/// Datagrams held for one destination while its route is decided, beyond
-/// the first. Real QUIC `ClientHello`s span at most three.
+/// Datagrams held for one destination while its address is looked up,
+/// beyond the first.
 const MAX_QUEUED_PACKETS: usize = 8;
 /// Bytes of the datagrams held for one destination, beyond the first.
 const MAX_QUEUED_BYTES: usize = 16 * 1024;
 /// Routing outcomes one session remembers. A session alternating between a
 /// few destinations (DNS to two resolvers, a peer-to-peer socket's peers)
-/// would otherwise route every packet anew, which costs about as much as
-/// relaying it; a longer list makes each miss scan further.
+/// would otherwise route every packet anew, a cache lookup for a domain;
+/// a longer list makes each miss scan further.
 const MEMO_TARGETS: usize = 8;
 /// Datagram bytes held across all sessions for routes that wait, first
 /// packets included. Beyond it such destinations and later datagrams are
 /// dropped, so a client cycling destinations while DNS stalls cannot grow
-/// memory past this (plus sniffer buffers, which only hold CRYPTO data taken
-/// from these datagrams).
+/// memory past this.
 pub(crate) const MAX_QUEUED_TOTAL: usize = 8 * 1024 * 1024;
 /// Largest UDP payload over IPv4.
 const MAX_DATAGRAM: usize = 65_507;
@@ -590,8 +585,8 @@ fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, pay
     let destination = Target::from(target);
     let queued = &server.udp.queued;
     // A domain may start a lookup, which runs on in its own task even if the
-    // route is abandoned, so one past the limits is dropped before any rule
-    // runs. An IP destination never has the client choose what is looked up.
+    // route is abandoned, so one past the limits is dropped before it starts.
+    // An IP destination never has the client choose what is looked up.
     if matches!(target, Address::Domain(..))
         && let Some(full) = no_room(session, queued, payload.len())
     {
@@ -604,8 +599,8 @@ fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, pay
         Rc::clone(session),
         Rc::clone(&pending),
     ));
-    // Polled once in place: a route that needs no lookup or sniff wait is
-    // decided now. Only one that waits is held against the limits; one past
+    // Polled once in place: a route that needs no lookup wait is decided
+    // now. Only one that waits is held against the limits; one past
     // them is abandoned mid-route.
     if settle
         .as_mut()
@@ -641,9 +636,8 @@ fn fits(queued: &Cell<usize>, bytes: usize) -> bool {
 
 /// Routes a new destination, remembers the outcome and sends what queued for it.
 async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) {
-    let (decided, routed) = route_destination(&server, &session, &pending).await;
-    let (route, unreachable) = match routed {
-        Ok(route) => (route, None),
+    let (route, unreachable) = match route_destination(&server, &pending.target).await {
+        Ok(route) => (Some(route), None),
         Err(e) => (None, Some(e)),
     };
     // A session retired meanwhile (closed, evicted, swept or its listener
@@ -661,10 +655,6 @@ async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) 
         id = session.id,
         peer = %unmap(session.client.get()),
         target = %target,
-        protocol = decided.protocol(),
-        sniffed = decided.host(),
-        rule = %decided.rule,
-        action = decided.action,
         remote = route.map(|r| display(r.addr)),
         error = unreachable.map(display),
         "udp routed"
@@ -705,10 +695,10 @@ fn remember(memo: &mut Vec<Memo>, target: &Target, route: Option<Route>) {
 }
 
 /// The routing outcome for a destination a session sent to, so packets to
-/// the same place skip the rules and the resolver.
+/// the same place skip the lookup.
 struct Memo {
     target: Target,
-    /// `None`: blocked, rejected or unresolvable; packets are dropped.
+    /// `None`: unreachable; packets are dropped.
     route: Option<Route>,
 }
 
@@ -723,9 +713,6 @@ pub(crate) struct Route {
 struct Pending {
     target: Target,
     queue: RefCell<Queue>,
-    /// Signalled when a datagram is queued, for a sniff waiting on more.
-    arrived: Notify,
-    quic: RefCell<QuicState>,
     /// The server-wide count of queued bytes.
     budget: Rc<Cell<usize>>,
     /// This queue's bytes in `budget`: none until the route has to wait.
@@ -739,13 +726,6 @@ struct Queue {
     bytes: usize,
 }
 
-struct QuicState {
-    sniffer: QuicSniffer,
-    /// Queued datagrams already fed to `sniffer`.
-    fed: usize,
-    progress: QuicProgress,
-}
-
 impl Pending {
     fn new(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Self {
         Self {
@@ -753,12 +733,6 @@ impl Pending {
             queue: RefCell::new(Queue {
                 packets: vec![first.into()],
                 bytes: first.len(),
-            }),
-            arrived: Notify::new(),
-            quic: RefCell::new(QuicState {
-                sniffer: QuicSniffer::new(),
-                fed: 0,
-                progress: QuicProgress::NeedMore,
             }),
             budget,
             charged: Cell::new(0),
@@ -787,39 +761,6 @@ impl Pending {
         self.charged.set(self.charged.get() + payload.len());
         queue.bytes += payload.len();
         queue.packets.push(payload.into());
-        self.arrived.notify_one();
-    }
-
-    /// A `sniff` rule for UDP: QUIC is the only datagram protocol recognized.
-    /// Waits up to the rule's timeout for the rest of a `ClientHello`; one
-    /// that never completes still counts as QUIC, without a host. A decision
-    /// sniffs at most once with a result, so a timeout is never waited twice.
-    async fn sniff(&self, rule: &Sniff) -> Option<Sniffed> {
-        if !rule.sniffers.is_empty() && !rule.sniffers.contains(&Sniffer::Quic) {
-            return None;
-        }
-        let deadline = Instant::now() + rule.timeout.unwrap_or(route::SNIFF_TIMEOUT);
-        loop {
-            {
-                let mut quic = self.quic.borrow_mut();
-                let quic = &mut *quic;
-                let queue = self.queue.borrow();
-                while quic.progress == QuicProgress::NeedMore
-                    && let Some(packet) = queue.packets.get(quic.fed)
-                {
-                    quic.fed += 1;
-                    quic.progress = quic.sniffer.push(packet);
-                }
-                match &quic.progress {
-                    QuicProgress::NotQuic => return None,
-                    QuicProgress::Done(host) => return Some((Protocol::Quic, host.clone())),
-                    QuicProgress::NeedMore => {}
-                }
-            }
-            if timeout_at(deadline, self.arrived.notified()).await.is_err() {
-                return Some((Protocol::Quic, None));
-            }
-        }
     }
 }
 
@@ -834,8 +775,7 @@ pub(crate) fn host_is_dual_stack() -> bool {
     ssp_net::udp_socket(ANY_V6).is_ok()
 }
 
-/// Why a destination the rules send `direct` (or to a failed `resolve`)
-/// gets nothing sent to it.
+/// Why a destination gets nothing sent to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 enum Unreachable {
     #[error(transparent)]
@@ -845,7 +785,7 @@ enum Unreachable {
     NoAddress,
 }
 
-/// What `route_plan` passed over, kept to say why nothing was sent: an
+/// What `route_target` passed over, kept to say why nothing was sent: an
 /// address found but unusable explains more than a family whose lookup
 /// failed.
 #[derive(Debug, Default)]
@@ -855,14 +795,6 @@ struct Passed {
 }
 
 impl Passed {
-    const fn hear(&mut self, skipped: Skipped) {
-        match skipped {
-            Skipped::Lookup(_, e) => self.lookup = Some(e),
-            Skipped::Unusable(_) => self.unusable = true,
-            Skipped::Strategy(_) => {}
-        }
-    }
-
     const fn why(&self) -> Unreachable {
         match self.lookup {
             Some(e) if !self.unusable => Unreachable::Lookup(e),
@@ -871,99 +803,37 @@ impl Passed {
     }
 }
 
-/// Runs the rules and picks the address to send to: none when the rules
-/// refuse the destination, an error when it cannot be reached.
-async fn route_destination(
-    server: &Server,
-    session: &Session,
-    pending: &Pending,
-) -> (Decided, Result<Option<Route>, Unreachable>) {
+/// The address to send to, or why there is none.
+async fn route_destination(server: &Server, target: &Target) -> Result<Route, Unreachable> {
     let live = server.live();
-    let sniff = async |rule: &Sniff| Ok::<_, Infallible>(pending.sniff(rule).await);
-    let Ok(decision) = route::decide(
-        &live,
-        Network::Udp,
-        session.client.get(),
-        &pending.target,
-        sniff,
-        None,
-    )
-    .await;
-    let (verdict, decided) = decision.split();
-    let plan = match verdict {
-        Verdict::Direct(plan) => plan,
-        Verdict::Unresolved(e) => return (decided, Err(Unreachable::Lookup(e))),
-        Verdict::Block | Verdict::Reject(_) => return (decided, Ok(None)),
-    };
     let mut passed = Passed::default();
-    let route = route_plan(&live, &plan, server.udp.dual_stack, |skipped| {
-        passed.hear(skipped);
-    })
-    .await;
-    (decided, route.map(Some).ok_or_else(|| passed.why()))
+    route_target(&live, target, server.udp.dual_stack, &mut passed)
+        .await
+        .ok_or_else(|| passed.why())
 }
 
-/// What `route_plan` passed over on the way, for `ssp route trace`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Skipped {
-    /// The lookup of this family failed.
-    Lookup(Family, LookupError),
-    /// `block_private` forbids it, or it is IPv6 and the socket is not
-    /// dual-stack.
-    Unusable(IpAddr),
-    /// A `resolve` rule found it, but the strategy excludes its family.
-    Strategy(IpAddr),
-}
-
-/// The address a direct plan sends to, and the session timeout it asks
-/// for: the first usable address, family by family as the strategy orders
-/// them, resolving a domain if no `resolve` rule did. `skipped` hears each
-/// failed lookup and each address passed over.
-pub(crate) async fn route_plan(
+/// The address a destination is sent to, and the outbound timeout it asks
+/// for: an address as it is, a domain's first usable address, family by
+/// family in the order `dns.strategy` gives.
+async fn route_target(
     live: &Live,
-    plan: &Plan,
+    target: &Target,
     dual_stack: bool,
-    mut skipped: impl FnMut(Skipped),
+    passed: &mut Passed,
 ) -> Option<Route> {
-    let block_private = live.config.route.block_private;
-    let pick = |addrs: &[IpAddr], family: Option<Family>, skipped: &mut _| {
-        first_usable(
-            addrs
-                .iter()
-                .copied()
-                .filter(|&ip| family.is_none_or(|f| is_of(ip, f))),
-            dual_stack,
-            block_private,
-            skipped,
-        )
-    };
-    let port = plan.target.port();
-    let ip = match (&plan.target, &plan.resolved) {
-        (Target::Ip(addr), _) => pick(&[addr.ip()], None, &mut skipped),
-        (Target::Domain(..), Some(addrs)) => {
-            // As TCP's `dial_addrs`: only the strategy's families, in its order.
-            let (first, second) = families(plan.strategy);
-            for &ip in addrs.iter() {
-                if !is_of(ip, first) && !second.is_some_and(|f| is_of(ip, f)) {
-                    skipped(Skipped::Strategy(ip));
-                }
-            }
-            let mut found = None;
-            for family in [Some(first), second].into_iter().flatten() {
-                found = pick(addrs, Some(family), &mut skipped);
-                if found.is_some() {
-                    break;
-                }
-            }
-            found
-        }
-        (Target::Domain(host, _), None) => {
-            let (first, second) = udp_families(plan.strategy, dual_stack)?;
+    let block_private = live.config.outbound.block_private;
+    let ip = match target {
+        Target::Ip(addr) => first_usable([addr.ip()], dual_stack, block_private, passed),
+        Target::Domain(host, _) => {
+            let (first, second) = udp_families(live.config.dns.strategy.0, dual_stack)?;
             let mut found = None;
             for family in [Some(first), second].into_iter().flatten() {
                 match live.resolver.lookup(host, family).await {
-                    Ok(addrs) => found = pick(&addrs, None, &mut skipped),
-                    Err(e) => skipped(Skipped::Lookup(family, e)),
+                    Ok(addrs) => {
+                        found =
+                            first_usable(addrs.iter().copied(), dual_stack, block_private, passed);
+                    }
+                    Err(e) => passed.lookup = Some(e),
                 }
                 if found.is_some() {
                     break;
@@ -972,32 +842,29 @@ pub(crate) async fn route_plan(
             found
         }
     }?;
+    let port = target.port();
     Some(Route {
         addr: SocketAddr::new(ip, port),
-        timeout: plan
-            .udp_timeout
-            .unwrap_or_else(|| protocol_timeout(port, live.config.udp.timeout.get())),
+        timeout: protocol_timeout(port, live.config.udp.timeout.get()),
     })
 }
 
 fn first_usable(
-    mut addrs: impl Iterator<Item = IpAddr>,
+    addrs: impl IntoIterator<Item = IpAddr>,
     dual_stack: bool,
     block_private: bool,
-    skipped: &mut impl FnMut(Skipped),
+    passed: &mut Passed,
 ) -> Option<IpAddr> {
-    addrs.find(|&ip| {
+    addrs.into_iter().find(|&ip| {
         let ok = usable(ip, dual_stack, block_private);
-        if !ok {
-            skipped(Skipped::Unusable(ip));
-        }
+        passed.unusable |= !ok;
         ok
     })
 }
 
 /// Whether an outbound socket may send to `ip`.
 fn usable(ip: IpAddr, dual_stack: bool, block_private: bool) -> bool {
-    (dual_stack || ip.is_ipv4()) && !(block_private && route::is_forbidden(ip))
+    (dual_stack || ip.is_ipv4()) && !(block_private && outbound::is_forbidden(ip))
 }
 
 /// Families to try for a UDP domain destination, in order. A socket that is
@@ -1094,10 +961,9 @@ mod tests {
     fn an_unusable_address_explains_more_than_a_failed_lookup() {
         let mut passed = Passed::default();
         assert_eq!(passed.why(), Unreachable::NoAddress);
-        passed.hear(Skipped::Strategy(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        passed.hear(Skipped::Lookup(Family::V6, LookupError::NotFound));
+        passed.lookup = Some(LookupError::NotFound);
         assert_eq!(passed.why(), Unreachable::Lookup(LookupError::NotFound));
-        passed.hear(Skipped::Unusable(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        passed.unusable = true;
         assert_eq!(passed.why(), Unreachable::NoAddress);
     }
 

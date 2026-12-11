@@ -29,15 +29,13 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
-use ssp_route::{MAX_STREAM_SNIFF, Network, RejectMethod, Sniff, StreamProgress, sniff_stream};
-
 use crate::{
     config::TcpConfig,
     conns::TcpConn,
     dial,
     dns::LookupError,
     logging::{self, access},
-    route::{self, Decided, Plan, Verdict},
+    outbound,
     server::{Live, Server, now},
     stats::{Reject, add},
     target::{Target, unmap},
@@ -253,12 +251,11 @@ async fn serve(
             let mut record = Record {
                 id,
                 conn,
-                decided: None,
                 remote: None,
                 connect: None,
                 end: End::Aborted,
             };
-            record.end = relay(server, live, conn, stream, peer, accepted, &mut record)
+            record.end = relay(server, live, conn, stream, accepted, &mut record)
                 .await
                 .unwrap_or_else(End::Error);
         }
@@ -276,9 +273,8 @@ async fn serve(
 /// SIP022 3.1.4: whatever failed and however many bytes arrived, behave the
 /// same: read and discard until the peer closes or the deadline passes, then
 /// close with RST.
+/// The connection still has the zero linger `accept_loop` set.
 async fn hold(mut stream: TcpStream, until: Instant) {
-    // Already set for an unauthenticated connection; not for a rule's drop.
-    let _ = ssp_net::set_linger_zero(&stream);
     let mut sink = [0u8; 1024];
     let _ = timeout_at(until, async {
         while let Ok(n) = stream.read(&mut sink).await {
@@ -333,42 +329,31 @@ async fn handshake(
     })
 }
 
-async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
+/// Connects to the target: an address as it is, a domain by Happy
+/// Eyeballs over the families `dns.strategy` allows.
+async fn connect(live: &Live, target: &Target) -> io::Result<TcpStream> {
     let tcp = &live.config.tcp;
-    let block_private = live.config.route.block_private;
-    let fallback_delay = plan.fallback_delay.unwrap_or(tcp.fallback_delay.get());
-    let stream = match (&plan.target, &plan.resolved) {
-        (Target::Ip(addr), _) => {
-            if block_private && route::is_forbidden(addr.ip()) {
+    let block_private = live.config.outbound.block_private;
+    match target {
+        Target::Ip(addr) => {
+            if block_private && outbound::is_forbidden(addr.ip()) {
                 return Err(LookupError::Forbidden.into());
             }
-            dial::connect_one(*addr, tcp.connect_timeout.get()).await?
+            dial::connect_one(*addr, tcp.connect_timeout.get()).await
         }
-        (Target::Domain(_, port), Some(addrs)) => {
-            let addrs = route::guard(block_private, addrs.clone())?;
-            dial::dial_addrs(
-                &addrs,
-                *port,
-                plan.strategy,
-                fallback_delay,
-                tcp.connect_timeout.get(),
-            )
-            .await?
-        }
-        (Target::Domain(host, port), None) => {
+        Target::Domain(host, port) => {
             dial::dial_name(
                 &live.resolver,
                 host,
                 *port,
-                plan.strategy,
-                fallback_delay,
+                live.config.dns.strategy.0,
+                tcp.fallback_delay.get(),
                 tcp.connect_timeout.get(),
                 block_private,
             )
-            .await?
+            .await
         }
-    };
-    Ok(stream)
+    }
 }
 
 /// The access record of an authenticated connection: filled in as the
@@ -377,11 +362,9 @@ async fn connect(live: &Live, plan: &Plan) -> io::Result<TcpStream> {
 struct Record<'a> {
     id: u64,
     conn: &'a TcpConn,
-    decided: Option<Decided>,
     /// The destination's address, once connected.
     remote: Option<SocketAddr>,
-    /// From the route being decided to connected or given up: the lookup
-    /// `connect` makes counts, a `resolve` rule's does not.
+    /// From the dial's start to connected or given up, lookup included.
     connect: Option<Duration>,
     end: End,
 }
@@ -396,12 +379,10 @@ enum End {
     /// No traffic for `idle_timeout`, or for `half_close_timeout` after
     /// one direction finished.
     Idle,
-    /// A `block`, `reject` or `drop` ended it.
-    Rule,
     /// The destination could not be reached: its lookup or every connect
     /// attempt failed.
     Dial(io::Error),
-    /// Either side failed while relaying, or the client while sniffing.
+    /// Either side failed while relaying.
     Error(io::Error),
 }
 
@@ -411,7 +392,6 @@ impl End {
             Self::Aborted => "aborted",
             Self::Eof => "eof",
             Self::Idle => "idle",
-            Self::Rule => "rule",
             Self::Dial(_) => "dial",
             Self::Error(_) => "error",
         }
@@ -428,15 +408,10 @@ impl End {
 impl Drop for Record<'_> {
     fn drop(&mut self) {
         let conn = self.conn;
-        let decided = self.decided.as_ref();
         access!(
             id = self.id,
             peer = %unmap(conn.peer),
             target = conn.target().map(display),
-            protocol = decided.and_then(Decided::protocol),
-            sniffed = decided.and_then(Decided::host),
-            rule = decided.map(|d| display(d.rule)),
-            action = decided.map(|d| d.action),
             remote = self.remote.map(display),
             connect_ms = self.connect.map(logging::millis),
             up = conn.up.get(),
@@ -450,13 +425,12 @@ impl Drop for Record<'_> {
 }
 
 /// Holds the configuration generation only until the relay starts, so a
-/// long connection does not keep replaced rules in memory.
+/// long connection does not keep a replaced one alive.
 async fn relay(
     server: &Server,
     live: Rc<Live>,
     conn: &TcpConn,
     mut client: TcpStream,
-    peer: SocketAddr,
     accepted: Accepted,
     record: &mut Record<'_>,
 ) -> io::Result<End> {
@@ -467,38 +441,8 @@ async fn relay(
         mut reader,
         request_salt,
     } = accepted;
-    let mut sniffing = Peek {
-        upstream: &mut upstream,
-        reader: &mut reader,
-        client: &mut client,
-        initial: initial_payload.clone(),
-        peeked: None,
-        exhausted: false,
-        scanned: 0,
-    };
-    let sniff = async |s: &Sniff| sniffing.sniff(s).await;
-    let (verdict, decided) = route::decide(&live, Network::Tcp, peer, &target, sniff, None)
-        .await?
-        .split();
-    record.decided = Some(decided);
-    let peeked = sniffing.peeked;
-    let plan = match verdict {
-        Verdict::Direct(plan) => plan,
-        Verdict::Block => return Ok(End::Rule),
-        Verdict::Reject(RejectMethod::Default) => {
-            let _ = ssp_net::set_linger_zero(&client);
-            return Ok(End::Rule);
-        }
-        Verdict::Reject(RejectMethod::Drop) => {
-            let until = Instant::now() + live.config.tcp.reject_hold.get();
-            drop(live);
-            hold(client, until).await;
-            return Ok(End::Rule);
-        }
-        Verdict::Unresolved(e) => return Ok(End::Dial(e.into())),
-    };
     let dialing = Instant::now();
-    let connected = connect(&live, &plan).await;
+    let connected = connect(&live, &target).await;
     record.connect = Some(dialing.elapsed());
     let mut remote = match connected {
         Ok(remote) => remote,
@@ -506,7 +450,7 @@ async fn relay(
     };
     record.remote = remote.peer_addr().ok().map(unmap);
     ssp_net::configure_tcp(&remote, &live.tcp_options)?;
-    let first = peeked.as_deref().unwrap_or(&upstream.buf[initial_payload]);
+    let first = &upstream.buf[initial_payload];
     if !first.is_empty() {
         remote.write_all(first).await?;
         add(&server.stats.bytes_up, first.len());
@@ -643,88 +587,6 @@ async fn pump_down(
         add(&server.stats.bytes_down, n);
         add(&conn.down, n);
         activity.set(Instant::now());
-    }
-}
-
-/// What `sniff` rules see of the client's stream: the payload that came with
-/// the request header (most clients send some), and further chunks read only
-/// while a sniffer needs them. Everything read goes upstream first.
-struct Peek<'a> {
-    upstream: &'a mut ReadAhead,
-    reader: &'a mut ChunkReader,
-    client: &'a mut TcpStream,
-    /// The request header's payload, in `upstream`.
-    initial: Range<usize>,
-    /// Everything sniffed, once more than the header's payload was needed.
-    peeked: Option<Vec<u8>>,
-    /// Nothing more came in time, the client closed, or the sniffers used up
-    /// `MAX_SNIFF_SCAN`: later sniff rules use what is here without waiting
-    /// again.
-    exhausted: bool,
-    /// Bytes the sniffers have gone over, counting each re-run.
-    scanned: usize,
-}
-
-/// Bytes the sniffers go over at most, counting each re-run. Every chunk
-/// read re-runs them over everything so far, so tiny chunks would make the
-/// work quadratic in `MAX_STREAM_SNIFF`. 64 full passes: a 16 KiB hello in
-/// chunks of 256 bytes fits, a 2 KiB one in chunks of 4.
-const MAX_SNIFF_SCAN: usize = 64 * MAX_STREAM_SNIFF;
-
-impl Peek<'_> {
-    /// A read error ends the routing decision: the connection is broken.
-    async fn sniff(&mut self, rule: &Sniff) -> io::Result<Option<route::Sniffed>> {
-        let deadline = Instant::now() + rule.timeout.unwrap_or(route::SNIFF_TIMEOUT);
-        loop {
-            let data = self
-                .peeked
-                .as_deref()
-                .unwrap_or(&self.upstream.buf[self.initial.clone()]);
-            // A protocol already recognized stands if nothing more comes.
-            let settled = match sniff_stream(data, &rule.sniffers) {
-                StreamProgress::Done(protocol, host) => return Ok(Some((protocol, host))),
-                StreamProgress::Unknown => return Ok(None),
-                StreamProgress::NeedMore(seen) => seen.map(|protocol| (protocol, None)),
-            };
-            self.scanned += data.len();
-            if self.exhausted || self.scanned >= MAX_SNIFF_SCAN {
-                self.exhausted = true;
-                return Ok(settled);
-            }
-            // Copied out before reading on: a read may move the buffer.
-            let peeked = self
-                .peeked
-                .get_or_insert_with(|| self.upstream.buf[self.initial.clone()].to_vec());
-            if !next_payload(self.upstream, self.reader, self.client, deadline, peeked).await? {
-                self.exhausted = true;
-                return Ok(settled);
-            }
-        }
-    }
-}
-
-/// Appends the client's next payload chunk to `out`. `Ok(false)`: none
-/// came before `deadline`, or the client closed. Chunk state carries over,
-/// so relaying resumes exactly where this stopped.
-async fn next_payload(
-    upstream: &mut ReadAhead,
-    reader: &mut ChunkReader,
-    from: &mut TcpStream,
-    deadline: Instant,
-    out: &mut Vec<u8>,
-) -> io::Result<bool> {
-    loop {
-        let need = reader.needed();
-        match timeout_at(deadline, upstream.fill(from, need)).await {
-            Err(_) | Ok(Ok(false)) => return Ok(false),
-            Ok(Err(e)) => return Err(e),
-            Ok(Ok(true)) => {}
-        }
-        let chunk = upstream.take(need);
-        if let Chunk::Payload(payload) = reader.open(&mut upstream.buf[chunk]).map_err(invalid)? {
-            out.extend_from_slice(payload);
-            return Ok(true);
-        }
     }
 }
 

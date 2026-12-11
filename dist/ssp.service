@@ -8,8 +8,6 @@
 #   psk_file = "/run/credentials/ssp.service/psk"
 #   [control]
 #   socket = "/run/ssp/control.sock"
-#   [route]
-#   cache_dir = "/var/lib/ssp/rule-sets"   # only with remote rule-sets
 #
 # `systemctl reload ssp` re-reads the configuration without dropping
 # connections and fails, with the reason in the journal, if it is invalid.
@@ -30,8 +28,6 @@ LoadCredential=psk:/etc/ssp/psk
 DynamicUser=yes
 RuntimeDirectory=ssp
 RuntimeDirectoryMode=0700
-StateDirectory=ssp
-StateDirectoryMode=0700
 UMask=0077
 
 NoNewPrivileges=yes
@@ -62,11 +58,10 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 
 LimitNOFILE=65536
-# A ceiling for the whole service, so running out of memory (rule-sets are
-# budgeted one by one, and connections hold up to ~147 KB each) kills ssp
-# rather than whatever else the kernel picks on the host. systemd then stops
-# the unit and Restart= brings it back. Raise it with a drop-in on a host
-# that runs nothing else.
+# A ceiling for the whole service, so running out of memory (connections
+# hold up to ~147 KB each) kills ssp rather than whatever else the kernel
+# picks on the host. systemd then stops the unit and Restart= brings it
+# back. Raise it with a drop-in on a host that runs nothing else.
 MemoryMax=50%
 Restart=on-failure
 RestartSec=2s
