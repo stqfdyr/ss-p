@@ -227,8 +227,10 @@ pub struct TcpConfig {
     pub reject_hold: Span,
     /// Each connection attempt; a domain may get several (Happy Eyeballs).
     pub connect_timeout: Span,
-    /// Happy Eyeballs: start the next address, or once each has one, a second
-    /// attempt to the oldest, after this long without an answer.
+    /// Happy Eyeballs: start the next address after this long without an
+    /// answer; once each has had one, a second attempt to those still waiting
+    /// at the same pace. Targets slower than this get two handshakes; 0
+    /// starts all at once and never a second.
     pub fallback_delay: Span,
     /// 0 disables keepalive.
     pub keepalive: Span,

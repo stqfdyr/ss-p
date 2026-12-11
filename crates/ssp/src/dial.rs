@@ -6,12 +6,15 @@
 //! previous attempt failed; the first connection wins and the rest are
 //! dropped.
 //!
-//! Once both lookups are in and every address has an attempt open, the same
-//! schedule starts a second attempt to each, oldest first, none sooner than
-//! `fallback_delay` after its first. A lost SYN is resent by the kernel only
-//! after its 1 s initial RTO (RFC 6298); the second attempt sends a fresh one
-//! after `fallback_delay`. Beyond RFC 8305, which only moves on to other
+//! Once every address in hand has had a first attempt, each one still waiting
+//! gets a second, oldest first, each `fallback_delay` after the attempt
+//! before it. They keep their own pace: they do not hold back an address from
+//! a late lookup, and a failure, which hurries the next address, does not
+//! hurry them. A lost SYN is resent by the kernel only after its 1 s initial
+//! RTO (RFC 6298); the second attempt sends a fresh one after
+//! `fallback_delay`. Beyond RFC 8305, which only moves on to other
 //! addresses, so a target with one address otherwise waits out the full RTO.
+//! IP targets skip this module and get no second attempt.
 
 use std::{
     collections::VecDeque, future::Future, io, net::SocketAddr, pin::pin, rc::Rc, time::Duration,
@@ -109,50 +112,45 @@ where
     let mut delay_until: Option<Instant> = None;
     let mut next_at = Instant::now();
     let mut attempts = JoinSet::new();
-    // Open first attempts, oldest first, with when a second is due. With no
-    // fallback delay all start at once and there is nothing to resend early.
-    let mut retries: VecDeque<(SocketAddr, Instant)> = VecDeque::new();
+    // Open first attempts, oldest first. With no fallback delay all start at
+    // once and there is nothing to resend early.
+    let mut retries: VecDeque<SocketAddr> = VecDeque::new();
+    // Second attempts go a fallback delay after the last attempt of either
+    // kind; a failure, which hurries first attempts, does not hurry these.
+    let mut retry_at = Instant::now();
     let retry = !fallback_delay.is_zero();
     let mut last_error: Option<io::Error> = None;
     loop {
         if !may_start && delay_until.is_some_and(|t| Instant::now() >= t) {
             may_start = true;
         }
-        let looked_up = !pending.0 && !pending.1;
-        // A second attempt waits for both lookups, so a late address goes
-        // first, and for its own due time, which a failure does not hurry.
-        let due = retries.front().map(|&(_, t)| t).filter(|_| looked_up);
         if may_start && (attempts.is_empty() || Instant::now() >= next_at) {
             let pick = if queues[turn].is_empty() {
                 1 - turn
             } else {
                 turn
             };
-            let next = match queues[pick].pop_front() {
-                Some(addr) => {
-                    turn = 1 - pick;
-                    retries.extend(retry.then(|| (addr, Instant::now() + fallback_delay)));
-                    Some((addr, false))
-                }
-                None if due.is_some_and(|t| Instant::now() >= t) => {
-                    retries.pop_front().map(|(addr, _)| (addr, true))
-                }
-                None => None,
-            };
-            if let Some((addr, second)) = next {
-                let attempt = connect(addr);
-                attempts.spawn_local(async move { (addr, second, attempt.await) });
+            if let Some(addr) = queues[pick].pop_front() {
+                turn = 1 - pick;
+                retries.extend(retry.then_some(addr));
+                start(&mut attempts, &connect, addr, false);
                 next_at = Instant::now() + fallback_delay;
+                retry_at = next_at;
                 continue;
             }
         }
-        if attempts.is_empty() && looked_up && queues.iter().all(VecDeque::is_empty) {
+        let any_queued = queues.iter().any(|q| !q.is_empty());
+        let due = (!any_queued && !retries.is_empty()).then_some(retry_at);
+        if due.is_some_and(|t| Instant::now() >= t)
+            && let Some(addr) = retries.pop_front()
+        {
+            start(&mut attempts, &connect, addr, true);
+            retry_at = Instant::now() + fallback_delay;
+            continue;
+        }
+        if attempts.is_empty() && !pending.0 && !pending.1 && !any_queued {
             return Err(last_error.unwrap_or_else(|| LookupError::NotFound.into()));
         }
-        let any_queued = queues.iter().any(|q| !q.is_empty());
-        let wake = due
-            .filter(|_| !any_queued)
-            .map_or(next_at, |t| next_at.max(t));
         tokio::select! {
             result = &mut preferred, if pending.0 => {
                 pending.0 = false;
@@ -185,7 +183,7 @@ where
                         // An address whose first attempt failed is not
                         // asked twice.
                         if !second {
-                            retries.retain(|&(a, _)| a != addr);
+                            retries.retain(|&a| a != addr);
                         }
                         last_error = Some(e);
                     }
@@ -194,10 +192,26 @@ where
                 // A failure starts the next attempt at once.
                 next_at = Instant::now();
             }
-            () = sleep_until(wake), if may_start && (any_queued || due.is_some()) && !attempts.is_empty() => {}
+            () = sleep_until(due.unwrap_or(next_at)), if may_start && (any_queued || due.is_some()) && !attempts.is_empty() => {}
             () = sleep_until(delay_until.unwrap_or_else(Instant::now)), if !may_start && delay_until.is_some() => {}
         }
     }
+}
+
+/// Starts an attempt that reports which address it was for, and whether it
+/// was the second.
+fn start<C, F, S>(
+    attempts: &mut JoinSet<(SocketAddr, bool, io::Result<S>)>,
+    connect: &C,
+    addr: SocketAddr,
+    second: bool,
+) where
+    C: Fn(SocketAddr) -> F,
+    F: Future<Output = io::Result<S>> + 'static,
+    S: 'static,
+{
+    let attempt = connect(addr);
+    attempts.spawn_local(async move { (addr, second, attempt.await) });
 }
 
 #[cfg(test)]
@@ -391,26 +405,33 @@ mod tests {
     }
 
     #[test]
-    fn a_late_lookup_goes_before_second_attempts() {
-        // v6(2) is refused at 120 ms, after v6(1) is due a second attempt;
-        // v4 answers at 150 ms. v4(1) starts as it arrives, and v6(1)'s
-        // second attempt a delay later.
+    fn a_second_attempt_does_not_hold_back_a_late_address() {
+        // v6(1) never answers in time. Its second attempt at 100 ms leaves
+        // the schedule alone: v4(1), looked up at 150 ms, starts at once.
         let (won, order, took) = timed(
             100,
-            (0, Ok(vec![v6(1), v6(2)])),
+            (0, Ok(vec![v6(1)])),
             (150, Ok(vec![v4(1)])),
-            |ip, before| {
-                if ip == v6(2) {
-                    20
-                } else {
-                    first_syn_lost(ip, before)
-                }
-            },
-            |ip| ip != v6(2),
+            |ip, _| if ip == v6(1) { 1000 } else { 5 },
+            |_| true,
+        );
+        assert_eq!(won.unwrap(), v4(1));
+        assert_eq!(order, [v6(1), v6(1), v4(1)]);
+        assert_eq!(took, Duration::from_millis(155));
+    }
+
+    #[test]
+    fn a_slow_lookup_does_not_hold_back_a_second_attempt() {
+        let (won, order, took) = timed(
+            100,
+            (0, Ok(vec![v6(1)])),
+            (2000, Ok(vec![v4(1)])),
+            first_syn_lost,
+            |_| true,
         );
         assert_eq!(won.unwrap(), v6(1));
-        assert_eq!(order, [v6(1), v6(2), v4(1), v6(1)]);
-        assert_eq!(took, Duration::from_millis(255));
+        assert_eq!(order, [v6(1), v6(1)]);
+        assert_eq!(took, Duration::from_millis(105));
     }
 
     #[test]
