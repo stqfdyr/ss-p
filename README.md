@@ -174,7 +174,7 @@ socket = "/run/ssp/control.sock"
 | `[control]` | 控制 socket 路径 |
 | `[route]` | `rules`、`rule_set`、`final`、`block_private`、`cache_dir` |
 
-时长用 Go 的写法，如 `300ms`、`1.5s`、`10s`、`1h30m`，单写 `0` 表示零。路由规则的写法与 sing-box 的 `route.rules` 相同（TOML 表示），出站只有 `direct` 和 `block`。与 sing-box 不同的地方：域名条目（`domain`、`domain_suffix`、`domain_keyword`）不分大小写，sing-box 只认小写写法的条目；目的域名与 `domain`、`domain_suffix` 条目都去掉结尾的点再比（`a.test.` 与 `a.test` 是同一个主机，sing-box 原样比），`domain_keyword` 保留结尾的点、对去掉结尾点的名字做子串匹配（以点结尾的关键字只在名字中间命中）；`domain_regex` 对小写、去掉结尾的点的名字匹配（sing-box 保留那个点）；动作里的 `override_port = 0` 与为 0 的 `udp_timeout`、`timeout` 报错（sing-box 当作没写，这里省略即用默认值），`fallback_delay = "0"` 表示不等待、各地址同时连；目标端口是服务端先说话或非 TLS/HTTP 握手协议（21、22、25、110、143、587、3306）时，TCP 连接不嗅探。
+时长用 Go 的写法，如 `300ms`、`1.5s`、`10s`、`1h30m`，单写 `0` 表示零。路由规则的写法与 sing-box 的 `route.rules` 相同（TOML 表示），出站只有 `direct` 和 `block`。与 sing-box 不同的地方：域名条目（`domain`、`domain_suffix`、`domain_keyword`）不分大小写，sing-box 只认小写写法的条目；目的域名与 `domain`、`domain_suffix` 条目都去掉结尾的点再比（`a.test.` 与 `a.test` 是同一个主机，sing-box 原样比），`domain_keyword` 保留结尾的点、对去掉结尾点的名字做子串匹配（以点结尾的关键字只在名字中间命中）；`domain_regex` 对小写、去掉结尾的点的名字匹配（sing-box 保留那个点）；动作里的 `override_port = 0` 与为 0 的 `udp_timeout`、`timeout` 报错（sing-box 当作没写，这里省略即用默认值），`fallback_delay = "0"` 表示不等待、各地址同时连；目标端口是服务端先说话的协议（21、25、110、143、587、3306）时，TCP 连接不嗅探。
 
 ```toml
 [route]
