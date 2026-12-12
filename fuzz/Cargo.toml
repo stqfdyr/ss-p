@@ -32,6 +32,9 @@ dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
 
+[lints.cargo]
+unused_dependencies = "deny"
+
 [lib]
 path = "src/lib.rs"
 

@@ -14,7 +14,7 @@ ss-p 刻意保持小：只做 SIP022 的两种 AES-GCM 方法、单用户、直�
 cargo xtask ci
 ```
 
-依次是 fmt、clippy（pedantic，警告即错误）、测试、`cargo deny`、`cargo machete`。CI 还会构建 musl 静态版、跑与 shadowsocks-rust 的互通测试；fuzz 在合入 main 后和每周定时跑，PR 上只检查 fuzz 工程能编译。改了解析器的话，提交前在本地跑 `cargo xtask fuzz`。
+依次是 fmt、clippy（pedantic，警告即错误）、测试、`cargo deny`。没用到的依赖由 cargo 自带的 `unused_dependencies` lint 在编译时报错。CI 还会构建 musl 静态版、跑与 shadowsocks-rust 的互通测试；fuzz 在合入 main 后和每周定时跑，PR 上只检查 fuzz 工程能编译。改了解析器的话，提交前在本地跑 `cargo xtask fuzz`。
 
 代码约定：
 
@@ -34,7 +34,7 @@ Dependabot 只管 crate 和 action 的版本。下面这些钉在文件里，需
 |---|---|
 | Rust 工具链 | `rust-toolchain.toml`；`clippy.toml` 和 `Cargo.toml` 里的 MSRV 一起改 |
 | fuzz 用的 nightly | `.github/workflows/ci.yml` 的 `FUZZ_TOOLCHAIN` |
-| cargo-deny、cargo-machete、cargo-nextest、cargo-fuzz | `.github/workflows/ci.yml` 里 `tool:` 后的版本 |
+| cargo-deny、cargo-nextest、cargo-fuzz | `.github/workflows/ci.yml` 里 `tool:` 后的版本 |
 | 互通测试用的 shadowsocks-rust | `.github/workflows/ci.yml` 的 `SS_RUST_VERSION` 和 `SS_RUST_SHA256` |
 
 升级工具前先看它的更新日志，默认行为变了的要在配置里写明。
