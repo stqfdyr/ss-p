@@ -35,6 +35,11 @@ print_stdout = "warn"
 print_stderr = "warn"
 module_name_repetitions = "allow"
 
+[workspace.lints.cargo]
+# Judged from the crates rustc actually loads, so renamed packages and
+# dependencies added only to enable a feature are not reported.
+unused_dependencies = "deny"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

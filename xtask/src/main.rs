@@ -17,7 +17,7 @@ use std::{
 const HELP: &str = "\
 cargo xtask <command>
 
-  ci [STEP...]       quality gate; STEP is fmt, clippy, test, deny or machete
+  ci [STEP...]       quality gate; STEP is fmt, clippy, test or deny
                      (default: all, in that order). fmt and clippy also cover
                      the fuzz workspace. test uses cargo-nextest when installed,
                      else cargo test
@@ -39,7 +39,7 @@ const INTEROP_PROFILE: &str = "quick-release";
 
 const DEFAULT_FUZZ_SECONDS: NonZeroU32 = NonZeroU32::new(60).expect("non-zero");
 
-const CI_STEPS: [&str; 5] = ["fmt", "clippy", "test", "deny", "machete"];
+const CI_STEPS: [&str; 4] = ["fmt", "clippy", "test", "deny"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -125,8 +125,6 @@ fn ci_step(step: &str) -> Result<(), String> {
                 "check",
             ]))
         }
-        // Invoked directly: through `cargo machete` the subcommand name arrives as a path.
-        "machete" => run(Command::new("cargo-machete").current_dir(workspace_root())),
         _ => unreachable!("steps are checked against CI_STEPS"),
     }
 }
