@@ -1058,9 +1058,15 @@ fn udp_asks_again_after_a_lookup_that_failed_for_now() {
                     .is_ok()
             };
             assert!(!answered(0).await);
-            assert!(queries.get() > 0);
+            let asked = queries.get();
+            assert!(asked > 0);
             mode.set(Dns::Answer);
-            assert!(answered(1).await, "{strategy}");
+            // Not at once: a name that keeps failing would be looked up again
+            // for every datagram.
+            assert!(!answered(1).await);
+            assert_eq!(queries.get(), asked);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(answered(2).await, "{strategy}");
         });
     }
 }

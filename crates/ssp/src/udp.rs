@@ -16,8 +16,8 @@
 //! A destination is routed when a session first sends to it: an address on
 //! the spot, a domain once looked up. While the lookup runs, later datagrams
 //! to the destination wait in a short queue and go out in order once its
-//! address is known. The session remembers the outcome, unless the lookup
-//! failed only for now: then the next datagram asks again.
+//! address is known. The session remembers the outcome, but for a lookup that
+//! failed only for now just `RETRY_AFTER`: then the next datagram asks again.
 
 use std::{
     cell::{Cell, RefCell},
@@ -80,6 +80,12 @@ const MAX_QUEUED_BYTES: usize = 16 * 1024;
 /// would otherwise route every packet anew, a cache lookup for a domain;
 /// a longer list makes each miss scan further.
 const MEMO_TARGETS: usize = 8;
+/// How long a lookup that failed only for now is remembered. Forgotten at
+/// once, every datagram to a name that keeps failing would query every
+/// server again, or take back its place among `MAX_PENDING_ROUTES` as soon
+/// as it left it; remembered for long, the name would stay unreachable after
+/// DNS has recovered.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// Datagram bytes held across all sessions for routes that wait, first
 /// packets included. Beyond it such destinations and later datagrams are
 /// dropped, so a client cycling destinations while DNS stalls cannot grow
@@ -217,7 +223,8 @@ struct Session {
     created: Instant,
     up: Cell<u64>,
     down: Cell<u64>,
-    /// Destinations routed, a destination again when `memo` does not hold it.
+    /// Destinations routed, a destination again once `memo` stops answering
+    /// for it.
     routed: Cell<u64>,
     end: Cell<SessionEnd>,
     server: Weak<Server>,
@@ -287,8 +294,7 @@ impl Session {
         stays
     }
 
-    /// Logs what routing `target` came to and remembers it, unless the
-    /// lookup failed only for now.
+    /// Logs what routing `target` came to and remembers it.
     fn settled(&self, target: Target, routed: Result<Route, Passed>) -> Option<Route> {
         self.routed.set(self.routed.get() + 1);
         let (route, passed) = match routed {
@@ -303,9 +309,15 @@ impl Session {
             error = passed.as_ref().map(|p| display(p.why())),
             "udp routed"
         );
-        if !passed.is_some_and(|p| p.transient()) {
-            remember(&mut self.memo.borrow_mut(), target, route);
-        }
+        let until = passed
+            .is_some_and(|p| p.transient())
+            .then(|| Instant::now() + RETRY_AFTER);
+        let memo = Memo {
+            target,
+            route,
+            until,
+        };
+        remember(&mut self.memo.borrow_mut(), memo);
         route
     }
 
@@ -573,12 +585,18 @@ fn handle(
         *session.listener.borrow_mut() = Rc::downgrade(listener);
     }
     session.last_seen.set(now);
-    forward(server, &session, &request.target, request.payload);
+    forward(server, &session, &request.target, request.payload, now);
     Ok(())
 }
 
-fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, payload: &[u8]) {
-    if let Some(memo) = recall(&session.memo.borrow(), target) {
+fn forward(
+    server: &Rc<Server>,
+    session: &Rc<Session>,
+    target: &Address<'_>,
+    payload: &[u8],
+    now: Instant,
+) {
+    if let Some(memo) = recall(&session.memo.borrow(), target, now) {
         if let Some(route) = memo.route {
             session.send(server, route, payload);
         }
@@ -673,17 +691,18 @@ fn is_for(target: &Target, address: &Address<'_>) -> bool {
     }
 }
 
-/// The remembered outcome for `target`, if any.
-fn recall<'a>(memo: &'a [Memo], target: &Address<'_>) -> Option<&'a Memo> {
-    memo.iter().find(|m| is_for(&m.target, target))
+/// The remembered outcome for `target`, if one still holds.
+fn recall<'a>(memo: &'a [Memo], target: &Address<'_>, now: Instant) -> Option<&'a Memo> {
+    memo.iter()
+        .find(|m| is_for(&m.target, target) && m.until.is_none_or(|until| now < until))
 }
 
-/// Puts the outcome for `target` first, forgetting the oldest past
-/// `MEMO_TARGETS`.
-fn remember(memo: &mut Vec<Memo>, target: Target, route: Option<Route>) {
-    memo.retain(|m| m.target != target);
+/// Puts `new` first in place of an older outcome for its target, forgetting
+/// the oldest past `MEMO_TARGETS`.
+fn remember(memo: &mut Vec<Memo>, new: Memo) {
+    memo.retain(|m| m.target != new.target);
     memo.truncate(MEMO_TARGETS - 1);
-    memo.insert(0, Memo { target, route });
+    memo.insert(0, new);
 }
 
 /// The routing outcome for a destination a session sent to, so packets to
@@ -692,6 +711,8 @@ struct Memo {
     target: Target,
     /// `None`: unreachable; packets are dropped.
     route: Option<Route>,
+    /// When it stops holding; `None`: not while the session remembers it.
+    until: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1175,24 +1196,43 @@ mod tests {
                 timeout: Duration::from_secs(60),
             })
         };
+        let outcome = |port, route| Memo {
+            target: ip(port),
+            route,
+            until: None,
+        };
+        let now = Instant::now();
         let mut memo = Vec::new();
         let ports = 1..=u16::try_from(MEMO_TARGETS).unwrap() + 1;
         for port in ports.clone() {
-            remember(&mut memo, ip(port), route(port));
+            remember(&mut memo, outcome(port, route(port)));
         }
         assert_eq!(memo.len(), MEMO_TARGETS);
         // The oldest is forgotten; the rest answer with their own route.
-        assert!(recall(&memo, &addr(1)).is_none());
+        assert!(recall(&memo, &addr(1), now).is_none());
         for port in ports.skip(1) {
-            let got = recall(&memo, &addr(port)).unwrap().route.unwrap();
+            let got = recall(&memo, &addr(port), now).unwrap().route.unwrap();
             assert_eq!(got.addr.port(), port);
         }
         // Again: moves to the front, without a duplicate, and may change.
-        remember(&mut memo, ip(5), None);
+        remember(&mut memo, outcome(5, None));
         assert_eq!(memo.len(), MEMO_TARGETS);
         assert_eq!(memo[0].target, ip(5));
-        assert_eq!(recall(&memo, &addr(5)).unwrap().route, None);
+        assert_eq!(recall(&memo, &addr(5), now).unwrap().route, None);
         assert_eq!(memo.iter().filter(|m| m.target == ip(5)).count(), 1);
+    }
+
+    #[test]
+    fn an_outcome_with_an_end_holds_until_then() {
+        let until = Instant::now() + RETRY_AFTER;
+        let memo = [Memo {
+            target: Target::Domain("example.com".into(), 53),
+            route: None,
+            until: Some(until),
+        }];
+        let name = Address::Domain("example.com", 53);
+        assert!(recall(&memo, &name, until - Duration::from_millis(1)).is_some());
+        assert!(recall(&memo, &name, until).is_none());
     }
 
     #[test]
