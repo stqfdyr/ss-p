@@ -924,6 +924,35 @@ fn start_two_listeners(max_udp_sessions: usize, dns: SocketAddr) -> Running {
 }
 
 #[test]
+fn udp_queues_for_a_waiting_domain_by_port() {
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::from_millis(800)).await;
+        let server = start_with(dns, OPEN);
+        let remotes = [
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        ];
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Two datagrams to one port of the name, one to another, all sent
+        // before the lookup answers.
+        for (packet_id, remote, payload) in [(0, 0, b"a1"), (1, 1, b"b1"), (2, 0, b"a2")] {
+            let port = remotes[remote].local_addr().unwrap().port();
+            let target = Address::Domain("x.test", port);
+            let packet = client_packet_to(78, packet_id, &target, payload);
+            client.send_to(&packet, server.udp).await.unwrap();
+        }
+        let mut buf = [0u8; 64];
+        for (remote, payload) in [(0, b"a1"), (0, b"a2"), (1, b"b1")] {
+            let n = timeout(Duration::from_secs(3), remotes[remote].recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], payload);
+        }
+    });
+}
+
+#[test]
 fn udp_session_ended_while_its_route_waits_sends_nothing() {
     run_paused(async || {
         let (dns, _) = slow_dns(Duration::from_millis(800)).await;

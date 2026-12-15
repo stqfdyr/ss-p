@@ -336,6 +336,13 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn the_first_of_two_equally_telling_errors_is_kept() {
+        use LookupError::{Failed, Timeout};
+        assert_eq!(Timeout.more_telling(Failed), Timeout);
+        assert_eq!(Failed.more_telling(Timeout), Failed);
+    }
+
     /// How the fake server answers every query.
     #[derive(Clone, Copy)]
     enum Mode {
