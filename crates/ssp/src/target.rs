@@ -22,15 +22,6 @@ impl From<&Address<'_>> for Target {
     }
 }
 
-impl Target {
-    pub(crate) fn port(&self) -> u16 {
-        match self {
-            Self::Ip(addr) => addr.port(),
-            Self::Domain(_, port) => *port,
-        }
-    }
-}
-
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

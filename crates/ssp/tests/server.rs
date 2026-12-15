@@ -956,6 +956,87 @@ fn udp_session_ended_while_its_route_waits_sends_nothing() {
 }
 
 #[test]
+fn udp_session_closed_while_a_route_waits_is_gone_at_once() {
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::from_millis(800)).await;
+        let dir = Scratch::new("close-waiting");
+        let control_socket = dir.join("control.sock");
+        let extra = format!(
+            "[control]\nsocket = \"{}\"\n{OPEN}",
+            control_socket.display()
+        );
+        let server = start_with(dns, &extra);
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 2048];
+        // One destination is being talked to, another waits on its lookup.
+        let target = Address::Ip(remote.local_addr().unwrap());
+        client
+            .send_to(&client_packet_to(76, 0, &target, b"hi"), server.udp)
+            .await
+            .unwrap();
+        let (_, outbound) = remote.recv_from(&mut buf).await.unwrap();
+        let waiting = Address::Domain("x.test", 9);
+        client
+            .send_to(&client_packet_to(76, 1, &waiting, b"hi"), server.udp)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let conns = async || {
+            control::<Conns>(&control_socket, Request::Conns)
+                .await
+                .unwrap()
+                .conns
+        };
+        let close = async |id| {
+            control::<Closed>(&control_socket, Request::Close { ids: vec![id] })
+                .await
+                .unwrap()
+        };
+        let id = conns().await[0].id;
+        assert_eq!(close(id).await.closed, [id]);
+        let list = conns().await;
+        assert!(list.is_empty(), "{list:?}");
+        assert_eq!(close(id).await.unknown, [id]);
+        // Nor is its outbound socket there to relay a reply.
+        let _ = remote.send_to(b"late", outbound).await;
+        let reply = timeout(Duration::from_millis(200), client.recv(&mut buf)).await;
+        assert!(reply.is_err(), "{reply:?}");
+    });
+}
+
+#[test]
+fn udp_asks_again_after_a_lookup_that_failed_for_now() {
+    // The failing family is looked up last, then first: the other one's
+    // NODATA must not make the failure final.
+    for strategy in ["prefer_ipv6", "prefer_ipv4"] {
+        run_paused(async || {
+            let mode = Rc::new(Cell::new(Dns::FailA));
+            let (dns, queries) = fake_dns_server(Rc::clone(&mode)).await;
+            let server = start_with(dns, &format!("strategy = \"{strategy}\"\n{OPEN}"));
+            let echo = udp_echo().await;
+            let target = Address::Domain("echo.test", echo.port());
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut buf = [0u8; 2048];
+            let mut answered = async |packet_id| {
+                client
+                    .send_to(&client_packet_to(77, packet_id, &target, b"x"), server.udp)
+                    .await
+                    .unwrap();
+                timeout(Duration::from_millis(500), client.recv(&mut buf))
+                    .await
+                    .is_ok()
+            };
+            assert!(!answered(0).await);
+            assert!(queries.get() > 0);
+            mode.set(Dns::Answer);
+            assert!(answered(1).await, "{strategy}");
+        });
+    }
+}
+
+#[test]
 fn udp_session_limit_evicts_across_listeners() {
     run_paused(async || {
         let echo = udp_echo().await;
@@ -1129,16 +1210,25 @@ fn udp_session_limit_evicts_only_silent_clients() {
     });
 }
 
-/// A DNS server answering A queries for `echo.test` with 127.0.0.1 and
-/// everything else with NODATA; counts the queries it gets.
-async fn fake_dns() -> (SocketAddr, Rc<Cell<u32>>) {
-    fake_dns_server(false).await
+/// How `fake_dns_server` answers.
+#[derive(Clone, Copy, PartialEq)]
+enum Dns {
+    /// A queries for `echo.test` with 127.0.0.1, everything else with NODATA.
+    Answer,
+    /// Every query as a server that does not recurse does: a referral to the
+    /// `test` zone's name server, its glue and an EDNS OPT record.
+    Refer,
+    /// A queries with SERVFAIL, everything else with NODATA.
+    FailA,
 }
 
-/// `fake_dns`, or with `refer` a server that does not recurse: it answers
-/// every query as an authoritative-only server does, with a referral to the
-/// `test` zone's name server, its glue and an EDNS OPT record.
-async fn fake_dns_server(refer: bool) -> (SocketAddr, Rc<Cell<u32>>) {
+/// A DNS server in `Dns::Answer` mode; counts the queries it gets.
+async fn fake_dns() -> (SocketAddr, Rc<Cell<u32>>) {
+    fake_dns_server(Rc::new(Cell::new(Dns::Answer))).await
+}
+
+/// `fake_dns` in a mode the test may change.
+async fn fake_dns_server(mode: Rc<Cell<Dns>>) -> (SocketAddr, Rc<Cell<u32>>) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let queries = Rc::new(Cell::new(0));
@@ -1151,9 +1241,17 @@ async fn fake_dns_server(refer: bool) -> (SocketAddr, Rc<Cell<u32>>) {
             let question = &buf[12..n - 11];
             let qtype =
                 u16::from_be_bytes([question[question.len() - 4], question[question.len() - 3]]);
-            let hit = !refer && qtype == 1 && &question[..11] == b"\x04echo\x04test\x00";
+            let refer = mode.get() == Dns::Refer;
+            let fail = mode.get() == Dns::FailA && qtype == 1;
+            let hit = mode.get() == Dns::Answer
+                && qtype == 1
+                && &question[..11] == b"\x04echo\x04test\x00";
             let mut reply = buf[..2].to_vec();
-            reply.extend_from_slice(if refer { &[0x80, 0x00] } else { &[0x81, 0x80] });
+            reply.extend_from_slice(match (refer, fail) {
+                (true, _) => &[0x80, 0x00],
+                (_, true) => &[0x81, 0x82],
+                _ => &[0x81, 0x80],
+            });
             let (ns, ar) = (u8::from(refer), 2 * u8::from(refer));
             reply.extend_from_slice(&[0, 1, 0, u8::from(hit), 0, ns, 0, ar]);
             reply.extend_from_slice(question);
@@ -1178,7 +1276,7 @@ async fn fake_dns_server(refer: bool) -> (SocketAddr, Rc<Cell<u32>>) {
 #[test]
 fn a_server_that_does_not_recurse_is_skipped() {
     run(async || {
-        let (lame, lame_queries) = fake_dns_server(true).await;
+        let (lame, lame_queries) = fake_dns_server(Rc::new(Cell::new(Dns::Refer))).await;
         let (good, good_queries) = fake_dns().await;
         let mut config = config_with(&["127.0.0.1:0"], lame, OPEN);
         config.dns.servers.push(DnsServer(good));
