@@ -16,7 +16,8 @@
 //! A destination is routed when a session first sends to it: an address on
 //! the spot, a domain once looked up. While the lookup runs, later datagrams
 //! to the destination wait in a short queue and go out in order once its
-//! address is known.
+//! address is known. The session remembers the outcome, but for a lookup that
+//! failed only for now just `RETRY_AFTER`: then the next datagram asks again.
 
 use std::{
     cell::{Cell, RefCell},
@@ -79,11 +80,17 @@ const MAX_QUEUED_BYTES: usize = 16 * 1024;
 /// would otherwise route every packet anew, a cache lookup for a domain;
 /// a longer list makes each miss scan further.
 const MEMO_TARGETS: usize = 8;
+/// How long a lookup that failed only for now is remembered. Forgotten at
+/// once, every datagram to a name that keeps failing would query every
+/// server again, or take back its place among `MAX_PENDING_ROUTES` as soon
+/// as it left it; remembered for long, the name would stay unreachable after
+/// DNS has recovered.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// Datagram bytes held across all sessions for routes that wait, first
 /// packets included. Beyond it such destinations and later datagrams are
 /// dropped, so a client cycling destinations while DNS stalls cannot grow
 /// memory past this.
-pub(crate) const MAX_QUEUED_TOTAL: usize = 8 * 1024 * 1024;
+const MAX_QUEUED_TOTAL: usize = 8 * 1024 * 1024;
 /// Largest UDP payload over IPv4.
 const MAX_DATAGRAM: usize = 65_507;
 /// Client packets are read whole: this exceeds the largest UDP payload over
@@ -114,7 +121,7 @@ pub(crate) struct Relay {
     /// Bytes held by routes that wait, against `MAX_QUEUED_TOTAL`.
     queued: Rc<Cell<usize>>,
     /// Outbound sockets are dual-stack unless the host has no IPv6; probed once.
-    pub(crate) dual_stack: bool,
+    dual_stack: bool,
 }
 
 struct Closed {
@@ -161,15 +168,6 @@ impl Relay {
         self.retire(SessionEnd::Stopped, |_| true);
     }
 
-    /// Whether `session` is still the one in the table for its client
-    /// session ID.
-    fn holds(&self, session: &Session) -> bool {
-        self.sessions
-            .borrow()
-            .get(&session.client_id)
-            .is_some_and(|s| std::ptr::eq(Rc::as_ptr(s), session))
-    }
-
     /// Removes the session whose client has been silent longest, if that is
     /// past `SESSION_KEEP`, to make room for a new one; whether one went.
     fn evict(&self, now: Instant) -> bool {
@@ -198,6 +196,9 @@ impl Relay {
     }
 }
 
+/// Held by the table alone; a task that waits holds it weakly. So a session
+/// that leaves the table is gone at once, with its outbound socket and its
+/// place in `ssp conns`.
 struct Session {
     /// The ID `ssp conns` and the log know it by.
     id: u64,
@@ -210,8 +211,7 @@ struct Session {
     /// Where replies go: the source of the last valid client packet and the
     /// listener it arrived on.
     client: Cell<SocketAddr>,
-    /// Weak, so a session that outlives its listener (held by a route
-    /// task) does not keep the address bound.
+    /// Weak: only the listener's own task keeps the address bound.
     listener: RefCell<Weak<UdpSocket>>,
     last_seen: Cell<Instant>,
     outbound: RefCell<Option<Outbound>>,
@@ -223,7 +223,8 @@ struct Session {
     created: Instant,
     up: Cell<u64>,
     down: Cell<u64>,
-    /// Destinations routed, a destination again once it left `memo`.
+    /// Destinations routed, a destination again once `memo` stops answering
+    /// for it.
     routed: Cell<u64>,
     end: Cell<SessionEnd>,
     server: Weak<Server>,
@@ -258,7 +259,7 @@ impl SessionEnd {
     }
 }
 
-/// The session's access record, logged when the last task holding it lets go.
+/// The session's access record, logged as it leaves the table.
 impl Drop for Session {
     fn drop(&mut self) {
         access!(
@@ -291,6 +292,33 @@ impl Session {
             self.end.set(SessionEnd::Idle);
         }
         stays
+    }
+
+    /// Logs what routing `target` came to and remembers it.
+    fn settled(&self, target: Target, routed: Result<Route, Passed>) -> Option<Route> {
+        self.routed.set(self.routed.get() + 1);
+        let (route, passed) = match routed {
+            Ok(route) => (Some(route), None),
+            Err(passed) => (None, Some(passed)),
+        };
+        access!(
+            id = self.id,
+            peer = %unmap(self.client.get()),
+            target = %target,
+            remote = route.map(|r| display(r.addr)),
+            error = passed.as_ref().map(|p| display(p.why())),
+            "udp routed"
+        );
+        let until = passed
+            .is_some_and(|p| p.transient())
+            .then(|| Instant::now() + RETRY_AFTER);
+        let memo = Memo {
+            target,
+            route,
+            until,
+        };
+        remember(&mut self.memo.borrow_mut(), memo);
+        route
     }
 
     /// Sends one datagram to a routed destination, opening the outbound
@@ -370,8 +398,6 @@ impl Conn for Session {
 
     fn close(&self) {
         if let Some(server) = self.server.upgrade() {
-            // Only this session: one evicted while a route task held it may
-            // share its client session ID with a newer one.
             server
                 .udp
                 .retire(SessionEnd::Closed, |s| std::ptr::eq(s, self));
@@ -510,8 +536,6 @@ fn handle(
         };
         let server_id = server.random_u64().map_err(|_| Reject::Limit)?;
         // Last, so an eviction is never wasted on a session that fails to open.
-        // The table, not every session still alive: one retired while a
-        // route task holds it has given up its place.
         if relay.sessions.borrow().len() >= live.config.limits.max_udp_sessions {
             if !relay.evict(now) {
                 return Err(Reject::Limit.into());
@@ -561,60 +585,67 @@ fn handle(
         *session.listener.borrow_mut() = Rc::downgrade(listener);
     }
     session.last_seen.set(now);
-    forward(server, &session, &request.target, request.payload);
+    forward(server, &session, &request.target, request.payload, now);
     Ok(())
 }
 
-fn forward(server: &Rc<Server>, session: &Rc<Session>, target: &Address<'_>, payload: &[u8]) {
-    if let Some(memo) = recall(&session.memo.borrow(), target) {
+fn forward(
+    server: &Rc<Server>,
+    session: &Rc<Session>,
+    target: &Address<'_>,
+    payload: &[u8],
+    now: Instant,
+) {
+    if let Some(memo) = recall(&session.memo.borrow(), target, now) {
         if let Some(route) = memo.route {
             session.send(server, route, payload);
         }
         return;
     }
+    let (host, port) = match *target {
+        Address::Ip(addr) => {
+            let addr = unmap(addr);
+            let routed = route_ip(&server.live(), addr, server.udp.dual_stack);
+            if let Some(route) = session.settled(Target::Ip(addr), routed) {
+                session.send(server, route, payload);
+            }
+            return;
+        }
+        Address::Domain(host, port) => (host, port),
+    };
     if let Some(pending) = session
         .pending
         .borrow()
         .iter()
-        .find(|p| is_for(&p.target, target))
+        .find(|p| *p.host == *host && p.port == port)
     {
         pending.enqueue(payload);
         return;
     }
-    let destination = Target::from(target);
+    // Checked before the lookup starts: it runs in its own task, which
+    // giving up the route would not cancel.
     let queued = &server.udp.queued;
-    // A domain may start a lookup, which runs on in its own task even if the
-    // route is abandoned, so one past the limits is dropped before it starts.
-    // An IP destination never has the client choose what is looked up.
-    if matches!(target, Address::Domain(..))
-        && let Some(full) = no_room(session, queued, payload.len())
-    {
-        debug!(id = session.id, target = %destination, reason = full, "udp destination dropped");
+    if let Some(full) = no_room(session, queued, payload.len()) {
+        debug!(id = session.id, %target, reason = full, "udp destination dropped");
         return;
     }
-    let pending = Rc::new(Pending::new(destination, payload, Rc::clone(queued)));
+    let pending = Rc::new(Pending::new(host, port, payload, Rc::clone(queued)));
     let mut settle = Box::pin(settle(
         Rc::clone(server),
-        Rc::clone(session),
+        Rc::downgrade(session),
         Rc::clone(&pending),
     ));
-    // Polled once in place: a route that needs no lookup wait is decided
-    // now. Only one that waits is held against the limits; one past
-    // them is abandoned mid-route.
+    // Polled once in place: a cached name is settled now, and only one that
+    // waits takes up the room checked above.
     if settle
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
-        .is_ready()
+        .is_pending()
     {
-        return;
+        pending.hold();
+        session.pending.borrow_mut().push(pending);
+        tokio::task::spawn_local(settle);
     }
-    if let Some(full) = no_room(session, queued, payload.len()) {
-        debug!(id = session.id, target = %pending.target, reason = full, "udp destination dropped");
-        return;
-    }
-    pending.hold();
-    session.pending.borrow_mut().push(pending);
-    tokio::task::spawn_local(settle);
 }
 
 /// Why a new destination may not wait for its route, if it may not.
@@ -633,33 +664,19 @@ fn fits(queued: &Cell<usize>, bytes: usize) -> bool {
     queued.get() + bytes <= MAX_QUEUED_TOTAL
 }
 
-/// Routes a new destination, remembers the outcome and sends what queued for it.
-async fn settle(server: Rc<Server>, session: Rc<Session>, pending: Rc<Pending>) {
-    let (route, unreachable) = match route_destination(&server, &pending.target).await {
-        Ok(route) => (Some(route), None),
-        Err(e) => (None, Some(e)),
-    };
-    // A session retired meanwhile (closed, evicted, swept or its listener
-    // gone) sends nothing more.
-    if !server.udp.holds(&session) {
+/// Looks up a new destination and sends what queued for it. A session that
+/// ended meanwhile is gone and sends nothing more.
+async fn settle(server: Rc<Server>, session: Weak<Session>, pending: Rc<Pending>) {
+    let (host, port) = (&pending.host, pending.port);
+    let routed = route_domain(&server.live(), host, port, server.udp.dual_stack).await;
+    let Some(session) = session.upgrade() else {
         return;
-    }
+    };
     session
         .pending
         .borrow_mut()
         .retain(|p| !Rc::ptr_eq(p, &pending));
-    let target = &pending.target;
-    session.routed.set(session.routed.get() + 1);
-    access!(
-        id = session.id,
-        peer = %unmap(session.client.get()),
-        target = %target,
-        remote = route.map(|r| display(r.addr)),
-        error = unreachable.map(display),
-        "udp routed"
-    );
-    remember(&mut session.memo.borrow_mut(), target, route);
-    if let Some(route) = route {
+    if let Some(route) = session.settled(Target::Domain(host.clone(), port), routed) {
         for packet in &pending.queue.borrow().packets {
             session.send(&server, route, packet);
         }
@@ -674,23 +691,18 @@ fn is_for(target: &Target, address: &Address<'_>) -> bool {
     }
 }
 
-/// The remembered outcome for `target`, if any.
-fn recall<'a>(memo: &'a [Memo], target: &Address<'_>) -> Option<&'a Memo> {
-    memo.iter().find(|m| is_for(&m.target, target))
+/// The remembered outcome for `target`, if one still holds.
+fn recall<'a>(memo: &'a [Memo], target: &Address<'_>, now: Instant) -> Option<&'a Memo> {
+    memo.iter()
+        .find(|m| is_for(&m.target, target) && m.until.is_none_or(|until| now < until))
 }
 
-/// Puts the outcome for `target` first, forgetting the oldest past
-/// `MEMO_TARGETS`.
-fn remember(memo: &mut Vec<Memo>, target: &Target, route: Option<Route>) {
-    memo.retain(|m| m.target != *target);
+/// Puts `new` first in place of an older outcome for its target, forgetting
+/// the oldest past `MEMO_TARGETS`.
+fn remember(memo: &mut Vec<Memo>, new: Memo) {
+    memo.retain(|m| m.target != new.target);
     memo.truncate(MEMO_TARGETS - 1);
-    memo.insert(
-        0,
-        Memo {
-            target: target.clone(),
-            route,
-        },
-    );
+    memo.insert(0, new);
 }
 
 /// The routing outcome for a destination a session sent to, so packets to
@@ -699,18 +711,30 @@ struct Memo {
     target: Target,
     /// `None`: unreachable; packets are dropped.
     route: Option<Route>,
+    /// When it stops holding; `None`: not while the session remembers it.
+    until: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Route {
-    pub(crate) addr: SocketAddr,
+struct Route {
+    addr: SocketAddr,
     /// Idle timeout this destination asks of the outbound socket.
-    pub(crate) timeout: Duration,
+    timeout: Duration,
 }
 
-/// A destination whose route is being decided.
+impl Route {
+    fn new(live: &Live, addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            timeout: protocol_timeout(addr.port(), live.config.udp.timeout.get()),
+        }
+    }
+}
+
+/// A domain destination being looked up.
 struct Pending {
-    target: Target,
+    host: Box<str>,
+    port: u16,
     queue: RefCell<Queue>,
     /// The server-wide count of queued bytes.
     budget: Rc<Cell<usize>>,
@@ -726,9 +750,10 @@ struct Queue {
 }
 
 impl Pending {
-    fn new(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Self {
+    fn new(host: &str, port: u16, first: &[u8], budget: Rc<Cell<usize>>) -> Self {
         Self {
-            target,
+            host: host.into(),
+            port,
             queue: RefCell::new(Queue {
                 packets: vec![first.into()],
                 bytes: first.len(),
@@ -770,7 +795,7 @@ impl Drop for Pending {
 }
 
 /// Whether outbound sockets can be dual-stack: false on a host without IPv6.
-pub(crate) fn host_is_dual_stack() -> bool {
+fn host_is_dual_stack() -> bool {
     ssp_net::udp_socket(ANY_V6).is_ok()
 }
 
@@ -785,12 +810,13 @@ enum Unreachable {
     NoAddress,
 }
 
-/// What `route_target` passed over, kept to say why nothing was sent: a
+/// What routing passed over without finding an address to send to: a
 /// forbidden address explains the most, then one of a family the socket
 /// lacks, then a family whose lookup failed. A forbidden destination reads
 /// as it does for TCP.
 #[derive(Debug, Default)]
 struct Passed {
+    /// The more telling of the failed lookups' errors.
     lookup: Option<LookupError>,
     /// An address the socket could reach, refused by `outbound.block_private`.
     forbidden: bool,
@@ -799,6 +825,10 @@ struct Passed {
 }
 
 impl Passed {
+    fn lookup_failed(&mut self, e: LookupError) {
+        self.lookup = Some(self.lookup.map_or(e, |first| first.more_telling(e)));
+    }
+
     const fn why(&self) -> Unreachable {
         match self.lookup {
             _ if self.forbidden => Unreachable::Lookup(LookupError::Forbidden),
@@ -806,52 +836,48 @@ impl Passed {
             _ => Unreachable::NoAddress,
         }
     }
+
+    /// Whether a family went unanswered for now, whatever the other one
+    /// gave: it may yet have a usable address.
+    fn transient(&self) -> bool {
+        self.lookup.is_some_and(LookupError::is_transient)
+    }
 }
 
-/// The address to send to, or why there is none.
-async fn route_destination(server: &Server, target: &Target) -> Result<Route, Unreachable> {
-    let live = server.live();
+fn route_ip(live: &Live, addr: SocketAddr, dual_stack: bool) -> Result<Route, Passed> {
     let mut passed = Passed::default();
-    route_target(&live, target, server.udp.dual_stack, &mut passed)
-        .await
-        .ok_or_else(|| passed.why())
+    let block_private = live.config.outbound.block_private;
+    match first_usable([addr.ip()], dual_stack, block_private, &mut passed) {
+        Some(_) => Ok(Route::new(live, addr)),
+        None => Err(passed),
+    }
 }
 
-/// The address a destination is sent to, and the outbound timeout it asks
-/// for: an address as it is, a domain's first usable address, family by
-/// family in the order `dns.strategy` gives.
-async fn route_target(
+/// The route to a domain's first usable address, family by family in the
+/// order `dns.strategy` gives.
+async fn route_domain(
     live: &Live,
-    target: &Target,
+    host: &str,
+    port: u16,
     dual_stack: bool,
-    passed: &mut Passed,
-) -> Option<Route> {
+) -> Result<Route, Passed> {
+    let mut passed = Passed::default();
     let block_private = live.config.outbound.block_private;
-    let ip = match target {
-        Target::Ip(addr) => first_usable([addr.ip()], dual_stack, block_private, passed),
-        Target::Domain(host, _) => {
-            let (first, second) = udp_families(live.config.dns.strategy.0, dual_stack)?;
-            let mut found = None;
-            for family in [Some(first), second].into_iter().flatten() {
-                match live.resolver.lookup(host, family).await {
-                    Ok(addrs) => {
-                        found =
-                            first_usable(addrs.iter().copied(), dual_stack, block_private, passed);
-                    }
-                    Err(e) => passed.lookup = Some(e),
-                }
-                if found.is_some() {
-                    break;
+    let Some((first, second)) = udp_families(live.config.dns.strategy.0, dual_stack) else {
+        return Err(passed);
+    };
+    for family in [Some(first), second].into_iter().flatten() {
+        match live.resolver.lookup(host, family).await {
+            Ok(addrs) => {
+                let addrs = addrs.iter().copied();
+                if let Some(ip) = first_usable(addrs, dual_stack, block_private, &mut passed) {
+                    return Ok(Route::new(live, SocketAddr::new(ip, port)));
                 }
             }
-            found
+            Err(e) => passed.lookup_failed(e),
         }
-    }?;
-    let port = target.port();
-    Some(Route {
-        addr: SocketAddr::new(ip, port),
-        timeout: protocol_timeout(port, live.config.udp.timeout.get()),
-    })
+    }
+    Err(passed)
 }
 
 fn first_usable(
@@ -981,6 +1007,32 @@ mod tests {
     }
 
     #[test]
+    fn a_family_unanswered_for_now_leaves_the_outcome_open() {
+        use LookupError::{Busy, Failed, NotFound, Timeout};
+        let passed = |errors: &[LookupError]| {
+            let mut passed = Passed::default();
+            for &e in errors {
+                passed.lookup_failed(e);
+            }
+            passed
+        };
+        for e in [Timeout, Failed, Busy] {
+            for errors in [[e, NotFound], [NotFound, e]] {
+                let mut passed = passed(&errors);
+                assert_eq!(passed.why(), Unreachable::Lookup(e));
+                assert!(passed.transient());
+                // The other family's address was private: that is the reason
+                // to give, and still not the last word.
+                passed.forbidden = true;
+                assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Forbidden));
+                assert!(passed.transient());
+            }
+        }
+        assert!(!passed(&[NotFound, NotFound]).transient());
+        assert!(!passed(&[]).transient());
+    }
+
+    #[test]
     fn addresses_are_passed_over_by_family_before_the_guard() {
         let private_v4: IpAddr = "10.0.0.1".parse().unwrap();
         let private_v6: IpAddr = "fd00::1".parse().unwrap();
@@ -1002,9 +1054,9 @@ mod tests {
     }
 
     /// A pending route that waits, its first datagram charged if it fits.
-    fn held(target: Target, first: &[u8], budget: Rc<Cell<usize>>) -> Option<Pending> {
+    fn held(first: &[u8], budget: Rc<Cell<usize>>) -> Option<Pending> {
         fits(&budget, first.len()).then(|| {
-            let pending = Pending::new(target, first, budget);
+            let pending = Pending::new("a.test", 443, first, budget);
             pending.hold();
             pending
         })
@@ -1013,22 +1065,20 @@ mod tests {
     #[test]
     fn an_unheld_route_charges_nothing() {
         let budget = Rc::new(Cell::new(100));
-        let target = Target::Ip("192.0.2.1:443".parse().unwrap());
-        drop(Pending::new(target, &[0; 1200], Rc::clone(&budget)));
+        drop(Pending::new("a.test", 443, &[0; 1200], Rc::clone(&budget)));
         assert_eq!(budget.get(), 100);
     }
 
     #[test]
     fn queued_bytes_stay_within_the_budget() {
         let budget = Rc::new(Cell::new(MAX_QUEUED_TOTAL - 3000));
-        let target = || Target::Ip("192.0.2.1:443".parse().unwrap());
-        let a = held(target(), &[0; 1200], Rc::clone(&budget)).unwrap();
+        let a = held(&[0; 1200], Rc::clone(&budget)).unwrap();
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 1800);
         a.enqueue(&[0; 1200]);
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 600);
         // No room: neither a later datagram nor a new destination is held.
         a.enqueue(&[0; 1200]);
-        assert!(held(target(), &[0; 1200], Rc::clone(&budget)).is_none());
+        assert!(held(&[0; 1200], Rc::clone(&budget)).is_none());
         assert_eq!(a.queue.borrow().packets.len(), 2);
         drop(a);
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 3000);
@@ -1037,8 +1087,7 @@ mod tests {
     #[test]
     fn per_destination_limits_exclude_the_first_packet() {
         let budget = Rc::new(Cell::new(0));
-        let target = Target::Ip("192.0.2.1:443".parse().unwrap());
-        let p = held(target, &vec![0; 60_000], Rc::clone(&budget)).unwrap();
+        let p = held(&vec![0; 60_000], Rc::clone(&budget)).unwrap();
         for _ in 0..20 {
             p.enqueue(&[0; 1000]);
         }
@@ -1062,8 +1111,7 @@ mod tests {
     #[test]
     fn queued_bytes_stop_exactly_at_the_per_destination_limit() {
         let budget = Rc::new(Cell::new(0));
-        let target = Target::Ip("192.0.2.1:443".parse().unwrap());
-        let p = held(target, &[0; 100], Rc::clone(&budget)).unwrap();
+        let p = held(&[0; 100], Rc::clone(&budget)).unwrap();
         p.enqueue(&[0; MAX_QUEUED_BYTES / 2]);
         p.enqueue(&[0; MAX_QUEUED_BYTES / 2]);
         assert_eq!(p.queue.borrow().packets.len(), 3);
@@ -1074,16 +1122,15 @@ mod tests {
 
     #[test]
     fn the_server_wide_budget_fills_exactly() {
-        let target = || Target::Ip("192.0.2.1:443".parse().unwrap());
         let budget = Rc::new(Cell::new(MAX_QUEUED_TOTAL - 1000));
-        let p = held(target(), &[0; 500], Rc::clone(&budget)).unwrap();
+        let p = held(&[0; 500], Rc::clone(&budget)).unwrap();
         p.enqueue(&[0; 499]);
-        assert!(held(target(), &[0; 1], Rc::clone(&budget)).is_some());
+        assert!(held(&[0; 1], Rc::clone(&budget)).is_some());
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 1);
         p.enqueue(&[0; 1]);
         assert_eq!(budget.get(), MAX_QUEUED_TOTAL);
         p.enqueue(&[0; 1]);
-        assert!(held(target(), &[0; 1], Rc::clone(&budget)).is_none());
+        assert!(held(&[0; 1], Rc::clone(&budget)).is_none());
         assert_eq!(p.queue.borrow().packets.len(), 3);
     }
 
@@ -1149,24 +1196,43 @@ mod tests {
                 timeout: Duration::from_secs(60),
             })
         };
+        let outcome = |port, route| Memo {
+            target: ip(port),
+            route,
+            until: None,
+        };
+        let now = Instant::now();
         let mut memo = Vec::new();
         let ports = 1..=u16::try_from(MEMO_TARGETS).unwrap() + 1;
         for port in ports.clone() {
-            remember(&mut memo, &ip(port), route(port));
+            remember(&mut memo, outcome(port, route(port)));
         }
         assert_eq!(memo.len(), MEMO_TARGETS);
         // The oldest is forgotten; the rest answer with their own route.
-        assert!(recall(&memo, &addr(1)).is_none());
+        assert!(recall(&memo, &addr(1), now).is_none());
         for port in ports.skip(1) {
-            let got = recall(&memo, &addr(port)).unwrap().route.unwrap();
+            let got = recall(&memo, &addr(port), now).unwrap().route.unwrap();
             assert_eq!(got.addr.port(), port);
         }
         // Again: moves to the front, without a duplicate, and may change.
-        remember(&mut memo, &ip(5), None);
+        remember(&mut memo, outcome(5, None));
         assert_eq!(memo.len(), MEMO_TARGETS);
         assert_eq!(memo[0].target, ip(5));
-        assert_eq!(recall(&memo, &addr(5)).unwrap().route, None);
+        assert_eq!(recall(&memo, &addr(5), now).unwrap().route, None);
         assert_eq!(memo.iter().filter(|m| m.target == ip(5)).count(), 1);
+    }
+
+    #[test]
+    fn an_outcome_with_an_end_holds_until_then() {
+        let until = Instant::now() + RETRY_AFTER;
+        let memo = [Memo {
+            target: Target::Domain("example.com".into(), 53),
+            route: None,
+            until: Some(until),
+        }];
+        let name = Address::Domain("example.com", 53);
+        assert!(recall(&memo, &name, until - Duration::from_millis(1)).is_some());
+        assert!(recall(&memo, &name, until).is_none());
     }
 
     #[test]

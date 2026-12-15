@@ -4,7 +4,8 @@
 //! preferred family answers, or 50 ms after the other one did. Attempts
 //! alternate families and start every `fallback_delay`, or at once when the
 //! previous attempt failed; the first connection wins and the rest are
-//! dropped.
+//! dropped. When none is made, the error is that of the last attempt to fail,
+//! or, with no address to attempt, the lookups' more telling one.
 //!
 //! Once every address in hand has had a first attempt, each one still waiting
 //! gets a second, oldest first, each `fallback_delay` after the attempt
@@ -120,7 +121,9 @@ where
     // kind; a failure, which hurries first attempts, does not hurry these.
     let mut retry_at = Instant::now();
     let retry = !fallback_delay.is_zero();
-    let mut last_error: Option<io::Error> = None;
+    // Per family, as `queues`.
+    let mut lookup_errors: [Option<LookupError>; 2] = [None; 2];
+    let mut connect_error: Option<io::Error> = None;
     loop {
         if !may_start && delay_until.is_some_and(|t| Instant::now() >= t) {
             may_start = true;
@@ -150,7 +153,14 @@ where
             continue;
         }
         if attempts.is_empty() && !pending.0 && !pending.1 && !any_queued {
-            return Err(last_error.unwrap_or_else(|| LookupError::NotFound.into()));
+            return Err(connect_error.unwrap_or_else(|| {
+                lookup_errors
+                    .into_iter()
+                    .flatten()
+                    .reduce(LookupError::more_telling)
+                    .unwrap_or(LookupError::NotFound)
+                    .into()
+            }));
         }
         tokio::select! {
             result = &mut preferred, if pending.0 => {
@@ -158,7 +168,7 @@ where
                 may_start = true;
                 match result {
                     Ok(addrs) => queues[0].extend(addrs.iter().map(|&ip| SocketAddr::new(ip, port))),
-                    Err(e) => last_error = Some(e.into()),
+                    Err(e) => lookup_errors[0] = Some(e),
                 }
             }
             result = &mut other, if pending.1 => {
@@ -170,11 +180,7 @@ where
                             delay_until = Some(Instant::now() + RESOLUTION_DELAY);
                         }
                     }
-                    Err(e) => {
-                        if last_error.is_none() {
-                            last_error = Some(e.into());
-                        }
-                    }
+                    Err(e) => lookup_errors[1] = Some(e),
                 }
             }
             Some(joined) = attempts.join_next(), if !attempts.is_empty() => {
@@ -186,9 +192,9 @@ where
                         if !second {
                             retries.retain(|&a| a != addr);
                         }
-                        last_error = Some(e);
+                        connect_error = Some(e);
                     }
-                    Err(e) => last_error = Some(io::Error::other(e)),
+                    Err(e) => connect_error = Some(io::Error::other(e)),
                 }
                 // A failure starts the next attempt at once.
                 next_at = Instant::now();
@@ -368,6 +374,28 @@ mod tests {
         ));
         assert_eq!(won.unwrap_err().to_string(), "refused");
         assert_eq!(order.len(), 2);
+    }
+
+    #[test]
+    fn a_family_without_addresses_hides_no_other_error() {
+        use LookupError::{Forbidden, NotFound, Timeout};
+        let kind = |preferred, other| {
+            let (won, _) = local(run(preferred, other, |_| 10, |_| false));
+            won.unwrap_err().kind()
+        };
+        for (error, reported) in [
+            (Forbidden, io::ErrorKind::PermissionDenied),
+            (Timeout, io::ErrorKind::TimedOut),
+        ] {
+            // Whichever family it is, and whichever answers first.
+            for (a, b) in [(0, 5), (5, 0)] {
+                assert_eq!(kind((a, Err(NotFound)), (b, Err(error))), reported);
+                assert_eq!(kind((a, Err(error)), (b, Err(NotFound))), reported);
+            }
+        }
+        // IPv4 is refused at 60 ms, long before the AAAA lookup ends.
+        let refused = kind((200, Err(NotFound)), (0, Ok(vec![v4(1)])));
+        assert_eq!(refused, io::ErrorKind::Other);
     }
 
     /// The first attempt to each address loses its SYN: it would connect

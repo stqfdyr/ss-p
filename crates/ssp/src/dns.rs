@@ -55,6 +55,31 @@ pub(crate) enum LookupError {
     Forbidden,
 }
 
+impl LookupError {
+    /// Whether the answer is only unknown for now, so that asking again may
+    /// find the name.
+    pub(crate) const fn is_transient(self) -> bool {
+        matches!(self, Self::Timeout | Self::Failed | Self::Busy)
+    }
+
+    /// Of the errors of a name's two families, the one to report: a refused
+    /// address explains more than a lookup left unanswered, and either more
+    /// than a family without addresses, which many names have. `self` when
+    /// both say as much.
+    pub(crate) fn more_telling(self, other: Self) -> Self {
+        let rank = |e| match e {
+            Self::NotFound => 0,
+            Self::Timeout | Self::Failed | Self::Busy => 1,
+            Self::Forbidden => 2,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 impl From<LookupError> for io::Error {
     fn from(e: LookupError) -> Self {
         let kind = match e {
@@ -310,6 +335,13 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn the_first_of_two_equally_telling_errors_is_kept() {
+        use LookupError::{Failed, Timeout};
+        assert_eq!(Timeout.more_telling(Failed), Timeout);
+        assert_eq!(Failed.more_telling(Timeout), Failed);
+    }
 
     /// How the fake server answers every query.
     #[derive(Clone, Copy)]
