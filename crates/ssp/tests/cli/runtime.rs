@@ -35,7 +35,7 @@ fn fake_control(socket: &Path, second: Option<&'static str>) -> std::thread::Joi
         };
         let (stream, _) = listener.accept().unwrap();
         let ids = request(&stream)["ids"].clone();
-        let reply = serde_json::json!({"v": 2, "ok": {"closed": ids, "unknown": []}});
+        let reply = serde_json::json!({"v": 3, "ok": {"closed": ids, "unknown": []}});
         let reply = format!("{reply}\n");
         if let Some(answer) = second {
             (&stream).write_all(reply.as_bytes()).unwrap();
@@ -132,7 +132,7 @@ fn conns_close_names_what_earlier_batches_did() {
     server.join().unwrap();
 
     // The second batch was refused: not done.
-    let (out, server) = run(Some("{\"v\":2,\"error\":\"bad request\"}\n"));
+    let (out, server) = run(Some("{\"v\":3,\"error\":\"bad request\"}\n"));
     let error = &json(&out)["error"];
     assert_eq!(out.status.code(), Some(1), "{error}");
     assert_eq!(error["unconfirmed"], serde_json::json!([]), "{error}");
@@ -347,7 +347,7 @@ fn run_serves_reloads_and_stops_on_sigterm() {
     let status = stdout(&ssp(&["status", "-c", path]));
     assert!(status.starts_with("version "), "{status}");
     assert!(
-        status.contains("tcp open=0 accepted=0 rejected: none"),
+        status.contains("tcp open=0 accepted=0 rejected: none unreached: none"),
         "{status}"
     );
     assert!(!status.contains("tcp cc"), "{status}");
@@ -361,7 +361,7 @@ fn run_serves_reloads_and_stops_on_sigterm() {
         .unwrap()
         .keys()
         .collect();
-    assert_eq!(reasons.len(), 7, "{status}");
+    assert_eq!(reasons.len(), 10, "{status}");
     assert!(!read(&log).contains("serving"), "info line at warn level");
 
     // A UDP session to list and close.

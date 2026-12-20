@@ -52,7 +52,7 @@ use crate::{
     logging::{self, access},
     outbound::{self, Strategy},
     server::{AbortOnDrop, Live, Server, now as unix_time},
-    stats::{Counted, Reject, Rejection, add},
+    stats::{Counted, Reject, Rejection, Stats, Unreached, add},
     target::{Target, for_socket, unmap},
 };
 
@@ -294,19 +294,29 @@ impl Session {
         stays
     }
 
-    /// Logs what routing `target` came to and remembers it.
-    fn settled(&self, target: Target, routed: Result<Route, Passed>) -> Option<Route> {
+    /// Logs what routing `target` came to, counts a failure and remembers
+    /// the outcome.
+    fn settled(
+        &self,
+        stats: &Stats,
+        target: Target,
+        routed: Result<Route, Passed>,
+    ) -> Option<Route> {
         self.routed.set(self.routed.get() + 1);
         let (route, passed) = match routed {
             Ok(route) => (Some(route), None),
             Err(passed) => (None, Some(passed)),
         };
+        let why = passed.as_ref().map(Passed::why);
+        if let Some(why) = why {
+            stats.udp_unreached.add(why.into());
+        }
         access!(
             id = self.id,
             peer = %unmap(self.client.get()),
             target = %target,
             remote = route.map(|r| display(r.addr)),
-            error = passed.as_ref().map(|p| display(p.why())),
+            error = why.map(display),
             "udp routed"
         );
         let until = passed
@@ -606,7 +616,7 @@ fn forward(
         Address::Ip(addr) => {
             let addr = unmap(addr);
             let routed = route_ip(&server.live(), addr, server.udp.dual_stack);
-            if let Some(route) = session.settled(Target::Ip(addr), routed) {
+            if let Some(route) = session.settled(&server.stats, Target::Ip(addr), routed) {
                 session.send(server, route, payload);
             }
             return;
@@ -676,7 +686,8 @@ async fn settle(server: Rc<Server>, session: Weak<Session>, pending: Rc<Pending>
         .pending
         .borrow_mut()
         .retain(|p| !Rc::ptr_eq(p, &pending));
-    if let Some(route) = session.settled(Target::Domain(host.clone(), port), routed) {
+    let target = Target::Domain(host.clone(), port);
+    if let Some(route) = session.settled(&server.stats, target, routed) {
         for packet in &pending.queue.borrow().packets {
             session.send(&server, route, packet);
         }
@@ -808,6 +819,15 @@ enum Unreachable {
     /// is left to try.
     #[error("no usable address")]
     NoAddress,
+}
+
+impl From<Unreachable> for Unreached {
+    fn from(why: Unreachable) -> Self {
+        match why {
+            Unreachable::Lookup(e) => e.into(),
+            Unreachable::NoAddress => Self::NoAddress,
+        }
+    }
 }
 
 /// What routing passed over without finding an address to send to: a

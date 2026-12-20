@@ -331,11 +331,13 @@ fn status(server: &Server) -> Status {
             open: stats.tcp_open.get(),
             accepted: stats.tcp_accepted.get(),
             rejected: stats.tcp_rejected.totals(),
+            unreached: stats.tcp_unreached.totals(),
             congestion: server.conns.congestion(),
         },
         udp: UdpStatus {
             sessions: stats.udp_sessions.get(),
             rejected: stats.udp_rejected.totals(),
+            unreached: stats.udp_unreached.totals(),
         },
         bytes: Traffic {
             up: stats.bytes_up.get(),

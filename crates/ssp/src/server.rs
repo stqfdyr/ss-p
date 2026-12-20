@@ -605,7 +605,8 @@ pub(crate) fn dns_servers(config: &Config) -> io::Result<Vec<SocketAddr>> {
 }
 
 /// Logs a `stats` line every interval: what is open, what opened and how
-/// much was relayed since the last line, and what was rejected. Quiet while
+/// much was relayed since the last line, what was rejected, and which dials
+/// failed. Quiet while
 /// nothing is open and nothing happened.
 async fn stats_lines(server: Rc<Server>) {
     let stats = &server.stats;
@@ -617,12 +618,16 @@ async fn stats_lines(server: Rc<Server>) {
         last = totals;
         let tcp_rejected = stats.tcp_rejected.take_summary();
         let udp_rejected = stats.udp_rejected.take_summary();
+        let tcp_unreached = stats.tcp_unreached.take_summary();
+        let udp_unreached = stats.udp_unreached.take_summary();
         let (tcp_open, udp_open) = (stats.tcp_open.get(), stats.udp_sessions.get());
         let idle = tcp_open == 0
             && udp_open == 0
             && period == Totals::default()
             && tcp_rejected.is_none()
-            && udp_rejected.is_none();
+            && udp_rejected.is_none()
+            && tcp_unreached.is_none()
+            && udp_unreached.is_none();
         if idle {
             continue;
         }
@@ -636,6 +641,8 @@ async fn stats_lines(server: Rc<Server>) {
             down = period.down,
             tcp_rejected = tcp_rejected.as_deref().unwrap_or("none"),
             udp_rejected = udp_rejected.as_deref().unwrap_or("none"),
+            tcp_unreached = tcp_unreached.as_deref().unwrap_or("none"),
+            udp_unreached = udp_unreached.as_deref().unwrap_or("none"),
             rss = stats::rss_bytes(),
             "stats"
         );

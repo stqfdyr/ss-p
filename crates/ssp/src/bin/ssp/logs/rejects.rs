@@ -106,7 +106,7 @@ fn text(report: &Report) -> String {
         return "no rejection lines in range\n".to_owned();
     }
     let mut text = format!(
-        "{:<40} {:<3} {:<9} {:>6} {:<19} skew_s\n",
+        "{:<40} {:<3} {:<12} {:>6} {:<19} skew_s\n",
         "client", "net", "reason", "count", "last (UTC)"
     );
     for row in &report.rows {
@@ -117,7 +117,7 @@ fn text(report: &Report) -> String {
         };
         let _ = writeln!(
             text,
-            "{:<40} {:<3} {:<9} {:>6} {:<19} {skew}",
+            "{:<40} {:<3} {:<12} {:>6} {:<19} {skew}",
             visible(&row.client),
             row.net,
             visible(&row.reason),

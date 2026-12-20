@@ -5,34 +5,50 @@
 //! counted, but at info only the first [`REJECT_LINES`] of each
 //! [`REJECT_WINDOW`] get a line of their own, so a scan cannot flood the log.
 
-use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
+use std::{cell::Cell, io, marker::PhantomData, net::SocketAddr, rc::Rc, time::Duration};
 
 use ss2022::ProtocolError;
 use tokio::time::Instant;
 use tracing::{Level, info};
 
-use crate::{control::Counts, target::unmap};
+use crate::{control::Counts, dns::LookupError, target::unmap};
 
 /// Rejection lines logged per [`REJECT_WINDOW`], for TCP and for UDP each:
 /// spoofed UDP sources cannot crowd out the TCP lines.
 const REJECT_LINES: u32 = 20;
 const REJECT_WINDOW: Duration = Duration::from_secs(60);
 
-/// Declares [`Reject`] from one list, so `ALL` (whose order the counter
-/// arrays index by) and the names cannot drift from the variants.
+/// What a [`Counter`] counts by.
+pub(crate) trait Reason: Copy + 'static {
+    /// Every reason, in declaration order: `ALL[r.index()] == r`.
+    const ALL: &'static [Self];
+
+    fn index(self) -> usize;
+
+    fn name(self) -> &'static str;
+}
+
+/// Declares a [`Reason`] from one list, so `ALL` (whose order the counters
+/// index by) and the names cannot drift from the variants.
 macro_rules! reasons {
-    ($($(#[doc = $doc:literal])* $variant:ident => $name:literal,)+) => {
-        /// Why a TCP handshake or UDP packet was refused.
+    (
+        $(#[doc = $enum_doc:literal])* $reason:ident:
+        $($(#[doc = $doc:literal])* $variant:ident => $name:literal,)+
+    ) => {
+        $(#[doc = $enum_doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub(crate) enum Reject {
+        pub(crate) enum $reason {
             $($(#[doc = $doc])* $variant,)+
         }
 
-        impl Reject {
-            /// Every reason, in declaration order: `ALL[r as usize] == r`.
-            const ALL: [Self; [$($name),+].len()] = [$(Self::$variant),+];
+        impl Reason for $reason {
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
 
-            pub(crate) const fn name(self) -> &'static str {
+            fn index(self) -> usize {
+                self as usize
+            }
+
+            fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $name,)+
                 }
@@ -42,13 +58,21 @@ macro_rules! reasons {
 }
 
 reasons! {
+    /// Why a TCP handshake or UDP packet was refused.
+    Reject:
     /// Too short, or a header that does not fit.
     Malformed => "malformed",
     Auth => "auth",
     Timestamp => "timestamp",
     Replay => "replay",
-    /// Authenticated but invalid: header type, padding, address.
-    Header => "header",
+    /// This and the next three authenticated: the peer has the key and breaks
+    /// the protocol.
+    HeaderType => "header_type",
+    Address => "address",
+    /// Longer than the protocol allows.
+    Padding => "padding",
+    /// Neither padding nor payload in a request header.
+    EmptyHeader => "empty_header",
     Timeout => "timeout",
     /// A configured limit was reached.
     Limit => "limit",
@@ -61,15 +85,58 @@ impl From<ProtocolError> for Reject {
             ProtocolError::Timestamp(_) => Self::Timestamp,
             ProtocolError::Replay => Self::Replay,
             ProtocolError::ReplayPoolFull => Self::Limit,
-            ProtocolError::Truncated | ProtocolError::Length => Self::Malformed,
-            ProtocolError::HeaderType(_)
-            | ProtocolError::Address
-            | ProtocolError::Padding(_)
-            | ProtocolError::EmptyHeader
+            ProtocolError::HeaderType(_) => Self::HeaderType,
+            ProtocolError::Address => Self::Address,
+            ProtocolError::Padding(_) => Self::Padding,
+            ProtocolError::EmptyHeader => Self::EmptyHeader,
+            ProtocolError::Truncated
+            | ProtocolError::Length
             // The server never opens a response, and a request stream would
             // need 2^64 chunks to run out of nonces.
             | ProtocolError::RequestSalt
-            | ProtocolError::NonceExhausted => Self::Header,
+            | ProtocolError::NonceExhausted => Self::Malformed,
+        }
+    }
+}
+
+reasons! {
+    /// Why an authenticated client's destination could not be reached.
+    Unreached:
+    /// The name does not resolve, or to no address of a usable family.
+    NoAddress => "no_address",
+    /// The lookup went unanswered: timed out, failed, or too many in flight.
+    Dns => "dns",
+    /// Refused by `outbound.block_private`.
+    Private => "private",
+    /// No answer to the connection attempt.
+    Timeout => "timeout",
+    Refused => "refused",
+    /// The network or the host is unreachable from here.
+    NoRoute => "no_route",
+    Other => "other",
+}
+
+impl From<LookupError> for Unreached {
+    fn from(e: LookupError) -> Self {
+        match e {
+            LookupError::NotFound => Self::NoAddress,
+            LookupError::Timeout | LookupError::Failed | LookupError::Busy => Self::Dns,
+            LookupError::Forbidden => Self::Private,
+        }
+    }
+}
+
+/// A failed dial: a [`LookupError`] inside, or what connecting gave.
+impl From<&io::Error> for Unreached {
+    fn from(e: &io::Error) -> Self {
+        if let Some(lookup) = e.get_ref().and_then(|e| e.downcast_ref::<LookupError>()) {
+            return (*lookup).into();
+        }
+        match e.kind() {
+            io::ErrorKind::TimedOut => Self::Timeout,
+            io::ErrorKind::ConnectionRefused => Self::Refused,
+            io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => Self::NoRoute,
+            _ => Self::Other,
         }
     }
 }
@@ -148,17 +215,33 @@ impl RejectLines {
     }
 }
 
-/// Rejections by reason: since the last summary, and since start.
-#[derive(Debug, Default)]
-pub(crate) struct Counter {
-    window: [Cell<u64>; Reject::ALL.len()],
-    total: [Cell<u64>; Reject::ALL.len()],
+/// Counts by reason: since the last summary, and since start.
+#[derive(Debug)]
+pub(crate) struct Counter<R> {
+    /// One per reason, in the order of `R::ALL`.
+    tallies: Box<[Tally]>,
+    reason: PhantomData<R>,
 }
 
-impl Counter {
-    pub(crate) fn add(&self, reason: Reject) {
-        for cells in [&self.window, &self.total] {
-            let cell = &cells[reason as usize];
+#[derive(Debug, Default)]
+struct Tally {
+    window: Cell<u64>,
+    total: Cell<u64>,
+}
+
+impl<R: Reason> Default for Counter<R> {
+    fn default() -> Self {
+        Self {
+            tallies: R::ALL.iter().map(|_| Tally::default()).collect(),
+            reason: PhantomData,
+        }
+    }
+}
+
+impl<R: Reason> Counter<R> {
+    pub(crate) fn add(&self, reason: R) {
+        let tally = &self.tallies[reason.index()];
+        for cell in [&tally.window, &tally.total] {
             cell.set(cell.get().wrapping_add(1));
         }
     }
@@ -166,38 +249,28 @@ impl Counter {
     /// `name=count` for each non-zero reason since the last call, and
     /// resets; `None` when all are zero.
     pub(crate) fn take_summary(&self) -> Option<String> {
-        let out = format_counts(&self.window);
-        for cell in &self.window {
-            cell.set(0);
-        }
-        (!out.is_empty()).then_some(out)
+        let counts = self.counts(|tally| tally.window.replace(0));
+        counts
+            .0
+            .iter()
+            .any(|(_, n)| *n > 0)
+            .then(|| counts.to_string())
     }
 
     /// Every reason with its count since start.
     pub(crate) fn totals(&self) -> Counts {
+        self.counts(|tally| tally.total.get())
+    }
+
+    fn counts(&self, read: impl Fn(&Tally) -> u64) -> Counts {
         Counts(
-            Reject::ALL
-                .into_iter()
-                .map(|r| (r.name().to_owned(), self.total[r as usize].get()))
+            R::ALL
+                .iter()
+                .zip(&self.tallies)
+                .map(|(r, tally)| (r.name().to_owned(), read(tally)))
                 .collect(),
         )
     }
-}
-
-fn format_counts(cells: &[Cell<u64>; Reject::ALL.len()]) -> String {
-    let mut out = String::new();
-    for reason in Reject::ALL {
-        let n = cells[reason as usize].get();
-        if n > 0 {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(reason.name());
-            out.push('=');
-            out.push_str(&n.to_string());
-        }
-    }
-    out
 }
 
 /// Counts one live UDP session until dropped.
@@ -221,12 +294,17 @@ impl Drop for Counted {
 pub(crate) struct Stats {
     pub(crate) tcp_open: Cell<usize>,
     pub(crate) tcp_accepted: Cell<u64>,
-    pub(crate) tcp_rejected: Counter,
+    pub(crate) tcp_rejected: Counter<Reject>,
+    /// One per connection whose dial failed.
+    pub(crate) tcp_unreached: Counter<Unreached>,
     /// Across all listeners; each session holds a [`Counted`].
     pub(crate) udp_sessions: Rc<Cell<usize>>,
     /// Sessions opened since start.
     pub(crate) udp_opened: Cell<u64>,
-    pub(crate) udp_rejected: Counter,
+    pub(crate) udp_rejected: Counter<Reject>,
+    /// One per failed routing of a destination, however many datagrams it
+    /// drops while the session remembers it.
+    pub(crate) udp_unreached: Counter<Unreached>,
     pub(crate) bytes_up: Cell<u64>,
     pub(crate) bytes_down: Cell<u64>,
     tcp_lines: RejectLines,
@@ -341,13 +419,39 @@ mod tests {
             (ProtocolError::ReplayPoolFull, Reject::Limit),
             (ProtocolError::Truncated, Reject::Malformed),
             (ProtocolError::Length, Reject::Malformed),
-            (ProtocolError::HeaderType(1), Reject::Header),
-            (ProtocolError::Address, Reject::Header),
-            (ProtocolError::Padding(901), Reject::Header),
-            (ProtocolError::EmptyHeader, Reject::Header),
+            (ProtocolError::HeaderType(1), Reject::HeaderType),
+            (ProtocolError::Address, Reject::Address),
+            (ProtocolError::Padding(901), Reject::Padding),
+            (ProtocolError::EmptyHeader, Reject::EmptyHeader),
         ];
         for (error, reason) in cases {
             assert_eq!(Reject::from(error), reason, "{error}");
+        }
+    }
+
+    #[test]
+    fn dial_errors_map_to_their_reason() {
+        let lookups = [
+            (LookupError::NotFound, Unreached::NoAddress),
+            (LookupError::Timeout, Unreached::Dns),
+            (LookupError::Failed, Unreached::Dns),
+            (LookupError::Busy, Unreached::Dns),
+            (LookupError::Forbidden, Unreached::Private),
+        ];
+        for (error, reason) in lookups {
+            assert_eq!(Unreached::from(&io::Error::from(error)), reason, "{error}");
+        }
+        let connects = [
+            (io::ErrorKind::TimedOut, Unreached::Timeout),
+            (io::ErrorKind::ConnectionRefused, Unreached::Refused),
+            (io::ErrorKind::NetworkUnreachable, Unreached::NoRoute),
+            (io::ErrorKind::HostUnreachable, Unreached::NoRoute),
+            (io::ErrorKind::ConnectionReset, Unreached::Other),
+        ];
+        for (kind, reason) in connects {
+            // With a message inside, as `connect_one` makes its timeout.
+            assert_eq!(Unreached::from(&io::Error::new(kind, "x")), reason);
+            assert_eq!(Unreached::from(&io::Error::from(kind)), reason);
         }
     }
 
@@ -500,9 +604,13 @@ mod tests {
 
     #[test]
     fn all_lists_every_reason_at_its_index() {
-        for (i, reason) in Reject::ALL.into_iter().enumerate() {
-            assert_eq!(reason as usize, i);
+        fn check<R: Reason>() {
+            for (i, reason) in R::ALL.iter().enumerate() {
+                assert_eq!(reason.index(), i, "{}", reason.name());
+            }
         }
+        check::<Reject>();
+        check::<Unreached>();
     }
 
     #[test]

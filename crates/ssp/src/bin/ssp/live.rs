@@ -76,8 +76,8 @@ fn status_text(s: &Status) -> String {
     let _ = writeln!(text, "listen {}", join(&s.listen));
     let _ = writeln!(
         text,
-        "tcp open={} accepted={} rejected: {}",
-        s.tcp.open, s.tcp.accepted, s.tcp.rejected
+        "tcp open={} accepted={} rejected: {} unreached: {}",
+        s.tcp.open, s.tcp.accepted, s.tcp.rejected, s.tcp.unreached
     );
     if !s.tcp.congestion.is_empty() {
         let counts: Vec<String> = s
@@ -90,8 +90,8 @@ fn status_text(s: &Status) -> String {
     }
     let _ = writeln!(
         text,
-        "udp sessions={} rejected: {}",
-        s.udp.sessions, s.udp.rejected
+        "udp sessions={} rejected: {} unreached: {}",
+        s.udp.sessions, s.udp.rejected, s.udp.unreached
     );
     let _ = writeln!(text, "bytes up={} down={}", s.bytes.up, s.bytes.down);
     let _ = writeln!(text, "salts {}", s.salts);

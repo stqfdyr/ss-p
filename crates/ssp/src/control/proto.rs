@@ -1,6 +1,6 @@
 //! Control protocol, version [`PROTOCOL`]: one JSON request per connection,
-//! `{"v":2,"op":"status"}`, answered by one JSON reply, `{"v":2,"ok":…}` or
-//! `{"v":2,"error":"…"}`. Client and server are the same binary, so a version
+//! `{"v":3,"op":"status"}`, answered by one JSON reply, `{"v":3,"ok":…}` or
+//! `{"v":3,"error":"…"}`. Client and server are the same binary, so a version
 //! mismatch is reported rather than bridged.
 
 use std::{
@@ -18,7 +18,7 @@ use serde::{
 };
 
 /// Bumped on any change a client of another version would misread.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// IDs per [`Request::Close`]: this many of the longest still fit in a
 /// request; a client sends more in batches.
@@ -103,6 +103,8 @@ pub struct TcpStatus {
     pub open: usize,
     pub accepted: u64,
     pub rejected: Counts,
+    /// Connections whose destination could not be reached.
+    pub unreached: Counts,
     /// Authenticated connections by congestion control algorithm, as
     /// `ssp conns` lists them; those whose algorithm could not be read are
     /// left out.
@@ -113,6 +115,9 @@ pub struct TcpStatus {
 pub struct UdpStatus {
     pub sessions: usize,
     pub rejected: Counts,
+    /// Destinations a session could not reach: once per attempt to route
+    /// one, not per datagram.
+    pub unreached: Counts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
