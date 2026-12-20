@@ -1446,10 +1446,21 @@ fn unreached_destinations_are_counted_by_reason() {
             let outcome = tcp_outcome(server.tcp, target, salt, b"x").await;
             assert_eq!(outcome, Err(std::io::ErrorKind::UnexpectedEof));
         }
-        // The session remembers the refused address: its later datagrams are
-        // not counted again.
+        // The kernel refuses to send to port 0: nothing leaves the host.
+        let unsendable = Address::Ip("1.1.1.1:0".parse().unwrap());
+        let unsendable_name = Address::Domain("1.0.0.1", 0);
+        // The session remembers each destination: its later datagrams are not
+        // counted again.
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        for (id, target) in [&private, &private, &unresolved].into_iter().enumerate() {
+        let targets = [
+            &private,
+            &private,
+            &unsendable,
+            &unsendable,
+            &unsendable_name,
+            &unresolved,
+        ];
+        for (id, target) in targets.into_iter().enumerate() {
             let packet = client_packet_to(94, id as u64, target, b"x");
             client.send_to(&packet, server.udp).await.unwrap();
         }
@@ -1462,7 +1473,7 @@ fn unreached_destinations_are_counted_by_reason() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         assert_eq!(status.tcp.unreached.to_string(), "dns=1 private=2");
-        assert_eq!(status.udp.unreached.to_string(), "dns=1 private=1");
+        assert_eq!(status.udp.unreached.to_string(), "dns=1 other=2 private=1");
         assert_eq!(status.tcp.rejected.to_string(), "none");
     });
 }

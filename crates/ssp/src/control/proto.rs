@@ -116,7 +116,7 @@ pub struct UdpStatus {
     pub sessions: usize,
     pub rejected: Counts,
     /// Destinations a session could not reach: once per attempt to route
-    /// one, not per datagram.
+    /// one, not per datagram. Sends that start failing later do not count.
     pub unreached: Counts,
 }
 

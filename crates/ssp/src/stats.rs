@@ -302,8 +302,8 @@ pub(crate) struct Stats {
     /// Sessions opened since start.
     pub(crate) udp_opened: Cell<u64>,
     pub(crate) udp_rejected: Counter<Reject>,
-    /// One per failed routing of a destination, however many datagrams it
-    /// drops while the session remembers it.
+    /// One per destination that could not be routed or first sent to, however
+    /// many datagrams it drops while the session remembers it.
     pub(crate) udp_unreached: Counter<Unreached>,
     pub(crate) bytes_up: Cell<u64>,
     pub(crate) bytes_down: Cell<u64>,

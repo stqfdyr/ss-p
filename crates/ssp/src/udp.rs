@@ -331,10 +331,32 @@ impl Session {
         route
     }
 
+    /// Sends the datagrams that asked for a route just found. If any fails,
+    /// the destination counts as unreached once, as when routing fails; a
+    /// full send buffer says nothing about the destination.
+    fn send_first<'a>(
+        self: &Rc<Self>,
+        server: &Rc<Server>,
+        route: Route,
+        payloads: impl IntoIterator<Item = &'a [u8]>,
+    ) {
+        let mut failed = None;
+        for payload in payloads {
+            if let Err(e) = self.send(server, route, payload)
+                && e.kind() != io::ErrorKind::WouldBlock
+            {
+                failed = Some(e);
+            }
+        }
+        if let Some(e) = failed {
+            server.stats.udp_unreached.add((&e).into());
+        }
+    }
+
     /// Sends one datagram to a routed destination, opening the outbound
     /// socket if it is closed. A full send buffer drops the datagram rather
     /// than stalling every session.
-    fn send(self: &Rc<Self>, server: &Rc<Server>, route: Route, payload: &[u8]) {
+    fn send(self: &Rc<Self>, server: &Rc<Server>, route: Route, payload: &[u8]) -> io::Result<()> {
         let mut slot = self.outbound.borrow_mut();
         let outbound = match &mut *slot {
             Some(outbound) => {
@@ -345,22 +367,20 @@ impl Session {
                 Ok(outbound) => empty.insert(outbound),
                 Err(e) => {
                     debug!(id = self.id, error = %e, "udp outbound socket");
-                    return;
+                    return Err(e);
                 }
             },
         };
-        match ssp_net::send_to_now(
+        ssp_net::send_to_now(
             &*outbound.socket,
             payload,
             for_socket(route.addr, server.udp.dual_stack),
-        ) {
-            Ok(_) => {
-                add(&server.stats.bytes_up, payload.len());
-                add(&self.up, payload.len());
-                outbound.last_active.set(Instant::now());
-            }
-            Err(e) => debug!(id = self.id, to = %route.addr, error = %e, "udp send failed"),
-        }
+        )
+        .inspect_err(|e| debug!(id = self.id, to = %route.addr, error = %e, "udp send failed"))?;
+        add(&server.stats.bytes_up, payload.len());
+        add(&self.up, payload.len());
+        outbound.last_active.set(Instant::now());
+        Ok(())
     }
 
     fn open_outbound(
@@ -608,7 +628,8 @@ fn forward(
 ) {
     if let Some(memo) = recall(&session.memo.borrow(), target, now) {
         if let Some(route) = memo.route {
-            session.send(server, route, payload);
+            // A failure is logged; only a new destination's is counted.
+            let _ = session.send(server, route, payload);
         }
         return;
     }
@@ -617,7 +638,7 @@ fn forward(
             let addr = unmap(addr);
             let routed = route_ip(&server.live(), addr, server.udp.dual_stack);
             if let Some(route) = session.settled(&server.stats, Target::Ip(addr), routed) {
-                session.send(server, route, payload);
+                session.send_first(server, route, [payload]);
             }
             return;
         }
@@ -688,9 +709,8 @@ async fn settle(server: Rc<Server>, session: Weak<Session>, pending: Rc<Pending>
         .retain(|p| !Rc::ptr_eq(p, &pending));
     let target = Target::Domain(host.clone(), port);
     if let Some(route) = session.settled(&server.stats, target, routed) {
-        for packet in &pending.queue.borrow().packets {
-            session.send(&server, route, packet);
-        }
+        let queue = pending.queue.borrow();
+        session.send_first(&server, route, queue.packets.iter().map(|p| &**p));
     }
 }
 
