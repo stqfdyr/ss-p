@@ -605,9 +605,8 @@ pub(crate) fn dns_servers(config: &Config) -> io::Result<Vec<SocketAddr>> {
 }
 
 /// Logs a `stats` line every interval: what is open, what opened and how
-/// much was relayed since the last line, what was rejected, and which dials
-/// failed. Quiet while
-/// nothing is open and nothing happened.
+/// much was relayed since the last line, what was rejected and what could not
+/// be reached. Quiet while nothing is open and nothing happened.
 async fn stats_lines(server: Rc<Server>) {
     let stats = &server.stats;
     let mut last = stats.totals();

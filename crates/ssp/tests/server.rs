@@ -9,6 +9,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     rc::Rc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -1463,6 +1464,74 @@ fn unreached_destinations_are_counted_by_reason() {
         assert_eq!(status.tcp.unreached.to_string(), "dns=1 private=2");
         assert_eq!(status.udp.unreached.to_string(), "dns=1 private=1");
         assert_eq!(status.tcp.rejected.to_string(), "none");
+    });
+}
+
+/// What a subscriber writes, kept for the test to read.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn stats_lines_report_failures_and_skip_quiet_intervals() {
+    let written = Written::default();
+    let writer = written.clone();
+    let _default = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let stats_lines = || -> Vec<String> {
+        let text = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .filter(|line| line.contains(" stats "))
+            .map(str::to_owned)
+            .collect()
+    };
+    run_paused(async || {
+        let server = start_with(NO_DNS.parse().unwrap(), "");
+        // Past the line due at the interval's end, not level with it.
+        let first = Duration::from_secs(601);
+        let interval = Duration::from_secs(600);
+        let private = Address::Ip("127.0.0.1:1".parse().unwrap());
+        let outcome = tcp_outcome(server.tcp, &private, 95, b"x").await;
+        assert_eq!(outcome, Err(std::io::ErrorKind::UnexpectedEof));
+        tokio::time::sleep(first).await;
+        let lines = stats_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for field in [
+            "tcp_open=0 tcp_new=1 ",
+            "tcp_rejected=\"none\"",
+            "tcp_unreached=\"private=1\"",
+            "udp_unreached=\"none\"",
+        ] {
+            assert!(lines[0].contains(field), "{field}: {}", lines[0]);
+        }
+
+        // Nothing open, nothing happened: no line.
+        tokio::time::sleep(interval).await;
+        assert_eq!(stats_lines().len(), 1);
+
+        // A rejection alone is worth one, and the last failure is not
+        // reported twice.
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(&[0x55; 64], server.udp).await.unwrap();
+        tokio::time::sleep(interval).await;
+        let lines = stats_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("udp_rejected=\"auth=1\""), "{}", lines[1]);
+        assert!(lines[1].contains("tcp_unreached=\"none\""), "{}", lines[1]);
     });
 }
 

@@ -417,7 +417,15 @@ fn log_stats_and_top_read_both_formats() {
         stats["total"]["udp_unreached"],
         serde_json::json!({"private": 1})
     );
-    assert_eq!(stats["total"]["tcp_new"], 15);
+    for (key, want) in [
+        ("starts", 1),
+        ("tcp_new", 15),
+        ("udp_new", 2),
+        ("up", 1025),
+        ("down", 51_026),
+    ] {
+        assert_eq!(stats["total"][key], want, "{key}: {stats}");
+    }
     assert_eq!(stats["total"].get("start"), None, "{stats}");
     let text = stdout(&ssp(&["log", "stats", "--file", file.to_str().unwrap()]));
     assert!(text.lines().last().unwrap().starts_with("total "), "{text}");
