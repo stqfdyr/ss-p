@@ -52,7 +52,7 @@ use crate::{
     logging::{self, access},
     outbound::{self, Strategy},
     server::{AbortOnDrop, Live, Server, now as unix_time},
-    stats::{Counted, Reject, Rejection, add},
+    stats::{Counted, Reject, Rejection, Stats, Unreached, add},
     target::{Target, for_socket, unmap},
 };
 
@@ -294,19 +294,29 @@ impl Session {
         stays
     }
 
-    /// Logs what routing `target` came to and remembers it.
-    fn settled(&self, target: Target, routed: Result<Route, Passed>) -> Option<Route> {
+    /// Logs what routing `target` came to, counts a failure and remembers
+    /// the outcome.
+    fn settled(
+        &self,
+        stats: &Stats,
+        target: Target,
+        routed: Result<Route, Passed>,
+    ) -> Option<Route> {
         self.routed.set(self.routed.get() + 1);
         let (route, passed) = match routed {
             Ok(route) => (Some(route), None),
             Err(passed) => (None, Some(passed)),
         };
+        let why = passed.as_ref().map(Passed::why);
+        if let Some(why) = why {
+            stats.udp_unreached.add(why.into());
+        }
         access!(
             id = self.id,
             peer = %unmap(self.client.get()),
             target = %target,
             remote = route.map(|r| display(r.addr)),
-            error = passed.as_ref().map(|p| display(p.why())),
+            error = why.map(display),
             "udp routed"
         );
         let until = passed
@@ -321,10 +331,32 @@ impl Session {
         route
     }
 
+    /// Sends the datagrams that asked for a route just found. If any fails,
+    /// the destination counts as unreached once, as when routing fails; a
+    /// full send buffer says nothing about the destination.
+    fn send_first<'a>(
+        self: &Rc<Self>,
+        server: &Rc<Server>,
+        route: Route,
+        payloads: impl IntoIterator<Item = &'a [u8]>,
+    ) {
+        let mut failed = None;
+        for payload in payloads {
+            if let Err(e) = self.send(server, route, payload)
+                && e.kind() != io::ErrorKind::WouldBlock
+            {
+                failed = Some(e);
+            }
+        }
+        if let Some(e) = failed {
+            server.stats.udp_unreached.add((&e).into());
+        }
+    }
+
     /// Sends one datagram to a routed destination, opening the outbound
     /// socket if it is closed. A full send buffer drops the datagram rather
     /// than stalling every session.
-    fn send(self: &Rc<Self>, server: &Rc<Server>, route: Route, payload: &[u8]) {
+    fn send(self: &Rc<Self>, server: &Rc<Server>, route: Route, payload: &[u8]) -> io::Result<()> {
         let mut slot = self.outbound.borrow_mut();
         let outbound = match &mut *slot {
             Some(outbound) => {
@@ -335,22 +367,20 @@ impl Session {
                 Ok(outbound) => empty.insert(outbound),
                 Err(e) => {
                     debug!(id = self.id, error = %e, "udp outbound socket");
-                    return;
+                    return Err(e);
                 }
             },
         };
-        match ssp_net::send_to_now(
+        ssp_net::send_to_now(
             &*outbound.socket,
             payload,
             for_socket(route.addr, server.udp.dual_stack),
-        ) {
-            Ok(_) => {
-                add(&server.stats.bytes_up, payload.len());
-                add(&self.up, payload.len());
-                outbound.last_active.set(Instant::now());
-            }
-            Err(e) => debug!(id = self.id, to = %route.addr, error = %e, "udp send failed"),
-        }
+        )
+        .inspect_err(|e| debug!(id = self.id, to = %route.addr, error = %e, "udp send failed"))?;
+        add(&server.stats.bytes_up, payload.len());
+        add(&self.up, payload.len());
+        outbound.last_active.set(Instant::now());
+        Ok(())
     }
 
     fn open_outbound(
@@ -598,7 +628,8 @@ fn forward(
 ) {
     if let Some(memo) = recall(&session.memo.borrow(), target, now) {
         if let Some(route) = memo.route {
-            session.send(server, route, payload);
+            // A failure is logged; only a new destination's is counted.
+            let _ = session.send(server, route, payload);
         }
         return;
     }
@@ -606,8 +637,8 @@ fn forward(
         Address::Ip(addr) => {
             let addr = unmap(addr);
             let routed = route_ip(&server.live(), addr, server.udp.dual_stack);
-            if let Some(route) = session.settled(Target::Ip(addr), routed) {
-                session.send(server, route, payload);
+            if let Some(route) = session.settled(&server.stats, Target::Ip(addr), routed) {
+                session.send_first(server, route, [payload]);
             }
             return;
         }
@@ -676,10 +707,10 @@ async fn settle(server: Rc<Server>, session: Weak<Session>, pending: Rc<Pending>
         .pending
         .borrow_mut()
         .retain(|p| !Rc::ptr_eq(p, &pending));
-    if let Some(route) = session.settled(Target::Domain(host.clone(), port), routed) {
-        for packet in &pending.queue.borrow().packets {
-            session.send(&server, route, packet);
-        }
+    let target = Target::Domain(host.clone(), port);
+    if let Some(route) = session.settled(&server.stats, target, routed) {
+        let queue = pending.queue.borrow();
+        session.send_first(&server, route, queue.packets.iter().map(|p| &**p));
     }
 }
 
@@ -808,6 +839,15 @@ enum Unreachable {
     /// is left to try.
     #[error("no usable address")]
     NoAddress,
+}
+
+impl From<Unreachable> for Unreached {
+    fn from(why: Unreachable) -> Self {
+        match why {
+            Unreachable::Lookup(e) => e.into(),
+            Unreachable::NoAddress => Self::NoAddress,
+        }
+    }
 }
 
 /// What routing passed over without finding an address to send to: a

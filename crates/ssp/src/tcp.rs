@@ -459,7 +459,10 @@ async fn relay(
     record.connect = Some(dialing.elapsed());
     let mut remote = match connected {
         Ok(remote) => remote,
-        Err(e) => return Ok(End::Dial(e)),
+        Err(e) => {
+            server.stats.tcp_unreached.add((&e).into());
+            return Ok(End::Dial(e));
+        }
     };
     record.remote = remote.peer_addr().ok().map(unmap);
     ssp_net::configure_tcp(&remote, &live.tcp_options)?;

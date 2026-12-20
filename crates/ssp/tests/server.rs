@@ -9,6 +9,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     rc::Rc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -1424,6 +1425,128 @@ fn private_destinations_are_blocked_by_default() {
 }
 
 #[test]
+fn unreached_destinations_are_counted_by_reason() {
+    run(async || {
+        let dir = Scratch::new("unreached");
+        let socket = dir.join("control.sock");
+        let config = Config::parse(
+            &format!(
+                "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
+                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n",
+                METHOD.name(),
+                socket.display()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let server = start_config(config);
+        let private = Address::Ip("127.0.0.1:1".parse().unwrap());
+        let unresolved = Address::Domain("a.test", 1);
+        for (salt, target) in [(91, &private), (92, &unresolved), (93, &private)] {
+            let outcome = tcp_outcome(server.tcp, target, salt, b"x").await;
+            assert_eq!(outcome, Err(std::io::ErrorKind::UnexpectedEof));
+        }
+        // The kernel refuses to send to port 0: nothing leaves the host.
+        let unsendable = Address::Ip("1.1.1.1:0".parse().unwrap());
+        let unsendable_name = Address::Domain("1.0.0.1", 0);
+        // The session remembers each destination: its later datagrams are not
+        // counted again.
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let targets = [
+            &private,
+            &private,
+            &unsendable,
+            &unsendable,
+            &unsendable_name,
+            &unresolved,
+        ];
+        for (id, target) in targets.into_iter().enumerate() {
+            let packet = client_packet_to(94, id as u64, target, b"x");
+            client.send_to(&packet, server.udp).await.unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            let status: Status = control(&socket, Request::Status).await.unwrap();
+            if status.udp.unreached.get("dns") > 0 || tokio::time::Instant::now() > deadline {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(status.tcp.unreached.to_string(), "dns=1 private=2");
+        assert_eq!(status.udp.unreached.to_string(), "dns=1 other=2 private=1");
+        assert_eq!(status.tcp.rejected.to_string(), "none");
+    });
+}
+
+/// What a subscriber writes, kept for the test to read.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn stats_lines_report_failures_and_skip_quiet_intervals() {
+    let written = Written::default();
+    let writer = written.clone();
+    let _default = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let stats_lines = || -> Vec<String> {
+        let text = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .filter(|line| line.contains(" stats "))
+            .map(str::to_owned)
+            .collect()
+    };
+    run_paused(async || {
+        let server = start_with(NO_DNS.parse().unwrap(), "");
+        // Past the line due at the interval's end, not level with it.
+        let first = Duration::from_secs(601);
+        let interval = Duration::from_secs(600);
+        let private = Address::Ip("127.0.0.1:1".parse().unwrap());
+        let outcome = tcp_outcome(server.tcp, &private, 95, b"x").await;
+        assert_eq!(outcome, Err(std::io::ErrorKind::UnexpectedEof));
+        tokio::time::sleep(first).await;
+        let lines = stats_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for field in [
+            "tcp_open=0 tcp_new=1 ",
+            "tcp_rejected=\"none\"",
+            "tcp_unreached=\"private=1\"",
+            "udp_unreached=\"none\"",
+        ] {
+            assert!(lines[0].contains(field), "{field}: {}", lines[0]);
+        }
+
+        // Nothing open, nothing happened: no line.
+        tokio::time::sleep(interval).await;
+        assert_eq!(stats_lines().len(), 1);
+
+        // A rejection alone is worth one, and the last failure is not
+        // reported twice.
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(&[0x55; 64], server.udp).await.unwrap();
+        tokio::time::sleep(interval).await;
+        let lines = stats_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("udp_rejected=\"auth=1\""), "{}", lines[1]);
+        assert!(lines[1].contains("tcp_unreached=\"none\""), "{}", lines[1]);
+    });
+}
+
+#[test]
 fn reload_keeps_the_dns_cache_unless_dns_changes() {
     run(async || {
         let (dns, queries) = fake_dns().await;
@@ -1664,10 +1787,10 @@ async fn refuses_other_requests(socket: &Path) {
     for line in [
         "status\n",
         "{\"v\":1,\"op\":\"status\"}\n",
-        "{\"v\":2,\"op\":\"restart\"}\n",
+        "{\"v\":3,\"op\":\"restart\"}\n",
     ] {
         let reply = control_line(socket, line.to_owned()).await;
-        assert_eq!(reply["v"], 2, "{reply}");
+        assert_eq!(reply["v"], 3, "{reply}");
         assert!(reply["error"].is_string(), "{line}: {reply}");
     }
     let reply = control_line(socket, "{\"v\":1.0,\"op\":\"status\"}\n".to_owned()).await;
@@ -1676,16 +1799,16 @@ async fn refuses_other_requests(socket: &Path) {
     // A repeated ID counts once; what follows the newline is ignored.
     let reply = control_line(
         socket,
-        "{\"v\":2,\"op\":\"close\",\"ids\":[7,7]}\nrest".to_owned(),
+        "{\"v\":3,\"op\":\"close\",\"ids\":[7,7]}\nrest".to_owned(),
     )
     .await;
     assert_eq!(reply["ok"]["unknown"], serde_json::json!([7]), "{reply}");
     // A request may end at EOF instead of a newline, and may fill the
     // buffer exactly.
-    let status = control_line(socket, "{\"v\":2,\"op\":\"status\"}".to_owned()).await;
+    let status = control_line(socket, "{\"v\":3,\"op\":\"status\"}".to_owned()).await;
     assert!(status["ok"]["tcp"].is_object(), "{status}");
     let padded = |len: usize| {
-        let line = "{\"v\":2,\"op\":\"status\",\"x\":\"\"}\n";
+        let line = "{\"v\":3,\"op\":\"status\",\"x\":\"\"}\n";
         line.replace("\"\"}", &format!("\"{}\"}}", "x".repeat(len - line.len())))
     };
     let full = padded(4096);
