@@ -113,6 +113,8 @@ reasons! {
     Refused => "refused",
     /// The network or the host is unreachable from here.
     NoRoute => "no_route",
+    /// Includes errors with several causes: `EADDRNOTAVAIL` is IPv6 switched
+    /// off or no local port left, `EACCES` a prohibited route or a firewall.
     Other => "other",
 }
 
@@ -135,7 +137,9 @@ impl From<&io::Error> for Unreached {
         match e.kind() {
             io::ErrorKind::TimedOut => Self::Timeout,
             io::ErrorKind::ConnectionRefused => Self::Refused,
-            io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => Self::NoRoute,
+            io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkDown => Self::NoRoute,
             _ => Self::Other,
         }
     }
@@ -446,6 +450,8 @@ mod tests {
             (io::ErrorKind::ConnectionRefused, Unreached::Refused),
             (io::ErrorKind::NetworkUnreachable, Unreached::NoRoute),
             (io::ErrorKind::HostUnreachable, Unreached::NoRoute),
+            (io::ErrorKind::NetworkDown, Unreached::NoRoute),
+            (io::ErrorKind::AddrNotAvailable, Unreached::Other),
             (io::ErrorKind::ConnectionReset, Unreached::Other),
         ];
         for (kind, reason) in connects {
