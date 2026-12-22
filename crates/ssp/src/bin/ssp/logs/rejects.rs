@@ -1,7 +1,7 @@
 //! `ssp log rejects`: refused connections and packets, by client and reason.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     net::{IpAddr, Ipv6Addr},
 };
@@ -32,6 +32,13 @@ struct Row {
     /// the server's.
     skew_min: Option<i64>,
     skew_max: Option<i64>,
+    /// Distinct times the refused TCP request headers were made at, in
+    /// whole seconds. Fewer than `count`: one header came again, a replay,
+    /// or the client made several within a second. None without a skew, and
+    /// for UDP, where a client stamps many packets a second.
+    headers: Option<usize>,
+    #[serde(skip)]
+    made_at: HashSet<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -71,6 +78,8 @@ pub(super) fn rejects(out: Out, source: &LogSource, limit: usize) -> Result<(), 
                 last: time,
                 skew_min: None,
                 skew_max: None,
+                headers: None,
+                made_at: HashSet::new(),
             });
         row.count += 1;
         // Files may hold lines out of order, such as two hosts' logs joined.
@@ -82,6 +91,14 @@ pub(super) fn rejects(out: Out, source: &LogSource, limit: usize) -> Result<(), 
         if let Some(skew) = entry.get("skew_s").and_then(|s| s.parse::<i64>().ok()) {
             row.skew_min = Some(row.skew_min.map_or(skew, |m| m.min(skew)));
             row.skew_max = Some(row.skew_max.map_or(skew, |m| m.max(skew)));
+            if net == "tcp"
+                && let Some(made_at) = time
+                    .and_then(|t| i64::try_from(t).ok())
+                    .and_then(|t| t.checked_add(skew))
+            {
+                row.made_at.insert(made_at);
+                row.headers = Some(row.made_at.len());
+            }
         }
     })?;
     let mut rows: Vec<Row> = rows.into_values().collect();
@@ -106,8 +123,8 @@ fn text(report: &Report) -> String {
         return "no rejection lines in range\n".to_owned();
     }
     let mut text = format!(
-        "{:<40} {:<3} {:<12} {:>6} {:<19} skew_s\n",
-        "client", "net", "reason", "count", "last (UTC)"
+        "{:<40} {:<3} {:<12} {:>6} {:>7} {:<19} skew_s\n",
+        "client", "net", "reason", "count", "headers", "last (UTC)"
     );
     for row in &report.rows {
         let skew = match (row.skew_min, row.skew_max) {
@@ -117,11 +134,13 @@ fn text(report: &Report) -> String {
         };
         let _ = writeln!(
             text,
-            "{:<40} {:<3} {:<12} {:>6} {:<19} {skew}",
+            "{:<40} {:<3} {:<12} {:>6} {:>7} {:<19} {skew}",
             visible(&row.client),
             row.net,
             visible(&row.reason),
             row.count,
+            row.headers
+                .map_or_else(|| "-".to_owned(), |n| n.to_string()),
             row.last
                 .map_or_else(|| "-".to_owned(), |t| read::format_time(t * 1_000_000)),
         );
