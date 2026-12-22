@@ -390,6 +390,10 @@ pub(crate) enum LogCommand {
         source: LogSource,
     },
     /// Refused connections and packets by client (IPv6 by /64) and reason, the most frequent first
+    ///
+    /// For TCP timestamp rejections, headers counts the distinct seconds the request headers were
+    /// made in. Fewer than count means that one header came again, as in a replay, or that the
+    /// client made several within a second.
     Rejects {
         #[command(flatten)]
         source: LogSource,
