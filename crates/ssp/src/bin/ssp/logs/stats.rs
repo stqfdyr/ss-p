@@ -30,6 +30,8 @@ struct Bucket {
     tcp_open: u64,
     udp_open: u64,
     rss: Option<u64>,
+    /// Connections to destinations by how long they took to make.
+    tcp_connect: BTreeMap<String, u64>,
     tcp_rejected: BTreeMap<String, u64>,
     udp_rejected: BTreeMap<String, u64>,
     tcp_unreached: BTreeMap<String, u64>,
@@ -52,6 +54,7 @@ impl Bucket {
         if let Some(rss) = entry.number("rss") {
             self.rss = Some(self.rss.map_or(rss, |r| r.max(rss)));
         }
+        add_counts(&mut self.tcp_connect, entry.get("tcp_connect"));
         add_counts(&mut self.tcp_rejected, entry.get("tcp_rejected"));
         add_counts(&mut self.udp_rejected, entry.get("udp_rejected"));
         add_counts(&mut self.tcp_unreached, entry.get("tcp_unreached"));
@@ -68,6 +71,7 @@ impl Bucket {
         self.udp_open = self.udp_open.max(other.udp_open);
         self.rss = self.rss.max(other.rss);
         for (mine, theirs) in [
+            (&mut self.tcp_connect, &other.tcp_connect),
             (&mut self.tcp_rejected, &other.tcp_rejected),
             (&mut self.udp_rejected, &other.udp_rejected),
             (&mut self.tcp_unreached, &other.tcp_unreached),
@@ -136,8 +140,9 @@ fn stats_text(report: &StatsReport) -> String {
     let rejected = |b: &Bucket| by_side(&b.tcp_rejected, &b.udp_rejected);
     // No row's is longer: the total has every reason, with the highest counts.
     let width = rejected(&report.total).len().max("rejected".len());
+    let connect_width = pairs(&report.total.tcp_connect).len().max("connect".len());
     let mut text = format!(
-        "{:<19} {:>6} {:>8} {:>8} {:>10} {:>10} {:>8} {:>8} {:>10}  {:<width$}  unreached\n",
+        "{:<19} {:>6} {:>8} {:>8} {:>10} {:>10} {:>8} {:>8} {:>10}  {:<connect_width$}  {:<width$}  unreached\n",
         "UTC",
         "starts",
         "tcp_new",
@@ -147,12 +152,13 @@ fn stats_text(report: &StatsReport) -> String {
         "tcp_open",
         "udp_open",
         "rss",
+        "connect",
         "rejected"
     );
     let row = |text: &mut String, label: &str, b: &Bucket| {
         let _ = writeln!(
             text,
-            "{label:<19} {:>6} {:>8} {:>8} {:>10} {:>10} {:>8} {:>8} {:>10}  {:<width$}  {}",
+            "{label:<19} {:>6} {:>8} {:>8} {:>10} {:>10} {:>8} {:>8} {:>10}  {:<connect_width$}  {:<width$}  {}",
             b.starts,
             b.tcp_new,
             b.udp_new,
@@ -161,6 +167,7 @@ fn stats_text(report: &StatsReport) -> String {
             b.tcp_open,
             b.udp_open,
             b.rss.map_or_else(|| "-".to_owned(), size),
+            pairs(&b.tcp_connect),
             rejected(b),
             by_side(&b.tcp_unreached, &b.udp_unreached)
         );
@@ -175,16 +182,22 @@ fn stats_text(report: &StatsReport) -> String {
     text
 }
 
+/// `auth=2 limit=1`, in the order of the names, or `-` when there are none.
+fn pairs(counts: &BTreeMap<String, u64>) -> String {
+    if counts.is_empty() {
+        return "-".to_owned();
+    }
+    let pairs: Vec<String> = counts
+        .iter()
+        .map(|(r, n)| format!("{}={n}", visible(r)))
+        .collect();
+    pairs.join(" ")
+}
+
 /// `tcp auth=2, udp limit=1`, or `-` when there are none.
 fn by_side(tcp: &BTreeMap<String, u64>, udp: &BTreeMap<String, u64>) -> String {
     let side = |name: &str, counts: &BTreeMap<String, u64>| {
-        (!counts.is_empty()).then(|| {
-            let pairs: Vec<String> = counts
-                .iter()
-                .map(|(r, n)| format!("{}={n}", visible(r)))
-                .collect();
-            format!("{name} {}", pairs.join(" "))
-        })
+        (!counts.is_empty()).then(|| format!("{name} {}", pairs(counts)))
     };
     let sides: Vec<String> = [side("tcp", tcp), side("udp", udp)]
         .into_iter()

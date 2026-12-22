@@ -145,6 +145,33 @@ impl From<&io::Error> for Unreached {
     }
 }
 
+reasons! {
+    /// How long a connection to a destination took to make, its lookup
+    /// included: under the time in the name, and not under the one before.
+    /// The names sort from fast to slow, which `ssp log stats` relies on.
+    ConnectTime:
+    Under100Ms => "<0.1s",
+    /// Up to `tcp.fallback_delay` as it is by default: no second attempt yet.
+    Under300Ms => "<0.3s",
+    Under1S => "<1s",
+    /// Where a lost SYN shows if only the kernel resends it, after 1 s.
+    Under2S => "<2s",
+    /// 2 s or more: a lost DNS query costs that much.
+    Longer => ">2s",
+}
+
+impl From<Duration> for ConnectTime {
+    fn from(took: Duration) -> Self {
+        match took.as_millis() {
+            0..100 => Self::Under100Ms,
+            100..300 => Self::Under300Ms,
+            300..1000 => Self::Under1S,
+            1000..2000 => Self::Under2S,
+            _ => Self::Longer,
+        }
+    }
+}
+
 /// A refusal: its reason, and for a timestamp out of range by how much.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Rejection {
@@ -301,6 +328,8 @@ pub(crate) struct Stats {
     pub(crate) tcp_rejected: Counter<Reject>,
     /// One per connection whose dial failed.
     pub(crate) tcp_unreached: Counter<Unreached>,
+    /// One per connection whose dial succeeded.
+    pub(crate) tcp_connect: Counter<ConnectTime>,
     /// Across all listeners; each session holds a [`Counted`].
     pub(crate) udp_sessions: Rc<Cell<usize>>,
     /// Sessions opened since start.
@@ -459,6 +488,27 @@ mod tests {
             assert_eq!(Unreached::from(&io::Error::new(kind, "x")), reason);
             assert_eq!(Unreached::from(&io::Error::from(kind)), reason);
         }
+    }
+
+    #[test]
+    fn connect_times_fall_in_the_range_their_name_bounds() {
+        let cases = [
+            (0, "<0.1s"),
+            (99, "<0.1s"),
+            (100, "<0.3s"),
+            (299, "<0.3s"),
+            (300, "<1s"),
+            (999, "<1s"),
+            (1000, "<2s"),
+            (1999, "<2s"),
+            (2000, ">2s"),
+            (60_000, ">2s"),
+        ];
+        for (ms, name) in cases {
+            let took = Duration::from_millis(ms);
+            assert_eq!(ConnectTime::from(took).name(), name, "{ms} ms");
+        }
+        assert!(ConnectTime::ALL.is_sorted_by_key(|t| t.name()));
     }
 
     #[test]
