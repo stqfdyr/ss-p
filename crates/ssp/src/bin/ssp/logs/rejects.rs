@@ -34,11 +34,15 @@ struct Row {
     skew_max: Option<i64>,
     /// Distinct times the refused TCP request headers were made at, in
     /// whole seconds. Fewer than `count`: one header came again, a replay,
-    /// or the client made several within a second. None without a skew, and
-    /// for UDP, where a client stamps many packets a second.
+    /// or the client made several within a second. None unless every line
+    /// has a time and a skew to tell it by, and for UDP, where a client
+    /// stamps many packets a second.
     headers: Option<usize>,
     #[serde(skip)]
     made_at: HashSet<i64>,
+    /// Lines `made_at` has the time of.
+    #[serde(skip)]
+    dated: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -80,6 +84,7 @@ pub(super) fn rejects(out: Out, source: &LogSource, limit: usize) -> Result<(), 
                 skew_max: None,
                 headers: None,
                 made_at: HashSet::new(),
+                dated: 0,
             });
         row.count += 1;
         // Files may hold lines out of order, such as two hosts' logs joined.
@@ -97,11 +102,15 @@ pub(super) fn rejects(out: Out, source: &LogSource, limit: usize) -> Result<(), 
                     .and_then(|t| t.checked_add(skew))
             {
                 row.made_at.insert(made_at);
-                row.headers = Some(row.made_at.len());
+                row.dated += 1;
             }
         }
     })?;
     let mut rows: Vec<Row> = rows.into_values().collect();
+    for row in &mut rows {
+        // A line left out would make two headers look like one that came twice.
+        row.headers = (row.dated == row.count).then_some(row.made_at.len());
+    }
     rows.sort_by(|a, b| {
         (b.count, b.last)
             .cmp(&(a.count, a.last))

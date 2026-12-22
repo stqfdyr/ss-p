@@ -351,7 +351,8 @@ fn log_rejects_counts_distinct_headers() {
         "2026-12-20T15:32:17Z INFO tcp rejected id=1 peer=[2001:db8:1::1]:59108 reason=timestamp bytes=43 skew_s=-70
 2026-12-20T15:32:32Z INFO tcp rejected id=2 peer=[2001:db8:1::1]:38856 reason=timestamp bytes=43 skew_s=-85
 2026-12-20T15:33:32Z INFO tcp rejected id=3 peer=[2001:db8:1::1]:38857 reason=timestamp bytes=43 skew_s=-85
-INFO tcp rejected id=4 peer=[2001:db8:1::1]:38858 reason=timestamp bytes=43 skew_s=-85
+2026-12-20T15:33:40Z INFO tcp rejected id=4 peer=[2001:db8:2::1]:38858 reason=timestamp bytes=43 skew_s=-60
+INFO tcp rejected id=6 peer=[2001:db8:2::1]:38860 reason=timestamp bytes=43 skew_s=-85
 2026-12-20T15:34:00Z INFO tcp rejected id=5 peer=[2001:db8:1::1]:38859 reason=auth bytes=43
 2026-12-20T15:34:00Z INFO udp rejected peer=[2001:db8:1::1]:4000 reason=timestamp bytes=80 skew_s=-70
 ",
@@ -365,6 +366,7 @@ INFO tcp rejected id=4 peer=[2001:db8:1::1]:38858 reason=timestamp bytes=43 skew
         .iter()
         .map(|r| {
             (
+                r["client"].as_str().unwrap(),
                 r["net"].as_str().unwrap(),
                 r["reason"].as_str().unwrap(),
                 r["count"].as_u64().unwrap(),
@@ -372,13 +374,15 @@ INFO tcp rejected id=4 peer=[2001:db8:1::1]:38858 reason=timestamp bytes=43 skew
             )
         })
         .collect();
-    // The untimed line counts, but cannot say when its header was made.
+    // An untimed line cannot say when its header was made, so its row does
+    // not claim that one came twice.
     assert_eq!(
         rows,
         [
-            ("tcp", "timestamp", 4, Some(2)),
-            ("tcp", "auth", 1, None),
-            ("udp", "timestamp", 1, None),
+            ("2001:db8:1::/64", "tcp", "timestamp", 3, Some(2)),
+            ("2001:db8:2::/64", "tcp", "timestamp", 2, None),
+            ("2001:db8:1::/64", "tcp", "auth", 1, None),
+            ("2001:db8:1::/64", "udp", "timestamp", 1, None),
         ]
     );
     let text = stdout(&ssp(&["log", "rejects", "--file", f]));
@@ -387,11 +391,11 @@ INFO tcp rejected id=4 peer=[2001:db8:1::1]:38858 reason=timestamp bytes=43 skew
         .map(|l| l.split_whitespace().take(5).collect())
         .collect();
     assert_eq!(columns[0][3..], ["count", "headers"], "{text}");
-    assert_eq!(columns[1][3..], ["4", "2"], "{text}");
-    assert_eq!(columns[2][3..], ["1", "-"], "{text}");
+    assert_eq!(columns[1][3..], ["3", "2"], "{text}");
+    assert_eq!(columns[2][3..], ["2", "-"], "{text}");
     let lines: Vec<&str> = text.lines().collect();
-    assert!(lines[3].ends_with(" 15:34:00 -70"), "{text}");
-    assert_eq!(lines[4], "6 lines", "{text}");
+    assert!(lines[4].ends_with(" 15:34:00 -70"), "{text}");
+    assert_eq!(lines[5], "7 lines", "{text}");
 }
 
 /// A log in both formats, as a server that changed `[log] format` leaves it.
