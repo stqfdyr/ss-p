@@ -456,9 +456,13 @@ async fn relay(
     } = accepted;
     let dialing = Instant::now();
     let connected = connect(&live, &target).await;
-    record.connect = Some(dialing.elapsed());
+    let took = dialing.elapsed();
+    record.connect = Some(took);
     let mut remote = match connected {
-        Ok(remote) => remote,
+        Ok(remote) => {
+            server.stats.tcp_connect.add(took.into());
+            remote
+        }
         Err(e) => {
             server.stats.tcp_unreached.add((&e).into());
             return Ok(End::Dial(e));

@@ -1493,23 +1493,50 @@ impl std::io::Write for Written {
     }
 }
 
-#[test]
-fn stats_lines_report_failures_and_skip_quiet_intervals() {
-    let written = Written::default();
-    let writer = written.clone();
-    let _default = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
+impl Written {
+    /// Logs into what it returns, on this thread, until the guard goes.
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let written = Self::default();
+        let writer = written.clone();
+        let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(move || writer.clone())
-            .finish(),
-    );
-    let stats_lines = || -> Vec<String> {
-        let text = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+            .finish();
+        (written, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn stats_lines(&self) -> Vec<String> {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
         text.lines()
             .filter(|line| line.contains(" stats "))
             .map(str::to_owned)
             .collect()
-    };
+    }
+}
+
+#[test]
+fn stats_lines_tell_how_long_destinations_took_to_reach() {
+    let (written, _default) = Written::capture();
+    run_paused(async || {
+        let server = start_with(NO_DNS.parse().unwrap(), OPEN);
+        let echo = Address::Ip(tcp_echo().await);
+        for salt in [96, 97] {
+            let outcome = tcp_outcome(server.tcp, &echo, salt, b"hi").await;
+            assert_eq!(outcome.as_deref(), Ok(&b"hi"[..]));
+        }
+        tokio::time::sleep(Duration::from_secs(601)).await;
+        let lines = written.stats_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        // The clock is paused: no time passes while connecting.
+        assert!(lines[0].contains("tcp_connect=\"<0.1s=2\""), "{}", lines[0]);
+        assert!(lines[0].contains("tcp_unreached=\"none\""), "{}", lines[0]);
+    });
+}
+
+#[test]
+fn stats_lines_report_failures_and_skip_quiet_intervals() {
+    let (written, _default) = Written::capture();
+    let stats_lines = || written.stats_lines();
     run_paused(async || {
         let server = start_with(NO_DNS.parse().unwrap(), "");
         // Past the line due at the interval's end, not level with it.
@@ -1523,6 +1550,7 @@ fn stats_lines_report_failures_and_skip_quiet_intervals() {
         assert_eq!(lines.len(), 1, "{lines:?}");
         for field in [
             "tcp_open=0 tcp_new=1 ",
+            "tcp_connect=\"none\"",
             "tcp_rejected=\"none\"",
             "tcp_unreached=\"private=1\"",
             "udp_unreached=\"none\"",

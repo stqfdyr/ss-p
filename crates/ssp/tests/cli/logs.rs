@@ -346,8 +346,8 @@ const ANALYSED: &str = r#"WARN dns server failed server=ads error="untimed"
 WARN b untimed
 WARN a untimed
 2026-12-08T01:00:00Z INFO serving listen=[::1]:18885
-2026-12-08T01:10:00Z INFO stats interval_s=600 tcp_open=3 tcp_new=10 udp_open=1 udp_new=2 up=1000 down=50000 tcp_rejected="auth=2" udp_rejected=none tcp_unreached="dns=2 timeout=1" udp_unreached=none rss=10485760
-{"time":"2026-12-08T01:20:00Z","level":"info","msg":"stats","interval_s":600,"tcp_open":5,"tcp_new":4,"udp_open":0,"udp_new":0,"up":24,"down":1024,"tcp_rejected":"auth=1 limit=1","udp_rejected":"none","tcp_unreached":"dns=1","udp_unreached":"private=1","rss":20971520}
+2026-12-08T01:10:00Z INFO stats interval_s=600 tcp_open=3 tcp_new=10 udp_open=1 udp_new=2 up=1000 down=50000 tcp_connect="<0.1s=8 <1s=1" tcp_rejected="auth=2" udp_rejected=none tcp_unreached="dns=2 timeout=1" udp_unreached=none rss=10485760
+{"time":"2026-12-08T01:20:00Z","level":"info","msg":"stats","interval_s":600,"tcp_open":5,"tcp_new":4,"udp_open":0,"udp_new":0,"up":24,"down":1024,"tcp_connect":"<0.1s=3 >2s=1","tcp_rejected":"auth=1 limit=1","udp_rejected":"none","tcp_unreached":"dns=1","udp_unreached":"private=1","rss":20971520}
 2026-12-08T01:30:00Z INFO tcp closed id=1 peer=192.0.2.7:5000 target=example.com:443 remote=203.0.113.1:443 connect_ms=12 up=100 down=2000 duration_ms=1500 end=eof
 2026-12-08T01:31:00Z INFO tcp closed id=2 peer=192.0.2.7:5001 target=bad.test:443 up=0 down=0 duration_ms=5 end=dial error="no address"
 2026-12-08T01:31:30Z WARN dns server failed server=ads error="timed out"
@@ -405,6 +405,12 @@ fn log_stats_and_top_read_both_formats() {
         assert_eq!(rows[0][key], want, "{key}: {stats}");
     }
     assert_eq!(
+        rows[0]["tcp_connect"],
+        serde_json::json!({"<0.1s": 11, "<1s": 1, ">2s": 1})
+    );
+    // Lines from before the field was there.
+    assert_eq!(rows[1]["tcp_connect"], serde_json::json!({}));
+    assert_eq!(
         rows[0]["tcp_rejected"],
         serde_json::json!({"auth": 3, "limit": 1})
     );
@@ -437,9 +443,14 @@ fn log_stats_and_top_read_both_formats() {
         "{text}"
     );
     assert!(
-        text.contains("  tcp auth=3 limit=1  tcp dns=3 timeout=1, udp private=1\n"),
+        text.contains(
+            " MiB  <0.1s=11 <1s=1 >2s=1  tcp auth=3 limit=1  tcp dns=3 timeout=1, udp private=1\n"
+        ),
         "{text}"
     );
+
+    let without = text.lines().nth(2).unwrap();
+    assert!(without.contains(" MiB  -  "), "{text}");
 
     let top = analyse(&file, &["top"]);
     assert_eq!(top["records"], 3);

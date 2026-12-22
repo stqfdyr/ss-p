@@ -346,7 +346,10 @@ pub(crate) enum LogCommand {
         #[arg(value_parser = ["error", "warn", "info", "debug", "trace"])]
         level: Option<String>,
     },
-    /// Traffic over time from the stats lines: connections, bytes, rejections, restarts
+    /// Traffic over time from the stats lines: connections, bytes, connect times, rejections, restarts
+    ///
+    /// connect counts the TCP destinations reached by how long that took, the lookup included:
+    /// <0.3s is 0.1 s to 0.3 s, >2s is 2 s or more.
     Stats {
         #[command(flatten)]
         source: LogSource,
