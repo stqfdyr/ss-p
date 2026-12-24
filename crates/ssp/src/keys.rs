@@ -8,7 +8,7 @@ use std::{fmt, fmt::Write as _, str::FromStr};
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
-use crate::config::{LogLevel, TomlError};
+use crate::config::{LogLevel, TomlError, from_toml};
 
 /// Why a key path, a value or an edit was refused.
 #[derive(Debug, thiserror::Error)]
@@ -115,17 +115,19 @@ impl Effective {
     }
 }
 
-/// The values of configuration text; `psk` masked unless `reveal`.
+/// The values of configuration text; unless `reveal`, `psk` is masked, and
+/// so is what no key of the configuration holds: it may be a PSK misplaced.
 ///
 /// # Errors
 /// The text is not TOML.
 pub fn effective(text: &str, reveal: bool) -> Result<Effective, Error> {
-    let mut config: toml::Table = text.parse().map_err(TomlError::from)?;
-    if !reveal && let Some(toml::Value::String(psk)) = config.get_mut("psk") {
-        *psk = mask_psk(psk);
+    let mut config: toml::Table = from_toml(text)?;
+    let default = crate::config::defaults()?;
+    if !reveal {
+        mask(&mut config, Some(&default), "");
     }
     let mut defaults = Vec::new();
-    fill(&mut config, crate::config::defaults()?, "", &mut defaults);
+    fill(&mut config, default, "", &mut defaults);
     Ok(Effective { config, defaults })
 }
 
@@ -143,13 +145,34 @@ pub fn mask_psk(psk: &str) -> String {
         + ">"
 }
 
+fn mask(table: &mut toml::Table, defaults: Option<&toml::Table>, prefix: &str) {
+    for (key, value) in table.iter_mut() {
+        let path = under(prefix, key);
+        let default = defaults.and_then(|table| table.get(key));
+        if let toml::Value::Table(inner) = value {
+            mask(inner, default.and_then(toml::Value::as_table), &path);
+        } else if path == "psk" || (default.is_none() && !NO_DEFAULT.contains(&path.as_str())) {
+            let masked = match &*value {
+                toml::Value::String(text) => mask_psk(text),
+                other => mask_psk(&other.to_string()),
+            };
+            *value = masked.into();
+        }
+    }
+}
+
+/// The path of `key` in the table at `prefix`, empty for the top level.
+fn under(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{prefix}.{key}")
+    }
+}
+
 fn fill(table: &mut toml::Table, defaults: toml::Table, prefix: &str, filled: &mut Vec<String>) {
     for (key, default) in defaults {
-        let path = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
+        let path = under(prefix, &key);
         let here = table.entry(key).or_insert_with(|| {
             filled.push(path.clone());
             if default.is_table() {
@@ -274,12 +297,7 @@ fn branch<'a>(value: &'a toml::Value, path: String, out: &mut Vec<(String, &'a t
 
 fn leaves<'a>(table: &'a toml::Table, prefix: &str, out: &mut Vec<(String, &'a toml::Value)>) {
     for (key, value) in table {
-        let path = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
-        branch(value, path, out);
+        branch(value, under(prefix, key), out);
     }
 }
 
@@ -411,7 +429,8 @@ fn find_or_make<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Holder<'a>, Er
 }
 
 fn document(text: &str) -> Result<DocumentMut, Error> {
-    Ok(text.parse().map_err(TomlError::from)?)
+    text.parse()
+        .map_err(|e: toml_edit::TomlError| TomlError::new(text, e.span(), e.message()).into())
 }
 
 /// `text` with `key` set to `value`, and the value as it reads back. Comments
@@ -436,7 +455,7 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
     }
     let text = doc.to_string();
     // The edit must read back where it was meant to land.
-    let table: toml::Table = text.parse().map_err(TomlError::from)?;
+    let table: toml::Table = from_toml(&text)?;
     let landed = get(&table, key)
         .map_err(|e| Error::NotLanded(Box::new(e)))?
         .clone();
@@ -576,6 +595,25 @@ mod tests {
             revealed.config["psk"].as_str(),
             Some("AAAAAAAAAAAAAAAAAAAAAA==")
         );
+        // Misspelled, in the wrong section or not a string, it stays hidden.
+        for (text, path) in [
+            ("psk = [\"SECRET\"]\n", "psk"),
+            ("psk = { a = \"SECRET\" }\n", "psk.a"),
+            ("pks = \"SECRET\"\n", "pks"),
+            ("[control]\npsk = \"SECRET\"\n", "control.psk"),
+            ("[tcp]\npsk = \"SECRET\"\n", "tcp.psk"),
+            ("[[more]]\npsk = \"SECRET\"\n", "more"),
+        ] {
+            let shown = effective(text, false).unwrap().config;
+            let value = get(&shown, &key(path)).unwrap().as_str().unwrap();
+            assert!(value.starts_with("<hidden sha256:"), "{shown}");
+            assert!(!shown.to_string().contains("SECRET"), "{shown}");
+        }
+        let plain = "psk_file = \"/k\"\n[control]\nsocket = \"/s\"\n[dns]\nservers = [\"::1\"]\n";
+        let shown = effective(plain, false).unwrap().config;
+        assert_eq!(shown["psk_file"].as_str(), Some("/k"));
+        assert_eq!(shown["control"]["socket"].as_str(), Some("/s"));
+        assert!(shown["dns"]["servers"].is_array());
         // Sections set to something else are left for validation to refuse.
         let odd = effective("tcp = 1\n", false).unwrap();
         assert_eq!(odd.config["tcp"].as_integer(), Some(1));

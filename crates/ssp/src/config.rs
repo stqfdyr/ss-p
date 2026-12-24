@@ -6,7 +6,7 @@ use std::{
     fmt,
     io::Read as _,
     net::{IpAddr, SocketAddr},
-    ops::RangeInclusive,
+    ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -32,22 +32,27 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-/// Text the TOML parser refused: what it said. Its own error holds the whole
-/// text, which may have a PSK in it, and shows it in `Debug`.
+/// Where the TOML parser refused a text, and why. Its own error quotes the
+/// line, which may be the PSK's, and holds the whole text.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct TomlError(String);
 
-impl From<toml::de::Error> for TomlError {
-    fn from(e: toml::de::Error) -> Self {
-        Self(e.to_string())
+impl TomlError {
+    /// For `message` about the bytes `span` of `text`.
+    pub(crate) fn new(text: &str, span: Option<Range<usize>>, message: &str) -> Self {
+        let message = message.trim_end();
+        let Some(before) = span.and_then(|span| text.get(..span.start)) else {
+            return Self(message.to_owned());
+        };
+        let line = before.matches('\n').count() + 1;
+        let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
+        Self(format!("line {line}, column {column}: {message}"))
     }
 }
 
-impl From<toml_edit::TomlError> for TomlError {
-    fn from(e: toml_edit::TomlError) -> Self {
-        Self(e.to_string())
-    }
+pub(crate) fn from_toml<T: de::DeserializeOwned>(text: &str) -> Result<T, TomlError> {
+    toml::from_str(text).map_err(|e| TomlError::new(text, e.span(), e.message()))
 }
 
 fn invalid(message: impl Into<String>) -> ConfigError {
@@ -578,7 +583,7 @@ impl Config {
     /// # Errors
     /// The file cannot be read or parsed, or names no control socket.
     pub fn control_socket(path: &Path) -> Result<PathBuf, ConfigError> {
-        let raw: ControlOnly = toml::from_str(&read(path)?).map_err(TomlError::from)?;
+        let raw: ControlOnly = from_toml(&read(path)?)?;
         raw.control
             .socket
             .map(|s| base_of(path).join(s))
@@ -622,7 +627,7 @@ impl Config {
 
 impl RawConfig {
     fn parse(text: &str) -> Result<Self, ConfigError> {
-        let raw: Self = toml::from_str(text).map_err(TomlError::from)?;
+        let raw: Self = from_toml(text)?;
         check_listen(&raw.listen)?;
         Ok(raw)
     }
@@ -773,7 +778,10 @@ pub fn read_psk_file(path: &Path) -> std::io::Result<String> {
             format!("longer than {MAX_PSK_FILE} bytes"),
         ));
     }
-    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    // The error of `String::from_utf8` would hold the bytes.
+    std::str::from_utf8(&bytes)
+        .map(str::to_owned)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn read(path: &Path) -> Result<String, ConfigError> {
@@ -795,16 +803,51 @@ mod tests {
     }
 
     #[test]
-    fn toml_errors_hold_none_of_the_text_around_them() {
-        let text = format!("psk = \"{PSK16}\"\n[tcp]\nidle_timeout =\n");
+    fn toml_errors_say_where_without_the_text() {
         let key = "tcp.keepalive".parse().unwrap();
-        for debug in [
-            format!("{:?}", parse(&text).unwrap_err()),
-            format!("{:?}", crate::keys::effective(&text, false).unwrap_err()),
-            format!("{:?}", crate::keys::unset(&text, &key).unwrap_err()),
+        for (text, at) in [
+            // Not TOML: around the PSK's line, then on it.
+            (
+                format!("psk = \"{PSK16}\"\n[tcp]\nidle_timeout =\n"),
+                "line 3, ",
+            ),
+            (format!("# é\npsk = \"é{PSK16}\n"), "line 2, column 33: "),
+            (format!("psk = {PSK16}\n"), "line 1, "),
+            (
+                format!("psk = \"{PSK16}\"\npsk = \"{PSK16}\"\n"),
+                "line 2, column 1: ",
+            ),
         ] {
-            assert!(debug.contains("line 3"), "{debug}");
-            assert!(!debug.contains(PSK16), "{debug}");
+            let e = parse(&text).unwrap_err();
+            assert!(e.to_string().starts_with(&format!("parse: {at}")), "{e}");
+            for shown in [
+                format!("{e} {e:?}"),
+                format!(
+                    "{0} {0:?}",
+                    crate::keys::effective(&text, false).unwrap_err()
+                ),
+                format!("{0} {0:?}", crate::keys::unset(&text, &key).unwrap_err()),
+            ] {
+                assert!(shown.contains(at), "{shown}");
+                assert!(!shown.contains(PSK16), "{shown}");
+            }
+        }
+        // TOML, but not a configuration.
+        for (text, error) in [
+            (format!("psk = \"{PSK16}\"\n"), "missing field `listen`"),
+            (
+                format!("listen = []\npks = \"{PSK16}\"\n"),
+                "unknown field `pks`",
+            ),
+            (
+                format!("listen = []\npsk = [\"{PSK16}\"]\n"),
+                "invalid type: sequence",
+            ),
+        ] {
+            let e = parse(&text).unwrap_err();
+            let shown = format!("{e} {e:?}");
+            assert!(shown.contains(error), "{shown}");
+            assert!(!shown.contains(PSK16), "{shown}");
         }
     }
 
@@ -964,6 +1007,7 @@ mod tests {
         let e = read_psk_file(&long).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         assert!(!e.to_string().contains("longer than"), "{e}");
+        assert!(!format!("{e:?}").contains("254"), "the bytes: {e:?}");
     }
 
     #[test]
