@@ -3,12 +3,15 @@
 //! layout, and the differences between two configurations. Only TOML is
 //! checked here; `Config::check` validates.
 
-use std::{fmt, fmt::Write as _, str::FromStr};
+use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
-use crate::config::{LogLevel, TomlError};
+use crate::{
+    config::{LogLevel, TomlError, from_toml},
+    mask,
+};
 
 /// Why a key path, a value or an edit was refused.
 #[derive(Debug, thiserror::Error)]
@@ -115,41 +118,73 @@ impl Effective {
     }
 }
 
-/// The values of configuration text; `psk` masked unless `reveal`.
+/// The values of configuration text. Unless `reveal`, these are masked, as
+/// each may be a PSK: `psk`, what is at a key the configuration does not have,
+/// and whatever would do as one.
 ///
 /// # Errors
 /// The text is not TOML.
 pub fn effective(text: &str, reveal: bool) -> Result<Effective, Error> {
-    let mut config: toml::Table = text.parse().map_err(TomlError::from)?;
-    if !reveal && let Some(toml::Value::String(psk)) = config.get_mut("psk") {
-        *psk = mask_psk(psk);
+    let mut config: toml::Table = from_toml(text)?;
+    let default = crate::config::defaults()?;
+    if !reveal {
+        config = masked(config, Some(&default), "");
     }
     let mut defaults = Vec::new();
-    fill(&mut config, crate::config::defaults()?, "", &mut defaults);
+    fill(&mut config, default, "", &mut defaults);
     Ok(Effective { config, defaults })
 }
 
-/// A PSK as it is shown: the first 32 bits of the SHA-256 of its text,
-/// enough to tell two keys apart and nothing more.
-#[must_use]
-pub fn mask_psk(psk: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, psk.trim().as_bytes());
-    digest.as_ref()[..4]
-        .iter()
-        .fold("<hidden sha256:".to_owned(), |mut text, b| {
-            let _ = write!(text, "{b:02x}");
-            text
-        })
-        + ">"
+/// `table`, at `prefix`, with its PSK masked, wherever that was put.
+fn masked(table: toml::Table, defaults: Option<&toml::Table>, prefix: &str) -> toml::Table {
+    let entry = |(key, value): (String, toml::Value)| {
+        let path = under(prefix, &key);
+        let default = defaults.and_then(|table| table.get(&key));
+        let value = match value {
+            toml::Value::Table(inner) => {
+                masked(inner, default.and_then(toml::Value::as_table), &path).into()
+            }
+            value if path != "psk" && fits(&value, default, &path) => masked_within(value),
+            toml::Value::String(text) => mask::psk(&text).into(),
+            other => mask::psk(&other.to_string()).into(),
+        };
+        (mask::within(&key), value)
+    };
+    table.into_iter().map(entry).collect()
+}
+
+fn masked_within(value: toml::Value) -> toml::Value {
+    match value {
+        toml::Value::String(text) => mask::within(&text).into(),
+        toml::Value::Array(items) => {
+            toml::Value::Array(items.into_iter().map(masked_within).collect())
+        }
+        other => other,
+    }
+}
+
+/// Whether `value`, not a table, is at a key of the configuration that takes
+/// none, and holds none itself.
+fn fits(value: &toml::Value, default: Option<&toml::Value>, path: &str) -> bool {
+    let known = default.map_or(NO_DEFAULT.contains(&path), |default| !default.is_table());
+    let nested = value
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item.is_table() || item.is_array()));
+    known && !nested
+}
+
+/// The path of `key` in the table at `prefix`, empty for the top level.
+fn under(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{prefix}.{key}")
+    }
 }
 
 fn fill(table: &mut toml::Table, defaults: toml::Table, prefix: &str, filled: &mut Vec<String>) {
     for (key, default) in defaults {
-        let path = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
+        let path = under(prefix, &key);
         let here = table.entry(key).or_insert_with(|| {
             filled.push(path.clone());
             if default.is_table() {
@@ -274,12 +309,7 @@ fn branch<'a>(value: &'a toml::Value, path: String, out: &mut Vec<(String, &'a t
 
 fn leaves<'a>(table: &'a toml::Table, prefix: &str, out: &mut Vec<(String, &'a toml::Value)>) {
     for (key, value) in table {
-        let path = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
-        branch(value, path, out);
+        branch(value, under(prefix, key), out);
     }
 }
 
@@ -411,13 +441,15 @@ fn find_or_make<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Holder<'a>, Er
 }
 
 fn document(text: &str) -> Result<DocumentMut, Error> {
-    Ok(text.parse().map_err(TomlError::from)?)
+    text.parse()
+        .map_err(|e: toml_edit::TomlError| TomlError::new(text, e.span(), e.message()).into())
 }
 
-/// `text` with `key` set to `value`, and the value as it reads back. Comments
-/// and layout are kept, the comment trailing a replaced value included;
-/// those inside it go with it. Missing tables are made. A table given inline
-/// is written as a section where the file has sections.
+/// `text` with `key` set to `value`, and the value as it reads back, masked
+/// as by [`effective`]. Comments and layout are kept, the comment trailing a
+/// replaced value included; those inside it go with it. Missing tables are
+/// made. A table given inline is written as a section where the file has
+/// sections.
 ///
 /// # Errors
 /// The text is not TOML, or the path runs through a value.
@@ -436,7 +468,7 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
     }
     let text = doc.to_string();
     // The edit must read back where it was meant to land.
-    let table: toml::Table = text.parse().map_err(TomlError::from)?;
+    let table = masked(from_toml(&text)?, Some(&crate::config::defaults()?), "");
     let landed = get(&table, key)
         .map_err(|e| Error::NotLanded(Box::new(e)))?
         .clone();
@@ -527,14 +559,7 @@ mod tests {
         let values = effective(MINIMAL, false).unwrap();
         assert_eq!(
             values.config["psk"].as_str(),
-            Some(mask_psk("AAAAAAAAAAAAAAAAAAAAAA==").as_str())
-        );
-        assert!(mask_psk("x").starts_with("<hidden sha256:") && mask_psk("x").len() == 24);
-        assert_ne!(mask_psk("x"), mask_psk("y"));
-        assert_eq!(
-            mask_psk(" x\n"),
-            mask_psk("x"),
-            "as the key is read: trimmed"
+            Some(mask::psk("AAAAAAAAAAAAAAAAAAAAAA==").as_str())
         );
         assert_eq!(
             get(&values.config, &key("tcp.idle_timeout"))
@@ -576,8 +601,46 @@ mod tests {
             revealed.config["psk"].as_str(),
             Some("AAAAAAAAAAAAAAAAAAAAAA==")
         );
+        // Misspelled, in the wrong section or not a string, it stays hidden.
+        for (text, path) in [
+            ("psk = [\"SECRET\"]\n", "psk"),
+            ("psk = { a = \"SECRET\" }\n", "psk.a"),
+            ("pks = \"SECRET\"\n", "pks"),
+            ("[control]\npsk = \"SECRET\"\n", "control.psk"),
+            ("[tcp]\npsk = \"SECRET\"\n", "tcp.psk"),
+            ("[[more]]\npsk = \"SECRET\"\n", "more"),
+            ("[[tcp]]\npsk = \"SECRET\"\n", "tcp"),
+            ("tcp = \"SECRET\"\n", "tcp"),
+            ("[[listen]]\npsk = \"SECRET\"\n", "listen"),
+            ("listen = [[\"SECRET\"]]\n", "listen"),
+        ] {
+            let shown = effective(text, false).unwrap().config;
+            let value = get(&shown, &key(path)).unwrap().as_str().unwrap();
+            assert!(value.starts_with("<hidden sha256:"), "{shown}");
+            assert!(!shown.to_string().contains("SECRET"), "{shown}");
+        }
+        // Well-formed, it stays hidden at a key that takes something else too.
+        let psk = "AAAAAAAAAAAAAAAAAAAAAA==";
+        for text in [
+            format!("listen = \"{psk}\"\n"),
+            format!("listen = [\"{psk}\"]\n"),
+            format!("method = \"{psk}\"\n"),
+            format!("psk_file = \"{psk}\"\n"),
+            format!("tcp.fast_open = \"{psk}\"\n"),
+            format!("\"control.socket\" = \"{psk}\"\n"),
+            format!("\"{psk}\" = 1\n"),
+        ] {
+            let shown = effective(&text, false).unwrap().config.to_string();
+            assert!(shown.contains(&mask::psk(psk)), "{shown}");
+            assert!(!shown.contains(psk), "{shown}");
+        }
+        let plain = "psk_file = \"/k\"\n[control]\nsocket = \"/s\"\n[dns]\nservers = [\"::1\"]\n";
+        let shown = effective(plain, false).unwrap().config;
+        assert_eq!(shown["psk_file"].as_str(), Some("/k"));
+        assert_eq!(shown["control"]["socket"].as_str(), Some("/s"));
+        assert!(shown["dns"]["servers"].is_array());
         // Sections set to something else are left for validation to refuse.
-        let odd = effective("tcp = 1\n", false).unwrap();
+        let odd = effective("tcp = 1\n", true).unwrap();
         assert_eq!(odd.config["tcp"].as_integer(), Some(1));
         assert!(effective("a = ", false).is_err());
     }
@@ -642,6 +705,9 @@ mod tests {
         let (out, landed) = set_(text, "tcp.idle_timeout", "10m").unwrap();
         assert_eq!(out, text.replace("\"5m\"", "\"10m\""));
         assert_eq!(landed.as_str(), Some("10m"));
+        let (out, landed) = set_("", "pks", "SECRET").unwrap();
+        assert_eq!(out, "pks = \"SECRET\"\n");
+        assert_eq!(landed.as_str(), Some(mask::psk("SECRET").as_str()));
         // A new key goes into its table; a new table at the end.
         let (out, _) = set_(text, "tcp.keepalive", "0").unwrap();
         assert!(

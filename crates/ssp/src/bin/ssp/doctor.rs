@@ -12,6 +12,7 @@ use ssp::{
     client,
     config::{self, Checked, Config},
     keys::{self, Effective},
+    mask,
     proto::{DnsAnswer, LogLevels, Request, Status as ServerStatus},
 };
 
@@ -240,7 +241,8 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
                 "unreadable when the configuration was checked".to_owned(),
             ),
         };
-        report.add("psk", status, format!("{}: {hint}", file.display()));
+        let file = mask::within(&file.display().to_string());
+        report.add("psk", status, format!("{file}: {hint}"));
         return;
     }
     let credential = std::fs::canonicalize(file).is_ok_and(|p| is_credential(&p));

@@ -113,7 +113,7 @@ fn edit(
         /// Lossy: JSON has no other form, and the file is written by then.
         path: String,
         key: String,
-        /// As it reads back from the file; null for unset.
+        /// As it reads back from the file, a PSK masked; null for unset.
         value: Option<toml::Value>,
         /// Whether the file was rewritten.
         changed: bool,
@@ -130,7 +130,7 @@ fn edit(
     } else {
         None
     };
-    let (new, mut value) = match value {
+    let (new, value) = match value {
         Some(value) => {
             let (new, landed) = keys::set(&text, &key, given(value)?).map_err(|e| at(path, e))?;
             (Some(new), Some(landed))
@@ -151,11 +151,6 @@ fn edit(
         // Replace the file a symlink points to.
         let target = std::fs::canonicalize(path).map_err(|e| at(path, e))?;
         files::replace_file(&target, new.as_bytes()).map_err(|e| at(&target, e))?;
-    }
-    if key.as_str() == "psk"
-        && let Some(toml::Value::String(psk)) = &mut value
-    {
-        *psk = keys::mask_psk(psk);
     }
     let (reload, failure) = socket.map_or((None, None), |socket| reload_now(&socket));
     let edited = Edited {

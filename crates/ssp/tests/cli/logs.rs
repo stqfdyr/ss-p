@@ -714,13 +714,11 @@ fn log_analysis_reads_the_journal_through_journalctl() {
 fn under_journald_lines_carry_their_priority() {
     let dir = scratch("journal");
     let file = dir.join("config.toml");
-    let path = file.to_str().unwrap();
     fs::write(&file, config(free_port(), "info", "")).unwrap();
     let (log, stream) = log_file(&dir);
     let mut server = Server::start(&file, &log, Some(&stream));
     server.wait_until("the serving line", || read(&log).contains("serving"));
     let socket = dir.join("control.sock");
-    // A syntax error spans several lines; the event stays one entry.
     fs::write(&file, "listen = [").unwrap();
     assert_eq!(
         ssp(&["reload", "-s", socket.to_str().unwrap()])
@@ -735,15 +733,16 @@ fn under_journald_lines_carry_their_priority() {
     assert!(text.contains(" udp=true "), "{text}");
     assert!(text.contains("<3>ERROR reload failed"), "{text}");
     assert!(
-        text.contains("<3>ERROR reload failed, keeping the running configuration error=\"parse: ")
-            && text.contains("\\n1 | listen = [\\n"),
+        text.contains(
+            "<3>ERROR reload failed, keeping the running configuration error=\"parse: line 1, "
+        ),
         "{text}"
     );
     // No timestamps: journald adds its own.
     assert!(text.lines().all(|line| line.starts_with('<')), "{text}");
 
     // Errors printed on the way out: every line of a multi-line one.
-    fs::write(&file, "listen = [").unwrap();
+    let missing = dir.join("no\nsuch.toml");
     // Device and inode must both match: inherited by a child whose stderr
     // is another file on the same device, it names something else.
     let (dev, _) = stream.split_once(':').unwrap();
@@ -755,7 +754,7 @@ fn under_journald_lines_carry_their_priority() {
     ] {
         fs::write(&log, "").unwrap();
         let status = Command::new(env!("CARGO_BIN_EXE_ssp"))
-            .args(["check", "-c", path])
+            .args(["check", "-c", missing.to_str().unwrap()])
             .env("JOURNAL_STREAM", stream)
             .stderr(fs::File::options().append(true).open(&log).unwrap())
             .status()

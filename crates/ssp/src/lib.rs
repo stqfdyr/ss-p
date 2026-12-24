@@ -10,6 +10,7 @@ mod dns;
 mod in_order;
 pub mod keys;
 pub mod logging;
+pub mod mask;
 mod notify;
 mod outbound;
 pub mod proto;
