@@ -596,6 +596,7 @@ fn salts_and_session_ids_differ_per_connection() {
 /// 5 s grace, then returns with them still open.
 #[test]
 fn shutdown_gives_open_relays_a_grace_period() {
+    let (written, _default) = Written::capture();
     run_paused(async || {
         let server = start();
         let target = tcp_echo().await;
@@ -632,6 +633,9 @@ fn shutdown_gives_open_relays_a_grace_period() {
             (Duration::from_secs(5)..Duration::from_secs(6)).contains(&took),
             "serve returned after {took:?}"
         );
+        let left = written.lines("stopping with connections still open");
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].ends_with(" connections=1"), "{}", left[0]);
     });
 }
 
@@ -1505,12 +1509,17 @@ impl Written {
         (written, tracing::subscriber::set_default(subscriber))
     }
 
-    fn stats_lines(&self) -> Vec<String> {
+    /// The lines that contain `part`.
+    fn lines(&self, part: &str) -> Vec<String> {
         let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
         text.lines()
-            .filter(|line| line.contains(" stats "))
+            .filter(|line| line.contains(part))
             .map(str::to_owned)
             .collect()
+    }
+
+    fn stats_lines(&self) -> Vec<String> {
+        self.lines(" stats ")
     }
 }
 
@@ -1606,6 +1615,32 @@ fn reload_keeps_the_dns_cache_unless_dns_changes() {
         connect(83).await;
         assert_eq!(other_queries.get(), 2);
         assert_eq!(queries.get(), 2);
+
+        // The same server under other settings starts afresh too.
+        let shorter = format!("max_ttl = \"30m\"\n{OPEN}");
+        server
+            .reloader
+            .reload(config_with(&["127.0.0.1:0"], other, &shorter))
+            .await
+            .unwrap();
+        connect(84).await;
+        assert_eq!(other_queries.get(), 4);
+    });
+}
+
+#[test]
+fn reload_says_when_the_psk_changes() {
+    let (written, _default) = Written::capture();
+    run(async || {
+        let dns = NO_DNS.parse().unwrap();
+        let server = start_with(dns, OPEN);
+        let same = config_with(&["127.0.0.1:0"], dns, OPEN);
+        server.reloader.reload(same).await.unwrap();
+        assert_eq!(written.lines("psk changed"), Vec::<String>::new());
+        let mut config = config_with(&["127.0.0.1:0"], dns, OPEN);
+        config.psk = Psk::from_base64(METHOD, "ZmVkY2JhOTg3NjU0MzIxMA==").unwrap();
+        server.reloader.reload(config).await.unwrap();
+        assert_eq!(written.lines("psk changed").len(), 1);
     });
 }
 

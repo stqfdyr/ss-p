@@ -376,3 +376,68 @@ enum ControlChange {
     Close,
     Open(PathBuf, UnixListener),
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{os::fd::OwnedFd, path::Path, sync::Mutex};
+
+    use super::*;
+    use crate::{reload, scratch::Scratch};
+
+    fn config(fast_open: u32) -> Config {
+        let text = format!(
+            "listen = [\"127.0.0.1:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
+             psk = \"MDEyMzQ1Njc4OWFiY2RlZg==\"\n[dns]\nservers = [\"127.0.0.1:9\"]\n\
+             [udp]\nenabled = false\n[tcp]\nfast_open = {fast_open}\n"
+        );
+        Config::parse(&text, Path::new(".")).unwrap()
+    }
+
+    /// The kernel's queue length cannot be read here, so the listener is a
+    /// Unix socket, which refuses the option: each attempt logs a warning.
+    #[test]
+    fn a_reload_sets_fast_open_on_open_listeners_when_it_changes() {
+        let dir = Scratch::new("fast-open");
+        let log = dir.join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Mutex::new(std::fs::File::create(&log).unwrap()))
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        let attempts = || {
+            let text = std::fs::read_to_string(&log).unwrap();
+            text.matches("fast_open unchanged").count()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let config_now = config(16);
+            let addr = config_now.listen[0];
+            let servers = dns::servers(&config_now.dns).unwrap();
+            let resolver = Rc::new(Resolver::new(&config_now.dns, servers));
+            let state = Rc::new(State::new(Rc::new(Live::new(config_now, resolver))));
+            let (reloader, _reloads) = reload::reloader();
+            let unix = std::os::unix::net::UnixListener::bind(dir.join("listener")).unwrap();
+            unix.set_nonblocking(true).unwrap();
+            let listener = std::net::TcpListener::from(OwnedFd::from(unix));
+            let mut running = Running {
+                tcp: Rc::new(tcp::Relay::new(Rc::clone(&state))),
+                udp: Rc::new(udp::Relay::new(Rc::clone(&state))),
+                control: Rc::new(Control::new(Rc::clone(&state), reloader)),
+                state,
+                slots: vec![Slot {
+                    addr,
+                    tcp: Rc::new(TcpListener::from_std(listener).unwrap()),
+                    _accept: AbortOnDrop(tokio::task::spawn_local(async {})),
+                    udp: None,
+                }],
+                socket: None,
+            };
+            running.reload(config(16)).unwrap();
+            assert_eq!(attempts(), 0);
+            running.reload(config(8)).unwrap();
+            assert_eq!(attempts(), 1);
+        });
+    }
+}

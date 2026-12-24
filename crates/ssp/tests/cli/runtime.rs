@@ -15,7 +15,7 @@ use ss2022::{
 
 use crate::{
     PSK, Server, common::free_port, config, fails, json, log_file, misused, read, read_log,
-    scratch, ssp, stdout, try_notification,
+    scratch, ssp, stderr, stdout, try_notification,
 };
 
 /// A control socket that closes the IDs of one request. Then it goes away,
@@ -83,6 +83,14 @@ fn conns_close_names_what_earlier_batches_did() {
     assert!(message.contains("not sent: 129 130"), "{error}");
     assert!(!message.contains("found no connection"), "{error}");
     server.join().unwrap();
+
+    // No server from the start: nothing was done, so nothing is listed.
+    let out = ssp(&args);
+    let error = &json(&out)["error"];
+    assert_eq!(out.status.code(), Some(3), "{error}");
+    assert_eq!(error["pending"].as_array().unwrap().len(), 200, "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(!message.contains("not sent"), "{error}");
 
     // A single batch sent and not answered: all of it may have been done.
     let one = [
@@ -269,6 +277,7 @@ fn runtime_commands_ask_the_running_server() {
         "debug (configured info, until the next reload)\n"
     );
     assert_eq!(json(&run(&["status", "--json"]))["log_level"], "debug");
+    assert_eq!(read(&log).matches("log level changed").count(), 1);
     misused(&["log", "level", "loud", "-c", cfg], "invalid value 'loud'");
     // Going quieter is logged too, before it takes effect.
     run(&["log", "level", "error"]);
@@ -320,6 +329,17 @@ fn runtime_commands_ask_the_running_server() {
         stdout(&run(&["conns", "close", "--peer", "127.0.0.1"])),
         format!("closed {id}\n")
     );
+    // Of several, those that were there are named, if any were.
+    let _client = open_udp_session(port, 8);
+    server.wait_until("the UDP session", || !stdout(&run(&["conns"])).is_empty());
+    let id = json(&run(&["conns", "--json"]))["conns"][0]["id"].to_string();
+    let close = || {
+        let out = run(&["conns", "close", &id, "999999"]);
+        assert_eq!(out.status.code(), Some(1));
+        stderr(&out)
+    };
+    assert_eq!(close(), format!("ssp: no connection 999999; closed {id}\n"));
+    assert_eq!(close(), format!("ssp: no connection {id} 999999\n"));
     fails(
         &["conns", "close", "--peer", "127.0.0.1", "-c", cfg],
         "no connection from 127.0.0.1",
@@ -329,6 +349,27 @@ fn runtime_commands_ask_the_running_server() {
         "cannot be used with",
     );
     server.terminate();
+}
+
+/// A session open at shutdown is recorded as stopped, not as ended by its
+/// listener closing.
+#[test]
+fn sessions_open_at_shutdown_are_recorded_as_stopped() {
+    let dir = scratch("stop-sessions");
+    let port = free_port();
+    let file = dir.join("config.toml");
+    let text = config(port, "info", "").replace("[log]\n", "[log]\naccess = true\n");
+    fs::write(&file, text).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let _client = open_udp_session(port, 9);
+    server.wait_until("the UDP session", || read(&log).contains("udp routed"));
+    server.terminate();
+    let text = read(&log);
+    let closed: Vec<_> = text.lines().filter(|l| l.contains("udp closed")).collect();
+    assert_eq!(closed.len(), 1, "{text}");
+    assert!(closed[0].contains("end=stopped"), "{}", closed[0]);
 }
 
 #[test]
