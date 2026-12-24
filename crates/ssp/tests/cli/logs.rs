@@ -146,6 +146,21 @@ fn access_records_tell_what_became_of_each_destination() {
     log_reads_back(&log, tcp, routed);
 }
 
+#[test]
+fn a_log_without_records_says_how_to_get_them() {
+    let dir = scratch("log-none");
+    let (log, _) = log_file(&dir);
+    fs::write(&log, "2026-01-01T00:00:00Z INFO stopped\n").unwrap();
+    let log = log.to_str().unwrap();
+    for command in ["conns", "top"] {
+        assert_eq!(
+            stdout(&ssp(&["log", command, "--file", log])),
+            "no tcp closed records in range: \
+             the server writes them with [log] access = true\n"
+        );
+    }
+}
+
 /// `ssp log` finds the records the server wrote, JSON and text lines alike.
 fn log_reads_back(log: &Path, tcp: &serde_json::Value, routed: &serde_json::Value) {
     let log = log.to_str().unwrap();

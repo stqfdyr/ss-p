@@ -282,6 +282,10 @@ fn share_prints_a_sip002_link() {
         !hidden.contains(PSK) && !hidden.contains("MDEy"),
         "{hidden}"
     );
+    assert!(
+        hidden.ends_with("\nthe PSK is hidden: --reveal prints a link clients can import\n"),
+        "{hidden}"
+    );
     let shared = json(&ssp(&[
         "share",
         "-c",

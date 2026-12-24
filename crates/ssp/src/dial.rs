@@ -394,6 +394,18 @@ mod tests {
     }
 
     #[test]
+    fn families_keep_taking_turns() {
+        let (won, order) = local(run(
+            (0, Ok(vec![v6(1), v6(2), v6(3)])),
+            (0, Ok(vec![v4(1), v4(2)])),
+            |_| 10,
+            |ip| ip == v6(3),
+        ));
+        assert_eq!(won.unwrap(), v6(3));
+        assert_eq!(order, [v6(1), v4(1), v6(2), v4(2), v6(3)]);
+    }
+
+    #[test]
     fn slow_attempt_is_overtaken_after_fallback_delay() {
         let (won, order) = local(run(
             (0, Ok(vec![v6(1)])),

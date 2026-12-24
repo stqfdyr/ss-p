@@ -11,6 +11,7 @@ use serde::Serialize;
 use ssp::{
     client,
     config::{Config, LogLevel},
+    logging::visible,
     proto::{
         Closed, ConnInfo, Conns, DnsAnswer, DnsFlushed, IpFamily, LogLevels, MAX_CLOSE_IDS,
         Request, Status, Transport,
@@ -148,7 +149,7 @@ fn conn_line(c: &ConnInfo, text: &mut String) -> fmt::Result {
         c.id,
         c.transport,
         c.peer,
-        c.target.as_deref().unwrap_or("-"),
+        visible(c.target.as_deref().unwrap_or("-")),
         c.age_secs
     )?;
     if let Some(idle) = c.idle_secs {
@@ -392,6 +393,15 @@ mod tests {
             "3 tcp [2001:db8::1]:5000 -> example.com:443 age=7s up=1 down=2 cc=brutal\n"
         );
         assert!(!line(&udp).contains("cc="));
+        // The client chose the name.
+        let hostile = ConnInfo {
+            target: Some("a\n4 tcp\u{1b}[2J:53".to_owned()),
+            ..udp.clone()
+        };
+        assert_eq!(
+            line(&hostile),
+            "3 udp [2001:db8::1]:5000 -> a\\n4 tcp\\u{1b}[2J:53 age=7s up=1 down=2\n"
+        );
     }
 
     #[test]
