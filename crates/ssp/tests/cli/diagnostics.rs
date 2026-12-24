@@ -21,7 +21,9 @@ fn check_status(report: &serde_json::Value, name: &str) -> Option<String> {
 fn doctor_follows_the_running_server(dir: &Path, file: &Path) {
     let cfg = file.to_str().unwrap();
     // Doctor: the server, the file it runs, the PSK's file mode.
-    let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+    let out = ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    let report = json(&out);
     let status = |name: &str| check_status(&report, name);
     assert_eq!(status("config").as_deref(), Some("pass"), "{report}");
     assert_eq!(status("psk").as_deref(), Some("pass"), "{report}");
@@ -149,6 +151,47 @@ fn probe_and_doctor_go_through_the_running_server() {
 }
 
 #[test]
+fn doctor_fails_a_lookup_without_an_address() {
+    let dir = scratch("doctor-dns");
+    let file = dir.join("config.toml");
+    // Answers every query with "no such name".
+    let dns = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = dns.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = dns.recv_from(&mut buf) {
+            // The question ends after the name's zero byte, type and class.
+            let end = 12 + buf[12..n].iter().position(|&b| b == 0).unwrap() + 1 + 4;
+            buf[2..12].copy_from_slice(&[0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0]);
+            let _ = dns.send_to(&buf[..end], from);
+        }
+    });
+    fs::write(
+        &file,
+        config(free_port(), "info", "").replace("127.0.0.1:9", &at),
+    )
+    .unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let out = ssp(&[
+        "doctor",
+        "-c",
+        file.to_str().unwrap(),
+        "--no-probe",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let report = json(&out);
+    assert_eq!(
+        check_status(&report, "dns").as_deref(),
+        Some("fail"),
+        "{report}"
+    );
+    server.terminate();
+}
+
+#[test]
 fn doctor_checks_who_can_open_the_psk() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = scratch("doctor-psk");
@@ -194,6 +237,10 @@ fn doctor_checks_who_can_open_the_psk() {
         Some("skip"),
         "{report}"
     );
+    // So does one in a missing directory, unless systemd is to provide it.
+    let inside = read(&file).replace("psk_file = \"psk\"", "psk_file = \"none/psk\"");
+    fs::write(&file, inside).unwrap();
+    assert_eq!(psk(0o600), "fail");
     // A non-regular psk_file (such as a FIFO) fails without hanging.
     let fifo = dir.join("fifo");
     assert!(
@@ -240,6 +287,52 @@ fn doctor_checks_who_can_open_the_psk() {
         "{report}"
     );
     assert_eq!(check_status(&report, "psk").as_deref(), Some("skip"));
+}
+
+#[test]
+fn probe_explains_a_reply_that_stops_partway() {
+    use std::io::{Read as _, Write as _};
+    let dir = scratch("probe-partway");
+    let file = dir.join("config.toml");
+    fs::write(&file, config(free_port(), "info", "")).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    // Sends one byte of an answer, then closes the first connection and
+    // leaves the second open.
+    let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = target.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for (n, mut stream) in target.incoming().flatten().enumerate() {
+            let _ = stream.read(&mut [0u8; 512]);
+            let _ = stream.write_all(&[0]);
+            if n > 0 {
+                held.push(stream);
+            }
+        }
+    });
+    for why in [
+        format!("{at} closed the connection"),
+        format!("{at} did not finish answering within 1s"),
+    ] {
+        let probed = json(&ssp(&[
+            "probe",
+            "-c",
+            file.to_str().unwrap(),
+            "--tcp",
+            "--target",
+            &at,
+            "--timeout",
+            "1",
+            "--json",
+        ]));
+        assert_eq!(
+            probed["tcp"]["error"],
+            format!("the reply stopped partway: {why}")
+        );
+    }
+    server.terminate();
 }
 
 #[test]
@@ -304,5 +397,11 @@ fn probe_explains_a_silent_or_closing_server() {
     assert!(
         said.starts_with("the server closed the connection without a reply"),
         "{said}"
+    );
+    let refusing = format!("127.0.0.1:{}", free_port());
+    let args = ["probe", "-c", cfg, "--udp", "--server", &refusing, "--json"];
+    assert_eq!(
+        json(&ssp(&args))["udp"]["error"],
+        format!("nothing receives UDP at {refusing} (udp.enabled = false?)")
     );
 }
