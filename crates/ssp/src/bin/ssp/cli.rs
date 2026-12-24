@@ -281,7 +281,7 @@ pub(crate) enum ConfigCommand {
         #[arg(help = KEY_HELP)]
         key: String,
     },
-    /// Set a value in the file, comments kept; written only if the whole file is then valid
+    /// Set a value in the file, keeping comments except those inside the value it replaces; written only if the whole file is then valid
     Set {
         #[command(flatten)]
         config: ConfigArg,
