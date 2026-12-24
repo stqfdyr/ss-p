@@ -769,10 +769,10 @@ mod tests {
         // Every key of every section, so `config show` lists them all.
         let tcp = toml::Table::try_from(TcpConfig::default()).unwrap();
         assert_eq!(tcp.len(), 10);
-        assert!(
-            !format!("{config:?}").contains(PSK16),
-            "Debug leaves the text out"
-        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(PSK16), "Debug leaves the text out");
+        let length = format!("Text({} bytes)", config.text.as_str().len());
+        assert!(debug.contains(&length), "{debug}");
         assert_eq!(
             crate::keys::effective(config.text.as_str(), false)
                 .unwrap()
