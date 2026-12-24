@@ -28,12 +28,12 @@ fn send(state: &str) {
 }
 
 /// Serving, or done reloading.
-pub fn ready() {
+pub(crate) fn ready() {
     send("READY=1");
 }
 
 /// A reload has started; `Type=notify-reload` needs the timestamp.
-pub fn reloading() {
+pub(crate) fn reloading() {
     send(&format!(
         "RELOADING=1\nMONOTONIC_USEC={}",
         ssp_net::monotonic_usec()

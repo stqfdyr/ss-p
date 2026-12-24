@@ -33,7 +33,7 @@ use crate::{
     dns::LookupError,
     logging::{self, access},
     outbound,
-    server::{Live, Server, now},
+    state::{Live, State, unix_time},
     stats::{Reject, Rejection, Stats, add},
     target::{Target, unmap},
 };
@@ -55,7 +55,29 @@ const _: () = assert!(
 /// milliseconds to tens of milliseconds to their requests under load.
 const RELAY_SLICE: usize = MAX_CHUNK_PAYLOAD;
 
-pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
+/// Every listener's connections: the shared state, and those that have not
+/// authenticated, evictable at the connection limit.
+pub(crate) struct Relay {
+    state: Rc<State>,
+    pending: Pending,
+}
+
+impl Relay {
+    pub(crate) fn new(state: Rc<State>) -> Self {
+        Self {
+            state,
+            pending: Pending::default(),
+        }
+    }
+
+    /// Ends the connections not worth waiting for, the server stopping.
+    pub(crate) fn stop(&self) {
+        self.pending.abort_held();
+    }
+}
+
+pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
+    let Relay { state, pending } = &*relay;
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -66,14 +88,14 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
                 continue;
             }
         };
-        let live = server.live();
-        let stats = &server.stats;
+        let live = state.live();
+        let stats = &state.stats;
         stats.tcp_accepted.set(stats.tcp_accepted.get() + 1);
         // Until it authenticates, however the connection ends it ends with RST
         // (SIP022 3.1.4, strategy 1); `serve` clears this after the handshake.
         let _ = ssp_net::set_linger_zero(&stream);
         if stats.tcp_open.get() >= live.config.limits.max_connections {
-            match server.tcp_pending.evict() {
+            match pending.evict() {
                 Some(Stage::Handshake) => stats.tcp_rejected.add(Reject::Limit),
                 // Already counted under the reason it was rejected for.
                 Some(Stage::Held) => {}
@@ -88,30 +110,34 @@ pub(crate) async fn accept_loop(server: Rc<Server>, listener: Rc<TcpListener>) {
         }
         // Counted here, not in the task: a backlog drained in one go would
         // otherwise see none of its own connections.
-        let open = OpenGuard::new(Rc::clone(&server));
-        let key = server.tcp_pending.reserve();
+        let open = OpenGuard::new(Rc::clone(state));
+        let key = pending.reserve();
         let conn = Rc::new(TcpConn::new(peer));
         let task = tokio::task::spawn_local({
-            let server = Rc::clone(&server);
+            let relay = Rc::clone(&relay);
             let conn = Rc::clone(&conn);
             async move {
                 let _open = open;
-                serve(&server, live, &conn, stream, peer, key).await;
+                let pending = PendingEntry {
+                    pending: &relay.pending,
+                    key,
+                };
+                serve(&relay.state, live, &conn, stream, peer, pending).await;
             }
         });
-        server.tcp_pending.insert(key, task.abort_handle());
+        pending.insert(key, task.abort_handle());
         let _ = conn.task.set(task.abort_handle());
     }
 }
 
 /// Counts a connection as open for its whole life, handshake and hold included.
-struct OpenGuard(Rc<Server>);
+struct OpenGuard(Rc<State>);
 
 impl OpenGuard {
-    fn new(server: Rc<Server>) -> Self {
-        let open = &server.stats.tcp_open;
+    fn new(state: Rc<State>) -> Self {
+        let open = &state.stats.tcp_open;
         open.set(open.get() + 1);
-        Self(server)
+        Self(state)
     }
 }
 
@@ -134,7 +160,7 @@ impl Drop for OpenGuard {
 /// runtime next polls it, so one batch of accepts can briefly overshoot the
 /// limit by the number it evicted.
 #[derive(Default)]
-pub(crate) struct Pending {
+struct Pending {
     next: Cell<u64>,
     /// By arrival.
     handshake: RefCell<BTreeMap<u64, AbortHandle>>,
@@ -174,7 +200,7 @@ impl Pending {
 
     /// Aborts every held connection: they only wait out `reject_hold`.
     /// Handshakes are left to finish, since they may be users.
-    pub(crate) fn abort_held(&self) {
+    fn abort_held(&self) {
         let held = std::mem::take(&mut *self.held.borrow_mut());
         for task in held.into_values() {
             task.abort();
@@ -225,22 +251,18 @@ struct Accepted {
 }
 
 async fn serve(
-    server: &Server,
+    state: &State,
     live: Rc<Live>,
     conn: &Rc<TcpConn>,
     mut stream: TcpStream,
     peer: SocketAddr,
-    pending_key: u64,
+    pending: PendingEntry<'_>,
 ) {
     let accepted_at = Instant::now();
-    let id = server.next_id();
+    let id = state.next_id();
     let reject_hold = live.config.tcp.reject_hold.get();
-    let pending = PendingEntry {
-        pending: &server.tcp_pending,
-        key: pending_key,
-    };
     let mut received = 0;
-    match handshake(server, &live, &mut stream, &mut received).await {
+    match handshake(state, &live, &mut stream, &mut received).await {
         Ok(accepted) => {
             drop(pending);
             if let Err(e) = ssp_net::clear_linger(&stream) {
@@ -254,7 +276,7 @@ async fn serve(
                 Err(e) => debug!(id, error = %e, "tcp congestion control"),
             }
             let weak: Weak<TcpConn> = Rc::downgrade(conn);
-            let _listed = server.conns.add(id, weak);
+            let _listed = state.conns.add(id, weak);
             let mut record = Record {
                 id,
                 conn,
@@ -262,14 +284,14 @@ async fn serve(
                 connect: None,
                 end: End::Aborted,
             };
-            record.end = relay(server, live, conn, stream, accepted, &mut record)
+            record.end = relay(state, live, conn, stream, accepted, &mut record)
                 .await
                 .unwrap_or_else(End::Error);
         }
         Err(Failure::Closed) => {}
         Err(Failure::Reject(rejection)) => {
             pending.held();
-            server
+            state
                 .stats
                 .tcp_refused(Some(id), peer, rejection, Some(received));
             drop(live);
@@ -296,7 +318,7 @@ async fn hold(mut stream: TcpStream, until: Instant) {
 
 /// `received` counts the bytes read, for the log when the handshake fails.
 async fn handshake(
-    server: &Server,
+    state: &State,
     live: &Live,
     stream: &mut TcpStream,
     received: &mut usize,
@@ -312,11 +334,11 @@ async fn handshake(
         Ok(Ok(n)) => n,
     };
     *received = n;
-    let head = RequestHead::open(psk, &mut fixed[..n], now())?;
-    server
+    let head = RequestHead::open(psk, &mut fixed[..n], unix_time())?;
+    state
         .salts
         .borrow_mut()
-        .check_and_insert(head.salt(), now())?;
+        .check_and_insert(head.salt(), unix_time())?;
     let request_salt = *head.salt();
 
     let mut upstream = ReadAhead::new();
@@ -359,7 +381,7 @@ async fn connect(live: &Live, target: &Target) -> io::Result<TcpStream> {
                 &live.resolver,
                 host,
                 *port,
-                live.config.dns.strategy.0,
+                live.config.dns.strategy,
                 tcp.fallback_delay.get(),
                 tcp.connect_timeout.get(),
                 block_private,
@@ -440,7 +462,7 @@ impl Drop for Record<'_> {
 /// Holds the configuration generation only until the relay starts, so a
 /// long connection does not keep a replaced one alive.
 async fn relay(
-    server: &Server,
+    state: &State,
     live: Rc<Live>,
     conn: &TcpConn,
     mut client: TcpStream,
@@ -460,11 +482,11 @@ async fn relay(
     record.connect = Some(took);
     let mut remote = match connected {
         Ok(remote) => {
-            server.stats.tcp_connect.add(took.into());
+            state.stats.tcp_connect.add(took.into());
             remote
         }
         Err(e) => {
-            server.stats.tcp_unreached.add((&e).into());
+            state.stats.tcp_unreached.add((&e).into());
             return Ok(End::Dial(e));
         }
     };
@@ -473,11 +495,11 @@ async fn relay(
     let first = &upstream.buf[initial_payload];
     if !first.is_empty() {
         remote.write_all(first).await?;
-        add(&server.stats.bytes_up, first.len());
+        add(&state.stats.bytes_up, first.len());
         add(&conn.up, first.len());
     }
     let psk = &live.config.psk;
-    let mut sealer = ResponseSealer::new(psk, server.random_salt(psk.method())?, request_salt);
+    let mut sealer = ResponseSealer::new(psk, state.random_salt(psk.method())?, request_salt);
     let mut down_buf = vec![0u8; response_fixed_len(psk.method()) + MAX_CHUNK_PAYLOAD + TAG_LEN];
     let tcp = live.config.tcp.clone();
     drop(live);
@@ -488,7 +510,7 @@ async fn relay(
     let half_closed = Notify::new();
     let up = async {
         pump_up(
-            &server.stats,
+            &state.stats,
             conn,
             &mut upstream,
             &mut reader,
@@ -504,7 +526,7 @@ async fn relay(
     };
     let down = async {
         pump_down(
-            &server.stats,
+            &state.stats,
             conn,
             &mut sealer,
             &mut down_buf,
@@ -605,7 +627,7 @@ async fn pump_down(
             return to.shutdown().await;
         }
         let frame = &mut buf[..prefix + n + TAG_LEN];
-        sealer.seal(frame, now()).map_err(invalid)?;
+        sealer.seal(frame, unix_time()).map_err(invalid)?;
         to.write_all(frame).await?;
         add(&stats.bytes_down, n);
         add(&conn.down, n);
@@ -829,7 +851,7 @@ mod tests {
         let target = Address::Ip(SocketAddr::from(([127, 0, 0, 1], 1)));
         let mut wire = Vec::new();
         let mut sealer = RequestSealer::new(&psk, Salt::new(&[3; 16]))
-            .seal_head(&target, 0, b"x", now(), &mut wire)
+            .seal_head(&target, 0, b"x", unix_time(), &mut wire)
             .unwrap();
         let chunks = 128;
         let mut chunk = vec![0u8; ChunkSealer::PREFIX_LEN + MAX_CHUNK_PAYLOAD + TAG_LEN];
@@ -839,7 +861,7 @@ mod tests {
             wire.extend_from_slice(&chunk);
         }
         let (fixed, rest) = wire.split_at_mut(request_fixed_len(psk.method()));
-        let head = RequestHead::open(&psk, fixed, now()).unwrap();
+        let head = RequestHead::open(&psk, fixed, unix_time()).unwrap();
         let (variable, stream) = rest.split_at_mut(head.variable_chunk_len());
         let (_, mut reader) = head.open_variable(variable).unwrap();
 

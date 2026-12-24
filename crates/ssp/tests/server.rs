@@ -20,9 +20,9 @@ use ss2022::{
     udp::{HeaderKey, SeparateHeader, SessionKey},
 };
 use ssp::{
-    Listeners, Reloader,
+    Listeners, Reloader, client,
     config::{Config, DnsServer},
-    control::{Closed, Conns, Request, Status, Transport},
+    proto::{Closed, Conns, Request, Status, Transport},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -1787,7 +1787,7 @@ async fn control<T: serde::de::DeserializeOwned + Send + 'static>(
 ) -> Result<T, String> {
     let socket = socket.to_owned();
     tokio::task::spawn_blocking(move || {
-        ssp::control::request(&socket, &request).map_err(|e| e.to_string())
+        client::request(&socket, &request).map_err(|e| e.to_string())
     })
     .await
     .unwrap()

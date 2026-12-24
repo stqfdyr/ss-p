@@ -14,10 +14,9 @@ use std::{
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use ss2022::{Method, Psk};
-use ssp_dns::CacheConfig;
+use ssp_dns::{CacheConfig, Family};
 
 pub use self::span::Span;
-use crate::outbound::Strategy;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -101,7 +100,7 @@ pub struct DnsConfig {
     /// Whole lookup, across servers and retries; at most `MAX_DNS_TIMEOUT`.
     pub timeout: Span,
     /// Default address family policy for domain destinations.
-    pub strategy: DnsStrategy,
+    pub strategy: Strategy,
     /// TTL bounds for cached answers.
     pub min_ttl: Span,
     pub max_ttl: Span,
@@ -119,7 +118,7 @@ impl Default for DnsConfig {
         Self {
             servers: Vec::new(),
             timeout: Span::from_secs(5),
-            strategy: DnsStrategy(Strategy::default()),
+            strategy: Strategy::default(),
             min_ttl: Span(cache.min_ttl),
             max_ttl: Span(cache.max_ttl),
             negative_ttl: Span(cache.negative_ttl),
@@ -199,24 +198,27 @@ impl<'de> Deserialize<'de> for DnsServer {
     }
 }
 
-/// `prefer_ipv6`, `prefer_ipv4`, `ipv6_only` or `ipv4_only`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DnsStrategy(pub Strategy);
-
-impl Serialize for DnsStrategy {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.0.name())
-    }
+/// Address families for domain destinations, and their order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strategy {
+    /// Both families, IPv6 first (RFC 8305).
+    #[default]
+    PreferIpv6,
+    PreferIpv4,
+    Ipv4Only,
+    Ipv6Only,
 }
 
-impl<'de> Deserialize<'de> for DnsStrategy {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        Strategy::from_name(&s).map(Self).ok_or_else(|| {
-            de::Error::custom(format!(
-                "strategy {s:?}: use prefer_ipv6, prefer_ipv4, ipv6_only or ipv4_only"
-            ))
-        })
+impl Strategy {
+    /// Families to look up, preferred first.
+    pub(crate) const fn families(self) -> (Family, Option<Family>) {
+        match self {
+            Self::PreferIpv6 => (Family::V6, Some(Family::V4)),
+            Self::PreferIpv4 => (Family::V4, Some(Family::V6)),
+            Self::Ipv4Only => (Family::V4, None),
+            Self::Ipv6Only => (Family::V6, None),
+        }
     }
 }
 
@@ -946,6 +948,20 @@ mod tests {
                 .to_string()
                 .contains("exactly one")
         );
+    }
+
+    #[test]
+    fn strategies_are_set_by_name() {
+        for (name, strategy) in [
+            ("prefer_ipv6", Strategy::PreferIpv6),
+            ("prefer_ipv4", Strategy::PreferIpv4),
+            ("ipv4_only", Strategy::Ipv4Only),
+            ("ipv6_only", Strategy::Ipv6Only),
+        ] {
+            let config = with(&format!("[dns]\nstrategy = \"{name}\"")).unwrap();
+            assert_eq!(config.dns.strategy, strategy);
+        }
+        assert_eq!(with("").unwrap().dns.strategy, Strategy::PreferIpv6);
     }
 
     #[test]

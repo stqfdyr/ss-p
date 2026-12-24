@@ -115,7 +115,7 @@ fn config_reads_and_edits_the_file() {
     );
     fails(
         &["config", "set", "dns.strategy", "proxy", "-c", cfg],
-        "use prefer_ipv6, prefer_ipv4",
+        "expected one of `prefer_ipv6`, `prefer_ipv4`, `ipv4_only`, `ipv6_only`",
     );
     fails(
         &["config", "set", "listen.x", "1", "-c", cfg],

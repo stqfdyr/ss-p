@@ -23,9 +23,11 @@ use tokio::{
     sync::watch,
     time::{Instant, timeout_at},
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
-use crate::{config::DnsConfig, control::CacheState};
+use crate::{config::DnsConfig, proto::CacheState};
+
+const RESOLV_CONF: &str = "/etc/resolv.conf";
 
 /// Distinct names being queried at once; lookups beyond this fail fast
 /// instead of piling up tasks and sockets.
@@ -263,6 +265,34 @@ impl Resolver {
             LookupError::Failed
         })
     }
+}
+
+/// The configured servers, or those of /etc/resolv.conf.
+pub(crate) fn servers(config: &DnsConfig) -> io::Result<Vec<SocketAddr>> {
+    if !config.servers.is_empty() {
+        return Ok(config.servers.iter().map(|s| s.0).collect());
+    }
+    let text = std::fs::read_to_string(RESOLV_CONF)
+        .map_err(|e| io::Error::new(e.kind(), format!("{RESOLV_CONF}: {e}; set dns.servers")))?;
+    let found = ssp_dns::nameservers(&text);
+    for value in found.skipped {
+        warn!(
+            nameserver = value,
+            "{RESOLV_CONF}: skipped: scoped and link-local IPv6 servers are not supported; set dns.servers"
+        );
+    }
+    let servers: Vec<SocketAddr> = found
+        .servers
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, 53))
+        .collect();
+    if servers.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no usable nameserver in {RESOLV_CONF}; set dns.servers"),
+        ));
+    }
+    Ok(servers)
 }
 
 /// One query to one server: UDP, then TCP if the answer was truncated.

@@ -22,7 +22,6 @@ use std::{
     collections::VecDeque, future::Future, io, net::SocketAddr, pin::pin, rc::Rc, time::Duration,
 };
 
-use ssp_dns::Family;
 use tokio::{
     net::TcpStream,
     task::JoinSet,
@@ -30,23 +29,14 @@ use tokio::{
 };
 
 use crate::{
+    config::Strategy,
     dns::{Addrs, LookupError, Resolver},
-    outbound::{Strategy, guard},
+    outbound::is_forbidden,
 };
 
 /// RFC 8305 Resolution Delay: wait this long for the preferred family once
 /// the other one has answered.
 const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
-
-/// Families to look up, preferred first.
-pub(crate) fn families(strategy: Strategy) -> (Family, Option<Family>) {
-    match strategy {
-        Strategy::PreferIpv6 => (Family::V6, Some(Family::V4)),
-        Strategy::PreferIpv4 => (Family::V4, Some(Family::V6)),
-        Strategy::Ipv4Only => (Family::V4, None),
-        Strategy::Ipv6Only => (Family::V6, None),
-    }
-}
 
 /// Connects to `name:port`. Each attempt is bounded by `connect_timeout`;
 /// lookups by the resolver's own timeout.
@@ -59,7 +49,7 @@ pub(crate) async fn dial_name(
     connect_timeout: Duration,
     block_private: bool,
 ) -> io::Result<TcpStream> {
-    let (preferred, other) = families(strategy);
+    let (preferred, other) = strategy.families();
     let connect = move |addr| connect_one(addr, connect_timeout);
     let lookup = |family| async move {
         resolver
@@ -75,6 +65,23 @@ pub(crate) async fn dial_name(
         connect,
     )
     .await
+}
+
+/// Drops forbidden addresses when the guard is on; an empty result is an error.
+fn guard(block_private: bool, addrs: Addrs) -> Result<Addrs, LookupError> {
+    if !block_private || !addrs.iter().any(|ip| is_forbidden(*ip)) {
+        return Ok(addrs);
+    }
+    let kept: Addrs = addrs
+        .iter()
+        .copied()
+        .filter(|ip| !is_forbidden(*ip))
+        .collect();
+    if kept.is_empty() {
+        Err(LookupError::Forbidden)
+    } else {
+        Ok(kept)
+    }
 }
 
 pub(crate) async fn connect_one(addr: SocketAddr, limit: Duration) -> io::Result<TcpStream> {
@@ -545,5 +552,17 @@ mod tests {
         ));
         assert_eq!(won.unwrap(), v4(1));
         assert_eq!(order, [v6(1), v4(1), v6(1), v4(1)]);
+    }
+
+    #[test]
+    fn guard_keeps_public_addresses() {
+        let mixed: Addrs = ["10.0.0.1".parse().unwrap(), "1.1.1.1".parse().unwrap()].into();
+        assert_eq!(
+            &*guard(true, mixed.clone()).unwrap(),
+            &["1.1.1.1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(guard(false, mixed.clone()).unwrap().len(), 2);
+        let private: Addrs = ["10.0.0.1".parse().unwrap()].into();
+        assert_eq!(guard(true, private).unwrap_err(), LookupError::Forbidden);
     }
 }

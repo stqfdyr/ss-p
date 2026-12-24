@@ -8,10 +8,13 @@
 use std::{cell::Cell, io, marker::PhantomData, net::SocketAddr, rc::Rc, time::Duration};
 
 use ss2022::ProtocolError;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep};
 use tracing::{Level, info};
 
-use crate::{control::Counts, dns::LookupError, target::unmap};
+use crate::{dns::LookupError, proto::Counts, target::unmap};
+
+/// Interval of the `stats` line.
+const STATS_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Rejection lines logged per [`REJECT_WINDOW`], for TCP and for UDP each:
 /// spoofed UDP sources cannot crowd out the TCP lines.
@@ -279,7 +282,7 @@ impl<R: Reason> Counter<R> {
 
     /// `name=count` for each non-zero reason since the last call, and
     /// resets; `None` when all are zero.
-    pub(crate) fn take_summary(&self) -> Option<String> {
+    fn take_summary(&self) -> Option<String> {
         let counts = self.counts(|tally| tally.window.replace(0));
         counts
             .0
@@ -388,7 +391,54 @@ impl Stats {
         }
     }
 
-    pub(crate) fn totals(&self) -> Totals {
+    /// Logs a `stats` line every interval: what is open, what opened and how
+    /// much was relayed since the last line, how long destinations took to
+    /// connect to, what was rejected and what could not be reached. Quiet while
+    /// nothing is open and nothing happened.
+    pub(crate) async fn log_lines(&self) {
+        let mut last = self.totals();
+        loop {
+            sleep(STATS_INTERVAL).await;
+            let totals = self.totals();
+            let period = totals.since(last);
+            last = totals;
+            let tcp_rejected = self.tcp_rejected.take_summary();
+            let udp_rejected = self.udp_rejected.take_summary();
+            let tcp_unreached = self.tcp_unreached.take_summary();
+            let udp_unreached = self.udp_unreached.take_summary();
+            let tcp_connect = self.tcp_connect.take_summary();
+            let (tcp_open, udp_open) = (self.tcp_open.get(), self.udp_sessions.get());
+            let idle = tcp_open == 0
+                && udp_open == 0
+                && period == Totals::default()
+                && tcp_rejected.is_none()
+                && udp_rejected.is_none()
+                && tcp_unreached.is_none()
+                && udp_unreached.is_none()
+                && tcp_connect.is_none();
+            if idle {
+                continue;
+            }
+            info!(
+                interval_s = STATS_INTERVAL.as_secs(),
+                tcp_open,
+                tcp_new = period.tcp,
+                udp_open,
+                udp_new = period.udp,
+                up = period.up,
+                down = period.down,
+                tcp_connect = tcp_connect.as_deref().unwrap_or("none"),
+                tcp_rejected = tcp_rejected.as_deref().unwrap_or("none"),
+                udp_rejected = udp_rejected.as_deref().unwrap_or("none"),
+                tcp_unreached = tcp_unreached.as_deref().unwrap_or("none"),
+                udp_unreached = udp_unreached.as_deref().unwrap_or("none"),
+                rss = rss_bytes(),
+                "stats"
+            );
+        }
+    }
+
+    fn totals(&self) -> Totals {
         Totals {
             tcp: self.tcp_accepted.get(),
             udp: self.udp_opened.get(),
@@ -400,18 +450,18 @@ impl Stats {
 
 /// Running totals since start, whose differences a `stats` line reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Totals {
+struct Totals {
     /// TCP connections accepted, probes included.
-    pub(crate) tcp: u64,
+    tcp: u64,
     /// UDP sessions opened.
-    pub(crate) udp: u64,
-    pub(crate) up: u64,
-    pub(crate) down: u64,
+    udp: u64,
+    up: u64,
+    down: u64,
 }
 
 impl Totals {
     /// What happened between `earlier` and these; the counters wrap.
-    pub(crate) const fn since(self, earlier: Self) -> Self {
+    const fn since(self, earlier: Self) -> Self {
         Self {
             tcp: self.tcp.wrapping_sub(earlier.tcp),
             udp: self.udp.wrapping_sub(earlier.udp),

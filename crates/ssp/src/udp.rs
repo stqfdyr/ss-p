@@ -45,13 +45,13 @@ use tokio::{
 use tracing::debug;
 
 use crate::{
+    config::Strategy,
     conns::{Conn, Registration},
-    control::{ConnInfo, Transport},
-    dial::families,
     dns::LookupError,
     logging::{self, access},
-    outbound::{self, Strategy},
-    server::{AbortOnDrop, Live, Server, now as unix_time},
+    outbound,
+    proto::{ConnInfo, Transport},
+    state::{AbortOnDrop, Live, State, unix_time},
     stats::{Counted, Reject, Rejection, Stats, Unreached, add},
     target::{Target, for_socket, unmap},
 };
@@ -107,6 +107,7 @@ const ANY_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
 
 /// The sessions of every listener and what their tasks share.
 pub(crate) struct Relay {
+    state: Rc<State>,
     sessions: RefCell<HashMap<u64, Rc<Session>>>,
     /// Replay windows of sessions ended early (`ssp conns close`, a listener
     /// closing), kept until `SESSION_KEEP` after their last packet: a
@@ -130,8 +131,9 @@ struct Closed {
 }
 
 impl Relay {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(state: Rc<State>) -> Self {
         Self {
+            state,
             sessions: RefCell::default(),
             closed: RefCell::default(),
             full_until: Cell::new(None),
@@ -227,7 +229,7 @@ struct Session {
     /// for it.
     routed: Cell<u64>,
     end: Cell<SessionEnd>,
-    server: Weak<Server>,
+    relay: Weak<Relay>,
     _listed: Registration,
 }
 
@@ -336,34 +338,34 @@ impl Session {
     /// full send buffer says nothing about the destination.
     fn send_first<'a>(
         self: &Rc<Self>,
-        server: &Rc<Server>,
+        relay: &Rc<Relay>,
         route: Route,
         payloads: impl IntoIterator<Item = &'a [u8]>,
     ) {
         let mut failed = None;
         for payload in payloads {
-            if let Err(e) = self.send(server, route, payload)
+            if let Err(e) = self.send(relay, route, payload)
                 && e.kind() != io::ErrorKind::WouldBlock
             {
                 failed = Some(e);
             }
         }
         if let Some(e) = failed {
-            server.stats.udp_unreached.add((&e).into());
+            relay.state.stats.udp_unreached.add((&e).into());
         }
     }
 
     /// Sends one datagram to a routed destination, opening the outbound
     /// socket if it is closed. A full send buffer drops the datagram rather
     /// than stalling every session.
-    fn send(self: &Rc<Self>, server: &Rc<Server>, route: Route, payload: &[u8]) -> io::Result<()> {
+    fn send(self: &Rc<Self>, relay: &Rc<Relay>, route: Route, payload: &[u8]) -> io::Result<()> {
         let mut slot = self.outbound.borrow_mut();
         let outbound = match &mut *slot {
             Some(outbound) => {
                 outbound.timeout = outbound.timeout.max(route.timeout);
                 outbound
             }
-            empty @ None => match self.open_outbound(server, route.timeout) {
+            empty @ None => match self.open_outbound(relay, route.timeout) {
                 Ok(outbound) => empty.insert(outbound),
                 Err(e) => {
                     debug!(id = self.id, error = %e, "udp outbound socket");
@@ -374,10 +376,10 @@ impl Session {
         ssp_net::send_to_now(
             &*outbound.socket,
             payload,
-            for_socket(route.addr, server.udp.dual_stack),
+            for_socket(route.addr, relay.dual_stack),
         )
         .inspect_err(|e| debug!(id = self.id, to = %route.addr, error = %e, "udp send failed"))?;
-        add(&server.stats.bytes_up, payload.len());
+        add(&relay.state.stats.bytes_up, payload.len());
         add(&self.up, payload.len());
         outbound.last_active.set(Instant::now());
         Ok(())
@@ -385,18 +387,14 @@ impl Session {
 
     fn open_outbound(
         self: &Rc<Self>,
-        server: &Rc<Server>,
+        relay: &Rc<Relay>,
         timeout: Duration,
     ) -> io::Result<Outbound> {
-        let any = if server.udp.dual_stack {
-            ANY_V6
-        } else {
-            ANY_V4
-        };
+        let any = if relay.dual_stack { ANY_V6 } else { ANY_V4 };
         let socket = Rc::new(UdpSocket::from_std(ssp_net::udp_socket(any)?)?);
         let last_active = Rc::new(Cell::new(Instant::now()));
         let replies = tokio::task::spawn_local(replies(
-            Rc::downgrade(server),
+            Rc::downgrade(relay),
             Rc::downgrade(self),
             Rc::clone(&socket),
             Rc::clone(&last_active),
@@ -427,10 +425,8 @@ impl Conn for Session {
     }
 
     fn close(&self) {
-        if let Some(server) = self.server.upgrade() {
-            server
-                .udp
-                .retire(SessionEnd::Closed, |s| std::ptr::eq(s, self));
+        if let Some(relay) = self.relay.upgrade() {
+            relay.retire(SessionEnd::Closed, |s| std::ptr::eq(s, self));
         }
     }
 }
@@ -478,9 +474,9 @@ fn protocol_timeout(port: u16, default: Duration) -> Duration {
 }
 
 /// Serves one listener. When it closes, the sessions replying through it end.
-pub(crate) async fn serve(server: Rc<Server>, listener: Rc<UdpSocket>) {
+pub(crate) async fn serve(relay: Rc<Relay>, listener: Rc<UdpSocket>) {
     let _closing = Closing {
-        server: Rc::clone(&server),
+        relay: Rc::clone(&relay),
         listener: Rc::clone(&listener),
     };
     let mut buf = vec![0u8; RECV_BUF_LEN];
@@ -492,8 +488,8 @@ pub(crate) async fn serve(server: Rc<Server>, listener: Rc<UdpSocket>) {
                 continue;
             }
         };
-        if let Err(rejection) = handle(&server, &listener, &mut buf[..n], from) {
-            server.stats.udp_refused(from, rejection, n);
+        if let Err(rejection) = handle(&relay, &listener, &mut buf[..n], from) {
+            relay.state.stats.udp_refused(from, rejection, n);
         }
     }
 }
@@ -501,21 +497,20 @@ pub(crate) async fn serve(server: Rc<Server>, listener: Rc<UdpSocket>) {
 /// Ends a closed listener's sessions, which hold its socket and could no
 /// longer reply.
 struct Closing {
-    server: Rc<Server>,
+    relay: Rc<Relay>,
     listener: Rc<UdpSocket>,
 }
 
 impl Drop for Closing {
     fn drop(&mut self) {
-        self.server.udp.retire(SessionEnd::Listener, |s| {
+        self.relay.retire(SessionEnd::Listener, |s| {
             std::ptr::eq(s.listener.borrow().as_ptr(), Rc::as_ptr(&self.listener))
         });
     }
 }
 
 /// Runs the sweeps for the life of the server.
-pub(crate) async fn sweep(server: Rc<Server>) {
-    let relay = &server.udp;
+pub(crate) async fn sweep(relay: Rc<Relay>) {
     loop {
         sleep(SWEEP_INTERVAL).await;
         let now = Instant::now();
@@ -531,13 +526,13 @@ pub(crate) async fn sweep(server: Rc<Server>) {
 }
 
 fn handle(
-    server: &Rc<Server>,
+    relay: &Rc<Relay>,
     listener: &Rc<UdpSocket>,
     packet: &mut [u8],
     from: SocketAddr,
 ) -> Result<(), Rejection> {
-    let relay = &server.udp;
-    let live = server.live();
+    let state = &relay.state;
+    let live = state.live();
     let (wall, now) = clocks();
     let header = open_separate_header(&live.header_key, packet)?;
     let existing = relay.sessions.borrow().get(&header.session_id).cloned();
@@ -564,16 +559,16 @@ fn handle(
             }
             None => PacketWindow::starting_at(header.packet_id),
         };
-        let server_id = server.random_u64().map_err(|_| Reject::Limit)?;
+        let server_id = state.random_u64().map_err(|_| Reject::Limit)?;
         // Last, so an eviction is never wasted on a session that fails to open.
         if relay.sessions.borrow().len() >= live.config.limits.max_udp_sessions {
             if !relay.evict(now) {
                 return Err(Reject::Limit.into());
             }
-            server.stats.udp_rejected.add(Reject::Limit);
+            state.stats.udp_rejected.add(Reject::Limit);
         }
         relay.closed.borrow_mut().remove(&header.session_id);
-        let id = server.next_id();
+        let id = state.next_id();
         let session = Rc::new_cyclic(|me: &Weak<Session>| Session {
             id,
             client_id: header.session_id,
@@ -588,16 +583,16 @@ fn handle(
             outbound: RefCell::new(None),
             pending: RefCell::default(),
             memo: RefCell::new(Vec::with_capacity(MEMO_TARGETS)),
-            _counted: Counted::new(&server.stats.udp_sessions),
+            _counted: Counted::new(&state.stats.udp_sessions),
             created: now,
             up: Cell::new(0),
             down: Cell::new(0),
             routed: Cell::new(0),
             end: Cell::new(SessionEnd::Stopped),
-            server: Rc::downgrade(server),
-            _listed: server.conns.add(id, me.clone()),
+            relay: Rc::downgrade(relay),
+            _listed: state.conns.add(id, me.clone()),
         });
-        add(&server.stats.udp_opened, 1);
+        add(&state.stats.udp_opened, 1);
         relay
             .sessions
             .borrow_mut()
@@ -615,12 +610,12 @@ fn handle(
         *session.listener.borrow_mut() = Rc::downgrade(listener);
     }
     session.last_seen.set(now);
-    forward(server, &session, &request.target, request.payload, now);
+    forward(relay, &session, &request.target, request.payload, now);
     Ok(())
 }
 
 fn forward(
-    server: &Rc<Server>,
+    relay: &Rc<Relay>,
     session: &Rc<Session>,
     target: &Address<'_>,
     payload: &[u8],
@@ -629,16 +624,16 @@ fn forward(
     if let Some(memo) = recall(&session.memo.borrow(), target, now) {
         if let Some(route) = memo.route {
             // A failure is logged; only a new destination's is counted.
-            let _ = session.send(server, route, payload);
+            let _ = session.send(relay, route, payload);
         }
         return;
     }
     let (host, port) = match *target {
         Address::Ip(addr) => {
             let addr = unmap(addr);
-            let routed = route_ip(&server.live(), addr, server.udp.dual_stack);
-            if let Some(route) = session.settled(&server.stats, Target::Ip(addr), routed) {
-                session.send_first(server, route, [payload]);
+            let routed = route_ip(&relay.state.live(), addr, relay.dual_stack);
+            if let Some(route) = session.settled(&relay.state.stats, Target::Ip(addr), routed) {
+                session.send_first(relay, route, [payload]);
             }
             return;
         }
@@ -655,14 +650,14 @@ fn forward(
     }
     // Checked before the lookup starts: it runs in its own task, which
     // giving up the route would not cancel.
-    let queued = &server.udp.queued;
+    let queued = &relay.queued;
     if let Some(full) = no_room(session, queued, payload.len()) {
         debug!(id = session.id, %target, reason = full, "udp destination dropped");
         return;
     }
     let pending = Rc::new(Pending::new(host, port, payload, Rc::clone(queued)));
     let mut settle = Box::pin(settle(
-        Rc::clone(server),
+        Rc::clone(relay),
         Rc::downgrade(session),
         Rc::clone(&pending),
     ));
@@ -697,9 +692,9 @@ fn fits(queued: &Cell<usize>, bytes: usize) -> bool {
 
 /// Looks up a new destination and sends what queued for it. A session that
 /// ended meanwhile is gone and sends nothing more.
-async fn settle(server: Rc<Server>, session: Weak<Session>, pending: Rc<Pending>) {
+async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) {
     let (host, port) = (&pending.host, pending.port);
-    let routed = route_domain(&server.live(), host, port, server.udp.dual_stack).await;
+    let routed = route_domain(&relay.state.live(), host, port, relay.dual_stack).await;
     let Some(session) = session.upgrade() else {
         return;
     };
@@ -708,9 +703,9 @@ async fn settle(server: Rc<Server>, session: Weak<Session>, pending: Rc<Pending>
         .borrow_mut()
         .retain(|p| !Rc::ptr_eq(p, &pending));
     let target = Target::Domain(host.clone(), port);
-    if let Some(route) = session.settled(&server.stats, target, routed) {
+    if let Some(route) = session.settled(&relay.state.stats, target, routed) {
         let queue = pending.queue.borrow();
-        session.send_first(&server, route, queue.packets.iter().map(|p| &**p));
+        session.send_first(&relay, route, queue.packets.iter().map(|p| &**p));
     }
 }
 
@@ -903,7 +898,7 @@ async fn route_domain(
 ) -> Result<Route, Passed> {
     let mut passed = Passed::default();
     let block_private = live.config.outbound.block_private;
-    let Some((first, second)) = udp_families(live.config.dns.strategy.0, dual_stack) else {
+    let Some((first, second)) = udp_families(live.config.dns.strategy, dual_stack) else {
         return Err(passed);
     };
     for family in [Some(first), second].into_iter().flatten() {
@@ -942,7 +937,7 @@ fn first_usable(
 /// Families to try for a UDP domain destination, in order. A socket that is
 /// not dual-stack can only reach IPv4.
 fn udp_families(strategy: Strategy, dual_stack: bool) -> Option<(Family, Option<Family>)> {
-    let (first, second) = families(strategy);
+    let (first, second) = strategy.families();
     if dual_stack {
         Some((first, second))
     } else if first == Family::V4 || second == Some(Family::V4) {
@@ -953,7 +948,7 @@ fn udp_families(strategy: Strategy, dual_stack: bool) -> Option<(Family, Option<
 }
 
 async fn replies(
-    server: Weak<Server>,
+    relay: Weak<Relay>,
     session: Weak<Session>,
     socket: Rc<UdpSocket>,
     last_active: Rc<Cell<Instant>>,
@@ -963,11 +958,11 @@ async fn replies(
         if socket.readable().await.is_err() {
             return;
         }
-        let (Some(server), Some(session)) = (server.upgrade(), session.upgrade()) else {
+        let (Some(relay), Some(session)) = (relay.upgrade(), session.upgrade()) else {
             return;
         };
-        let live = server.live();
-        let mut buf = server.udp.scratch.borrow_mut();
+        let live = relay.state.live();
+        let mut buf = relay.scratch.borrow_mut();
         // Drain everything queued; try_recv_from clears readiness on WouldBlock.
         loop {
             // One byte more than a reply may carry: a longer datagram is
@@ -1016,7 +1011,7 @@ async fn replies(
             };
             match ssp_net::send_to_now(&*listener, frame, client) {
                 Ok(_) => {
-                    add(&server.stats.bytes_down, n);
+                    add(&relay.state.stats.bytes_down, n);
                     add(&session.down, n);
                 }
                 Err(e) => debug!(id = session.id, error = %e, "udp reply failed"),
