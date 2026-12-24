@@ -40,7 +40,8 @@ ring = { version = "0.17", default-features = false }
 # `ssp generate psk` prints base64.
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 thiserror = "2"
-# `ssp format` rewrites the configuration's layout and keeps its comments.
+# `ssp config set` edits the configuration file and keeps its comments and
+# layout.
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]

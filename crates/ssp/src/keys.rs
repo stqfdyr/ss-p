@@ -1,33 +1,38 @@
-//! The configuration as key paths (`tcp.idle_timeout`, `dns.servers[0]`):
-//! the values in force with defaults filled in, lookups, edits that keep the
-//! file's comments and layout, and the differences between two
-//! configurations. Only TOML is checked here; `Config::check` validates.
+//! The configuration as key paths (`tcp.idle_timeout`): the values in force
+//! with defaults filled in, lookups, edits that keep the file's comments and
+//! layout, and the differences between two configurations. Only TOML is
+//! checked here; `Config::check` validates.
 
 use std::{fmt, fmt::Write as _, str::FromStr};
 
 use serde::{Deserialize, Serialize};
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
-/// One step of a key path.
+/// `a.b.c`, each part a bare key (letters, digits, `_`, `-`). An array is one
+/// value: no path leads into it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Segment {
-    Key(String),
-    Index(usize),
-}
-
-/// `a.b[0].c`: bare keys (letters, digits, `_`, `-`) and array indexes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyPath(Vec<Segment>);
+pub struct KeyPath(String);
 
 impl KeyPath {
     #[must_use]
-    pub fn segments(&self) -> &[Segment] {
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// The path of the first `len` segments.
-    fn prefix(&self, len: usize) -> String {
-        Self(self.0[..len].to_vec()).to_string()
+    /// The key within the table that holds it.
+    fn name(&self) -> &str {
+        self.0.rsplit_once('.').map_or(&self.0, |(_, name)| name)
+    }
+
+    /// The tables on the way to that one, outermost first: the name of each
+    /// within the one before, and its own path.
+    fn tables(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut start = 0;
+        self.0.match_indices('.').map(move |(dot, _)| {
+            let name = &self.0[start..dot];
+            start = dot + 1;
+            (name, &self.0[..dot])
+        })
     }
 }
 
@@ -35,47 +40,25 @@ impl FromStr for KeyPath {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        let bad =
-            |why: &str| format!("key {s:?}: {why}; write it as tcp.idle_timeout or dns.servers[0]");
-        let mut segments = Vec::new();
-        for part in s.split('.') {
-            let (name, mut rest) = part.split_at(part.find('[').unwrap_or(part.len()));
-            if name.is_empty()
-                || !name
+        let bare = |part: &str| {
+            !part.is_empty()
+                && part
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            {
-                return Err(bad("each part is a bare key"));
-            }
-            segments.push(Segment::Key(name.to_owned()));
-            while let Some(after) = rest.strip_prefix('[') {
-                let (index, after) = after.split_once(']').ok_or_else(|| bad("unclosed ["))?;
-                if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(bad("an index is a number"));
-                }
-                segments.push(Segment::Index(
-                    index.parse().map_err(|_| bad("index out of range"))?,
-                ));
-                rest = after;
-            }
-            if !rest.is_empty() {
-                return Err(bad("text after ]"));
-            }
+        };
+        if s.split('.').all(bare) {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(format!(
+                "key {s:?}: each part is a bare key, as in tcp.idle_timeout; an array is set whole"
+            ))
         }
-        Ok(Self(segments))
     }
 }
 
 impl fmt::Display for KeyPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, segment) in self.0.iter().enumerate() {
-            match segment {
-                Segment::Key(key) if i == 0 => f.write_str(key)?,
-                Segment::Key(key) => write!(f, ".{key}")?,
-                Segment::Index(index) => write!(f, "[{index}]")?,
-            }
-        }
-        Ok(())
+        f.write_str(&self.0)
     }
 }
 
@@ -170,55 +153,39 @@ fn fill(table: &mut toml::Table, defaults: toml::Table, prefix: &str, filled: &m
 /// # Errors
 /// Nothing is there: the error names what is.
 pub fn get<'a>(table: &'a toml::Table, key: &KeyPath) -> Result<&'a toml::Value, String> {
-    let mut here: Option<&toml::Value> = None;
-    for (depth, segment) in key.0.iter().enumerate() {
-        let at = || key.prefix(depth);
-        here = Some(match (here, segment) {
-            (None, Segment::Key(k)) => table.get(k).ok_or_else(|| absent(table, k, key, ""))?,
-            (Some(toml::Value::Table(t)), Segment::Key(k)) => {
-                t.get(k).ok_or_else(|| absent(t, k, key, &at()))?
-            }
-            (Some(toml::Value::Array(a)), Segment::Index(i)) => a
-                .get(*i)
-                .ok_or_else(|| format!("{} has {} element(s), indexed from 0", at(), a.len()))?,
-            (Some(toml::Value::Array(_)), Segment::Key(_)) => {
-                return Err(format!("{} is an array: give an index, {}[0]", at(), at()));
-            }
-            (None | Some(toml::Value::Table(_)), Segment::Index(_)) => {
-                return Err(format!(
-                    "{} is a table, not an array",
-                    display_or_top(&at())
-                ));
-            }
-            (Some(_), _) => return Err(format!("{} is a value: nothing is under it", at())),
-        });
+    let (mut table, mut at) = (table, "the top level");
+    for (name, path) in key.tables() {
+        table = child(table, name, at, key)?
+            .as_table()
+            .ok_or_else(|| not_a_table(path))?;
+        at = path;
     }
-    here.ok_or_else(|| "empty key".to_owned())
+    child(table, key.name(), at, key)
 }
 
-fn display_or_top(path: &str) -> &str {
-    if path.is_empty() {
-        "the top level"
-    } else {
-        path
-    }
-}
-
-fn absent(table: &toml::Table, missing: &str, key: &KeyPath, at: &str) -> String {
-    let full = key.to_string();
-    if NO_DEFAULT.contains(&full.as_str()) {
-        return format!("{full} is not set, and has no default");
-    }
-    let keys: Vec<&str> = table.keys().map(String::as_str).collect();
-    format!(
-        "{} has no key {missing:?}; it has {}",
-        display_or_top(at),
-        if keys.is_empty() {
+/// `name` in the table at `at`, on the way to `key`.
+fn child<'a>(
+    table: &'a toml::Table,
+    name: &str,
+    at: &str,
+    key: &KeyPath,
+) -> Result<&'a toml::Value, String> {
+    table.get(name).ok_or_else(|| {
+        if NO_DEFAULT.contains(&key.as_str()) {
+            return format!("{key} is not set, and has no default");
+        }
+        let keys: Vec<&str> = table.keys().map(String::as_str).collect();
+        let keys = if keys.is_empty() {
             "none".to_owned()
         } else {
             keys.join(", ")
-        }
-    )
+        };
+        format!("{at} has no key {name:?}; it has {keys}")
+    })
+}
+
+fn not_a_table(path: &str) -> String {
+    format!("{path} is a value: nothing is under it")
 }
 
 /// One key whose value differs; `None` where a side does not have it.
@@ -303,19 +270,11 @@ fn leaves<'a>(table: &'a toml::Table, prefix: &str, out: &mut Vec<(String, &'a t
 /// # Errors
 /// The values do not make TOML; a bug.
 pub fn render(effective: &Effective) -> Result<String, String> {
-    let text = toml::to_string(&effective.config).map_err(|e| e.to_string())?;
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+    let mut doc = document(&toml::to_string(&effective.config).map_err(|e| e.to_string())?)?;
     for key in &effective.defaults {
-        let Ok(key) = key.parse::<KeyPath>() else {
-            continue;
-        };
-        let Some((Segment::Key(last), parent)) = key.0.split_last() else {
-            continue;
-        };
-        if let Ok(Some(Node::Table(t, _))) = descend(doc.as_table_mut(), parent, false)
-            && let Some(Item::Value(value)) = t.get_mut(last)
+        if let Ok(key) = key.parse::<KeyPath>()
+            && let Ok(Some(holder)) = find(doc.as_table_mut(), &key)
+            && let Some(Item::Value(value)) = holder.table.get_mut(key.name())
         {
             value.decor_mut().set_suffix(" # default");
         }
@@ -372,131 +331,96 @@ enum Form {
     Lines,
 }
 
-/// A table or array inside a document.
-enum Node<'a> {
-    /// A table and how it is written.
-    Table(&'a mut dyn TableLike, Form),
-    Array(&'a mut Array),
+/// A table in a document.
+struct Holder<'a> {
+    table: &'a mut dyn TableLike,
+    form: Form,
 }
 
-fn item_node(item: &mut Item) -> Option<Node<'_>> {
-    match item {
-        Item::Table(t) => Some(Node::Table(t, Form::Section)),
-        Item::Value(v) => value_node(v),
-        Item::ArrayOfTables(_) | Item::None => None,
-    }
-}
-
-fn value_node(value: &mut Value) -> Option<Node<'_>> {
-    match value {
-        Value::InlineTable(t) => {
-            let form = if t.to_string().contains('\n') {
-                Form::Lines
-            } else {
-                Form::Line
-            };
-            Some(Node::Table(t, form))
+impl<'a> Holder<'a> {
+    /// The document itself.
+    fn top(table: &'a mut Table) -> Self {
+        Self {
+            table,
+            form: Form::Section,
         }
-        Value::Array(a) => Some(Node::Array(a)),
-        _ => None,
     }
-}
 
-/// The node at `path`; `None` when part of it is missing, unless
-/// `create` makes the missing tables.
-fn descend<'a>(
-    root: &'a mut Table,
-    path: &[Segment],
-    create: bool,
-) -> Result<Option<Node<'a>>, String> {
-    let at = |depth: usize| KeyPath(path[..depth].to_vec()).to_string();
-    let mut node = Node::Table(root, Form::Section);
-    for (depth, segment) in path.iter().enumerate() {
-        node = match (node, segment) {
-            (Node::Table(t, form), Segment::Key(k)) => {
-                if !t.contains_key(k) {
-                    if !create {
-                        return Ok(None);
-                    }
-                    if let Some(Segment::Index(_)) = path.get(depth + 1) {
-                        return Err(no_element(&at(depth + 1), 0));
-                    }
-                    let fresh = if form == Form::Section {
-                        let mut table = Table::new();
-                        table.set_implicit(true);
-                        Item::Table(table)
-                    } else {
-                        Item::Value(Value::InlineTable(InlineTable::new()))
-                    };
-                    t.insert(k, fresh);
-                }
-                let Some(item) = t.get_mut(k) else {
-                    return Ok(None);
+    /// The table `item`, at `path`; an error if it is something else.
+    fn new(item: &'a mut Item, path: &str) -> Result<Self, String> {
+        match item {
+            Item::Table(table) => Ok(Self::top(table)),
+            Item::Value(Value::InlineTable(table)) => {
+                let form = if table.to_string().contains('\n') {
+                    Form::Lines
+                } else {
+                    Form::Line
                 };
-                if item.is_array_of_tables() {
-                    return Err(format!(
-                        "{} is an array of tables, which no setting uses: unset it whole",
-                        at(depth + 1)
-                    ));
-                }
-                item_node(item)
-                    .ok_or_else(|| format!("{} is a value: nothing is under it", at(depth + 1)))?
+                Ok(Self { table, form })
             }
-            (Node::Array(a), Segment::Index(i)) => {
-                let len = a.len();
-                match a.get_mut(*i) {
-                    Some(v) => value_node(v).ok_or_else(|| {
-                        format!("{} is a value: nothing is under it", at(depth + 1))
-                    })?,
-                    None if create => return Err(no_element(&at(depth), len)),
-                    None => return Ok(None),
-                }
-            }
-            (Node::Table(..), Segment::Index(_)) => {
-                return Err(format!(
-                    "{} is a table, not an array",
-                    display_or_top(&at(depth))
-                ));
-            }
-            (Node::Array(_), Segment::Key(_)) => {
-                return Err(format!("{} is an array: give an index", at(depth)));
-            }
+            _ => Err(not_a_table(path)),
+        }
+    }
+
+    /// An empty table to go in this one, written the same way.
+    fn empty_table(&self) -> Item {
+        if self.form == Form::Section {
+            let mut table = Table::new();
+            table.set_implicit(true);
+            Item::Table(table)
+        } else {
+            Item::Value(Value::InlineTable(InlineTable::new()))
+        }
+    }
+}
+
+/// The table that holds `key`; `None` when the document lacks it.
+fn find<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Option<Holder<'a>>, String> {
+    let mut holder = Holder::top(root);
+    for (name, path) in key.tables() {
+        let Some(item) = holder.table.get_mut(name) else {
+            return Ok(None);
         };
+        holder = Holder::new(item, path)?;
     }
-    Ok(Some(node))
+    Ok(Some(holder))
 }
 
-/// The last index of a path, past the end of the array.
-fn out_of_range(at: &str, len: usize) -> String {
-    if len == 0 {
-        format!("{at} is empty: give index 0 to append")
-    } else {
-        format!("{at} has {len} element(s): give an index below {len}, or {len} to append")
+/// The table that holds `key`, made with those on the way to it where missing.
+fn find_or_make<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Holder<'a>, String> {
+    let mut holder = Holder::top(root);
+    for (name, path) in key.tables() {
+        let empty = holder.empty_table();
+        holder = Holder::new(holder.table.entry(name).or_insert(empty), path)?;
     }
+    Ok(holder)
 }
 
-/// An index inside a path, past the end of the array: only a whole element
-/// can be appended.
-fn no_element(at: &str, len: usize) -> String {
-    format!("{at} has {len} element(s); to add one, set {at}[{len}] whole")
+fn document(text: &str) -> Result<DocumentMut, String> {
+    text.parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string())
 }
 
 /// `text` with `key` set to `value`, and the value as it reads back. Comments
-/// and layout are kept, and a replaced value keeps its own trailing
-/// comment. Missing tables are made; an index one past the end of an array
-/// appends, and an array the file leaves out counts as empty, so index 0
-/// makes it. An index inside the path must name an element that exists:
-/// only a whole element is appended. A table given inline is written as a
-/// section where the file has sections.
+/// and layout are kept, the comment trailing a replaced value included;
+/// those inside it go with it. Missing tables are made. A table given inline
+/// is written as a section where the file has sections.
 ///
 /// # Errors
-/// The text is not TOML, or the path runs through a value or past the end
-/// of an array.
+/// The text is not TOML, or the path runs through a value.
 pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Value), String> {
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|e: toml_edit::TomlError| e.to_string())?;
-    place(doc.as_table_mut(), key, value)?;
+    let mut doc = document(text)?;
+    let Holder { table, form } = find_or_make(doc.as_table_mut(), key)?;
+    if let Some(old) = table.get_mut(key.name()) {
+        replace(old, value);
+    } else {
+        table.insert(key.name(), fresh(value, form));
+        if form == Form::Line {
+            // One line holds no comments: laid out afresh, the space before
+            // `}` stays at the end.
+            table.fmt();
+        }
+    }
     let text = doc.to_string();
     // The edit must read back where it was meant to land.
     let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
@@ -504,64 +428,6 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
         .map_err(|e| format!("the edit did not land ({e}); the file is left as it is"))?
         .clone();
     Ok((text, landed))
-}
-
-/// `value` at `key` in `root`, as `set` describes.
-fn place(root: &mut Table, key: &KeyPath, value: Value) -> Result<(), String> {
-    let (last, parent) = key.0.split_last().ok_or("empty key")?;
-    // An array the file leaves out, such as `dns.servers`, is empty: index 0
-    // makes it.
-    let absent_array = matches!(last, Segment::Index(_))
-        && matches!(parent.last(), Some(Segment::Key(_)))
-        && descend(root, parent, false)?.is_none();
-    if absent_array {
-        if *last != Segment::Index(0) {
-            // An element missing further up is the one to name; the
-            // tables this makes go with the failed edit.
-            if let Some((_, above)) = parent.split_last() {
-                descend(root, above, true)?;
-            }
-            return Err(out_of_range(&key.prefix(parent.len()), 0));
-        }
-        let mut array = Array::new();
-        array.push(value);
-        return place(root, &KeyPath(parent.to_vec()), Value::Array(array));
-    }
-    let node = descend(root, parent, true)?
-        .ok_or_else(|| format!("{} cannot be made", key.prefix(parent.len())))?;
-    let at = key.prefix(parent.len());
-    match (node, last) {
-        (Node::Table(t, form), Segment::Key(k)) => {
-            if let Some(old) = t.get_mut(k) {
-                replace(old, value);
-            } else {
-                t.insert(k, fresh(value, form != Form::Section));
-                if form == Form::Line {
-                    // One line holds no comments: laid out afresh, the
-                    // space before `}` stays at the end.
-                    t.fmt();
-                }
-            }
-        }
-        (Node::Array(a), Segment::Index(i)) => {
-            if let Some(old) = a.get_mut(*i) {
-                let decor = old.decor().clone();
-                *old = value;
-                *old.decor_mut() = decor;
-            } else if *i == a.len() {
-                a.push(value);
-            } else {
-                return Err(out_of_range(&at, a.len()));
-            }
-        }
-        (Node::Table(..), Segment::Index(_)) => {
-            return Err(format!("{} is a table, not an array", display_or_top(&at)));
-        }
-        (Node::Array(_), Segment::Key(_)) => {
-            return Err(format!("{at} is an array: give an index"));
-        }
-    }
-    Ok(())
 }
 
 /// `value` in place of `old`, in `old`'s form: sections stay sections.
@@ -574,20 +440,20 @@ fn replace(old: &mut Item, value: Value) {
         }
         Item::Table(t) => {
             let decor = t.decor().clone();
-            *old = fresh(value, false);
+            *old = fresh(value, Form::Section);
             if let Item::Table(t) = old {
                 *t.decor_mut() = decor;
             }
         }
-        Item::ArrayOfTables(_) | Item::None => *old = fresh(value, false),
+        Item::ArrayOfTables(_) | Item::None => *old = fresh(value, Form::Section),
     }
 }
 
-/// An item for `value`: in a standard table, an inline table becomes a
-/// section.
-fn fresh(value: Value, inline_parent: bool) -> Item {
+/// An item for `value` in a table of `form`: an inline table given to a section
+/// becomes a section.
+fn fresh(value: Value, form: Form) -> Item {
     match value {
-        Value::InlineTable(t) if !inline_parent => {
+        Value::InlineTable(t) if form == Form::Section => {
             let mut table = t.into_table();
             table.fmt();
             Item::Table(table)
@@ -602,51 +468,17 @@ fn fresh(value: Value, inline_parent: bool) -> Item {
 /// # Errors
 /// The text is not TOML, or the path runs through a value.
 pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, String> {
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|e: toml_edit::TomlError| e.to_string())?;
-    let (last, parent) = key.0.split_last().ok_or("empty key")?;
-    let Some(node) = descend(doc.as_table_mut(), parent, false)? else {
+    let mut doc = document(text)?;
+    let Some(Holder { table, form }) = find(doc.as_table_mut(), key)? else {
         return Ok(None);
     };
-    let at = key.prefix(parent.len());
-    let removed = match (node, last) {
-        (Node::Table(t, form), Segment::Key(k)) => {
-            let removed = t.remove(k).is_some();
-            if removed && form == Form::Line {
-                t.fmt();
-            }
-            removed
-        }
-        (Node::Array(a), Segment::Index(i)) => {
-            let present = *i < a.len();
-            if present {
-                let removed = a.remove(*i);
-                // The new first element takes the space after `[`.
-                if *i == 0
-                    && let Some(first) = a.get_mut(0)
-                {
-                    let suffix = first.decor().suffix().cloned();
-                    let decor = first.decor_mut();
-                    decor.clear();
-                    if let Some(prefix) = removed.decor().prefix() {
-                        decor.set_prefix(prefix.clone());
-                    }
-                    if let Some(suffix) = suffix {
-                        decor.set_suffix(suffix);
-                    }
-                }
-            }
-            present
-        }
-        (Node::Table(..), Segment::Index(_)) => {
-            return Err(format!("{} is a table, not an array", display_or_top(&at)));
-        }
-        (Node::Array(_), Segment::Key(_)) => {
-            return Err(format!("{at} is an array: give an index"));
-        }
-    };
-    Ok(removed.then(|| doc.to_string()))
+    if table.remove(key.name()).is_none() {
+        return Ok(None);
+    }
+    if form == Form::Line {
+        table.fmt();
+    }
+    Ok(Some(doc.to_string()))
 }
 
 #[cfg(test)]
@@ -665,25 +497,13 @@ mod tests {
 
     #[test]
     fn key_paths_parse_and_print() {
-        for text in [
-            "psk",
-            "tcp.idle_timeout",
-            "dns.servers[0]",
-            "a[1][22].b-c_d",
-        ] {
+        for text in ["psk", "tcp.idle_timeout", "a.b-c_d.e"] {
             assert_eq!(key(text).to_string(), text);
         }
-        assert_eq!(
-            key("dns.servers[2]").segments(),
-            [
-                Segment::Key("dns".into()),
-                Segment::Key("servers".into()),
-                Segment::Index(2)
-            ]
-        );
-        for bad in [
-            "", ".", "a..b", "a.", "[0]", "a[", "a[]", "a[x]", "a[-1]", "a[0]b", "a b", "a.\"b\"",
-        ] {
+        let path = key("a.b.c");
+        assert_eq!(Vec::from_iter(path.tables()), [("a", "a"), ("b", "a.b")]);
+        assert_eq!(path.name(), "c");
+        for bad in ["", ".", "a..b", "a.", ".a", "a[0]", "a b", "a.\"b\""] {
             assert!(bad.parse::<KeyPath>().is_err(), "{bad:?}");
         }
     }
@@ -763,10 +583,6 @@ mod tests {
         .unwrap()
         .config;
         let err = |text: &str| get(&values, &key(text)).unwrap_err();
-        assert_eq!(
-            get(&values, &key("dns.servers[0]")).unwrap().as_str(),
-            Some("192.0.2.1")
-        );
         assert!(err("tcp.nope").starts_with("tcp has no key \"nope\"; it has connect_timeout,"));
         assert!(err("nope").starts_with("the top level has no key"));
         assert_eq!(
@@ -774,13 +590,11 @@ mod tests {
             "control.socket is not set, and has no default"
         );
         assert_eq!(err("psk_file"), "psk_file is not set, and has no default");
-        assert_eq!(
-            err("dns.servers[1]"),
-            "dns.servers has 1 element(s), indexed from 0"
-        );
-        assert!(err("dns.servers.x").starts_with("dns.servers is an array"));
-        assert_eq!(err("tcp[0]"), "tcp is a table, not an array");
         assert_eq!(err("method.x"), "method is a value: nothing is under it");
+        assert_eq!(
+            err("dns.servers.x"),
+            "dns.servers is a value: nothing is under it"
+        );
     }
 
     #[test]
@@ -835,14 +649,10 @@ mod tests {
             out.ends_with("# clients\n\n[log]\nlevel = \"debug\"\n"),
             "{out}"
         );
-        // Elements of a plain array.
-        let (out, _) = set_(text, "listen[1]", "127.0.0.1:1").unwrap();
-        assert!(
-            out.contains("listen = [\"[::]:8388\", \"127.0.0.1:1\"]\n"),
-            "{out}"
-        );
-        let (out, _) = set_(text, "listen[0]", "127.0.0.1:1").unwrap();
-        assert!(out.contains("listen = [\"127.0.0.1:1\"]\n"), "{out}");
+        // An array is set whole.
+        let (out, landed) = set_(text, "listen", "[\"[::]:1\", \"[::]:2\"]").unwrap();
+        assert!(out.contains("listen = [\"[::]:1\", \"[::]:2\"]\n"), "{out}");
+        assert_eq!(landed.as_array().map(Vec::len), Some(2));
         // A section given whole stays a section; created ones too.
         let (out, _) = set_(text, "dns", "{ servers = [\"1.1.1.1\"] }").unwrap();
         assert!(out.ends_with("\n[dns]\nservers = [\"1.1.1.1\"]\n"), "{out}");
@@ -864,53 +674,13 @@ mod tests {
         // Nothing goes under a value.
         assert_eq!(
             set_(text, "listen.x", "1").unwrap_err(),
-            "listen is an array: give an index"
-        );
-        assert_eq!(
-            set_(text, "tcp[0]", "1").unwrap_err(),
-            "tcp is a table, not an array"
+            "listen is a value: nothing is under it"
         );
         assert!(set_("a = ", "a", "1").is_err());
     }
 
     #[test]
-    fn set_makes_an_array_the_file_leaves_out() {
-        let set_ = |text: &str, k: &str, v: &str| set(text, &key(k), parse_value(v).unwrap());
-        let (out, landed) = set_("method = \"m\"\n", "dns.servers[0]", "192.0.2.1").unwrap();
-        assert_eq!(out, "method = \"m\"\n\n[dns]\nservers = [\"192.0.2.1\"]\n");
-        assert_eq!(landed.as_str(), Some("192.0.2.1"));
-        let (out, _) = set_("[dns]\ntimeout = \"5s\"\n", "dns.servers[0]", "192.0.2.1").unwrap();
-        assert_eq!(out, "[dns]\ntimeout = \"5s\"\nservers = [\"192.0.2.1\"]\n");
-        let (out, _) = set_("method = \"m\"\n", "listen[0]", "127.0.0.1:1").unwrap();
-        assert_eq!(out, "method = \"m\"\nlisten = [\"127.0.0.1:1\"]\n");
-        let (out, _) = set_(
-            "dns = { timeout = \"5s\" }\n",
-            "dns.servers[0]",
-            "192.0.2.1",
-        )
-        .unwrap();
-        assert_eq!(
-            out,
-            "dns = { timeout = \"5s\", servers = [\"192.0.2.1\"] }\n"
-        );
-        let (out, _) = set_("[dns]\nservers = []\n", "dns.servers[0]", "192.0.2.1").unwrap();
-        assert_eq!(out, "[dns]\nservers = [\"192.0.2.1\"]\n");
-        assert_eq!(
-            set_("", "dns.servers[1]", "192.0.2.1").unwrap_err(),
-            "dns.servers is empty: give index 0 to append"
-        );
-        assert_eq!(
-            set_("", "dns.servers[0].x", "1").unwrap_err(),
-            "dns.servers has 0 element(s); to add one, set dns.servers[0] whole"
-        );
-        assert_eq!(
-            set_("listen = [\"a\"]\n", "listen[1].x", "1").unwrap_err(),
-            "listen has 1 element(s); to add one, set listen[1] whole"
-        );
-    }
-
-    #[test]
-    fn unset_removes_keys_and_elements() {
+    fn unset_removes_keys() {
         let text = "listen = [\"a\", \"b\"]\n[tcp]\n# idle\nidle_timeout = \"5m\"\nkeepalive = 0\n\
                     [dns]\nservers = [\"x\", \"y\"]\n";
         let unset_ = |k: &str| unset(text, &key(k));
@@ -919,32 +689,18 @@ mod tests {
             text.replace("# idle\nidle_timeout = \"5m\"\n", "")
         );
         assert_eq!(
-            unset_("listen[0]").unwrap().unwrap(),
-            text.replace("[\"a\", \"b\"]", "[\"b\"]")
-        );
-        assert_eq!(
-            unset_("dns.servers[1]").unwrap().unwrap(),
-            text.replace("[\"x\", \"y\"]", "[\"x\"]")
+            unset_("dns.servers").unwrap().unwrap(),
+            text.replace("servers = [\"x\", \"y\"]\n", "")
         );
         assert_eq!(
             unset_("tcp").unwrap().unwrap(),
             "listen = [\"a\", \"b\"]\n[dns]\nservers = [\"x\", \"y\"]\n"
         );
         // No setting is an array of tables: one left in a file goes whole.
-        let tables = "[[route.rules]]\naction = \"x\"\n";
-        assert_eq!(
-            unset(tables, &key("route.rules[0]")).unwrap_err(),
-            "route.rules is an array of tables, which no setting uses: unset it whole"
-        );
-        assert_eq!(unset(tables, &key("route.rules")).unwrap().unwrap(), "");
-        for absent in [
-            "tcp.fast_open",
-            "log.level",
-            "log",
-            "listen[2]",
-            "dns.servers[2]",
-            "listen[2].x",
-        ] {
+        let tables = "[[a.b]]\nc = 1\n";
+        assert!(unset(tables, &key("a.b.c")).is_err());
+        assert_eq!(unset(tables, &key("a.b")).unwrap().unwrap(), "");
+        for absent in ["tcp.fast_open", "log.level", "log"] {
             assert_eq!(unset_(absent).unwrap(), None, "{absent}");
         }
         assert_eq!(
@@ -957,7 +713,7 @@ mod tests {
             "tcp = { idle_timeout = \"5m\" }\n"
         );
         // A multi-line inline table keeps its other comments; the one after
-        // the comma before the removed pair goes with it, as in arrays.
+        // the comma before the removed pair goes with it.
         let multi = "tcp = { # timeouts\n  idle_timeout = \"5m\", # clients\n  keepalive = 0,\n}\n";
         assert_eq!(
             unset(multi, &key("tcp.keepalive")).unwrap().unwrap(),

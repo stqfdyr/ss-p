@@ -1,4 +1,4 @@
-//! `ssp check`, `ssp format` and `ssp config`, on files and on a running server.
+//! `ssp check` and `ssp config`, on files and on a running server.
 
 use std::{
     fs,
@@ -32,68 +32,6 @@ fn check_accepts_valid_files_and_rejects_invalid_ones() {
     assert!(stdout(&out).ends_with("ok\n"), "{}", stderr(&out));
     fs::write(&file, "listen = [").unwrap();
     fails(&["check", "-c", path], "parse");
-}
-
-#[test]
-fn format_prints_or_rewrites_in_place() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let dir = scratch("format");
-    let file = dir.join("config.toml");
-    let link = dir.join("link.toml");
-    let path = file.to_str().unwrap();
-    let messy = "  listen=[\"[::]:8388\"]   # all\n[log]\nlevel = \"info\"\n";
-    let tidy = "listen = [\"[::]:8388\"] # all\n\n[log]\nlevel = \"info\"\n";
-    fs::write(&file, messy).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
-    std::os::unix::fs::symlink(&file, &link).unwrap();
-    // As root, give the file away to check the owner and group are kept.
-    let owner = if fs::metadata(&file).unwrap().uid() == 0 {
-        std::os::unix::fs::chown(&file, Some(65_534), Some(65_534)).unwrap();
-        65_534
-    } else {
-        fs::metadata(&file).unwrap().uid()
-    };
-
-    assert_eq!(stdout(&ssp(&["format", "-c", path])), tidy);
-    assert_eq!(read(&file), messy, "printing leaves the file alone");
-
-    // Through the symlink: the target is replaced, the link stays.
-    let out = ssp(&["format", "-w", "-c", link.to_str().unwrap()]);
-    assert_eq!(stdout(&out), format!("{}\n", link.display()));
-    assert_eq!(read(&file), tidy);
-    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
-    let metadata = fs::metadata(&file).unwrap();
-    assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
-    assert_eq!(metadata.uid(), owner);
-    if owner == 65_534 {
-        assert_eq!(metadata.gid(), 65_534);
-    }
-    let names: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(names.len(), 2, "temporary file left behind: {names:?}");
-
-    // Already formatted: not written, nothing printed.
-    let out = ssp(&["format", "-w", "-c", path]);
-    assert_eq!(stdout(&out), "");
-    assert_eq!(fs::metadata(&file).unwrap().ino(), metadata.ino());
-
-    // A change of value is refused and the file kept.
-    let multiline = "a = \"\"\"x  \ny\"\"\"\n";
-    fs::write(&file, multiline).unwrap();
-    fails(&["format", "-w", "-c", path], "change a value");
-    assert_eq!(read(&file), multiline);
-    fs::write(&file, messy).unwrap();
-    assert_eq!(
-        json(&ssp(&["format", "-c", path, "--json"]))["formatted"],
-        tidy
-    );
-    let written = json(&ssp(&["format", "-w", "-c", path, "--json"]));
-    assert_eq!(written["changed"], true);
-    assert_eq!(read(&file), tidy);
-    let written = json(&ssp(&["format", "-w", "-c", path, "--json"]));
-    assert_eq!(written["changed"], false);
 }
 
 #[test]
@@ -177,11 +115,11 @@ fn config_reads_and_edits_the_file() {
     );
     fails(
         &["config", "set", "dns.strategy", "proxy", "-c", cfg],
-        "use as_is, prefer_ipv4",
+        "use prefer_ipv6, prefer_ipv4",
     );
     fails(
         &["config", "set", "listen.x", "1", "-c", cfg],
-        "listen is an array",
+        "listen is a value: nothing is under it",
     );
     assert_eq!(read(&file), before);
     let names: Vec<_> = fs::read_dir(&dir)
@@ -201,6 +139,41 @@ fn config_reads_and_edits_the_file() {
         stdout(&run(&["config", "unset", "dns.timeout"])),
         "dns.timeout is not in the file\n"
     );
+}
+
+/// An edit through a symlink replaces the file it points to, in one step and
+/// with the same mode and owner.
+#[test]
+fn config_edits_keep_the_link_the_mode_and_the_owner() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("config-replace");
+    let file = dir.join("config.toml");
+    let link = dir.join("link.toml");
+    let text = config(free_port(), "info", "[tcp]\nidle_timeout = \"5m\"\n");
+    fs::write(&file, &text).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    // As root, give the file away to check the owner and group are kept.
+    if fs::metadata(&file).unwrap().uid() == 0 {
+        std::os::unix::fs::chown(&file, Some(65_534), Some(65_534)).unwrap();
+    }
+    let before = fs::metadata(&file).unwrap();
+
+    let out = ssp(&[
+        "config",
+        "set",
+        "tcp.idle_timeout",
+        "10m",
+        "-c",
+        link.to_str().unwrap(),
+    ]);
+    assert_eq!(stdout(&out), "tcp.idle_timeout = \"10m\"\n");
+    assert_eq!(read(&file), text.replace("\"5m\"", "\"10m\""));
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    let after = fs::metadata(&file).unwrap();
+    assert_ne!(after.ino(), before.ino(), "written in place");
+    assert_eq!(after.permissions().mode() & 0o777, 0o640);
+    assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
 }
 
 /// Edits that are refused before the file is touched, and values from stdin.

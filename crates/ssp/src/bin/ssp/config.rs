@@ -6,7 +6,7 @@ use serde::Serialize;
 use ssp::{
     config::{Config, ConfigError, Stamp},
     control::{self, Request},
-    keys::{self, Change, Effective, KeyPath, Segment},
+    keys::{self, Change, Effective, KeyPath},
 };
 
 use crate::{
@@ -151,7 +151,7 @@ fn edit(
         let target = std::fs::canonicalize(path).map_err(|e| at(path, e))?;
         files::replace_file(&target, new.as_bytes()).map_err(|e| at(&target, e))?;
     }
-    if key.segments() == [Segment::Key("psk".to_owned())]
+    if key.as_str() == "psk"
         && let Some(toml::Value::String(psk)) = &mut value
     {
         *psk = keys::mask_psk(psk);
@@ -225,9 +225,7 @@ fn validate(path: &Path, old: &str, new: &str, key: &KeyPath) -> Result<Vec<Stri
     })?;
     // Without the key, a change to it or to the method it must fit cannot be
     // checked, and `ssp check` would refuse what is written.
-    if !checked.key_checked
-        && matches!(key.segments().first(), Some(Segment::Key(k)) if KEY_SETTINGS.contains(&k.as_str()))
-    {
+    if !checked.key_checked && KEY_SETTINGS.contains(&key.as_str()) {
         return Err(at(
             path,
             format!(
@@ -335,7 +333,7 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The top-level keys of the PSK and of the method it must fit.
+/// The keys that set the PSK and the method it must fit.
 const KEY_SETTINGS: [&str; 3] = ["method", "psk", "psk_file"];
 
 fn parse_key(key: &str) -> Result<KeyPath, Failure> {

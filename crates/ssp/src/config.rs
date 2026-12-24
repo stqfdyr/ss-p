@@ -119,7 +119,7 @@ impl Default for DnsConfig {
         Self {
             servers: Vec::new(),
             timeout: Span::from_secs(5),
-            strategy: DnsStrategy(Strategy::AsIs),
+            strategy: DnsStrategy(Strategy::default()),
             min_ttl: Span(cache.min_ttl),
             max_ttl: Span(cache.max_ttl),
             negative_ttl: Span(cache.negative_ttl),
@@ -199,7 +199,7 @@ impl<'de> Deserialize<'de> for DnsServer {
     }
 }
 
-/// `as_is`, `prefer_ipv4`, `prefer_ipv6`, `ipv4_only` or `ipv6_only`.
+/// `prefer_ipv6`, `prefer_ipv4`, `ipv6_only` or `ipv4_only`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DnsStrategy(pub Strategy);
 
@@ -214,7 +214,7 @@ impl<'de> Deserialize<'de> for DnsStrategy {
         let s = String::deserialize(d)?;
         Strategy::from_name(&s).map(Self).ok_or_else(|| {
             de::Error::custom(format!(
-                "strategy {s:?}: use as_is, prefer_ipv4, prefer_ipv6, ipv4_only or ipv6_only"
+                "strategy {s:?}: use prefer_ipv6, prefer_ipv4, ipv6_only or ipv4_only"
             ))
         })
     }

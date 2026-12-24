@@ -10,9 +10,8 @@ use crate::dns::{Addrs, LookupError};
 pub enum Strategy {
     /// Both families, IPv6 first (RFC 8305).
     #[default]
-    AsIs,
-    PreferIpv4,
     PreferIpv6,
+    PreferIpv4,
     Ipv4Only,
     Ipv6Only,
 }
@@ -22,9 +21,8 @@ impl Strategy {
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
-            "as_is" => Self::AsIs,
-            "prefer_ipv4" => Self::PreferIpv4,
             "prefer_ipv6" => Self::PreferIpv6,
+            "prefer_ipv4" => Self::PreferIpv4,
             "ipv4_only" => Self::Ipv4Only,
             "ipv6_only" => Self::Ipv6Only,
             _ => return None,
@@ -34,9 +32,8 @@ impl Strategy {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::AsIs => "as_is",
-            Self::PreferIpv4 => "prefer_ipv4",
             Self::PreferIpv6 => "prefer_ipv6",
+            Self::PreferIpv4 => "prefer_ipv4",
             Self::Ipv4Only => "ipv4_only",
             Self::Ipv6Only => "ipv6_only",
         }
@@ -154,9 +151,8 @@ mod tests {
     #[test]
     fn strategy_names_round_trip() {
         for strategy in [
-            Strategy::AsIs,
-            Strategy::PreferIpv4,
             Strategy::PreferIpv6,
+            Strategy::PreferIpv4,
             Strategy::Ipv4Only,
             Strategy::Ipv6Only,
         ] {
