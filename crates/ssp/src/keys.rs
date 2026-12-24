@@ -151,7 +151,7 @@ fn mask(table: &mut toml::Table, defaults: Option<&toml::Table>, prefix: &str) {
         let default = defaults.and_then(|table| table.get(key));
         if let toml::Value::Table(inner) = value {
             mask(inner, default.and_then(toml::Value::as_table), &path);
-        } else if path == "psk" || (default.is_none() && !NO_DEFAULT.contains(&path.as_str())) {
+        } else if path == "psk" || !fits(value, default, &path) {
             let masked = match &*value {
                 toml::Value::String(text) => mask_psk(text),
                 other => mask_psk(&other.to_string()),
@@ -159,6 +159,16 @@ fn mask(table: &mut toml::Table, defaults: Option<&toml::Table>, prefix: &str) {
             *value = masked.into();
         }
     }
+}
+
+/// Whether `value`, not a table, is at a key of the configuration that takes
+/// none, and holds none itself.
+fn fits(value: &toml::Value, default: Option<&toml::Value>, path: &str) -> bool {
+    let known = default.map_or(NO_DEFAULT.contains(&path), |default| !default.is_table());
+    let nested = value
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item.is_table() || item.is_array()));
+    known && !nested
 }
 
 /// The path of `key` in the table at `prefix`, empty for the top level.
@@ -433,10 +443,11 @@ fn document(text: &str) -> Result<DocumentMut, Error> {
         .map_err(|e: toml_edit::TomlError| TomlError::new(text, e.span(), e.message()).into())
 }
 
-/// `text` with `key` set to `value`, and the value as it reads back. Comments
-/// and layout are kept, the comment trailing a replaced value included;
-/// those inside it go with it. Missing tables are made. A table given inline
-/// is written as a section where the file has sections.
+/// `text` with `key` set to `value`, and the value as it reads back, masked
+/// as by [`effective`]. Comments and layout are kept, the comment trailing a
+/// replaced value included; those inside it go with it. Missing tables are
+/// made. A table given inline is written as a section where the file has
+/// sections.
 ///
 /// # Errors
 /// The text is not TOML, or the path runs through a value.
@@ -455,7 +466,8 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
     }
     let text = doc.to_string();
     // The edit must read back where it was meant to land.
-    let table: toml::Table = from_toml(&text)?;
+    let mut table: toml::Table = from_toml(&text)?;
+    mask(&mut table, Some(&crate::config::defaults()?), "");
     let landed = get(&table, key)
         .map_err(|e| Error::NotLanded(Box::new(e)))?
         .clone();
@@ -603,6 +615,10 @@ mod tests {
             ("[control]\npsk = \"SECRET\"\n", "control.psk"),
             ("[tcp]\npsk = \"SECRET\"\n", "tcp.psk"),
             ("[[more]]\npsk = \"SECRET\"\n", "more"),
+            ("[[tcp]]\npsk = \"SECRET\"\n", "tcp"),
+            ("tcp = \"SECRET\"\n", "tcp"),
+            ("[[listen]]\npsk = \"SECRET\"\n", "listen"),
+            ("listen = [[\"SECRET\"]]\n", "listen"),
         ] {
             let shown = effective(text, false).unwrap().config;
             let value = get(&shown, &key(path)).unwrap().as_str().unwrap();
@@ -615,7 +631,7 @@ mod tests {
         assert_eq!(shown["control"]["socket"].as_str(), Some("/s"));
         assert!(shown["dns"]["servers"].is_array());
         // Sections set to something else are left for validation to refuse.
-        let odd = effective("tcp = 1\n", false).unwrap();
+        let odd = effective("tcp = 1\n", true).unwrap();
         assert_eq!(odd.config["tcp"].as_integer(), Some(1));
         assert!(effective("a = ", false).is_err());
     }
@@ -680,6 +696,9 @@ mod tests {
         let (out, landed) = set_(text, "tcp.idle_timeout", "10m").unwrap();
         assert_eq!(out, text.replace("\"5m\"", "\"10m\""));
         assert_eq!(landed.as_str(), Some("10m"));
+        let (out, landed) = set_("", "pks", "SECRET").unwrap();
+        assert_eq!(out, "pks = \"SECRET\"\n");
+        assert_eq!(landed.as_str(), Some(mask_psk("SECRET").as_str()));
         // A new key goes into its table; a new table at the end.
         let (out, _) = set_(text, "tcp.keepalive", "0").unwrap();
         assert!(
