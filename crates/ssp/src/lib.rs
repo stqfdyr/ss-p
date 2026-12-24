@@ -6,7 +6,6 @@ mod conns;
 pub mod control;
 mod dial;
 mod dns;
-pub mod format;
 pub mod keys;
 pub mod logging;
 pub mod notify;

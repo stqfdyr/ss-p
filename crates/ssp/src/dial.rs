@@ -41,7 +41,7 @@ const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 /// Families to look up, preferred first.
 pub(crate) fn families(strategy: Strategy) -> (Family, Option<Family>) {
     match strategy {
-        Strategy::AsIs | Strategy::PreferIpv6 => (Family::V6, Some(Family::V4)),
+        Strategy::PreferIpv6 => (Family::V6, Some(Family::V4)),
         Strategy::PreferIpv4 => (Family::V4, Some(Family::V6)),
         Strategy::Ipv4Only => (Family::V4, None),
         Strategy::Ipv6Only => (Family::V6, None),

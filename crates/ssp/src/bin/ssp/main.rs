@@ -62,7 +62,6 @@ fn dispatch(out: Out, command: Command) -> Result<(), Failure> {
     match command {
         Command::Run(args) => run(&args.config),
         Command::Check(args) => check(out, &args.config),
-        Command::Format { config, write } => files::format(out, &config.config, write),
         Command::Config(command) => config::dispatch(out, command),
         Command::Probe(args) => probe::command(out, args),
         Command::Doctor { config, no_probe } => doctor::doctor(out, &config.config, !no_probe),

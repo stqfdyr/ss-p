@@ -40,14 +40,6 @@ pub(crate) enum Command {
     Run(ConfigArg),
     /// Validate the configuration
     Check(ConfigArg),
-    /// Print the configuration in one layout, comments kept
-    Format {
-        #[command(flatten)]
-        config: ConfigArg,
-        /// Rewrite the file instead; a change of any value is refused
-        #[arg(short, long)]
-        write: bool,
-    },
     /// Configuration values by key: show, get, set, unset, and what a reload would change
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -259,11 +251,9 @@ pub(crate) enum ConnsAction {
     },
 }
 
-const KEY_HELP: &str = "Key path: tcp.idle_timeout, dns.servers[0]";
-const VALUE_HELP: &str = "A TOML value (5, true, [\"a\", \"b\"]); \
-                          other text is a string (10s). At an index one past the end of an \
-                          array, appended. - reads it from a pipe, keeping a PSK off the \
-                          command line";
+const KEY_HELP: &str = "Key path, such as tcp.idle_timeout";
+const VALUE_HELP: &str = "A TOML value (5, true, [\"a\", \"b\"]); other text is a string (10s). \
+                          - reads it from a pipe, keeping a PSK off the command line";
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
@@ -303,7 +293,7 @@ pub(crate) enum ConfigCommand {
         #[arg(allow_hyphen_values = true, help = VALUE_HELP)]
         value: String,
     },
-    /// Remove a key or an array element from the file, so the default applies; checked as for set
+    /// Remove a key from the file, so the default applies; checked as for set
     Unset {
         #[command(flatten)]
         config: ConfigArg,
@@ -460,8 +450,8 @@ pub(crate) enum TopSort {
     Failed,
 }
 
-/// A Go-style duration of whole seconds: `30m`, `1h`, `24h`; rows start on
-/// whole seconds.
+/// A duration of whole seconds: `30m`, `1h`, `24h`; rows start on whole
+/// seconds.
 fn span(text: &str) -> Result<Duration, String> {
     let span: Span = text.parse()?;
     let span = span.get();
