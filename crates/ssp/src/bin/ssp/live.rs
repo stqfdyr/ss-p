@@ -373,5 +373,6 @@ mod tests {
         ] {
             assert_eq!(span(secs), want);
         }
+        assert_eq!(ago(unix_time() - 7_200), "2h ago");
     }
 }

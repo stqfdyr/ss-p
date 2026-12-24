@@ -732,6 +732,7 @@ fn under_journald_lines_carry_their_priority() {
     server.terminate();
     let text = read(&log);
     assert!(text.contains("<6>INFO serving listen="), "{text}");
+    assert!(text.contains(" udp=true "), "{text}");
     assert!(text.contains("<3>ERROR reload failed"), "{text}");
     assert!(
         text.contains("<3>ERROR reload failed, keeping the running configuration error=\"parse: ")
