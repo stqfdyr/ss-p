@@ -4,7 +4,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::logfmt_value;
+use super::{logfmt_value, visible};
 use crate::config::LogLevel;
 
 /// One event read from the log.
@@ -39,7 +39,8 @@ impl Entry {
         self.time.map(|micros| micros / 1_000_000)
     }
 
-    /// The fields as a text line writes them.
+    /// The fields as a text line writes them; names, which a JSON line may
+    /// spell with any character, are [`visible`].
     #[must_use]
     pub fn logfmt(&self) -> String {
         let mut text = String::new();
@@ -47,7 +48,7 @@ impl Entry {
             if !text.is_empty() {
                 text.push(' ');
             }
-            text.push_str(key);
+            text.push_str(&visible(key));
             text.push('=');
             let _ = logfmt_value(&mut text, value);
         }
@@ -387,5 +388,12 @@ mod tests {
             let entry = parse(&format!("INFO tcp closed {fields}")).unwrap();
             assert_eq!(entry.logfmt(), fields);
         }
+    }
+
+    #[test]
+    fn hidden_characters_in_a_field_name_are_escaped() {
+        let line = serde_json::json!({"level": "warn", "msg": "x", "\u{1b}[2J\u{202e}": "v"});
+        let entry = parse(&line.to_string()).unwrap();
+        assert_eq!(entry.logfmt(), r"\u{1b}[2J\u{202e}=v");
     }
 }
