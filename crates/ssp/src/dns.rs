@@ -13,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-use ring::rand::{SecureRandom, SystemRandom};
 use ssp_dns::{
     Answer, Cache, Family, Lookup, MAX_QUERY_LEN, ResponseError, encode_query, parse_response,
 };
@@ -25,13 +24,15 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
-use crate::{config::DnsConfig, proto::CacheState};
+use crate::{config::DnsConfig, proto::CacheState, random};
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 
 /// Distinct names being queried at once; lookups beyond this fail fast
 /// instead of piling up tasks and sockets.
 const MAX_INFLIGHT: usize = 256;
+/// How often a lookup goes round the servers before it gives up.
+const ROUNDS: usize = 3;
 /// One try at one server; the lookup moves to the next server after it.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Largest UDP answer read: room for any answer to an EDNS0 query
@@ -104,7 +105,6 @@ pub(crate) struct Resolver {
     timeout: Duration,
     cache: RefCell<Cache>,
     inflight: RefCell<HashMap<Key, watch::Receiver<Shared>>>,
-    rng: SystemRandom,
 }
 
 impl std::fmt::Debug for Resolver {
@@ -122,7 +122,6 @@ impl Resolver {
             timeout: config.timeout.get(),
             cache: RefCell::new(Cache::new(config.cache())),
             inflight: RefCell::new(HashMap::new()),
-            rng: SystemRandom::new(),
         }
     }
 
@@ -241,13 +240,18 @@ impl Resolver {
     async fn query(&self, name: &str, family: Family) -> Result<Answer, LookupError> {
         let mut query = [0u8; MAX_QUERY_LEN];
         let mut id = [0u8; 2];
-        self.rng.fill(&mut id).map_err(|_| LookupError::Failed)?;
+        random::fill(&mut id).map_err(|_| LookupError::Failed)?;
         let id = u16::from_ne_bytes(id);
         let len = encode_query(id, name, family, &mut query).ok_or(LookupError::NotFound)?;
         let query = &query[..len];
         let deadline = Instant::now() + self.timeout;
         let mut timed_out = false;
-        for &server in self.servers.iter().cycle().take(self.servers.len() * 3) {
+        for &server in self
+            .servers
+            .iter()
+            .cycle()
+            .take(self.servers.len() * ROUNDS)
+        {
             let now = Instant::now();
             if now >= deadline {
                 break;

@@ -7,11 +7,13 @@ mod conns;
 mod control;
 mod dial;
 mod dns;
+mod in_order;
 pub mod keys;
 pub mod logging;
 mod notify;
 mod outbound;
 pub mod proto;
+pub mod random;
 mod reload;
 #[cfg(test)]
 mod scratch;
@@ -20,6 +22,7 @@ mod state;
 mod stats;
 mod target;
 mod tcp;
+pub mod time;
 mod udp;
 
 pub use outbound::is_forbidden;

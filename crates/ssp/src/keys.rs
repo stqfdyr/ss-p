@@ -8,6 +8,8 @@ use std::{fmt, fmt::Write as _, str::FromStr};
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
+use crate::config::LogLevel;
+
 /// `a.b.c`, each part a bare key (letters, digits, `_`, `-`). An array is one
 /// value: no path leads into it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,23 +79,14 @@ pub struct Effective {
 }
 
 impl Effective {
-    /// `value` in force at the table key `path` instead of the
-    /// configuration's: neither it nor a section holding it is a default
-    /// any more. Nothing happens where a section is not a table.
-    pub fn overlay(&mut self, path: &[&str], value: toml::Value) {
-        let Some((last, sections)) = path.split_last() else {
-            return;
-        };
-        let mut table = &mut self.config;
-        for section in sections {
-            let Some(toml::Value::Table(inner)) = table.get_mut(*section) else {
-                return;
-            };
-            table = inner;
+    /// `level` in force instead of the configuration's `log.level`:
+    /// neither it nor its section is a default any more.
+    pub fn set_log_level(&mut self, level: LogLevel) {
+        if let Some(toml::Value::Table(log)) = self.config.get_mut("log") {
+            log.insert("level".to_owned(), level.name().into());
+            self.defaults
+                .retain(|key| key != "log" && key != "log.level");
         }
-        table.insert((*last).to_owned(), value);
-        self.defaults
-            .retain(|key| !(1..=path.len()).any(|n| *key == path[..n].join(".")));
     }
 }
 
@@ -483,8 +476,6 @@ pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
 
     fn key(text: &str) -> KeyPath {
@@ -549,7 +540,7 @@ mod tests {
         assert!(values.defaults.contains(&"dns".to_owned()));
         // A value put in force over it: neither it nor its section is.
         let mut overlaid = values.clone();
-        overlaid.overlay(&["log", "level"], "warn".into());
+        overlaid.set_log_level(LogLevel::Warn);
         assert_eq!(overlaid.config["log"]["level"].as_str(), Some("warn"));
         assert_eq!(
             Vec::from_iter(values.defaults.iter().filter(|k| k.starts_with("log"))),
@@ -560,9 +551,6 @@ mod tests {
             ["log.access", "log.format"]
         );
         assert_eq!(overlaid.defaults.len(), values.defaults.len() - 2);
-        overlaid.overlay(&["psk", "x"], 1.into());
-        overlaid.overlay(&[], 1.into());
-        assert_eq!(overlaid.config["psk"], values.config["psk"]);
         let revealed = effective(MINIMAL, true).unwrap();
         assert_eq!(
             revealed.config["psk"].as_str(),

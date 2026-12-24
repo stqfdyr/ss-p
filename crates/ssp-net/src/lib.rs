@@ -2,7 +2,10 @@
 //!
 //! The only crate allowed to contain `unsafe`; every block states why it is sound.
 //! Functions return std sockets in non-blocking mode, ready for any async runtime.
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "raw socket options; every block says why it is sound"
+)]
 
 use std::{
     io,

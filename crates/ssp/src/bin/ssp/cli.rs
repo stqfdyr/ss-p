@@ -3,10 +3,15 @@
 use std::{path::PathBuf, sync::OnceLock, time::Duration};
 
 use clap::{
-    Args, CommandFactory as _, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser,
+    Args, CommandFactory as _, Parser, Subcommand, ValueEnum,
+    builder::{PossibleValuesParser, TypedValueParser},
 };
 use ss2022::Method;
-use ssp::{config::Span, logging::read};
+use ssp::{
+    config::{LogLevel, Span},
+    logging::read,
+    time::since_epoch,
+};
 
 /// Where systemd and `dist/ssp.service` keep the configuration.
 pub(crate) const DEFAULT_CONFIG: &str = "/etc/ssp/config.toml";
@@ -333,8 +338,8 @@ pub(crate) enum LogCommand {
         #[command(flatten)]
         control: ControlArgs,
         /// New level; none shows the current one
-        #[arg(value_parser = ["error", "warn", "info", "debug", "trace"])]
-        level: Option<String>,
+        #[arg(value_parser = named(LogLevel::ALL.map(LogLevel::name), LogLevel::from_name))]
+        level: Option<LogLevel>,
     },
     /// Traffic over time from the stats lines: connections, bytes, connect times, rejections, restarts
     ///
@@ -450,6 +455,14 @@ pub(crate) enum TopSort {
     Failed,
 }
 
+/// One of `names`, all of which `parse` knows.
+fn named<T: Clone + Send + Sync + 'static, const N: usize>(
+    names: [&'static str; N],
+    parse: fn(&str) -> Option<T>,
+) -> impl TypedValueParser<Value = T> {
+    PossibleValuesParser::new(names).try_map(move |name| parse(&name).ok_or("unknown name"))
+}
+
 /// A duration of whole seconds: `30m`, `1h`, `24h`; rows start on whole
 /// seconds.
 fn span(text: &str) -> Result<Duration, String> {
@@ -464,10 +477,7 @@ fn span(text: &str) -> Result<Duration, String> {
 /// Unix microseconds: a duration before now, or a UTC time.
 fn when(text: &str) -> Result<u64, String> {
     if let Ok(ago) = text.parse::<Span>() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?;
-        let at = now.saturating_sub(ago.get());
+        let at = since_epoch().saturating_sub(ago.get());
         return Ok(u64::try_from(at.as_micros()).unwrap_or(u64::MAX));
     }
     read::parse_time(text).ok_or_else(|| {
@@ -483,9 +493,9 @@ pub(crate) enum GenerateCommand {
         /// Method the key is for; its length follows
         #[arg(
             default_value = Method::Aes128Gcm.name(),
-            value_parser = PossibleValuesParser::new(Method::ALL.map(Method::name))
+            value_parser = named(Method::ALL.map(Method::name), Method::from_name)
         )]
-        method: String,
+        method: Method,
     },
 }
 

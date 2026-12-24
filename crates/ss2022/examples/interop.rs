@@ -8,7 +8,11 @@
 //!
 //! Usage: `cargo run --release --example interop -- <dir holding ssserver and sslocal> [--ssp <binary>]`
 
-#![allow(clippy::print_stdout, clippy::print_stderr)]
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "a command-line tool"
+)]
 
 use std::{
     collections::{HashMap, hash_map::Entry},

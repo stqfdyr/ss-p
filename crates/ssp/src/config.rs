@@ -8,12 +8,11 @@ use std::{
     net::{IpAddr, SocketAddr},
     ops::RangeInclusive,
     path::{Path, PathBuf},
-    str::FromStr,
     time::Duration,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use ss2022::{Method, Psk};
+use ss2022::{Method, Psk, PskError};
 use ssp_dns::{CacheConfig, Family};
 
 pub use self::span::Span;
@@ -27,6 +26,8 @@ pub enum ConfigError {
     },
     #[error("parse: {0}")]
     Parse(#[from] toml::de::Error),
+    #[error("psk: {0}")]
+    Psk(#[from] PskError),
     #[error("{0}")]
     Invalid(String),
 }
@@ -37,6 +38,8 @@ pub struct Config {
     /// Each address serves TCP and UDP.
     pub listen: Vec<SocketAddr>,
     pub psk: Psk,
+    /// The file the PSK came from; none when it is in the configuration.
+    pub psk_file: Option<PathBuf>,
     pub tcp: TcpConfig,
     pub udp: UdpConfig,
     pub limits: Limits,
@@ -434,22 +437,17 @@ impl LogLevel {
             Self::Trace => "trace",
         }
     }
+
+    /// The level called `name`, as [`LogLevel::name`] spells it.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.name() == name)
+    }
 }
 
 impl fmt::Display for LogLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
-    }
-}
-
-impl FromStr for LogLevel {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, String> {
-        Self::ALL
-            .into_iter()
-            .find(|l| l.name() == s)
-            .ok_or_else(|| format!("log level {s:?}: use error, warn, info, debug or trace"))
     }
 }
 
@@ -492,13 +490,11 @@ struct ControlOnly {
 /// Valid configuration text, as [`Config::check`] found it.
 #[derive(Debug)]
 pub struct Checked {
-    /// Holds a stand-in key when `key_checked` is false: not for serving.
+    /// Holds a stand-in key when `key_unread` is set: not for serving.
     pub config: Config,
-    /// An unreadable PSK file.
-    pub warnings: Vec<String>,
-    /// The key was read and checked against `method`: false when
-    /// `psk_file` could not be read, and then neither were checked.
-    pub key_checked: bool,
+    /// Why `psk_file` could not be read; neither it nor whether it fits
+    /// `method` was then checked.
+    pub key_unread: Option<String>,
 }
 
 /// Every key that has a default, with its default. Keys without one
@@ -507,17 +503,16 @@ pub struct Checked {
 /// # Errors
 /// A section does not serialize; a bug.
 pub(crate) fn defaults() -> Result<toml::Table, String> {
-    fn section(value: impl Serialize) -> Result<toml::Value, String> {
-        toml::Value::try_from(value).map_err(|e| format!("default values: {e}"))
+    #[derive(Default, Serialize)]
+    struct Sections {
+        tcp: TcpConfig,
+        udp: UdpConfig,
+        limits: Limits,
+        log: LogConfig,
+        dns: DnsConfig,
+        outbound: OutboundConfig,
     }
-    let mut table = toml::Table::new();
-    table.insert("tcp".into(), section(TcpConfig::default())?);
-    table.insert("udp".into(), section(UdpConfig::default())?);
-    table.insert("limits".into(), section(Limits::default())?);
-    table.insert("log".into(), section(LogConfig::default())?);
-    table.insert("dns".into(), section(DnsConfig::default())?);
-    table.insert("outbound".into(), section(OutboundConfig::default())?);
-    Ok(table)
+    toml::Table::try_from(Sections::default()).map_err(|e| format!("default values: {e}"))
 }
 
 /// Configuration text. `Debug` gives only its length: an inline PSK is
@@ -566,85 +561,103 @@ impl Config {
     /// # Errors
     /// The PSK file cannot be read, or the content is invalid.
     pub fn parse(text: &str, base: &Path) -> Result<Self, ConfigError> {
-        Self::build(text, base, false).map(|(config, _)| config)
+        let raw = RawConfig::parse(text)?;
+        let psk = raw.psk(base)?;
+        raw.validate(psk, text, base)
     }
 
     /// Validates configuration text for the file at `path` as `load`
     /// would, except that a `psk_file` this process cannot read (one only
-    /// the service can, say) is a warning: the rest is checked with a
-    /// stand-in key, and [`Checked::key_checked`] is false.
+    /// the service can, say) is no error: the rest is checked with a
+    /// stand-in key, and [`Checked::key_unread`] says why.
     ///
     /// # Errors
     /// The content is invalid.
     pub fn check(text: &str, path: &Path) -> Result<Checked, ConfigError> {
-        let (config, unread) = Self::build(text, base_of(path), true)?;
-        let key_checked = unread.is_none();
+        let base = base_of(path);
+        let raw = RawConfig::parse(text)?;
+        let (psk, key_unread) = match raw.psk(base) {
+            Ok(psk) => (psk, None),
+            Err(e @ ConfigError::Read { .. }) => (
+                raw.stand_in_psk()?,
+                Some(format!("psk_file: {e}; the key is not checked")),
+            ),
+            Err(e) => return Err(e),
+        };
         Ok(Checked {
-            config,
-            warnings: Vec::from_iter(unread),
-            key_checked,
+            config: raw.validate(psk, text, base)?,
+            key_unread,
+        })
+    }
+}
+
+impl RawConfig {
+    fn parse(text: &str) -> Result<Self, ConfigError> {
+        let raw: Self = toml::from_str(text)?;
+        check_listen(&raw.listen).map_err(ConfigError::Invalid)?;
+        Ok(raw)
+    }
+
+    fn method(&self) -> Result<Method, ConfigError> {
+        Method::from_name(&self.method).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "method {:?}: use {}",
+                self.method,
+                Method::ALL.map(Method::name).join(" or ")
+            ))
         })
     }
 
-    /// `parse`, and with `lenient` a warning in place of an unreadable
-    /// `psk_file`.
-    fn build(
-        text: &str,
-        base: &Path,
-        lenient: bool,
-    ) -> Result<(Self, Option<String>), ConfigError> {
-        let raw: RawConfig = toml::from_str(text)?;
-        let invalid = ConfigError::Invalid;
-        check_listen(&raw.listen).map_err(invalid)?;
-        let Some(method) = Method::from_name(&raw.method) else {
-            return Err(invalid(format!(
-                "method {:?}: use {}",
-                raw.method,
-                Method::ALL.map(Method::name).join(" or ")
-            )));
-        };
-        let mut unread = None;
-        let encoded = match (raw.psk, raw.psk_file) {
+    /// The key, from the text or from the file it names.
+    fn psk(&self, base: &Path) -> Result<Psk, ConfigError> {
+        let method = self.method()?;
+        let read;
+        let encoded = match (&self.psk, &self.psk_file) {
             (Some(psk), None) => psk,
             (None, Some(file)) => {
                 let path = base.join(file);
-                match read_psk_file(&path).map_err(|source| ConfigError::Read {
+                read = read_psk_file(&path).map_err(|source| ConfigError::Read {
                     path: path.display().to_string(),
                     source,
-                }) {
-                    Ok(encoded) => encoded,
-                    Err(e) if lenient => {
-                        unread = Some(format!("psk_file: {e}; the key is not checked"));
-                        base64::Engine::encode(
-                            &base64::engine::general_purpose::STANDARD,
-                            vec![0; method.key_len()],
-                        )
-                    }
-                    Err(e) => return Err(e),
-                }
+                })?;
+                &read
             }
-            _ => return Err(invalid("set exactly one of psk and psk_file".into())),
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "set exactly one of psk and psk_file".into(),
+                ));
+            }
         };
-        let psk =
-            Psk::from_base64(method, encoded.trim()).map_err(|e| invalid(format!("psk: {e}")))?;
-        raw.tcp.check().map_err(invalid)?;
-        raw.udp.check().map_err(invalid)?;
-        raw.limits.check(raw.udp.enabled).map_err(invalid)?;
-        raw.dns.check().map_err(invalid)?;
-        let config = Self {
-            listen: raw.listen,
+        Ok(Psk::from_base64(method, encoded.trim())?)
+    }
+
+    /// A key that fits `method`, to check the rest with.
+    fn stand_in_psk(&self) -> Result<Psk, ConfigError> {
+        let method = self.method()?;
+        Ok(Psk::new(method, &[0; 32][..method.key_len()])?)
+    }
+
+    /// The configuration, its sections checked.
+    fn validate(self, psk: Psk, text: &str, base: &Path) -> Result<Config, ConfigError> {
+        let invalid = ConfigError::Invalid;
+        self.tcp.check().map_err(invalid)?;
+        self.udp.check().map_err(invalid)?;
+        self.limits.check(self.udp.enabled).map_err(invalid)?;
+        self.dns.check().map_err(invalid)?;
+        Ok(Config {
+            listen: self.listen,
             psk,
-            tcp: raw.tcp,
-            udp: raw.udp,
-            limits: raw.limits,
-            log: raw.log,
-            dns: raw.dns,
-            outbound: raw.outbound,
-            control: raw.control.socket.map(|s| base.join(s)),
+            psk_file: self.psk_file.map(|file| base.join(file)),
+            tcp: self.tcp,
+            udp: self.udp,
+            limits: self.limits,
+            log: self.log,
+            dns: self.dns,
+            outbound: self.outbound,
+            control: self.control.socket.map(|s| base.join(s)),
             source: None,
             text: Text(text.into()),
-        };
-        Ok((config, unread))
+        })
     }
 }
 
@@ -787,12 +800,10 @@ mod tests {
         let text =
             "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-256-gcm\"\npsk_file = \"psk\"\n";
         let checked = Config::check(text, path).unwrap();
-        assert!(!checked.key_checked);
-        let warnings = checked.warnings;
-        assert_eq!(warnings.len(), 1);
+        let unread = checked.key_unread.unwrap();
         assert!(
-            warnings[0].starts_with("psk_file: read /nonexistent/psk:"),
-            "{warnings:?}"
+            unread.starts_with("psk_file: read /nonexistent/psk:"),
+            "{unread}"
         );
         assert!(Config::check(&format!("{text}[tcp]\nkeepalive = \"1ms\"\n"), path).is_err());
         assert!(Config::parse(text, Path::new("/nonexistent")).is_err());
@@ -835,7 +846,7 @@ mod tests {
             "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-256-gcm\"\npsk = \"{PSK16}\"\n"
         ))
         .unwrap_err();
-        assert!(matches!(err, ConfigError::Invalid(_)), "{err}");
+        assert!(matches!(err, ConfigError::Psk(_)), "{err}");
     }
 
     #[test]

@@ -16,7 +16,6 @@ use std::{path::Path, process::ExitCode};
 
 use base64::Engine as _;
 use clap::{FromArgMatches as _, error::ErrorKind};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 use ss2022::Method;
 use ssp::{
@@ -24,6 +23,7 @@ use ssp::{
     config::{Config, ConfigError},
     logging,
     proto::IpFamily,
+    random,
 };
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::info;
@@ -101,7 +101,7 @@ fn dispatch(out: Out, command: Command) -> Result<(), Failure> {
         }
         Command::Dns(DnsCommand::Flush(control)) => live::dns_flush(out, &control),
         Command::Log(command) => logs::dispatch(out, command),
-        Command::Generate(GenerateCommand::Psk { method }) => generate_psk(out, &method),
+        Command::Generate(GenerateCommand::Psk { method }) => generate_psk(out, method),
         Command::Version => {
             #[derive(Serialize)]
             struct Version {
@@ -151,10 +151,8 @@ pub(crate) fn config_hint(e: &std::io::Error) -> &'static str {
 
 /// `ssp check`: runs as `ExecStartPre`, whose output goes to the journal.
 fn check(out: Out, path: &Path) -> Result<(), Failure> {
-    #[derive(Serialize)]
-    struct Checked {}
     load(path)?;
-    out.emit(&Checked {}, |_| "ok\n".to_owned())
+    out.emit(&serde_json::json!({}), |_| "ok\n".to_owned())
 }
 
 /// The fields of `value`, to go with an error; empty if it is not an object.
@@ -165,21 +163,18 @@ pub(crate) fn detail<T: Serialize>(value: &T) -> serde_json::Map<String, serde_j
     }
 }
 
-fn generate_psk(out: Out, method: &str) -> Result<(), Failure> {
+fn generate_psk(out: Out, method: Method) -> Result<(), Failure> {
     #[derive(Serialize)]
-    struct Generated<'a> {
-        method: &'a str,
+    struct Generated {
+        method: &'static str,
         psk: String,
     }
-    let parsed = Method::from_name(method).ok_or_else(|| format!("unknown method {method:?}"))?;
     let mut key = [0u8; 32];
-    let key = &mut key[..parsed.key_len()];
-    SystemRandom::new()
-        .fill(key)
-        .map_err(|_| "system random number generator failed")?;
+    let key = &mut key[..method.key_len()];
+    random::fill(key).map_err(|e| e.to_string())?;
     out.emit(
         &Generated {
-            method,
+            method: method.name(),
             psk: base64::engine::general_purpose::STANDARD.encode(key),
         },
         |g| format!("{}\n", g.psk),
@@ -222,6 +217,6 @@ fn run(path: &Path) -> Result<(), Failure> {
 async fn on_hangup(mut hup: Signal, reloader: Reloader) {
     while hup.recv().await.is_some() {
         info!("SIGHUP: reloading");
-        let _ = reloader.reload_from_disk().await;
+        let _ = reloader.reload().await;
     }
 }

@@ -1,6 +1,6 @@
 //! Commands that ask the running server, over its control socket.
 
-use std::{fmt::Write as _, path::PathBuf, time::SystemTime};
+use std::{fmt::Write as _, path::PathBuf};
 
 use serde::Serialize;
 use ssp::{
@@ -10,11 +10,12 @@ use ssp::{
         Closed, ConnInfo, Conns, DnsAnswer, DnsFlushed, IpFamily, LogLevels, MAX_CLOSE_IDS,
         Request, Status, Transport,
     },
+    time::unix_time,
 };
 
 use crate::{
     cli::{ConnFilter, ConnOrder, ControlArgs},
-    out::{Failure, Out},
+    out::{Failure, Out, join, size},
 };
 
 /// The control socket: given with -s, or named by the configuration.
@@ -49,13 +50,6 @@ pub(crate) fn status(out: Out, args: &ControlArgs) -> Result<(), Failure> {
 }
 
 fn status_text(s: &Status) -> String {
-    let join = |addrs: &[std::net::SocketAddr]| {
-        addrs
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
     let mut text = String::new();
     let _ = write!(text, "version {}", s.version);
     if let Some(commit) = &s.commit {
@@ -64,7 +58,7 @@ fn status_text(s: &Status) -> String {
     text.push('\n');
     let _ = write!(text, "pid {} uptime {}s", s.pid, s.uptime_secs);
     if let Some(rss) = s.rss_bytes {
-        let _ = write!(text, " rss {}", mebibytes(rss));
+        let _ = write!(text, " rss {}", size(rss));
     }
     text.push('\n');
     if let Some(config) = &s.config {
@@ -77,20 +71,15 @@ fn status_text(s: &Status) -> String {
         (Some(at), Some(e)) => writeln!(text, "reloads {}, last {} failed: {e}", r.count, ago(at)),
     };
     let _ = writeln!(text, "log {}", s.log_level);
-    let _ = writeln!(text, "listen {}", join(&s.listen));
+    let _ = writeln!(text, "listen {}", join(&s.listen, " "));
     let _ = writeln!(
         text,
         "tcp open={} accepted={} rejected: {} unreached: {}",
         s.tcp.open, s.tcp.accepted, s.tcp.rejected, s.tcp.unreached
     );
     if !s.tcp.congestion.is_empty() {
-        let counts: Vec<String> = s
-            .tcp
-            .congestion
-            .iter()
-            .map(|(cc, n)| format!("{cc}={n}"))
-            .collect();
-        let _ = writeln!(text, "tcp cc {}", counts.join(" "));
+        let counts = s.tcp.congestion.iter().map(|(cc, n)| format!("{cc}={n}"));
+        let _ = writeln!(text, "tcp cc {}", join(counts, " "));
     }
     let _ = writeln!(
         text,
@@ -105,7 +94,7 @@ fn status_text(s: &Status) -> String {
         "limits connections={} udp_sessions={} salts={}",
         l.max_connections, l.max_udp_sessions, l.salt_pool
     );
-    let _ = writeln!(text, "dns {}", join(&s.dns));
+    let _ = writeln!(text, "dns {}", join(&s.dns, " "));
     text
 }
 
@@ -195,10 +184,7 @@ pub(crate) fn close(
         if ids.is_empty() {
             return "none".to_owned();
         }
-        ids.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" ")
+        join(ids, " ")
     };
     let mut closed = Closed {
         closed: Vec::new(),
@@ -277,11 +263,7 @@ pub(crate) fn dns_lookup(
             let found = if f.addrs.is_empty() {
                 f.error.clone().unwrap_or_else(|| "no address".to_owned())
             } else {
-                f.addrs
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                join(&f.addrs, " ")
             };
             let _ = writeln!(text, "{record:<4} {found} (cache: {})", f.cache);
         }
@@ -300,11 +282,11 @@ pub(crate) fn dns_flush(out: Out, args: &ControlArgs) -> Result<(), Failure> {
     })
 }
 
-pub(crate) fn log_level(out: Out, args: &ControlArgs, level: Option<&str>) -> Result<(), Failure> {
-    let level = level
-        .map(str::parse::<LogLevel>)
-        .transpose()
-        .map_err(Failure::Usage)?;
+pub(crate) fn log_level(
+    out: Out,
+    args: &ControlArgs,
+    level: Option<LogLevel>,
+) -> Result<(), Failure> {
     let levels: LogLevels = ask(args, &Request::LogLevel { level })?;
     out.emit(&levels, |l| {
         if l.level == l.configured {
@@ -318,21 +300,9 @@ pub(crate) fn log_level(out: Out, args: &ControlArgs, level: Option<&str>) -> Re
     })
 }
 
-/// Bytes as MiB with one decimal.
-fn mebibytes(bytes: u64) -> String {
-    let tenths = bytes.saturating_mul(10).saturating_add(1 << 19) / (1 << 20);
-    format!("{}.{} MiB", tenths / 10, tenths % 10)
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// `3h ago` for a past unix time.
 fn ago(at: u64) -> String {
-    format!("{} ago", span(unix_now().saturating_sub(at)))
+    format!("{} ago", span(unix_time().saturating_sub(at)))
 }
 
 /// Whole seconds in the largest unit that keeps the count at least one.
@@ -391,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn spans_and_sizes_read_naturally() {
+    fn spans_read_naturally() {
         for (secs, want) in [
             (0, "0s"),
             (59, "59s"),
@@ -403,7 +373,5 @@ mod tests {
         ] {
             assert_eq!(span(secs), want);
         }
-        assert_eq!(mebibytes(0), "0.0 MiB");
-        assert_eq!(mebibytes(2_516_582), "2.4 MiB");
     }
 }

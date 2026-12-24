@@ -1,29 +1,20 @@
-//! Handing new configurations to a running server.
+//! Asking a running server to read its configuration file again.
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::config::Config;
+/// Where the outcome of a reload goes.
+pub(crate) type Reply = oneshot::Sender<Result<(), String>>;
 
-type Reply = oneshot::Sender<Result<(), String>>;
-
-#[derive(Debug)]
-pub(crate) enum Request {
-    /// Apply this configuration.
-    Apply(Box<Config>, Reply),
-    /// Load the file the running configuration came from, and apply it.
-    Load(Reply),
-}
-
-/// Hands new configurations to a running server.
+/// Asks a running server to reload.
 #[derive(Debug, Clone)]
-pub struct Reloader(mpsc::UnboundedSender<Request>);
+pub struct Reloader(mpsc::UnboundedSender<Reply>);
 
 /// The serving end of a [`Reloader`].
 #[derive(Debug)]
 pub struct Reloads {
-    rx: mpsc::UnboundedReceiver<Request>,
+    rx: mpsc::UnboundedReceiver<Reply>,
     /// For the control socket's own [`Reloader`].
-    tx: mpsc::UnboundedSender<Request>,
+    tx: mpsc::UnboundedSender<Reply>,
 }
 
 /// A connected [`Reloader`] and [`Reloads`].
@@ -40,35 +31,23 @@ impl Reloads {
     }
 
     /// The next request; never `None`, since `self` can send too.
-    pub(crate) async fn recv(&mut self) -> Option<Request> {
+    pub(crate) async fn recv(&mut self) -> Option<Reply> {
         self.rx.recv().await
     }
 }
 
 impl Reloader {
-    /// Switches the running server to `config`: all of it, or on error none
-    /// of it. Open connections and UDP sessions carry on.
+    /// Has the server read the file its configuration came from and switch
+    /// to it: all of it, or on error none of it. Open connections and UDP
+    /// sessions carry on.
     ///
     /// # Errors
-    /// A new listen address could not be bound, no DNS server is known, or
-    /// the server is not running.
-    pub async fn reload(&self, config: Config) -> Result<(), String> {
-        self.send(|reply| Request::Apply(Box::new(config), reply))
-            .await
-    }
-
-    /// Reads the configuration file again and applies it, as SIGHUP does.
-    ///
-    /// # Errors
-    /// The file is invalid, or as for [`Reloader::reload`].
-    pub async fn reload_from_disk(&self) -> Result<(), String> {
-        self.send(Request::Load).await
-    }
-
-    async fn send(&self, request: impl FnOnce(Reply) -> Request) -> Result<(), String> {
+    /// The file is invalid, a new listen address could not be bound, no DNS
+    /// server is known, or the server is not running.
+    pub async fn reload(&self) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         let stopped = || "server is not running".to_owned();
-        self.0.send(request(tx)).map_err(|_| stopped())?;
+        self.0.send(tx).map_err(|_| stopped())?;
         rx.await.map_err(|_| stopped())?
     }
 }

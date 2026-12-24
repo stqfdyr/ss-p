@@ -7,9 +7,9 @@ use std::{
 };
 
 use serde::Serialize;
-use ssp::logging::{read, visible};
+use ssp::logging::visible;
 
-use super::{host_of, source::entries};
+use super::{Seen, host_of, source::entries, when};
 use crate::{
     cli::LogSource,
     out::{Failure, Out},
@@ -25,9 +25,8 @@ struct Row {
     net: &'static str,
     reason: String,
     count: u64,
-    /// Unix seconds.
-    first: Option<u64>,
-    last: Option<u64>,
+    #[serde(flatten)]
+    seen: Seen,
     /// The range of timestamp skews, in seconds: the client's clock minus
     /// the server's.
     skew_min: Option<i64>,
@@ -70,7 +69,7 @@ pub(super) fn rejects(out: Out, source: &LogSource, limit: usize) -> Result<(), 
         unlogged += entry.number("unlogged").unwrap_or(0);
         let client = entry.get("peer").map_or_else(|| "-".to_owned(), client_of);
         let reason = entry.get("reason").unwrap_or("-").to_owned();
-        let time = entry.time.map(|t| t / 1_000_000);
+        let time = entry.secs();
         let row = rows
             .entry((client.clone(), net, reason.clone()))
             .or_insert_with(|| Row {
@@ -78,8 +77,7 @@ pub(super) fn rejects(out: Out, source: &LogSource, limit: usize) -> Result<(), 
                 net,
                 reason,
                 count: 0,
-                first: time,
-                last: time,
+                seen: Seen::default(),
                 skew_min: None,
                 skew_max: None,
                 headers: None,
@@ -87,12 +85,7 @@ pub(super) fn rejects(out: Out, source: &LogSource, limit: usize) -> Result<(), 
                 dated: 0,
             });
         row.count += 1;
-        // Files may hold lines out of order, such as two hosts' logs joined.
-        row.first = match (row.first, time) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        row.last = row.last.max(time);
+        row.seen.add(time);
         if let Some(skew) = entry.get("skew_s").and_then(|s| s.parse::<i64>().ok()) {
             row.skew_min = Some(row.skew_min.map_or(skew, |m| m.min(skew)));
             row.skew_max = Some(row.skew_max.map_or(skew, |m| m.max(skew)));
@@ -112,8 +105,8 @@ pub(super) fn rejects(out: Out, source: &LogSource, limit: usize) -> Result<(), 
         row.headers = (row.dated == row.count).then_some(row.made_at.len());
     }
     rows.sort_by(|a, b| {
-        (b.count, b.last)
-            .cmp(&(a.count, a.last))
+        (b.count, b.seen.last)
+            .cmp(&(a.count, a.seen.last))
             .then_with(|| (&a.client, a.net, &a.reason).cmp(&(&b.client, b.net, &b.reason)))
     });
     rows.truncate(limit);
@@ -150,8 +143,7 @@ fn text(report: &Report) -> String {
             row.count,
             row.headers
                 .map_or_else(|| "-".to_owned(), |n| n.to_string()),
-            row.last
-                .map_or_else(|| "-".to_owned(), |t| read::format_time(t * 1_000_000)),
+            when(row.seen.last),
         );
     }
     let _ = write!(text, "{} lines", report.lines);

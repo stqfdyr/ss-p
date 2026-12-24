@@ -8,7 +8,8 @@ mod source;
 mod stats;
 mod top;
 
-use ssp::logging::read::Entry;
+use serde::Serialize;
+use ssp::logging::read::{self, Entry};
 
 use crate::{
     cli::LogCommand,
@@ -24,7 +25,7 @@ const SERVING: &str = "serving";
 
 pub(crate) fn dispatch(out: Out, command: LogCommand) -> Result<(), Failure> {
     match command {
-        LogCommand::Level { control, level } => live::log_level(out, &control, level.as_deref()),
+        LogCommand::Level { control, level } => live::log_level(out, &control, level),
         LogCommand::Stats { source, every } => stats::stats(out, &source, every),
         LogCommand::Top {
             source,
@@ -41,22 +42,6 @@ pub(crate) fn dispatch(out: Out, command: LogCommand) -> Result<(), Failure> {
         } => conns::conns(out, &source, &filter, udp, limit),
         LogCommand::Errors { source } => errors::errors(out, &source),
         LogCommand::Rejects { source, limit } => rejects::rejects(out, &source, limit),
-    }
-}
-
-/// Bytes in the largest binary unit that keeps a whole part.
-fn size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut unit = 0;
-    let mut scaled = u128::from(bytes) * 10;
-    while scaled >= 10 * 1024 && unit < UNITS.len() - 1 {
-        scaled /= 1024;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{}.{} {}", scaled / 10, scaled % 10, UNITS[unit])
     }
 }
 
@@ -77,6 +62,32 @@ fn host_of(address: &str) -> &str {
         .unwrap_or(host)
 }
 
+/// When the first and the last line of a group were written, in Unix
+/// seconds. Files may hold lines out of order, such as two hosts' logs joined.
+#[derive(Debug, Default, Serialize)]
+struct Seen {
+    first: Option<u64>,
+    last: Option<u64>,
+}
+
+impl Seen {
+    /// Takes in a line written at `time`; whether none so far is later.
+    fn add(&mut self, time: Option<u64>) -> bool {
+        self.first = match (self.first, time) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let latest = time >= self.last;
+        self.last = self.last.max(time);
+        latest
+    }
+}
+
+/// Unix seconds as a table shows them.
+fn when(secs: Option<u64>) -> String {
+    secs.map_or_else(|| "-".to_owned(), read::format_time)
+}
+
 fn no_records(msg: &str) -> String {
     format!("no {msg} records in range: the server writes them with [log] access = true\n")
 }
@@ -86,13 +97,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sizes_keep_a_whole_part() {
-        assert_eq!(size(0), "0 B");
-        assert_eq!(size(1023), "1023 B");
-        assert_eq!(size(1024), "1.0 KiB");
-        assert_eq!(size(1536), "1.5 KiB");
-        assert_eq!(size(3_843_753_144), "3.5 GiB");
-        assert_eq!(size(u64::MAX), "16777215.9 TiB");
+    fn lines_out_of_order_keep_the_first_and_the_last() {
+        let mut seen = Seen::default();
+        let latest = [None, Some(5), Some(3), None, Some(9), Some(9)].map(|t| seen.add(t));
+        assert_eq!(latest, [true, true, false, false, true, true]);
+        assert_eq!((seen.first, seen.last), (Some(3), Some(9)));
     }
 
     #[test]

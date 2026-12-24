@@ -27,7 +27,6 @@ fn aead_key(method: Method, key: &[u8]) -> LessSafeKey {
         Method::Aes256Gcm => &AES_256_GCM,
     };
     // The key length always matches the algorithm: both come from `method`.
-    #[allow(clippy::expect_used)]
     LessSafeKey::new(UnboundKey::new(algorithm, key).expect("key length matches the method"))
 }
 
@@ -41,7 +40,6 @@ fn subkey(psk: &Psk, salt: &[u8]) -> LessSafeKey {
 fn seal_with(key: &LessSafeKey, nonce: [u8; 12], buf: &mut [u8]) {
     let (body, tag_space) = buf.split_at_mut(buf.len() - TAG_LEN);
     // Sealing only fails for inputs longer than 2^36 bytes; chunks are at most 64 KiB.
-    #[allow(clippy::expect_used)]
     let tag = key
         .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), body)
         .expect("AES-GCM input within limits");
@@ -104,8 +102,6 @@ impl std::fmt::Debug for StreamCipher {
 
 /// AES block cipher keyed with the PSK, for the 16-byte UDP separate header
 /// (SIP022 3.2.1). Key schedule is computed once.
-// One instance per server; boxing would only add an indirection per packet.
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum HeaderCipher {
     Aes128(aes::Aes128),
     Aes256(aes::Aes256),
@@ -115,7 +111,6 @@ impl HeaderCipher {
     pub(crate) fn new(psk: &Psk) -> Self {
         let key = psk.as_bytes();
         // Psk guarantees the key length of its method.
-        #[allow(clippy::expect_used)]
         match psk.method() {
             Method::Aes128Gcm => {
                 Self::Aes128(aes::Aes128::new_from_slice(key).expect("16-byte key"))

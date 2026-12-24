@@ -3,33 +3,16 @@
 use std::{collections::VecDeque, fmt::Write as _, net::IpAddr, time::Duration};
 
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
-use ssp::logging::{
-    read::{self, Entry},
-    visible,
-};
+use ssp::logging::{read::Entry, visible};
 
-use super::{TCP_CLOSED, UDP_ROUTED, failed, host_of, no_records, size, source::entries};
+use super::{TCP_CLOSED, UDP_ROUTED, failed, host_of, no_records, source::entries, when};
 use crate::{
     cli::{LogSource, RecordFilter},
-    out::{Failure, Out},
+    out::{Failure, Out, size},
 };
 
 /// Fields that hold whole numbers, written as numbers in `--json` output.
-const NUMERIC: &[&str] = &[
-    "id",
-    "up",
-    "down",
-    "connect_ms",
-    "duration_ms",
-    "destinations",
-    "interval_s",
-    "tcp_open",
-    "tcp_new",
-    "udp_open",
-    "udp_new",
-    "rss",
-    "bytes",
-];
+const NUMERIC: &[&str] = &["id", "up", "down", "connect_ms", "duration_ms"];
 
 /// An entry as `--json` writes it: `time`, then the fields, numbers as numbers.
 struct Record(Entry);
@@ -37,8 +20,8 @@ struct Record(Entry);
 impl Serialize for Record {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        if let Some(time) = self.0.time {
-            map.serialize_entry("time", &(time / 1_000_000))?;
+        if let Some(time) = self.0.secs() {
+            map.serialize_entry("time", &time)?;
         }
         for (key, value) in &self.0.fields {
             match value.parse::<u64>() {
@@ -126,7 +109,7 @@ fn record_line(text: &mut String, entry: &Entry) {
     let _ = write!(
         text,
         "{} #{} {} {}",
-        entry.time.map_or_else(|| "-".to_owned(), read::format_time),
+        when(entry.secs()),
         get("id"),
         get("peer"),
         get("target")
@@ -155,6 +138,8 @@ fn record_line(text: &mut String, entry: &Entry) {
 
 #[cfg(test)]
 mod tests {
+    use ssp::logging::read;
+
     use super::*;
 
     #[test]

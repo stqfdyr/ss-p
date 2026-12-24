@@ -228,7 +228,6 @@ fn open_udp_session(port: u16, session: u64) -> UdpSocket {
 
 // One server walked through every runtime command: starting one per
 // command would cost more than the length.
-#[allow(clippy::too_many_lines)]
 #[test]
 fn runtime_commands_ask_the_running_server() {
     let dir = scratch("runtime");
@@ -329,17 +328,6 @@ fn runtime_commands_ask_the_running_server() {
         stdout(&run(&["conns", "close", "--peer", "127.0.0.1"])),
         format!("closed {id}\n")
     );
-    // Of several, those that were there are named, if any were.
-    let _client = open_udp_session(port, 8);
-    server.wait_until("the UDP session", || !stdout(&run(&["conns"])).is_empty());
-    let id = json(&run(&["conns", "--json"]))["conns"][0]["id"].to_string();
-    let close = || {
-        let out = run(&["conns", "close", &id, "999999"]);
-        assert_eq!(out.status.code(), Some(1));
-        stderr(&out)
-    };
-    assert_eq!(close(), format!("ssp: no connection 999999; closed {id}\n"));
-    assert_eq!(close(), format!("ssp: no connection {id} 999999\n"));
     fails(
         &["conns", "close", "--peer", "127.0.0.1", "-c", cfg],
         "no connection from 127.0.0.1",
@@ -348,6 +336,34 @@ fn runtime_commands_ask_the_running_server() {
         &["conns", "close", "1", "--peer", "127.0.0.1", "-c", cfg],
         "cannot be used with",
     );
+    server.terminate();
+}
+
+/// Of several IDs, those that were there are named, if any were.
+#[test]
+fn conns_close_tells_the_missing_from_the_closed() {
+    let dir = scratch("close-missing");
+    let port = free_port();
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    fs::write(&file, config(port, "info", "")).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let _client = open_udp_session(port, 8);
+    let mut listing = String::new();
+    server.wait_until("the UDP session", || {
+        listing = stdout(&ssp(&["conns", "-c", cfg]));
+        !listing.is_empty()
+    });
+    let id = listing.split_whitespace().next().unwrap();
+    let close = || {
+        let out = ssp(&["conns", "close", id, "999999", "-c", cfg]);
+        assert_eq!(out.status.code(), Some(1));
+        stderr(&out)
+    };
+    assert_eq!(close(), format!("ssp: no connection 999999; closed {id}\n"));
+    assert_eq!(close(), format!("ssp: no connection {id} 999999\n"));
     server.terminate();
 }
 
