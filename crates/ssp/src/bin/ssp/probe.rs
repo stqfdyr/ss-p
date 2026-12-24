@@ -430,6 +430,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_leg_is_summed_up_by_its_answer_or_its_failure() {
+        let answered = Leg {
+            ok: true,
+            ms: Some(23),
+            addrs: vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
+            note: None,
+            error: None,
+        };
+        assert_eq!(
+            answered.summary("example.com"),
+            "23 ms, example.com: 192.0.2.1 2001:db8::1"
+        );
+        let negative = Leg {
+            addrs: Vec::new(),
+            note: Some("no such name".to_owned()),
+            ..answered
+        };
+        assert_eq!(
+            negative.summary("example.com"),
+            "23 ms, example.com: no such name"
+        );
+        let failed = Leg {
+            ok: false,
+            ms: None,
+            addrs: Vec::new(),
+            note: None,
+            error: Some("no reply".to_owned()),
+        };
+        assert_eq!(failed.summary("example.com"), "no reply");
+    }
+
+    #[test]
     fn the_default_target_is_never_link_local() {
         let config = |servers: &str, block_private: bool| {
             Config::parse(
