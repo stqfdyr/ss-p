@@ -4,7 +4,7 @@ use std::{fmt, io::Write as _, process::ExitCode};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
-use ssp::{client, logging};
+use ssp::{client, keys, logging};
 use tracing::Level;
 
 /// Why a command failed; each kind has its exit status.
@@ -80,6 +80,12 @@ impl From<String> for Failure {
 impl From<&str> for Failure {
     fn from(message: &str) -> Self {
         Self::Failed(message.to_owned())
+    }
+}
+
+impl From<keys::Error> for Failure {
+    fn from(e: keys::Error) -> Self {
+        Self::Failed(e.to_string())
     }
 }
 

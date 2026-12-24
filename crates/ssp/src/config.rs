@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use ss2022::{Method, Psk, PskError};
 use ssp_dns::{CacheConfig, Family};
 
-pub use self::span::Span;
+pub use self::span::{InvalidSpan, Span};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -25,11 +25,33 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     #[error("parse: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(#[from] TomlError),
     #[error("psk: {0}")]
     Psk(#[from] PskError),
     #[error("{0}")]
     Invalid(String),
+}
+
+/// Text the TOML parser refused: what it said. Its own error holds the whole
+/// text, which may have a PSK in it, and shows it in `Debug`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct TomlError(String);
+
+impl From<toml::de::Error> for TomlError {
+    fn from(e: toml::de::Error) -> Self {
+        Self(e.to_string())
+    }
+}
+
+impl From<toml_edit::TomlError> for TomlError {
+    fn from(e: toml_edit::TomlError) -> Self {
+        Self(e.to_string())
+    }
+}
+
+fn invalid(message: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid(message.into())
 }
 
 /// Validated configuration.
@@ -136,18 +158,18 @@ impl Default for DnsConfig {
 pub const MAX_DNS_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl DnsConfig {
-    fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), ConfigError> {
         if self.timeout.get().is_zero() || self.cache_size == 0 {
-            return Err("dns: timeout and cache_size must be positive".into());
+            return Err(invalid("dns: timeout and cache_size must be positive"));
         }
         if self.timeout.get() > MAX_DNS_TIMEOUT {
-            return Err(format!(
+            return Err(invalid(format!(
                 "dns.timeout must be at most {}s",
                 MAX_DNS_TIMEOUT.as_secs()
-            ));
+            )));
         }
         if self.min_ttl.get() > self.max_ttl.get() {
-            return Err("dns.min_ttl must not exceed dns.max_ttl".into());
+            return Err(invalid("dns.min_ttl must not exceed dns.max_ttl"));
         }
         Ok(())
     }
@@ -276,12 +298,16 @@ const KEEPALIVE_SECS: RangeInclusive<u64> = 1..=32_767;
 const KEEPALIVE_RETRIES: RangeInclusive<u32> = 1..=127;
 
 impl TcpConfig {
-    fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), ConfigError> {
         if self.handshake_timeout.get().is_zero() || self.connect_timeout.get().is_zero() {
-            return Err("tcp: handshake_timeout and connect_timeout must be positive".into());
+            return Err(invalid(
+                "tcp: handshake_timeout and connect_timeout must be positive",
+            ));
         }
         if self.reject_hold.get() < self.handshake_timeout.get() {
-            return Err("tcp.reject_hold must be at least handshake_timeout".into());
+            return Err(invalid(
+                "tcp.reject_hold must be at least handshake_timeout",
+            ));
         }
         if self.keepalive.nonzero().is_some() {
             for (name, span) in [
@@ -290,19 +316,19 @@ impl TcpConfig {
             ] {
                 let d = span.get();
                 if d.subsec_nanos() != 0 || !KEEPALIVE_SECS.contains(&d.as_secs()) {
-                    return Err(format!(
+                    return Err(invalid(format!(
                         "tcp.{name} must be whole seconds from {}s to {}s",
                         KEEPALIVE_SECS.start(),
                         KEEPALIVE_SECS.end()
-                    ));
+                    )));
                 }
             }
             if !KEEPALIVE_RETRIES.contains(&self.keepalive_retries) {
-                return Err(format!(
+                return Err(invalid(format!(
                     "tcp.keepalive_retries must be from {} to {}",
                     KEEPALIVE_RETRIES.start(),
                     KEEPALIVE_RETRIES.end()
-                ));
+                )));
             }
         }
         Ok(())
@@ -327,9 +353,11 @@ impl Default for UdpConfig {
 }
 
 impl UdpConfig {
-    fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), ConfigError> {
         if self.enabled && self.timeout.get().is_zero() {
-            return Err("udp.timeout must be positive; udp.enabled = false turns UDP off".into());
+            return Err(invalid(
+                "udp.timeout must be positive; udp.enabled = false turns UDP off",
+            ));
         }
         Ok(())
     }
@@ -362,15 +390,16 @@ impl Default for Limits {
 }
 
 impl Limits {
-    fn check(&self, udp: bool) -> Result<(), String> {
+    fn check(&self, udp: bool) -> Result<(), ConfigError> {
         if self.max_connections == 0 || self.salt_pool == 0 {
-            return Err("limits: max_connections and salt_pool must be positive".into());
+            return Err(invalid(
+                "limits: max_connections and salt_pool must be positive",
+            ));
         }
         if udp && self.max_udp_sessions == 0 {
-            return Err(
-                "limits.max_udp_sessions must be positive; udp.enabled = false turns UDP off"
-                    .into(),
-            );
+            return Err(invalid(
+                "limits.max_udp_sessions must be positive; udp.enabled = false turns UDP off",
+            ));
         }
         Ok(())
     }
@@ -502,7 +531,7 @@ pub struct Checked {
 ///
 /// # Errors
 /// A section does not serialize; a bug.
-pub(crate) fn defaults() -> Result<toml::Table, String> {
+pub(crate) fn defaults() -> Result<toml::Table, toml::ser::Error> {
     #[derive(Default, Serialize)]
     struct Sections {
         tcp: TcpConfig,
@@ -512,7 +541,7 @@ pub(crate) fn defaults() -> Result<toml::Table, String> {
         dns: DnsConfig,
         outbound: OutboundConfig,
     }
-    toml::Table::try_from(Sections::default()).map_err(|e| format!("default values: {e}"))
+    toml::Table::try_from(Sections::default())
 }
 
 /// Configuration text. `Debug` gives only its length: an inline PSK is
@@ -549,11 +578,11 @@ impl Config {
     /// # Errors
     /// The file cannot be read or parsed, or names no control socket.
     pub fn control_socket(path: &Path) -> Result<PathBuf, ConfigError> {
-        let raw: ControlOnly = toml::from_str(&read(path)?)?;
+        let raw: ControlOnly = toml::from_str(&read(path)?).map_err(TomlError::from)?;
         raw.control
             .socket
             .map(|s| base_of(path).join(s))
-            .ok_or_else(|| ConfigError::Invalid("control.socket is not set".into()))
+            .ok_or_else(|| invalid("control.socket is not set"))
     }
 
     /// Parses configuration text; a relative `psk_file` is resolved against `base`.
@@ -593,14 +622,14 @@ impl Config {
 
 impl RawConfig {
     fn parse(text: &str) -> Result<Self, ConfigError> {
-        let raw: Self = toml::from_str(text)?;
-        check_listen(&raw.listen).map_err(ConfigError::Invalid)?;
+        let raw: Self = toml::from_str(text).map_err(TomlError::from)?;
+        check_listen(&raw.listen)?;
         Ok(raw)
     }
 
     fn method(&self) -> Result<Method, ConfigError> {
         Method::from_name(&self.method).ok_or_else(|| {
-            ConfigError::Invalid(format!(
+            invalid(format!(
                 "method {:?}: use {}",
                 self.method,
                 Method::ALL.map(Method::name).join(" or ")
@@ -623,9 +652,7 @@ impl RawConfig {
                 &read
             }
             _ => {
-                return Err(ConfigError::Invalid(
-                    "set exactly one of psk and psk_file".into(),
-                ));
+                return Err(invalid("set exactly one of psk and psk_file"));
             }
         };
         Ok(Psk::from_base64(method, encoded.trim())?)
@@ -639,11 +666,10 @@ impl RawConfig {
 
     /// The configuration, its sections checked.
     fn validate(self, psk: Psk, text: &str, base: &Path) -> Result<Config, ConfigError> {
-        let invalid = ConfigError::Invalid;
-        self.tcp.check().map_err(invalid)?;
-        self.udp.check().map_err(invalid)?;
-        self.limits.check(self.udp.enabled).map_err(invalid)?;
-        self.dns.check().map_err(invalid)?;
+        self.tcp.check()?;
+        self.udp.check()?;
+        self.limits.check(self.udp.enabled)?;
+        self.dns.check()?;
         Ok(Config {
             listen: self.listen,
             psk,
@@ -667,27 +693,29 @@ impl RawConfig {
 /// IPv4 socket could serve, are written as IPv4. A wildcard on port 0 binds a
 /// free port, so it overlaps nothing; one address listed twice is refused all
 /// the same.
-fn check_listen(listen: &[SocketAddr]) -> Result<(), String> {
+fn check_listen(listen: &[SocketAddr]) -> Result<(), ConfigError> {
     if listen.is_empty() {
-        return Err("listen: at least one address".into());
+        return Err(invalid("listen: at least one address"));
     }
     for (i, addr) in listen.iter().enumerate() {
         if let IpAddr::V6(v6) = addr.ip()
             && let Some(v4) = v6.to_ipv4_mapped()
         {
-            return Err(format!(
+            return Err(invalid(format!(
                 "listen: {addr} is IPv4-mapped; write {}",
                 SocketAddr::new(v4.into(), addr.port())
-            ));
+            )));
         }
         for earlier in &listen[..i] {
             if addr == earlier {
-                return Err(format!("listen: {earlier} and {addr} are the same address"));
+                return Err(invalid(format!(
+                    "listen: {earlier} and {addr} are the same address"
+                )));
             }
             if let Some((wide, other)) = clash(*earlier, *addr) {
-                return Err(format!(
+                return Err(invalid(format!(
                     "listen: {wide} already accepts connections to {other}; keep one"
-                ));
+                )));
             }
         }
     }
@@ -764,6 +792,20 @@ mod tests {
 
     fn parse(text: &str) -> Result<Config, ConfigError> {
         Config::parse(text, Path::new("."))
+    }
+
+    #[test]
+    fn toml_errors_hold_none_of_the_text_around_them() {
+        let text = format!("psk = \"{PSK16}\"\n[tcp]\nidle_timeout =\n");
+        let key = "tcp.keepalive".parse().unwrap();
+        for debug in [
+            format!("{:?}", parse(&text).unwrap_err()),
+            format!("{:?}", crate::keys::effective(&text, false).unwrap_err()),
+            format!("{:?}", crate::keys::unset(&text, &key).unwrap_err()),
+        ] {
+            assert!(debug.contains("line 3"), "{debug}");
+            assert!(!debug.contains(PSK16), "{debug}");
+        }
     }
 
     #[test]
@@ -1051,6 +1093,7 @@ mod tests {
     fn listen_addresses_must_be_bindable_together() {
         let listen = |addrs: &[&str]| {
             check_listen(&addrs.iter().map(|a| a.parse().unwrap()).collect::<Vec<_>>())
+                .map_err(|e| e.to_string())
         };
         assert!(listen(&[]).is_err());
         assert!(

@@ -1,9 +1,34 @@
 //! Asking a running server to read its configuration file again.
 
-use tokio::sync::{mpsc, oneshot};
+use std::io;
+
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinError,
+};
+
+use crate::config::ConfigError;
+
+/// Why a reload changed nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum ReloadError {
+    #[error("the running configuration was not loaded from a file")]
+    NoFile,
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// The task reading the file ended early.
+    #[error(transparent)]
+    Read(#[from] JoinError),
+    /// No DNS server is known, or an address or the control socket could
+    /// not be bound.
+    #[error(transparent)]
+    Prepare(#[from] io::Error),
+    #[error("server is not running")]
+    Stopped,
+}
 
 /// Where the outcome of a reload goes.
-pub(crate) type Reply = oneshot::Sender<Result<(), String>>;
+pub(crate) type Reply = oneshot::Sender<Result<(), ReloadError>>;
 
 /// Asks a running server to reload.
 #[derive(Debug, Clone)]
@@ -44,10 +69,9 @@ impl Reloader {
     /// # Errors
     /// The file is invalid, a new listen address could not be bound, no DNS
     /// server is known, or the server is not running.
-    pub async fn reload(&self) -> Result<(), String> {
+    pub async fn reload(&self) -> Result<(), ReloadError> {
         let (tx, rx) = oneshot::channel();
-        let stopped = || "server is not running".to_owned();
-        self.0.send(tx).map_err(|_| stopped())?;
-        rx.await.map_err(|_| stopped())?
+        self.0.send(tx).map_err(|_| ReloadError::Stopped)?;
+        rx.await.map_err(|_| ReloadError::Stopped)?
     }
 }

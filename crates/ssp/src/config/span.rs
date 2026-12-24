@@ -10,6 +10,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span(pub(super) Duration);
 
+/// Text that is no [`Span`].
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid duration {0:?}: write it as 300ms, 10s, 5m or 1h30m")]
+pub struct InvalidSpan(String);
+
 /// Every unit in nanoseconds, largest first.
 const UNITS: [(&str, u64); 4] = [
     ("h", 3_600_000_000_000),
@@ -37,12 +42,10 @@ impl Span {
 }
 
 impl FromStr for Span {
-    type Err = String;
+    type Err = InvalidSpan;
 
-    fn from_str(s: &str) -> Result<Self, String> {
-        parse(s)
-            .map(Self)
-            .ok_or_else(|| format!("invalid duration {s:?}: write it as 300ms, 10s, 5m or 1h30m"))
+    fn from_str(s: &str) -> Result<Self, InvalidSpan> {
+        parse(s).map(Self).ok_or_else(|| InvalidSpan(s.to_owned()))
     }
 }
 

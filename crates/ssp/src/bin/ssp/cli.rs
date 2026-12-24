@@ -1,6 +1,6 @@
 //! The command line: every command, argument and help text.
 
-use std::{path::PathBuf, sync::OnceLock, time::Duration};
+use std::{error::Error, path::PathBuf, sync::OnceLock, time::Duration};
 
 use clap::{
     Args, CommandFactory as _, Parser, Subcommand, ValueEnum,
@@ -465,11 +465,10 @@ fn named<T: Clone + Send + Sync + 'static, const N: usize>(
 
 /// A duration of whole seconds: `30m`, `1h`, `24h`; rows start on whole
 /// seconds.
-fn span(text: &str) -> Result<Duration, String> {
-    let span: Span = text.parse()?;
-    let span = span.get();
+fn span(text: &str) -> Result<Duration, Box<dyn Error + Send + Sync>> {
+    let span = text.parse::<Span>()?.get();
     if span.is_zero() || span.subsec_nanos() != 0 {
-        return Err("must be a positive whole number of seconds".to_owned());
+        return Err("must be a positive whole number of seconds".into());
     }
     Ok(span)
 }

@@ -419,7 +419,7 @@ fn config_in_force(report: &mut Report, socket: &Path, text: &str, levels: Optio
     let file = match keys::effective(text, false) {
         Ok(file) => file,
         Err(e) => {
-            report.add("config in force", Status::Fail, e);
+            report.add("config in force", Status::Fail, e.to_string());
             return;
         }
     };
