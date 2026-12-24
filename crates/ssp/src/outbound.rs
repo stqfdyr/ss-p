@@ -1,44 +1,6 @@
-//! Outbound policy: which address families a domain destination is
-//! reached over, and the private-address guard every dial goes through.
+//! The addresses `outbound.block_private` keeps clients from.
 
 use std::net::{IpAddr, Ipv4Addr};
-
-use crate::dns::{Addrs, LookupError};
-
-/// Address families for domain destinations, and their order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Strategy {
-    /// Both families, IPv6 first (RFC 8305).
-    #[default]
-    PreferIpv6,
-    PreferIpv4,
-    Ipv4Only,
-    Ipv6Only,
-}
-
-impl Strategy {
-    /// The configuration's names, as [`Strategy::name`] gives them.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "prefer_ipv6" => Self::PreferIpv6,
-            "prefer_ipv4" => Self::PreferIpv4,
-            "ipv4_only" => Self::Ipv4Only,
-            "ipv6_only" => Self::Ipv6Only,
-            _ => return None,
-        })
-    }
-
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::PreferIpv6 => "prefer_ipv6",
-            Self::PreferIpv4 => "prefer_ipv4",
-            Self::Ipv4Only => "ipv4_only",
-            Self::Ipv6Only => "ipv6_only",
-        }
-    }
-}
 
 /// Whether `block_private` refuses this address: every block the IANA
 /// special-purpose registries (RFC 6890) mark not globally reachable, as of
@@ -127,40 +89,9 @@ fn forbidden_v6(s: [u16; 8]) -> bool {
     }
 }
 
-/// Drops forbidden addresses when the guard is on; an empty result is an error.
-pub(crate) fn guard(block_private: bool, addrs: Addrs) -> Result<Addrs, LookupError> {
-    if !block_private || !addrs.iter().any(|ip| is_forbidden(*ip)) {
-        return Ok(addrs);
-    }
-    let kept: Addrs = addrs
-        .iter()
-        .copied()
-        .filter(|ip| !is_forbidden(*ip))
-        .collect();
-    if kept.is_empty() {
-        Err(LookupError::Forbidden)
-    } else {
-        Ok(kept)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn strategy_names_round_trip() {
-        for strategy in [
-            Strategy::PreferIpv6,
-            Strategy::PreferIpv4,
-            Strategy::Ipv4Only,
-            Strategy::Ipv6Only,
-        ] {
-            assert_eq!(Strategy::from_name(strategy.name()), Some(strategy));
-        }
-        assert_eq!(Strategy::from_name(""), None);
-        assert_eq!(Strategy::from_name("IPv4_only"), None);
-    }
 
     #[test]
     fn private_destinations_are_forbidden() {
@@ -250,17 +181,5 @@ mod tests {
         ] {
             assert!(!is_forbidden(ip.parse().unwrap()), "{ip}");
         }
-    }
-
-    #[test]
-    fn guard_keeps_public_addresses() {
-        let mixed: Addrs = ["10.0.0.1".parse().unwrap(), "1.1.1.1".parse().unwrap()].into();
-        assert_eq!(
-            &*guard(true, mixed.clone()).unwrap(),
-            &["1.1.1.1".parse::<IpAddr>().unwrap()]
-        );
-        assert_eq!(guard(false, mixed.clone()).unwrap().len(), 2);
-        let private: Addrs = ["10.0.0.1".parse().unwrap()].into();
-        assert_eq!(guard(true, private).unwrap_err(), LookupError::Forbidden);
     }
 }

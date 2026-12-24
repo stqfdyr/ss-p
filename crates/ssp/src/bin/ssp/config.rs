@@ -4,9 +4,10 @@ use std::{fmt::Write as _, path::Path};
 
 use serde::Serialize;
 use ssp::{
+    client,
     config::{Config, ConfigError, Stamp},
-    control::{self, Request},
     keys::{self, Change, Effective, KeyPath},
+    proto::Request,
 };
 
 use crate::{
@@ -245,7 +246,7 @@ struct Reloaded {
 /// Asks the server at `socket` to reload: the outcome to print and, when
 /// it failed, how to exit after printing it.
 fn reload_now(socket: &Path) -> (Option<Reloaded>, Option<Failure>) {
-    match control::request::<()>(socket, &Request::Reload) {
+    match client::request::<()>(socket, &Request::Reload) {
         Ok(()) => (
             Some(Reloaded {
                 ok: true,
@@ -254,7 +255,7 @@ fn reload_now(socket: &Path) -> (Option<Reloaded>, Option<Failure>) {
             None,
         ),
         Err(e) => {
-            let failure = if matches!(e, control::Error::Unreachable(_)) {
+            let failure = if matches!(e, client::Error::Unreachable(_)) {
                 Failure::ReportedUnreachable
             } else {
                 Failure::Reported

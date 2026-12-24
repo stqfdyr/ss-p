@@ -4,8 +4,12 @@ use std::{fmt::Write as _, path::PathBuf, time::SystemTime};
 
 use serde::Serialize;
 use ssp::{
+    client,
     config::{Config, LogLevel},
-    control::{self, Closed, Conns, DnsAnswer, DnsFlushed, IpFamily, LogLevels, Request, Status},
+    proto::{
+        Closed, ConnInfo, Conns, DnsAnswer, DnsFlushed, IpFamily, LogLevels, MAX_CLOSE_IDS,
+        Request, Status, Transport,
+    },
 };
 
 use crate::{
@@ -27,7 +31,7 @@ pub(crate) fn ask<T: serde::de::DeserializeOwned>(
     args: &ControlArgs,
     request: &Request,
 ) -> Result<T, Failure> {
-    Ok(control::request(&socket(args)?, request)?)
+    Ok(client::request(&socket(args)?, request)?)
 }
 
 pub(crate) fn reload(out: Out, args: &ControlArgs) -> Result<(), Failure> {
@@ -125,9 +129,9 @@ pub(crate) fn conns(out: Out, args: &ControlArgs, filter: &ConnFilter) -> Result
 }
 
 /// Whether `ssp conns` lists this connection under these filters.
-fn keeps(filter: &ConnFilter, c: &control::ConnInfo) -> bool {
-    (!filter.tcp || c.transport == control::Transport::Tcp)
-        && (!filter.udp || c.transport == control::Transport::Udp)
+fn keeps(filter: &ConnFilter, c: &ConnInfo) -> bool {
+    (!filter.tcp || c.transport == Transport::Tcp)
+        && (!filter.udp || c.transport == Transport::Udp)
         && filter
             .peer
             .is_none_or(|ip| c.peer.ip().to_canonical() == ip.to_canonical())
@@ -143,7 +147,7 @@ fn keeps(filter: &ConnFilter, c: &control::ConnInfo) -> bool {
 }
 
 /// One line of `ssp conns`.
-fn conn_line(c: &control::ConnInfo) -> String {
+fn conn_line(c: &ConnInfo) -> String {
     let mut text = format!(
         "{} {} {} -> {} age={}s",
         c.id,
@@ -200,18 +204,18 @@ pub(crate) fn close(
         closed: Vec::new(),
         unknown: Vec::new(),
     };
-    for (i, batch) in ids.chunks(control::MAX_CLOSE_IDS).enumerate() {
+    for (i, batch) in ids.chunks(MAX_CLOSE_IDS).enumerate() {
         let request = Request::Close {
             ids: batch.to_vec(),
         };
-        match control::request::<Closed>(&socket, &request) {
+        match client::request::<Closed>(&socket, &request) {
             Ok(reply) => {
                 closed.closed.extend(reply.closed);
                 closed.unknown.extend(reply.unknown);
             }
             // Say what is known to be done, what may be, and what is not.
             Err(e) => {
-                let start = i * control::MAX_CLOSE_IDS;
+                let start = i * MAX_CLOSE_IDS;
                 let (unconfirmed, pending) = if e.may_have_run() {
                     (batch, &ids[start + batch.len()..])
                 } else {
@@ -347,9 +351,9 @@ mod tests {
 
     #[test]
     fn conns_filter_and_show_the_congestion_control() {
-        let tcp = control::ConnInfo {
+        let tcp = ConnInfo {
             id: 3,
-            transport: control::Transport::Tcp,
+            transport: Transport::Tcp,
             peer: "[2001:db8::1]:5000".parse().unwrap(),
             target: Some("example.com:443".to_owned()),
             age_secs: 7,
@@ -359,8 +363,8 @@ mod tests {
             session: None,
             congestion: Some("brutal".to_owned()),
         };
-        let udp = control::ConnInfo {
-            transport: control::Transport::Udp,
+        let udp = ConnInfo {
+            transport: Transport::Udp,
             congestion: None,
             ..tcp.clone()
         };

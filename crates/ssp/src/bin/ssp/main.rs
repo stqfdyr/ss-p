@@ -22,8 +22,8 @@ use ss2022::Method;
 use ssp::{
     Listeners, Reloader,
     config::{Config, ConfigError},
-    control::IpFamily,
     logging,
+    proto::IpFamily,
 };
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::info;

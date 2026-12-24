@@ -4,7 +4,7 @@ use std::{io::Write as _, process::ExitCode};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
-use ssp::{control, logging};
+use ssp::{client, logging};
 use tracing::Level;
 
 /// Why a command failed; each kind has its exit status.
@@ -83,11 +83,11 @@ impl From<&str> for Failure {
     }
 }
 
-impl From<control::Error> for Failure {
-    fn from(e: control::Error) -> Self {
+impl From<client::Error> for Failure {
+    fn from(e: client::Error) -> Self {
         match e {
-            control::Error::Unreachable(m) => Self::Unreachable(m),
-            control::Error::Unsent(m) | control::Error::Refused(m) | control::Error::Failed(m) => {
+            client::Error::Unreachable(m) => Self::Unreachable(m),
+            client::Error::Unsent(m) | client::Error::Refused(m) | client::Error::Failed(m) => {
                 Self::Failed(m)
             }
         }

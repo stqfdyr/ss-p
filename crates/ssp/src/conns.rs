@@ -12,7 +12,7 @@ use ssp_net::Congestion;
 use tokio::{task::AbortHandle, time::Instant};
 
 use crate::{
-    control::{ConnInfo, Transport},
+    proto::{ConnInfo, Transport},
     target::Target,
 };
 

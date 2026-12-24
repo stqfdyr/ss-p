@@ -9,9 +9,10 @@ use std::{
 
 use serde::Serialize;
 use ssp::{
+    client,
     config::{self, Checked, Config},
-    control::{self, DnsAnswer, LogLevels, Request, Status as ServerStatus},
     keys::{self, Effective},
+    proto::{DnsAnswer, LogLevels, Request, Status as ServerStatus},
 };
 
 use crate::{
@@ -315,7 +316,7 @@ fn is_credential(file: &Path) -> bool {
 
 /// The running server: alive, on this file, DNS working.
 fn server(report: &mut Report, socket: &Path, path: &Path, text: &str) {
-    let status: ServerStatus = match control::request(socket, &Request::Status) {
+    let status: ServerStatus = match client::request(socket, &Request::Status) {
         Ok(status) => status,
         Err(e) => {
             report.add("server", Status::Fail, e.to_string());
@@ -359,7 +360,7 @@ fn server(report: &mut Report, socket: &Path, path: &Path, text: &str) {
         name: "example.com".to_owned(),
         family: None,
     };
-    match control::request::<DnsAnswer>(socket, &lookup) {
+    match client::request::<DnsAnswer>(socket, &lookup) {
         Ok(answer) => {
             let addrs: usize = answer.answers.iter().map(|a| a.addrs.len()).sum();
             if addrs > 0 {
@@ -400,7 +401,7 @@ fn server_file(status: &ServerStatus) -> Option<std::path::PathBuf> {
 /// A temporary log level, reported on its own: a reload, which applies the
 /// file, also drops it. `None` when the levels are unknown.
 fn log_level(report: &mut Report, socket: &Path) -> Option<LogLevels> {
-    match control::request::<LogLevels>(socket, &Request::LogLevel { level: None }) {
+    match client::request::<LogLevels>(socket, &Request::LogLevel { level: None }) {
         Ok(levels) => {
             if levels.level != levels.configured {
                 report.add(
@@ -426,7 +427,7 @@ fn log_level(report: &mut Report, socket: &Path) -> Option<LogLevels> {
 /// Whether the server runs the file as it stands, a temporary log level
 /// aside.
 fn config_in_force(report: &mut Report, socket: &Path, text: &str, levels: Option<LogLevels>) {
-    let mut running = match control::request::<Effective>(socket, &Request::Config) {
+    let mut running = match client::request::<Effective>(socket, &Request::Config) {
         Ok(running) => running,
         Err(e) => {
             report.add("config in force", Status::Fail, e.to_string());

@@ -7,9 +7,8 @@ use std::{
     collections::BTreeMap,
     fmt,
     net::{IpAddr, SocketAddr},
+    time::Duration,
 };
-
-use crate::config::LogLevel;
 
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -17,8 +16,15 @@ use serde::{
     ser::SerializeMap as _,
 };
 
+use crate::config::LogLevel;
+
 /// Bumped on any change a client of another version would misread.
 pub const PROTOCOL: u32 = 3;
+
+/// Longest request accepted, newline included.
+pub(crate) const MAX_REQUEST: usize = 4096;
+/// How long a request may take to arrive, and a reply to be taken.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// IDs per [`Request::Close`]: this many of the longest still fit in a
 /// request; a client sends more in batches.
@@ -81,7 +87,7 @@ pub struct Status {
     pub dns: Vec<SocketAddr>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadStatus {
     /// Successful reloads since start.
     pub count: u64,
