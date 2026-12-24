@@ -653,6 +653,9 @@ mod tests {
         let (out, landed) = set_(text, "listen", "[\"[::]:1\", \"[::]:2\"]").unwrap();
         assert!(out.contains("listen = [\"[::]:1\", \"[::]:2\"]\n"), "{out}");
         assert_eq!(landed.as_array().map(Vec::len), Some(2));
+        // Within an inline table, one given inline is written as given.
+        let (out, _) = set_("tcp = { a = 1 }\n", "tcp.b", "{x=1}").unwrap();
+        assert_eq!(out, "tcp = { a = 1, b = {x=1} }\n");
         // A section given whole stays a section; created ones too.
         let (out, _) = set_(text, "dns", "{ servers = [\"1.1.1.1\"] }").unwrap();
         assert!(out.ends_with("\n[dns]\nservers = [\"1.1.1.1\"]\n"), "{out}");
