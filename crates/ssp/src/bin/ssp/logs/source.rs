@@ -32,12 +32,12 @@ pub(super) fn entries(source: &LogSource, mut each: impl FnMut(Entry)) -> Result
         Some(path) if path == Path::new("-") => lines(io::stdin().lock(), &mut within, any_entry),
         Some(path) => {
             let file = std::fs::File::open(path)
-                .map_err(|e| Failure::Failed(format!("{}: {e}", path.display())))?;
+                .map_err(|e| Failure::failed(format!("{}: {e}", path.display())))?;
             lines(BufReader::new(file), &mut within, any_entry)
         }
         None => journal(source, &mut within),
     }
-    .map_err(|e| Failure::Failed(format!("reading the log: {e}")))
+    .map_err(|e| Failure::failed(format!("reading the log: {e}")))
 }
 
 /// Each line, lossily decoded, that `parse` makes an entry of.

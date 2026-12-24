@@ -94,6 +94,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "a list of cases")]
     fn private_destinations_are_forbidden() {
         for ip in [
             "127.0.0.1",

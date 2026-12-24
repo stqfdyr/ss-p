@@ -53,28 +53,29 @@ pub(super) fn errors(out: Out, source: &LogSource) -> Result<(), Failure> {
             .cmp(&(a.count, a.seen.last))
             .then_with(|| (a.level, &a.msg).cmp(&(b.level, &b.msg)))
     });
-    out.emit(&Problems { problems }, |p| {
+    out.emit(&Problems { problems }, |p, text| {
         if p.problems.is_empty() {
-            return "no warnings or errors in range\n".to_owned();
+            return writeln!(text, "no warnings or errors in range");
         }
-        let mut text = format!(
-            "{:>6} {:<5} {:<19} message\n",
+        writeln!(
+            text,
+            "{:>6} {:<5} {:<19} message",
             "count", "level", "last (UTC)"
-        );
+        )?;
         for problem in &p.problems {
-            let _ = write!(
+            write!(
                 text,
                 "{:>6} {:<5} {:<19} {}",
                 problem.count,
                 problem.level.name(),
                 when(problem.seen.last),
                 visible(&problem.msg)
-            );
+            )?;
             if !problem.example.is_empty() {
-                let _ = write!(text, "  [{}]", problem.example);
+                write!(text, "  [{}]", problem.example)?;
             }
-            text.push('\n');
+            writeln!(text)?;
         }
-        text
+        Ok(())
     })
 }

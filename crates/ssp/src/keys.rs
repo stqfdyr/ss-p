@@ -601,6 +601,14 @@ mod tests {
             revealed.config["psk"].as_str(),
             Some("AAAAAAAAAAAAAAAAAAAAAA==")
         );
+        // Sections set to something else are left for validation to refuse.
+        let odd = effective("tcp = 1\n", true).unwrap();
+        assert_eq!(odd.config["tcp"].as_integer(), Some(1));
+        assert!(effective("a = ", false).is_err());
+    }
+
+    #[test]
+    fn effective_masks_a_misplaced_psk() {
         // Misspelled, in the wrong section or not a string, it stays hidden.
         for (text, path) in [
             ("psk = [\"SECRET\"]\n", "psk"),
@@ -639,10 +647,6 @@ mod tests {
         assert_eq!(shown["psk_file"].as_str(), Some("/k"));
         assert_eq!(shown["control"]["socket"].as_str(), Some("/s"));
         assert!(shown["dns"]["servers"].is_array());
-        // Sections set to something else are left for validation to refuse.
-        let odd = effective("tcp = 1\n", true).unwrap();
-        assert_eq!(odd.config["tcp"].as_integer(), Some(1));
-        assert!(effective("a = ", false).is_err());
     }
 
     #[test]
@@ -753,6 +757,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "a list of cases")]
     fn unset_removes_keys() {
         let text = "listen = [\"a\", \"b\"]\n[tcp]\n# idle\nidle_timeout = \"5m\"\nkeepalive = 0\n\
                     [dns]\nservers = [\"x\", \"y\"]\n";

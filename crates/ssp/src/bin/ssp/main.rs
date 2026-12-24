@@ -12,7 +12,7 @@ mod out;
 mod probe;
 mod share;
 
-use std::{path::Path, process::ExitCode};
+use std::{fmt::Write as _, path::Path, process::ExitCode};
 
 use base64::Engine as _;
 use clap::{FromArgMatches as _, error::ErrorKind};
@@ -53,9 +53,9 @@ fn main() -> ExitCode {
             out::print(&e.to_string());
             return ExitCode::SUCCESS;
         }
-        Err(e) => Failure::Usage(e.render().to_string()),
+        Err(e) => Failure::usage(e.render().to_string()),
     };
-    out.fail(&failure)
+    out.fail(failure)
 }
 
 fn dispatch(out: Out, command: Command) -> Result<(), Failure> {
@@ -80,8 +80,8 @@ fn dispatch(out: Out, command: Command) -> Result<(), Failure> {
         } => {
             // clap takes them before the subcommand; close would ignore them.
             if filter.is_set() {
-                return Err(Failure::Usage(
-                    "the listing filters do not apply to `ssp conns close`: close by ID, or by --peer after close".to_owned(),
+                return Err(Failure::usage(
+                    "the listing filters do not apply to `ssp conns close`: close by ID, or by --peer after close",
                 ));
             }
             live::close(out, &control, ids, peer)
@@ -102,25 +102,27 @@ fn dispatch(out: Out, command: Command) -> Result<(), Failure> {
         Command::Dns(DnsCommand::Flush(control)) => live::dns_flush(out, &control),
         Command::Log(command) => logs::dispatch(out, command),
         Command::Generate(GenerateCommand::Psk { method }) => generate_psk(out, method),
-        Command::Version => {
-            #[derive(Serialize)]
-            struct Version {
-                version: &'static str,
-                commit: Option<&'static str>,
-            }
-            out.emit(
-                &Version {
-                    version: env!("CARGO_PKG_VERSION"),
-                    commit: option_env!("SSP_COMMIT"),
-                },
-                |v| match v.commit {
-                    Some(commit) => format!("ssp {} ({commit})\n", v.version),
-                    None => format!("ssp {}\n", v.version),
-                },
-            )
-        }
+        Command::Version => version(out),
         Command::Commands => out.emit(&commands::commands(), commands::text),
     }
+}
+
+fn version(out: Out) -> Result<(), Failure> {
+    #[derive(Serialize)]
+    struct Version {
+        version: &'static str,
+        commit: Option<&'static str>,
+    }
+    out.emit(
+        &Version {
+            version: env!("CARGO_PKG_VERSION"),
+            commit: option_env!("SSP_COMMIT"),
+        },
+        |v, text| match v.commit {
+            Some(commit) => writeln!(text, "ssp {} ({commit})", v.version),
+            None => writeln!(text, "ssp {}", v.version),
+        },
+    )
 }
 
 fn load(path: &Path) -> Result<Config, Failure> {
@@ -136,7 +138,7 @@ pub(crate) fn config_error(config: &Path, e: &ConfigError) -> Failure {
         }
         _ => "",
     };
-    Failure::Failed(format!("{e}{hint}"))
+    Failure::failed(format!("{e}{hint}"))
 }
 
 /// A hint for a configuration file that cannot be read: the default path is
@@ -152,7 +154,7 @@ pub(crate) fn config_hint(e: &std::io::Error) -> &'static str {
 /// `ssp check`: runs as `ExecStartPre`, whose output goes to the journal.
 fn check(out: Out, path: &Path) -> Result<(), Failure> {
     load(path)?;
-    out.emit(&serde_json::json!({}), |_| "ok\n".to_owned())
+    out.emit(&serde_json::json!({}), |_, text| writeln!(text, "ok"))
 }
 
 /// The fields of `value`, to go with an error; empty if it is not an object.
@@ -177,7 +179,7 @@ fn generate_psk(out: Out, method: Method) -> Result<(), Failure> {
             method: method.name(),
             psk: base64::engine::general_purpose::STANDARD.encode(key),
         },
-        |g| format!("{}\n", g.psk),
+        |g, text| writeln!(text, "{}", g.psk),
     )
 }
 
@@ -208,7 +210,7 @@ fn run(path: &Path) -> Result<(), Failure> {
     // Connections still open after the grace period end here and log their
     // records, which come before the last line.
     drop(local);
-    served.map_err(|e| Failure::Failed(e.to_string()))?;
+    served.map_err(|e| Failure::failed(e.to_string()))?;
     info!("stopped");
     Ok(())
 }

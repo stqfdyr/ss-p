@@ -5,7 +5,7 @@
 //! addresses count only along the CNAME chain from the queried name, so
 //! records for unrelated names in the same message are ignored.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 /// Longest encoded query: header, question with a maximal name, OPT record.
 pub const MAX_QUERY_LEN: usize = HEADER_LEN + MAX_WIRE_NAME + 4 + OPT_LEN;
@@ -140,61 +140,11 @@ pub fn parse_response(
         msg,
         at: HEADER_LEN,
     };
-    let mut owner = NameBuf::new();
-    r.name(&mut owner)?;
-    let (qtype, qclass) = (r.u16()?, r.u16()?);
-    if !owner.eq_ignore_case(name) || qtype != family.qtype() || qclass != CLASS_IN {
-        return Err(ResponseError::Mismatch);
-    }
+    r.question(name, family)?;
     if flags & FLAG_TC != 0 {
         return Err(ResponseError::Truncated);
     }
-
-    // The chain is followed in answer order, which is how servers emit it;
-    // a CNAME listed after the records it leads to is not followed back.
-    let mut target = NameBuf::new();
-    target.set(name);
-    let mut ttl = u32::MAX;
-    let mut hops = 0;
-    let mut addrs = Vec::new();
-    for _ in 0..an {
-        r.name(&mut owner)?;
-        let (rtype, rclass, rttl, rdata) = r.record_header()?;
-        let rttl = ttl_of(rttl);
-        if rclass != CLASS_IN || !owner.eq(&target) {
-            r.skip(rdata)?;
-            continue;
-        }
-        match rtype {
-            TYPE_CNAME if addrs.is_empty() => {
-                hops += 1;
-                if hops > MAX_CNAME_HOPS {
-                    return Err(ResponseError::Malformed);
-                }
-                let end = r.at + rdata;
-                r.name(&mut target)?;
-                if r.at != end {
-                    return Err(ResponseError::Malformed);
-                }
-                ttl = ttl.min(rttl);
-            }
-            TYPE_A if family == Family::V4 => {
-                let b: [u8; 4] = r
-                    .take(rdata)?
-                    .try_into()
-                    .map_err(|_| ResponseError::Malformed)?;
-                push(&mut addrs, IpAddr::V4(Ipv4Addr::from(b)), &mut ttl, rttl);
-            }
-            TYPE_AAAA if family == Family::V6 => {
-                let b: [u8; 16] = r
-                    .take(rdata)?
-                    .try_into()
-                    .map_err(|_| ResponseError::Malformed)?;
-                push(&mut addrs, IpAddr::V6(Ipv6Addr::from(b)), &mut ttl, rttl);
-            }
-            _ => r.skip(rdata)?,
-        }
-    }
+    let (addrs, ttl) = r.answers(an, name, family)?;
     let (negative, delegated) = r.authority(ns)?;
     let extended = r.extended_rcode(ar)?;
     let rcode = (u16::from(extended) << 4) | (flags & 0x000F);
@@ -213,13 +163,6 @@ pub fn parse_response(
 const fn ttl_of(raw: [u8; 4]) -> u32 {
     let ttl = u32::from_be_bytes(raw);
     if ttl > MAX_TTL { 0 } else { ttl }
-}
-
-fn push(addrs: &mut Vec<IpAddr>, ip: IpAddr, ttl: &mut u32, rttl: u32) {
-    if addrs.len() < MAX_ADDRS && !addrs.contains(&ip) {
-        addrs.push(ip);
-    }
-    *ttl = (*ttl).min(rttl);
 }
 
 /// A decompressed name in dotted form, lowercased.
@@ -288,6 +231,68 @@ impl<'a> Reader<'a> {
             [b[4], b[5], b[6], b[7]],
             rdata,
         ))
+    }
+
+    /// Reads the question, which must be the one asked.
+    fn question(&mut self, name: &str, family: Family) -> Result<(), ResponseError> {
+        let mut asked = NameBuf::new();
+        self.name(&mut asked)?;
+        let (qtype, qclass) = (self.u16()?, self.u16()?);
+        if asked.eq_ignore_case(name) && qtype == family.qtype() && qclass == CLASS_IN {
+            Ok(())
+        } else {
+            Err(ResponseError::Mismatch)
+        }
+    }
+
+    /// Reads the answer section: the addresses the chain of CNAMEs from
+    /// `name` leads to, and the smallest TTL on the way. The chain is
+    /// followed in answer order, which is how servers emit it; a CNAME listed
+    /// after the records it leads to is not followed back.
+    fn answers(
+        &mut self,
+        count: u16,
+        name: &str,
+        family: Family,
+    ) -> Result<(Vec<IpAddr>, u32), ResponseError> {
+        let mut owner = NameBuf::new();
+        let mut target = NameBuf::new();
+        target.set(name);
+        let mut ttl = u32::MAX;
+        let mut hops = 0;
+        let mut addrs = Vec::new();
+        for _ in 0..count {
+            self.name(&mut owner)?;
+            let (rtype, rclass, rttl, rdata) = self.record_header()?;
+            let ours = rclass == CLASS_IN && owner.eq(&target);
+            if ours && rtype == family.qtype() {
+                let ip = self.address(rdata, family)?;
+                if addrs.len() < MAX_ADDRS && !addrs.contains(&ip) {
+                    addrs.push(ip);
+                }
+            } else if ours && rtype == TYPE_CNAME && addrs.is_empty() {
+                hops += 1;
+                let end = self.at + rdata;
+                self.name(&mut target)?;
+                if hops > MAX_CNAME_HOPS || self.at != end {
+                    return Err(ResponseError::Malformed);
+                }
+            } else {
+                self.skip(rdata)?;
+                continue;
+            }
+            ttl = ttl.min(ttl_of(rttl));
+        }
+        Ok((addrs, ttl))
+    }
+
+    fn address(&mut self, rdata: usize, family: Family) -> Result<IpAddr, ResponseError> {
+        let data = self.take(rdata)?;
+        match family {
+            Family::V4 => <[u8; 4]>::try_from(data).map(IpAddr::from),
+            Family::V6 => <[u8; 16]>::try_from(data).map(IpAddr::from),
+        }
+        .map_err(|_| ResponseError::Malformed)
     }
 
     /// Reads the authority section: the negative TTL of the first SOA, and

@@ -1,6 +1,11 @@
 //! `ssp log conns`: the latest access records that match.
 
-use std::{collections::VecDeque, fmt::Write as _, net::IpAddr, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt::{self, Write as _},
+    net::IpAddr,
+    time::Duration,
+};
 
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
 use ssp::logging::{read::Entry, visible};
@@ -46,8 +51,8 @@ pub(super) fn conns(
     limit: usize,
 ) -> Result<(), Failure> {
     if udp && !filter.end.is_empty() {
-        return Err(Failure::Usage(
-            "udp routed records carry no end: --end is for TCP".to_owned(),
+        return Err(Failure::usage(
+            "udp routed records carry no end: --end is for TCP",
         ));
     }
     let msg = if udp { UDP_ROUTED } else { TCP_CLOSED };
@@ -71,18 +76,16 @@ pub(super) fn conns(
         &Records {
             records: kept.into(),
         },
-        |r| {
+        |r, text| {
             if seen == 0 {
-                return no_records(msg);
+                return no_records(text, msg);
             }
             if r.records.is_empty() {
-                return format!("none of the {seen} {msg} records in range match\n");
+                return writeln!(text, "none of the {seen} {msg} records in range match");
             }
-            let mut text = String::new();
-            for record in &r.records {
-                record_line(&mut text, &record.0);
-            }
-            text
+            r.records
+                .iter()
+                .try_for_each(|record| record_line(text, &record.0))
         },
     )
 }
@@ -104,36 +107,36 @@ fn matches(entry: &Entry, filter: &RecordFilter, host: Option<&str>) -> bool {
 }
 
 /// `time #id peer target -> remote connect ms end up/down duration`.
-fn record_line(text: &mut String, entry: &Entry) {
+fn record_line(text: &mut String, entry: &Entry) -> fmt::Result {
     let get = |key| visible(entry.get(key).unwrap_or("-"));
-    let _ = write!(
+    write!(
         text,
         "{} #{} {} {}",
         when(entry.secs()),
         get("id"),
         get("peer"),
         get("target")
-    );
+    )?;
     if let Some(remote) = entry.get("remote") {
-        let _ = write!(text, " -> {}", visible(remote));
+        write!(text, " -> {}", visible(remote))?;
     }
     if let Some(ms) = entry.number("connect_ms") {
-        let _ = write!(text, " connect {ms} ms");
+        write!(text, " connect {ms} ms")?;
     }
     if let Some(end) = entry.get("end").map(visible) {
         let n = |key| entry.number(key).unwrap_or(0);
-        let _ = write!(
+        write!(
             text,
             " {end} {}/{} {:.1}s",
             size(n("up")),
             size(n("down")),
             Duration::from_millis(n("duration_ms")).as_secs_f64()
-        );
+        )?;
     }
     if let Some(error) = entry.get("error") {
-        let _ = write!(text, ": {}", visible(error));
+        write!(text, ": {}", visible(error))?;
     }
-    text.push('\n');
+    writeln!(text)
 }
 
 #[cfg(test)]
@@ -150,7 +153,7 @@ mod tests {
         )
         .unwrap();
         let mut text = String::new();
-        record_line(&mut text, &entry);
+        record_line(&mut text, &entry).unwrap();
         assert_eq!(
             text,
             "- #1 192.0.2.7:1 a\\u{1b}[2J.test:443 error 0 B/0 B 0.0s: \\u{202e}x\\ny\n"
@@ -161,7 +164,7 @@ mod tests {
     fn a_record_shows_how_long_the_connect_took() {
         let line = |record| {
             let mut text = String::new();
-            record_line(&mut text, &read::parse(record).unwrap());
+            record_line(&mut text, &read::parse(record).unwrap()).unwrap();
             text
         };
         assert_eq!(

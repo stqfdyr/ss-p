@@ -11,7 +11,7 @@ use std::{
 
 use serde::Serialize;
 use ss2022::{
-    Address, Psk, TAG_LEN,
+    Address, Psk, Salt, TAG_LEN,
     client::{RequestSealer, open_response_head, open_server_packet, seal_client_packet},
     tcp::{Chunk, response_fixed_len},
     udp::{HeaderKey, SeparateHeader, SessionKey},
@@ -21,7 +21,7 @@ use ssp_dns::{Answer, Family, MAX_QUERY_LEN, ResponseError, encode_query, parse_
 
 use crate::{
     cli::ProbeArgs,
-    out::{Failure, Out, join},
+    out::{Failure, Kind, Out, join},
 };
 
 /// Queried when the configuration names no DNS server a probe may reach.
@@ -149,19 +149,19 @@ impl Leg {
 /// `ssp probe`: the configuration's defaults, overridden by the arguments.
 pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
     if let Some(target) = args.target.filter(|t| !nameable(*t)) {
-        return Err(Failure::Usage(format!(
+        return Err(Failure::usage(format!(
             "--target {target}: a request cannot carry the interface a link-local address needs"
         )));
     }
     let config = crate::load(&args.config.config)?;
-    let mut options = Options::from_config(&config, args.server).map_err(Failure::Usage)?;
+    let mut options = Options::from_config(&config, args.server).map_err(Failure::usage)?;
     if args.tcp || args.udp {
         options.tcp = args.tcp;
         options.udp = args.udp;
     }
     options.target = args.target.unwrap_or(options.target);
     if encode_query(0, &args.name, Family::V4, &mut [0u8; MAX_QUERY_LEN]).is_none() {
-        return Err(Failure::Usage(format!(
+        return Err(Failure::usage(format!(
             "--name {:?} is not a host name",
             args.name
         )));
@@ -170,21 +170,26 @@ pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
     options.timeout = Duration::from_secs(args.timeout);
     let probed = probe(&config.psk, &options);
     let ok = probed.ok();
-    out.emit(&probed, |p| {
-        let mut text = format!(
-            "server {}, DNS query for {} to {}\n",
+    out.emit(&probed, |p, text| {
+        writeln!(
+            text,
+            "server {}, DNS query for {} to {}",
             p.server, p.name, p.target
-        );
+        )?;
         for (transport, leg) in [("tcp", &p.tcp), ("udp", &p.udp)] {
-            let _ = match leg {
+            match leg {
                 Some(leg) if leg.ok => writeln!(text, "{transport} ok: {}", leg.summary(&p.name)),
                 Some(leg) => writeln!(text, "{transport} failed: {}", leg.summary(&p.name)),
                 None => writeln!(text, "{transport} not probed"),
-            };
+            }?;
         }
-        text
+        Ok(())
     })?;
-    if ok { Ok(()) } else { Err(Failure::Reported) }
+    if ok {
+        Ok(())
+    } else {
+        Err(Failure::reported(Kind::Failed))
+    }
 }
 
 /// Probes each transport `options` asks for.
@@ -251,6 +256,26 @@ fn no_reply(options: &Options) -> String {
     )
 }
 
+/// The time left until `deadline`, as an error once there is none. One
+/// deadline bounds a whole leg: each call on its socket gets only what is
+/// left, so a reply trickling in cannot stretch it.
+fn left(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        Ok(left)
+    }
+}
+
+/// Whether a socket call ran out of time.
+fn timed_out(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 /// DNS over TCP inside one ss stream: the query rides in the request header.
 fn tcp(psk: &Psk, options: &Options) -> RoundTrip {
     let (id, query) = query(&options.name)?;
@@ -258,97 +283,86 @@ fn tcp(psk: &Psk, options: &Options) -> RoundTrip {
     let deadline = start + options.timeout;
     let mut stream = TcpStream::connect_timeout(&options.server, options.timeout)
         .map_err(|e| format!("connect {}: {e}", options.server))?;
-    let left = || {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            Err(io::Error::from(io::ErrorKind::TimedOut))
-        } else {
-            Ok(left)
-        }
-    };
-    let method = psk.method();
-    let salt = random::salt(method).map_err(|e| e.to_string())?;
-    let len = u16::try_from(query.len()).map_err(|_| "query too long")?;
-    let mut payload = len.to_be_bytes().to_vec();
-    payload.extend_from_slice(&query);
-    let mut wire = Vec::new();
-    RequestSealer::new(psk, salt)
-        .seal_head(
-            &Address::Ip(options.target),
-            0,
-            &payload,
-            unix_time(),
-            &mut wire,
-        )
-        .map_err(|e| e.to_string())?;
-    left()
+    let salt = random::salt(psk.method()).map_err(|e| e.to_string())?;
+    let request = tcp_request(psk, salt, options.target, &query)?;
+    left(deadline)
         .and_then(|left| stream.set_write_timeout(Some(left)))
-        .and_then(|()| stream.write_all(&wire))
+        .and_then(|()| stream.write_all(&request))
         .map_err(|e| format!("send: {e}"))?;
 
-    // Before the reply's head the key is unproven; after it, only the way
-    // out can be at fault.
-    // One deadline for the whole leg, as for UDP: each recv gets only the
-    // time left, so a reply trickling in cannot stretch it.
-    let read = |stream: &mut TcpStream, buf: &mut [u8], replied: bool| {
-        let mut filled = 0;
-        let read = loop {
-            if filled == buf.len() {
-                break Ok(());
-            }
-            match left()
-                .and_then(|left| stream.set_read_timeout(Some(left)))
-                .and_then(|()| stream.read(&mut buf[filled..]))
-            {
-                Ok(0) => break Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => break Err(e),
-            }
-        };
-        read.map_err(|e: io::Error| match e.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut if replied => format!(
-                "the reply stopped partway: {} did not finish answering within {}s",
-                options.target,
-                options.timeout.as_secs()
-            ),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => no_reply(options),
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset if replied => {
-                format!(
-                    "the reply stopped partway: {} closed the connection",
-                    options.target
-                )
-            }
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => format!(
-                "the server closed the connection without a reply: it could not reach {}, \
-                 or, after tcp.reject_hold, the PSK does not match",
-                options.target
-            ),
-            _ => e.to_string(),
-        })
-    };
-    let mut head = vec![0u8; response_fixed_len(method)];
-    read(&mut stream, &mut head, false)?;
-    let mut reader = open_response_head(psk, &mut head, &salt, unix_time())
-        .map_err(|e| format!("the reply did not authenticate: {e}"))?;
+    let mut head = vec![0u8; response_fixed_len(psk.method())];
+    read_exact(&mut stream, &mut head, deadline).map_err(|e| no_head(&e, options))?;
+    let unauthentic = |e| format!("the reply did not authenticate: {e}");
+    let mut reader = open_response_head(psk, &mut head, &salt, unix_time()).map_err(unauthentic)?;
     let mut message = Vec::new();
     let mut buf = vec![0u8; 0xFFFF + TAG_LEN];
     loop {
         if let [a, b, rest @ ..] = message.as_slice() {
             let len = usize::from(u16::from_be_bytes([*a, *b]));
-            if rest.len() >= len {
-                let answer = parse_response(&rest[..len], id, &options.name, Family::V4);
+            if let Some(response) = rest.get(..len) {
+                let answer = parse_response(response, id, &options.name, Family::V4);
                 return Ok((start.elapsed(), answer));
             }
         }
         let chunk = &mut buf[..reader.needed()];
-        read(&mut stream, chunk, true)?;
-        if let Chunk::Payload(plain) = reader
-            .open(chunk)
-            .map_err(|e| format!("the reply did not authenticate: {e}"))?
-        {
+        read_exact(&mut stream, chunk, deadline).map_err(|e| stopped_partway(&e, options))?;
+        if let Chunk::Payload(plain) = reader.open(chunk).map_err(unauthentic)? {
             message.extend_from_slice(plain);
         }
+    }
+}
+
+/// The ss request that opens a stream to `target` and carries `query`, with
+/// the length DNS over TCP puts before it.
+fn tcp_request(psk: &Psk, salt: Salt, target: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+    let len = u16::try_from(query.len()).map_err(|_| "query too long")?;
+    let payload = [&len.to_be_bytes()[..], query].concat();
+    let mut request = Vec::new();
+    RequestSealer::new(psk, salt)
+        .seal_head(&Address::Ip(target), 0, &payload, unix_time(), &mut request)
+        .map_err(|e| e.to_string())?;
+    Ok(request)
+}
+
+fn read_exact(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        stream.set_read_timeout(Some(left(deadline)?))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Why the reply's head did not come: until it has, the key is unproven.
+fn no_head(e: &io::Error, options: &Options) -> String {
+    match e.kind() {
+        _ if timed_out(e) => no_reply(options),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => format!(
+            "the server closed the connection without a reply: it could not reach {}, \
+             or, after tcp.reject_hold, the PSK does not match",
+            options.target
+        ),
+        _ => e.to_string(),
+    }
+}
+
+/// Why the reply ended early: past its head only the way out can be at fault.
+fn stopped_partway(e: &io::Error, options: &Options) -> String {
+    let target = options.target;
+    match e.kind() {
+        _ if timed_out(e) => format!(
+            "the reply stopped partway: {target} did not finish answering within {}s",
+            options.timeout.as_secs()
+        ),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => {
+            format!("the reply stopped partway: {target} closed the connection")
+        }
+        _ => e.to_string(),
     }
 }
 
@@ -357,13 +371,7 @@ fn tcp(psk: &Psk, options: &Options) -> RoundTrip {
 fn udp(psk: &Psk, options: &Options) -> RoundTrip {
     let (id, query) = query(&options.name)?;
     let session = random::number().map_err(|e| e.to_string())?;
-    let local: SocketAddr = if options.server.is_ipv4() {
-        (Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let socket = UdpSocket::bind(local)
-        .and_then(|s| s.connect(options.server).map(|()| s))
+    let socket = udp_socket(options.server)
         .map_err(|e| format!("udp socket for {}: {e}", options.server))?;
     let key = HeaderKey::new(psk);
     let packet = seal_client_packet(
@@ -385,31 +393,17 @@ fn udp(psk: &Psk, options: &Options) -> RoundTrip {
         .map_err(|e| format!("send to {}: {e}", options.server))?;
     let mut buf = vec![0u8; 0xFFFF];
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(no_reply(options));
-        }
-        socket
-            .set_read_timeout(Some(left))
-            .map_err(|e| e.to_string())?;
-        let n = match socket.recv(&mut buf) {
-            Ok(n) => n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(no_reply(options));
-            }
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                return Err(format!(
+        let n = left(deadline)
+            .and_then(|left| socket.set_read_timeout(Some(left)))
+            .and_then(|()| socket.recv(&mut buf))
+            .map_err(|e| match e.kind() {
+                _ if timed_out(&e) => no_reply(options),
+                io::ErrorKind::ConnectionRefused => format!(
                     "nothing receives UDP at {} (udp.enabled = false?)",
                     options.server
-                ));
-            }
-            Err(e) => return Err(e.to_string()),
-        };
+                ),
+                _ => e.to_string(),
+            })?;
         let Ok(packet) = open_server_packet(&key, psk, &mut buf[..n], unix_time()) else {
             continue;
         };
@@ -421,6 +415,17 @@ fn udp(psk: &Psk, options: &Options) -> RoundTrip {
             answer => return Ok((start.elapsed(), answer)),
         }
     }
+}
+
+fn udp_socket(server: SocketAddr) -> io::Result<UdpSocket> {
+    let local: SocketAddr = if server.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = UdpSocket::bind(local)?;
+    socket.connect(server)?;
+    Ok(socket)
 }
 
 #[cfg(test)]

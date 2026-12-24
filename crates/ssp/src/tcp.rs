@@ -265,7 +265,7 @@ async fn serve(
                 connect: None,
                 end: End::Aborted,
             };
-            record.end = relay(state, live, conn, stream, target, accepted, &mut record)
+            record.end = relay(state, live, stream, target, accepted, &mut record)
                 .await
                 .unwrap_or_else(End::Error);
         }
@@ -348,26 +348,15 @@ async fn handshake(
 /// Connects to the target: an address as it is, a domain by Happy
 /// Eyeballs over the families `dns.strategy` allows.
 async fn connect(live: &Live, target: &Target) -> io::Result<TcpStream> {
-    let tcp = &live.config.tcp;
-    let block_private = live.config.outbound.block_private;
     match target {
         Target::Ip(addr) => {
-            if block_private && outbound::is_forbidden(addr.ip()) {
+            if live.config.outbound.block_private && outbound::is_forbidden(addr.ip()) {
                 return Err(LookupError::Forbidden.into());
             }
-            dial::connect_one(*addr, tcp.connect_timeout.get()).await
+            dial::connect_one(*addr, live.config.tcp.connect_timeout.get()).await
         }
         Target::Domain(host, port) => {
-            dial::dial_name(
-                &live.resolver,
-                host,
-                *port,
-                live.config.dns.strategy,
-                tcp.fallback_delay.get(),
-                tcp.connect_timeout.get(),
-                block_private,
-            )
-            .await
+            dial::dial_name(&live.resolver, &live.config, host, *port).await
         }
     }
 }
@@ -445,7 +434,6 @@ impl Drop for Record<'_> {
 async fn relay(
     state: &State,
     live: Rc<Live>,
-    conn: &TcpConn,
     mut client: TcpStream,
     target: &Target,
     accepted: Accepted,
@@ -473,11 +461,11 @@ async fn relay(
     };
     record.remote = remote.peer_addr().ok().map(unmap);
     ssp_net::configure_tcp(&remote, &live.tcp_options)?;
+    let flow = Flow::new(&state.stats, record.conn);
     let first = &upstream.buf[initial_payload];
     if !first.is_empty() {
         remote.write_all(first).await?;
-        add(&state.stats.bytes_up, first.len());
-        add(&conn.up, first.len());
+        flow.up(first.len());
     }
     let psk = &live.config.psk;
     let mut sealer = ResponseSealer::new(psk, random::salt(psk.method())?, request_salt);
@@ -487,102 +475,121 @@ async fn relay(
 
     let (mut client_read, mut client_write) = client.split();
     let (mut remote_read, mut remote_write) = remote.split();
-    let activity = Cell::new(Instant::now());
-    let half_closed = Notify::new();
-    let up = async {
-        pump_up(
-            &state.stats,
-            conn,
-            &mut upstream,
-            &mut reader,
-            &mut client_read,
-            &mut remote_write,
-            &activity,
-        )
-        .await?;
-        // The end of one direction starts the half-close clock.
-        activity.set(Instant::now());
-        half_closed.notify_one();
-        io::Result::Ok(())
-    };
-    let down = async {
-        pump_down(
-            &state.stats,
-            conn,
-            &mut sealer,
-            &mut down_buf,
-            &mut remote_read,
-            &mut client_write,
-            &activity,
-        )
-        .await?;
-        // The end of one direction starts the half-close clock.
-        activity.set(Instant::now());
-        half_closed.notify_one();
-        io::Result::Ok(())
-    };
+    let up = pump_up(
+        &flow,
+        &mut upstream,
+        &mut reader,
+        &mut client_read,
+        &mut remote_write,
+    );
+    let down = pump_down(
+        &flow,
+        &mut sealer,
+        &mut down_buf,
+        &mut remote_read,
+        &mut client_write,
+    );
     tokio::select! {
         result = async { tokio::try_join!(up, down) } => result.map(|_| End::Eof),
-        () = watchdog(&tcp, &activity, &half_closed) => Ok(End::Idle),
+        () = flow.idle(&tcp) => Ok(End::Idle),
     }
 }
 
-/// Resolves when the connection has been idle too long: `idle_timeout` while
-/// both directions are open; from the moment one ends, the shorter of
-/// `half_close_timeout` and `idle_timeout`.
-async fn watchdog(tcp: &TcpConfig, activity: &Cell<Instant>, half_closed: &Notify) {
-    tokio::select! {
-        () = expiry(tcp.idle_timeout.nonzero(), activity) => return,
-        () = half_closed.notified() => {}
-    }
-    // The idle limit still applies after a half-close, whichever is shorter.
-    let limit = [tcp.half_close_timeout.nonzero(), tcp.idle_timeout.nonzero()]
-        .into_iter()
-        .flatten()
-        .min();
-    expiry(limit, activity).await;
+/// What the two directions of a relay share: the counters, and the clock
+/// that ends it when idle.
+struct Flow<'a> {
+    stats: &'a Stats,
+    conn: &'a TcpConn,
+    /// When bytes last moved or a direction finished.
+    activity: Cell<Instant>,
+    half_closed: Notify,
 }
 
-/// Resolves once `limit` has passed without activity; never without a limit.
-async fn expiry(limit: Option<Duration>, activity: &Cell<Instant>) {
-    let Some(limit) = limit else {
-        return std::future::pending().await;
-    };
-    loop {
-        let expires = activity.get() + limit;
-        if Instant::now() >= expires {
-            return;
+impl<'a> Flow<'a> {
+    fn new(stats: &'a Stats, conn: &'a TcpConn) -> Self {
+        Self {
+            stats,
+            conn,
+            activity: Cell::new(Instant::now()),
+            half_closed: Notify::new(),
         }
-        sleep_until(expires).await;
+    }
+
+    /// `n` bytes went to the destination.
+    fn up(&self, n: usize) {
+        add(&self.stats.bytes_up, n);
+        add(&self.conn.up, n);
+        self.activity.set(Instant::now());
+    }
+
+    /// `n` bytes went to the client.
+    fn down(&self, n: usize) {
+        add(&self.stats.bytes_down, n);
+        add(&self.conn.down, n);
+        self.activity.set(Instant::now());
+    }
+
+    /// The end of one direction starts the half-close clock.
+    fn finished(&self) {
+        self.activity.set(Instant::now());
+        self.half_closed.notify_one();
+    }
+
+    /// Resolves when the connection has been idle too long: `idle_timeout`
+    /// while both directions are open; from the moment one ends, the shorter
+    /// of `half_close_timeout` and `idle_timeout`.
+    async fn idle(&self, tcp: &TcpConfig) {
+        tokio::select! {
+            () = self.expiry(tcp.idle_timeout.nonzero()) => return,
+            () = self.half_closed.notified() => {}
+        }
+        // The idle limit still applies after a half-close, whichever is shorter.
+        let limit = [tcp.half_close_timeout.nonzero(), tcp.idle_timeout.nonzero()]
+            .into_iter()
+            .flatten()
+            .min();
+        self.expiry(limit).await;
+    }
+
+    /// Resolves once `limit` has passed without activity; never without a limit.
+    async fn expiry(&self, limit: Option<Duration>) {
+        let Some(limit) = limit else {
+            return std::future::pending().await;
+        };
+        loop {
+            let expires = self.activity.get() + limit;
+            if Instant::now() >= expires {
+                return;
+            }
+            sleep_until(expires).await;
+        }
     }
 }
 
 async fn pump_up(
-    stats: &Stats,
-    conn: &TcpConn,
+    flow: &Flow<'_>,
     upstream: &mut ReadAhead,
     reader: &mut ChunkReader,
     from: &mut (impl AsyncRead + Unpin),
     to: &mut (impl AsyncWrite + Unpin),
-    activity: &Cell<Instant>,
 ) -> io::Result<()> {
     let mut slice = Slice::default();
     loop {
         let need = reader.needed();
         if !upstream.fill(from, need).await? {
-            if reader.at_boundary() {
-                return to.shutdown().await;
+            if !reader.at_boundary() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            return Err(io::ErrorKind::UnexpectedEof.into());
+            to.shutdown().await?;
+            flow.finished();
+            return Ok(());
         }
         let chunk = upstream.take(need);
         match reader.open(&mut upstream.buf[chunk]).map_err(invalid)? {
             Chunk::Length(_) => {}
             Chunk::Payload(payload) => {
                 to.write_all(payload).await?;
-                add(&stats.bytes_up, payload.len());
-                add(&conn.up, payload.len());
-                activity.set(Instant::now());
+                flow.up(payload.len());
                 slice.relayed(payload.len()).await;
             }
         }
@@ -590,13 +597,11 @@ async fn pump_up(
 }
 
 async fn pump_down(
-    stats: &Stats,
-    conn: &TcpConn,
+    flow: &Flow<'_>,
     sealer: &mut ResponseSealer,
     buf: &mut [u8],
     from: &mut (impl AsyncRead + Unpin),
     to: &mut (impl AsyncWrite + Unpin),
-    activity: &Cell<Instant>,
 ) -> io::Result<()> {
     let mut slice = Slice::default();
     loop {
@@ -605,14 +610,14 @@ async fn pump_down(
             .read(&mut buf[prefix..prefix + MAX_CHUNK_PAYLOAD])
             .await?;
         if n == 0 {
-            return to.shutdown().await;
+            to.shutdown().await?;
+            flow.finished();
+            return Ok(());
         }
         let frame = &mut buf[..prefix + n + TAG_LEN];
         sealer.seal(frame, unix_time()).map_err(invalid)?;
         to.write_all(frame).await?;
-        add(&stats.bytes_down, n);
-        add(&conn.down, n);
-        activity.set(Instant::now());
+        flow.down(n);
         slice.relayed(n).await;
     }
 }
@@ -808,19 +813,12 @@ mod tests {
         let psk = Psk::new(Method::Aes128Gcm, &[7; 16]).unwrap();
         let mut sealer = ResponseSealer::new(&psk, Salt::new(&[1; 16]), Salt::new(&[2; 16]));
         let mut buf = vec![0u8; response_fixed_len(psk.method()) + MAX_CHUNK_PAYLOAD + TAG_LEN];
-        let (conn, stats, activity) = (test_conn(), Stats::default(), Cell::new(Instant::now()));
+        let (conn, stats) = (test_conn(), Stats::default());
+        let flow = Flow::new(&stats, &conn);
         let total = 8 << 20;
         let mut from = tokio::io::repeat(0).take(total);
         let mut to = tokio::io::sink();
-        let pump = pump_down(
-            &stats,
-            &conn,
-            &mut sealer,
-            &mut buf,
-            &mut from,
-            &mut to,
-            &activity,
-        );
+        let pump = pump_down(&flow, &mut sealer, &mut buf, &mut from, &mut to);
         let largest = largest_run(&conn, pump);
         assert_eq!(conn.down.get(), total);
         assert!(largest < SLICE_BOUND, "{largest} bytes without yielding");
@@ -846,19 +844,12 @@ mod tests {
         let (variable, stream) = rest.split_at_mut(head.variable_chunk_len());
         let (_, mut reader) = head.open_variable(variable).unwrap();
 
-        let (conn, stats, activity) = (test_conn(), Stats::default(), Cell::new(Instant::now()));
+        let (conn, stats) = (test_conn(), Stats::default());
+        let flow = Flow::new(&stats, &conn);
         let mut upstream = ReadAhead::new();
         let mut from = std::io::Cursor::new(stream.to_vec());
         let mut to = tokio::io::sink();
-        let pump = pump_up(
-            &stats,
-            &conn,
-            &mut upstream,
-            &mut reader,
-            &mut from,
-            &mut to,
-            &activity,
-        );
+        let pump = pump_up(&flow, &mut upstream, &mut reader, &mut from, &mut to);
         let largest = largest_run(&conn, pump);
         assert_eq!(conn.up.get(), (chunks * MAX_CHUNK_PAYLOAD) as u64);
         assert!(largest < SLICE_BOUND, "{largest} bytes without yielding");

@@ -29,7 +29,7 @@ use tokio::{
 };
 
 use crate::{
-    config::Strategy,
+    config::Config,
     dns::{Addrs, LookupError, Resolver},
     outbound::is_forbidden,
 };
@@ -38,18 +38,17 @@ use crate::{
 /// the other one has answered.
 const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 
-/// Connects to `name:port`. Each attempt is bounded by `connect_timeout`;
+/// Connects to `name:port`. Each attempt is bounded by `tcp.connect_timeout`;
 /// lookups by the resolver's own timeout.
 pub(crate) async fn dial_name(
     resolver: &Rc<Resolver>,
+    config: &Config,
     name: &str,
     port: u16,
-    strategy: Strategy,
-    fallback_delay: Duration,
-    connect_timeout: Duration,
-    block_private: bool,
 ) -> io::Result<TcpStream> {
-    let (preferred, other) = strategy.families();
+    let (preferred, other) = config.dns.strategy.families();
+    let block_private = config.outbound.block_private;
+    let connect_timeout = config.tcp.connect_timeout.get();
     let connect = move |addr| connect_one(addr, connect_timeout);
     let lookup = |family| async move {
         resolver
@@ -61,7 +60,7 @@ pub(crate) async fn dial_name(
         lookup(preferred),
         other.map(lookup),
         port,
-        fallback_delay,
+        config.tcp.fallback_delay.get(),
         connect,
     )
     .await
@@ -90,7 +89,7 @@ pub(crate) async fn connect_one(addr: SocketAddr, limit: Duration) -> io::Result
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect {addr} timed out")))?
 }
 
-/// The Happy Eyeballs state machine, generic over lookups and connects.
+/// Runs the attempts [`Schedule`] calls for, generic over lookups and connects.
 pub(crate) async fn race<L1, L2, C, F, S>(
     preferred: L1,
     other: Option<L2>,
@@ -105,127 +104,199 @@ where
     F: Future<Output = io::Result<S>> + 'static,
     S: 'static,
 {
+    let mut schedule = Schedule::new(port, fallback_delay, other.is_some());
     let mut preferred = pin!(preferred);
-    let has_other = other.is_some();
     let mut other = pin!(async move {
         match other {
             Some(lookup) => lookup.await,
             None => std::future::pending().await,
         }
     });
-    let mut pending = (true, has_other);
-    // Queues per family; attempts alternate between them.
-    let mut queues: [VecDeque<SocketAddr>; 2] = [VecDeque::new(), VecDeque::new()];
-    let mut turn = 0;
-    let mut may_start = false;
-    let mut delay_until: Option<Instant> = None;
-    let mut next_at = Instant::now();
     let mut attempts = JoinSet::new();
-    // Open first attempts, oldest first. With no fallback delay all start at
-    // once and there is nothing to resend early.
-    let mut retries: VecDeque<SocketAddr> = VecDeque::new();
-    // Second attempts go a fallback delay after the last attempt of either
-    // kind; a failure, which hurries first attempts, does not hurry these.
-    let mut retry_at = Instant::now();
-    let retry = !fallback_delay.is_zero();
-    // Per family, as `queues`.
-    let mut lookup_errors: [Option<LookupError>; 2] = [None; 2];
-    let mut connect_error: Option<io::Error> = None;
+    let mut connect_error = None;
     loop {
-        if !may_start && delay_until.is_some_and(|t| Instant::now() >= t) {
-            may_start = true;
-        }
-        if may_start && (attempts.is_empty() || Instant::now() >= next_at) {
-            let pick = if queues[turn].is_empty() {
-                1 - turn
-            } else {
-                turn
-            };
-            if let Some(addr) = queues[pick].pop_front() {
-                turn = 1 - pick;
-                retries.extend(retry.then_some(addr));
-                start(&mut attempts, &connect, addr, false);
-                next_at = Instant::now() + fallback_delay;
-                retry_at = next_at;
+        let until = match schedule.next(Instant::now()) {
+            Step::Start(attempt) => {
+                let connecting = connect(attempt.addr);
+                attempts.spawn_local(async move { (attempt, connecting.await) });
                 continue;
             }
-        }
-        let any_queued = queues.iter().any(|q| !q.is_empty());
-        let due = (!any_queued && !retries.is_empty()).then_some(retry_at);
-        if due.is_some_and(|t| Instant::now() >= t)
-            && let Some(addr) = retries.pop_front()
-        {
-            start(&mut attempts, &connect, addr, true);
-            retry_at = Instant::now() + fallback_delay;
-            continue;
-        }
-        if attempts.is_empty() && !pending.0 && !pending.1 && !any_queued {
-            return Err(connect_error.unwrap_or_else(|| {
-                lookup_errors
-                    .into_iter()
-                    .flatten()
-                    .reduce(LookupError::more_telling)
-                    .unwrap_or(LookupError::NotFound)
-                    .into()
-            }));
-        }
+            Step::Wait(until) => until,
+            Step::GiveUp(e) => return Err(connect_error.unwrap_or_else(|| e.into())),
+        };
         tokio::select! {
-            result = &mut preferred, if pending.0 => {
-                pending.0 = false;
-                may_start = true;
-                match result {
-                    Ok(addrs) => queues[0].extend(addrs.iter().map(|&ip| SocketAddr::new(ip, port))),
-                    Err(e) => lookup_errors[0] = Some(e),
-                }
+            result = &mut preferred, if schedule.looking[PREFERRED] => {
+                schedule.answered(PREFERRED, result, Instant::now());
             }
-            result = &mut other, if pending.1 => {
-                pending.1 = false;
-                match result {
-                    Ok(addrs) => {
-                        queues[1].extend(addrs.iter().map(|&ip| SocketAddr::new(ip, port)));
-                        if pending.0 {
-                            delay_until = Some(Instant::now() + RESOLUTION_DELAY);
-                        }
-                    }
-                    Err(e) => lookup_errors[1] = Some(e),
-                }
+            result = &mut other, if schedule.looking[OTHER] => {
+                schedule.answered(OTHER, result, Instant::now());
             }
-            Some(joined) = attempts.join_next(), if !attempts.is_empty() => {
-                match joined {
-                    Ok((_, _, Ok(stream))) => return Ok(stream),
-                    Ok((addr, second, Err(e))) => {
-                        // An address whose first attempt failed is not
-                        // asked twice.
-                        if !second {
-                            retries.retain(|&a| a != addr);
-                        }
-                        connect_error = Some(e);
-                    }
-                    Err(e) => connect_error = Some(io::Error::other(e)),
-                }
-                // A failure starts the next attempt at once.
-                next_at = Instant::now();
+            Some(joined) = attempts.join_next() => {
+                let (attempt, error) = match joined {
+                    Ok((_, Ok(stream))) => return Ok(stream),
+                    Ok((attempt, Err(e))) => (Some(attempt), e),
+                    Err(e) => (None, io::Error::other(e)),
+                };
+                schedule.failed(attempt, Instant::now());
+                connect_error = Some(error);
             }
-            () = sleep_until(due.unwrap_or(next_at)), if may_start && (any_queued || due.is_some()) && !attempts.is_empty() => {}
-            () = sleep_until(delay_until.unwrap_or_else(Instant::now)), if !may_start && delay_until.is_some() => {}
+            () = sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => {}
         }
     }
 }
 
-/// Starts an attempt that reports which address it was for, and whether it
-/// was the second.
-fn start<C, F, S>(
-    attempts: &mut JoinSet<(SocketAddr, bool, io::Result<S>)>,
-    connect: &C,
+/// Index of a family in [`Schedule`].
+const PREFERRED: usize = 0;
+const OTHER: usize = 1;
+
+/// Which address to attempt, and when. It connects to nothing and reads no
+/// clock: [`race`] tells it what happened and does what it says.
+struct Schedule {
+    port: u16,
+    fallback_delay: Duration,
+    /// Per family: whether its lookup is still out.
+    looking: [bool; 2],
+    /// Per family: why its lookup failed.
+    lookup_errors: [Option<LookupError>; 2],
+    /// Per family: addresses without an attempt yet.
+    queues: [VecDeque<SocketAddr>; 2],
+    /// The family to take the next address from, if it has one.
+    turn: usize,
+    /// When attempts may begin; not known before a lookup answers.
+    open_at: Option<Instant>,
+    /// When the next first attempt is due while others are open.
+    next_at: Option<Instant>,
+    /// Addresses to attempt a second time, oldest first: their first attempt
+    /// is still open. Empty with no fallback delay, when all start at once
+    /// and there is nothing to resend early.
+    retries: VecDeque<SocketAddr>,
+    /// When the next second attempt is due: a fallback delay after the last
+    /// attempt of either kind. A failure, which hurries first attempts, does
+    /// not hurry these.
+    retry_at: Option<Instant>,
+    /// Attempts open.
+    open: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Attempt {
     addr: SocketAddr,
     second: bool,
-) where
-    C: Fn(SocketAddr) -> F,
-    F: Future<Output = io::Result<S>> + 'static,
-    S: 'static,
-{
-    let attempt = connect(addr);
-    attempts.spawn_local(async move { (addr, second, attempt.await) });
+}
+
+/// What to do next.
+enum Step {
+    Start(Attempt),
+    /// Nothing before this time, or, without one, before something happens.
+    Wait(Option<Instant>),
+    /// No address is left and no lookup is out. The error is the lookups',
+    /// for when no attempt was made.
+    GiveUp(LookupError),
+}
+
+impl Schedule {
+    fn new(port: u16, fallback_delay: Duration, both: bool) -> Self {
+        Self {
+            port,
+            fallback_delay,
+            looking: [true, both],
+            lookup_errors: [None; 2],
+            queues: [VecDeque::new(), VecDeque::new()],
+            turn: PREFERRED,
+            open_at: None,
+            next_at: None,
+            retries: VecDeque::new(),
+            retry_at: None,
+            open: 0,
+        }
+    }
+
+    /// The lookup of `family` ended.
+    fn answered(&mut self, family: usize, result: Result<Addrs, LookupError>, now: Instant) {
+        self.looking[family] = false;
+        let found = result.is_ok();
+        match result {
+            Ok(addrs) => {
+                let port = self.port;
+                self.queues[family].extend(addrs.iter().map(|&ip| SocketAddr::new(ip, port)));
+            }
+            Err(e) => self.lookup_errors[family] = Some(e),
+        }
+        if !self.looking[PREFERRED] {
+            self.open_at = Some(now);
+        } else if found {
+            self.open_at = Some(now + RESOLUTION_DELAY);
+        }
+    }
+
+    /// An attempt failed; `None` when its task ended without saying which.
+    fn failed(&mut self, attempt: Option<Attempt>, now: Instant) {
+        self.open -= 1;
+        // A failure starts the next attempt at once.
+        self.next_at = Some(now);
+        // An address whose first attempt failed is not asked twice.
+        if let Some(Attempt {
+            addr,
+            second: false,
+        }) = attempt
+        {
+            self.retries.retain(|&a| a != addr);
+        }
+    }
+
+    fn next(&mut self, now: Instant) -> Step {
+        let due = |at: Option<Instant>| at.is_some_and(|at| now >= at);
+        if self.queues.iter().any(|q| !q.is_empty()) {
+            if !due(self.open_at) {
+                return Step::Wait(self.open_at);
+            }
+            if self.open > 0 && !due(self.next_at) {
+                return Step::Wait(self.next_at);
+            }
+            if let Some(addr) = self.take_first() {
+                self.next_at = Some(now + self.fallback_delay);
+                if !self.fallback_delay.is_zero() {
+                    self.retries.push_back(addr);
+                }
+                return self.start(addr, false, now);
+            }
+        }
+        if due(self.retry_at)
+            && let Some(addr) = self.retries.pop_front()
+        {
+            return self.start(addr, true, now);
+        }
+        if self.open == 0 && self.looking == [false; 2] {
+            return Step::GiveUp(self.lookup_error());
+        }
+        let waiting = self.open > 0 && !self.retries.is_empty();
+        Step::Wait(self.retry_at.filter(|_| waiting))
+    }
+
+    /// The next address without an attempt, the families taking turns.
+    fn take_first(&mut self) -> Option<SocketAddr> {
+        let family = if self.queues[self.turn].is_empty() {
+            1 - self.turn
+        } else {
+            self.turn
+        };
+        self.turn = 1 - family;
+        self.queues[family].pop_front()
+    }
+
+    fn start(&mut self, addr: SocketAddr, second: bool, now: Instant) -> Step {
+        self.open += 1;
+        self.retry_at = Some(now + self.fallback_delay);
+        Step::Start(Attempt { addr, second })
+    }
+
+    fn lookup_error(&self) -> LookupError {
+        self.lookup_errors
+            .into_iter()
+            .flatten()
+            .reduce(LookupError::more_telling)
+            .unwrap_or(LookupError::NotFound)
+    }
 }
 
 #[cfg(test)]

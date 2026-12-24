@@ -19,6 +19,8 @@
 //! address is known. The session remembers the outcome, but for a lookup that
 //! failed only for now just `RETRY_AFTER`: then the next datagram asks again.
 
+mod route;
+
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -37,23 +39,22 @@ use ss2022::{
         seal_server_packet, server_prefix_len,
     },
 };
-use ssp_dns::Family;
 use tokio::{
     net::UdpSocket,
     time::{Instant, sleep},
 };
 use tracing::debug;
 
+use self::route::{
+    MEMO_TARGETS, Memo, Passed, Pending, Route, fits, recall, remember, route_domain, route_ip,
+};
 use crate::{
-    config::Strategy,
     conns::{Conn, Registration},
-    dns::LookupError,
     logging::{self, access},
-    outbound,
     proto::{ConnInfo, Transport},
     random,
     state::{AbortOnDrop, Live, State},
-    stats::{Counted, Reject, Rejection, Stats, Unreached, add},
+    stats::{Counted, Reject, Rejection, Stats, add},
     target::{Target, for_socket, unmap},
     time::unix_time,
 };
@@ -72,27 +73,6 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// packets to further destinations that would wait are dropped, as a
 /// congested network would, instead of queueing unbounded tasks.
 const MAX_PENDING_ROUTES: usize = 4;
-/// Datagrams held for one destination while its address is looked up,
-/// beyond the first.
-const MAX_QUEUED_PACKETS: usize = 8;
-/// Bytes of the datagrams held for one destination, beyond the first.
-const MAX_QUEUED_BYTES: usize = 16 * 1024;
-/// Routing outcomes one session remembers. A session alternating between a
-/// few destinations (DNS to two resolvers, a peer-to-peer socket's peers)
-/// would otherwise route every packet anew, a cache lookup for a domain;
-/// a longer list makes each miss scan further.
-const MEMO_TARGETS: usize = 8;
-/// How long a lookup that failed only for now is remembered. Forgotten at
-/// once, every datagram to a name that keeps failing would query every
-/// server again, or take back its place among `MAX_PENDING_ROUTES` as soon
-/// as it left it; remembered for long, the name would stay unreachable after
-/// DNS has recovered.
-const RETRY_AFTER: Duration = Duration::from_secs(1);
-/// Datagram bytes held across all sessions for routes that wait, first
-/// packets included. Beyond it such destinations and later datagrams are
-/// dropped, so a client cycling destinations while DNS stalls cannot grow
-/// memory past this.
-const MAX_QUEUED_TOTAL: usize = 8 * 1024 * 1024;
 /// Largest UDP payload over IPv4.
 const MAX_DATAGRAM: usize = 65_507;
 /// Client packets are read whole: this exceeds the largest UDP payload over
@@ -197,6 +177,84 @@ impl Relay {
             session.end.set(SessionEnd::Evicted);
         }
         true
+    }
+
+    /// Opens a session for its first packet, which has validated under `key`.
+    fn admit(
+        self: &Rc<Self>,
+        live: &Live,
+        header: &SeparateHeader,
+        key: SessionKey,
+        arrival: &Arrival<'_>,
+    ) -> Result<Rc<Session>, Reject> {
+        let state = &self.state;
+        let client_id = header.session_id;
+        let window = self.window(header)?;
+        let server_id = random::number().map_err(|_| Reject::Limit)?;
+        // Last, so an eviction is never wasted on a session that fails to open.
+        self.make_room(live.config.limits.max_udp_sessions, arrival.now)?;
+        self.closed.borrow_mut().remove(&client_id);
+        let id = state.next_id();
+        let session = Rc::new_cyclic(|me: &Weak<Session>| Session {
+            id,
+            client_id,
+            key,
+            window: RefCell::new(window),
+            server_id,
+            server_key: SessionKey::new(&live.config.psk, server_id),
+            next_packet_id: Cell::new(0),
+            client: Cell::new(arrival.from),
+            listener: RefCell::new(Rc::downgrade(arrival.listener)),
+            last_seen: Cell::new(arrival.now),
+            outbound: RefCell::new(None),
+            pending: RefCell::default(),
+            memo: RefCell::new(Vec::with_capacity(MEMO_TARGETS)),
+            _counted: Counted::new(&state.stats.udp_sessions),
+            created: arrival.now,
+            up: Cell::new(0),
+            down: Cell::new(0),
+            routed: Cell::new(0),
+            end: Cell::new(SessionEnd::Stopped),
+            relay: Rc::downgrade(self),
+            _listed: state.conns.add(id, me.clone()),
+        });
+        add(&state.stats.udp_opened, 1);
+        self.sessions
+            .borrow_mut()
+            .insert(client_id, Rc::clone(&session));
+        debug!(
+            id,
+            peer = %unmap(arrival.from),
+            session = %format_args!("{client_id:016x}"),
+            "udp open"
+        );
+        Ok(session)
+    }
+
+    /// The replay window for a new session, the packet of `header` in it. A
+    /// session ended early continues its old one.
+    fn window(&self, header: &SeparateHeader) -> Result<PacketWindow, Reject> {
+        match self.closed.borrow().get(&header.session_id) {
+            Some(closed) => {
+                let mut window = closed.window.clone();
+                if !window.commit(header.packet_id) {
+                    return Err(Reject::Replay);
+                }
+                Ok(window)
+            }
+            None => Ok(PacketWindow::starting_at(header.packet_id)),
+        }
+    }
+
+    /// Evicts a session if `limit` are open.
+    fn make_room(&self, limit: usize, now: Instant) -> Result<(), Reject> {
+        if self.sessions.borrow().len() >= limit {
+            if !self.evict(now) {
+                return Err(Reject::Limit);
+            }
+            self.state.stats.udp_rejected.add(Reject::Limit);
+        }
+        Ok(())
     }
 }
 
@@ -304,33 +362,23 @@ impl Session {
         &self,
         stats: &Stats,
         target: Target,
-        routed: Result<Route, Passed>,
+        routed: &Result<Route, Passed>,
     ) -> Option<Route> {
         self.routed.set(self.routed.get() + 1);
-        let (route, passed) = match routed {
-            Ok(route) => (Some(route), None),
-            Err(passed) => (None, Some(passed)),
-        };
-        let why = passed.as_ref().map(Passed::why);
+        let why = routed.as_ref().err().map(Passed::why);
         if let Some(why) = why {
             stats.udp_unreached.add(why.into());
         }
+        let memo = Memo::new(target, routed);
+        let route = memo.route;
         access!(
             id = self.id,
             peer = %unmap(self.client.get()),
-            target = %target,
+            target = %memo.target,
             remote = route.map(|r| display(r.addr)),
             error = why.map(display),
             "udp routed"
         );
-        let until = passed
-            .is_some_and(|p| p.transient())
-            .then(|| Instant::now() + RETRY_AFTER);
-        let memo = Memo {
-            target,
-            route,
-            until,
-        };
         remember(&mut self.memo.borrow_mut(), memo);
         route
     }
@@ -408,6 +456,38 @@ impl Session {
             _replies: AbortOnDrop(replies),
         })
     }
+
+    /// Seals the `n` bytes from `source` that `buf` holds after
+    /// `REPLY_PREFIX_MAX`; returns the packet, which starts within that prefix.
+    fn seal_reply<'a>(
+        &self,
+        live: &Live,
+        source: SocketAddr,
+        buf: &'a mut [u8],
+        n: usize,
+    ) -> &'a [u8] {
+        let packet_id = self.next_packet_id.get();
+        self.next_packet_id.set(packet_id.wrapping_add(1));
+        let header = ServerPacketHeader {
+            separate: SeparateHeader {
+                session_id: self.server_id,
+                packet_id,
+            },
+            client_session_id: self.client_id,
+            source,
+            padding_len: 0,
+        };
+        let start = REPLY_PREFIX_MAX - server_prefix_len(source, 0);
+        let packet = &mut buf[start..REPLY_PREFIX_MAX + n + TAG_LEN];
+        seal_server_packet(
+            &live.header_key,
+            &self.server_key,
+            &header,
+            unix_time(),
+            packet,
+        );
+        packet
+    }
 }
 
 impl Conn for Session {
@@ -462,17 +542,6 @@ fn client_recent(last_seen: Instant, now: Instant) -> bool {
 /// The session whose client has been silent longest, with its last packet.
 fn idlest(sessions: impl Iterator<Item = (u64, Instant)>) -> Option<(u64, Instant)> {
     sessions.min_by_key(|&(_, last_seen)| last_seen)
-}
-
-/// Idle timeout of an outbound socket, by destination port: request/response
-/// protocols close fast, QUIC keeps its connection alive with its own pings.
-fn protocol_timeout(port: u16, default: Duration) -> Duration {
-    let short = match port {
-        53 | 123 | 3478 | 5349 | 19302 => Duration::from_secs(10),
-        443 => Duration::from_secs(30),
-        _ => default,
-    };
-    short.min(default)
 }
 
 /// Serves one listener. When it closes, the sessions replying through it end.
@@ -533,8 +602,7 @@ fn handle(
     packet: &mut [u8],
     from: SocketAddr,
 ) -> Result<(), Rejection> {
-    let state = &relay.state;
-    let live = state.live();
+    let live = relay.state.live();
     let (wall, now) = clocks();
     let header = open_separate_header(&live.header_key, packet)?;
     let existing = relay.sessions.borrow().get(&header.session_id).cloned();
@@ -550,62 +618,12 @@ fn handle(
     } else {
         let key = SessionKey::new(&live.config.psk, header.session_id);
         let request = open_client_packet(&key, packet, wall)?;
-        // A session ended early continues its old window.
-        let window = match relay.closed.borrow().get(&header.session_id) {
-            Some(closed) => {
-                let mut window = closed.window.clone();
-                if !window.commit(header.packet_id) {
-                    return Err(Reject::Replay.into());
-                }
-                window
-            }
-            None => PacketWindow::starting_at(header.packet_id),
+        let arrival = Arrival {
+            listener,
+            from,
+            now,
         };
-        let server_id = random::number().map_err(|_| Reject::Limit)?;
-        // Last, so an eviction is never wasted on a session that fails to open.
-        if relay.sessions.borrow().len() >= live.config.limits.max_udp_sessions {
-            if !relay.evict(now) {
-                return Err(Reject::Limit.into());
-            }
-            state.stats.udp_rejected.add(Reject::Limit);
-        }
-        relay.closed.borrow_mut().remove(&header.session_id);
-        let id = state.next_id();
-        let session = Rc::new_cyclic(|me: &Weak<Session>| Session {
-            id,
-            client_id: header.session_id,
-            key,
-            window: RefCell::new(window),
-            server_id,
-            server_key: SessionKey::new(&live.config.psk, server_id),
-            next_packet_id: Cell::new(0),
-            client: Cell::new(from),
-            listener: RefCell::new(Rc::downgrade(listener)),
-            last_seen: Cell::new(now),
-            outbound: RefCell::new(None),
-            pending: RefCell::default(),
-            memo: RefCell::new(Vec::with_capacity(MEMO_TARGETS)),
-            _counted: Counted::new(&state.stats.udp_sessions),
-            created: now,
-            up: Cell::new(0),
-            down: Cell::new(0),
-            routed: Cell::new(0),
-            end: Cell::new(SessionEnd::Stopped),
-            relay: Rc::downgrade(relay),
-            _listed: state.conns.add(id, me.clone()),
-        });
-        add(&state.stats.udp_opened, 1);
-        relay
-            .sessions
-            .borrow_mut()
-            .insert(header.session_id, Rc::clone(&session));
-        debug!(
-            id,
-            peer = %unmap(from),
-            session = %format_args!("{:016x}", header.session_id),
-            "udp open"
-        );
-        (session, request)
+        (relay.admit(&live, &header, key, &arrival)?, request)
     };
     session.client.set(from);
     if !std::ptr::eq(session.listener.borrow().as_ptr(), Rc::as_ptr(listener)) {
@@ -614,6 +632,13 @@ fn handle(
     session.last_seen.set(now);
     forward(relay, &session, &request.target, request.payload, now);
     Ok(())
+}
+
+/// How a client packet came in.
+struct Arrival<'a> {
+    listener: &'a Rc<UdpSocket>,
+    from: SocketAddr,
+    now: Instant,
 }
 
 fn forward(
@@ -634,7 +659,7 @@ fn forward(
         Address::Ip(addr) => {
             let addr = unmap(addr);
             let routed = route_ip(&relay.state.live(), addr, relay.dual_stack);
-            if let Some(route) = session.settled(&relay.state.stats, Target::Ip(addr), routed) {
+            if let Some(route) = session.settled(&relay.state.stats, Target::Ip(addr), &routed) {
                 session.send_first(relay, route, [payload]);
             }
             return;
@@ -687,11 +712,6 @@ fn no_room(session: &Session, queued: &Cell<usize>, first: usize) -> Option<&'st
     }
 }
 
-/// Whether `bytes` more stay within `MAX_QUEUED_TOTAL`.
-fn fits(queued: &Cell<usize>, bytes: usize) -> bool {
-    queued.get() + bytes <= MAX_QUEUED_TOTAL
-}
-
 /// Looks up a new destination and sends what queued for it. A session that
 /// ended meanwhile is gone and sends nothing more.
 async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) {
@@ -705,120 +725,9 @@ async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) 
         .borrow_mut()
         .retain(|p| !Rc::ptr_eq(p, &pending));
     let target = Target::Domain(host.clone(), port);
-    if let Some(route) = session.settled(&relay.state.stats, target, routed) {
+    if let Some(route) = session.settled(&relay.state.stats, target, &routed) {
         let queue = pending.queue.borrow();
         session.send_first(&relay, route, queue.packets.iter().map(|p| &**p));
-    }
-}
-
-fn is_for(target: &Target, address: &Address<'_>) -> bool {
-    match (target, address) {
-        (Target::Ip(a), Address::Ip(b)) => *a == unmap(*b),
-        (Target::Domain(h, p), Address::Domain(h2, p2)) => **h == **h2 && p == p2,
-        _ => false,
-    }
-}
-
-/// The remembered outcome for `target`, if one still holds.
-fn recall<'a>(memo: &'a [Memo], target: &Address<'_>, now: Instant) -> Option<&'a Memo> {
-    memo.iter()
-        .find(|m| is_for(&m.target, target) && m.until.is_none_or(|until| now < until))
-}
-
-/// Puts `new` first in place of an older outcome for its target, forgetting
-/// the oldest past `MEMO_TARGETS`.
-fn remember(memo: &mut Vec<Memo>, new: Memo) {
-    memo.retain(|m| m.target != new.target);
-    memo.truncate(MEMO_TARGETS - 1);
-    memo.insert(0, new);
-}
-
-/// The routing outcome for a destination a session sent to, so packets to
-/// the same place skip the lookup.
-struct Memo {
-    target: Target,
-    /// `None`: unreachable; packets are dropped.
-    route: Option<Route>,
-    /// When it stops holding; `None`: not while the session remembers it.
-    until: Option<Instant>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Route {
-    addr: SocketAddr,
-    /// Idle timeout this destination asks of the outbound socket.
-    timeout: Duration,
-}
-
-impl Route {
-    fn new(live: &Live, addr: SocketAddr) -> Self {
-        Self {
-            addr,
-            timeout: protocol_timeout(addr.port(), live.config.udp.timeout.get()),
-        }
-    }
-}
-
-/// A domain destination being looked up.
-struct Pending {
-    host: Box<str>,
-    port: u16,
-    queue: RefCell<Queue>,
-    /// The server-wide count of queued bytes.
-    budget: Rc<Cell<usize>>,
-    /// This queue's bytes in `budget`: none until the route has to wait.
-    charged: Cell<usize>,
-}
-
-struct Queue {
-    /// In arrival order; never empty.
-    packets: Vec<Box<[u8]>>,
-    /// All of `packets`, the first included.
-    bytes: usize,
-}
-
-impl Pending {
-    fn new(host: &str, port: u16, first: &[u8], budget: Rc<Cell<usize>>) -> Self {
-        Self {
-            host: host.into(),
-            port,
-            queue: RefCell::new(Queue {
-                packets: vec![first.into()],
-                bytes: first.len(),
-            }),
-            budget,
-            charged: Cell::new(0),
-        }
-    }
-
-    /// Charges the first datagram to the server-wide budget, for a route
-    /// that waits; the caller has checked that it `fits`.
-    fn hold(&self) {
-        let bytes = self.queue.borrow().bytes;
-        self.budget.set(self.budget.get() + bytes);
-        self.charged.set(bytes);
-    }
-
-    /// Holds a later datagram; beyond the limits it is dropped.
-    fn enqueue(&self, payload: &[u8]) {
-        let mut queue = self.queue.borrow_mut();
-        let later = queue.bytes - queue.packets[0].len();
-        if queue.packets.len() > MAX_QUEUED_PACKETS
-            || later + payload.len() > MAX_QUEUED_BYTES
-            || !fits(&self.budget, payload.len())
-        {
-            return;
-        }
-        self.budget.set(self.budget.get() + payload.len());
-        self.charged.set(self.charged.get() + payload.len());
-        queue.bytes += payload.len();
-        queue.packets.push(payload.into());
-    }
-}
-
-impl Drop for Pending {
-    fn drop(&mut self) {
-        self.budget.set(self.budget.get() - self.charged.get());
     }
 }
 
@@ -827,128 +736,7 @@ fn host_is_dual_stack() -> bool {
     ssp_net::udp_socket(ANY_V6).is_ok()
 }
 
-/// Why a destination gets nothing sent to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-enum Unreachable {
-    #[error(transparent)]
-    Lookup(LookupError),
-    /// Every address found is of a family the socket lacks, or no family
-    /// is left to try.
-    #[error("no usable address")]
-    NoAddress,
-}
-
-impl From<Unreachable> for Unreached {
-    fn from(why: Unreachable) -> Self {
-        match why {
-            Unreachable::Lookup(e) => e.into(),
-            Unreachable::NoAddress => Self::NoAddress,
-        }
-    }
-}
-
-/// What routing passed over without finding an address to send to: a
-/// forbidden address explains the most, then one of a family the socket
-/// lacks, then a family whose lookup failed. A forbidden destination reads
-/// as it does for TCP.
-#[derive(Debug, Default)]
-struct Passed {
-    /// The more telling of the failed lookups' errors.
-    lookup: Option<LookupError>,
-    /// An address the socket could reach, refused by `outbound.block_private`.
-    forbidden: bool,
-    /// An address of a family the socket lacks.
-    foreign: bool,
-}
-
-impl Passed {
-    fn lookup_failed(&mut self, e: LookupError) {
-        self.lookup = Some(self.lookup.map_or(e, |first| first.more_telling(e)));
-    }
-
-    const fn why(&self) -> Unreachable {
-        match self.lookup {
-            _ if self.forbidden => Unreachable::Lookup(LookupError::Forbidden),
-            Some(e) if !self.foreign => Unreachable::Lookup(e),
-            _ => Unreachable::NoAddress,
-        }
-    }
-
-    /// Whether a family went unanswered for now, whatever the other one
-    /// gave: it may yet have a usable address.
-    fn transient(&self) -> bool {
-        self.lookup.is_some_and(LookupError::is_transient)
-    }
-}
-
-fn route_ip(live: &Live, addr: SocketAddr, dual_stack: bool) -> Result<Route, Passed> {
-    let mut passed = Passed::default();
-    let block_private = live.config.outbound.block_private;
-    match first_usable([addr.ip()], dual_stack, block_private, &mut passed) {
-        Some(_) => Ok(Route::new(live, addr)),
-        None => Err(passed),
-    }
-}
-
-/// The route to a domain's first usable address, family by family in the
-/// order `dns.strategy` gives.
-async fn route_domain(
-    live: &Live,
-    host: &str,
-    port: u16,
-    dual_stack: bool,
-) -> Result<Route, Passed> {
-    let mut passed = Passed::default();
-    let block_private = live.config.outbound.block_private;
-    let Some((first, second)) = udp_families(live.config.dns.strategy, dual_stack) else {
-        return Err(passed);
-    };
-    for family in [Some(first), second].into_iter().flatten() {
-        match live.resolver.lookup(host, family).await {
-            Ok(addrs) => {
-                let addrs = addrs.iter().copied();
-                if let Some(ip) = first_usable(addrs, dual_stack, block_private, &mut passed) {
-                    return Ok(Route::new(live, SocketAddr::new(ip, port)));
-                }
-            }
-            Err(e) => passed.lookup_failed(e),
-        }
-    }
-    Err(passed)
-}
-
-fn first_usable(
-    addrs: impl IntoIterator<Item = IpAddr>,
-    dual_stack: bool,
-    block_private: bool,
-    passed: &mut Passed,
-) -> Option<IpAddr> {
-    addrs.into_iter().find(|&ip| {
-        if !dual_stack && ip.is_ipv6() {
-            passed.foreign = true;
-            false
-        } else if block_private && outbound::is_forbidden(ip) {
-            passed.forbidden = true;
-            false
-        } else {
-            true
-        }
-    })
-}
-
-/// Families to try for a UDP domain destination, in order. A socket that is
-/// not dual-stack can only reach IPv4.
-fn udp_families(strategy: Strategy, dual_stack: bool) -> Option<(Family, Option<Family>)> {
-    let (first, second) = strategy.families();
-    if dual_stack {
-        Some((first, second))
-    } else if first == Family::V4 || second == Some(Family::V4) {
-        Some((Family::V4, None))
-    } else {
-        None
-    }
-}
-
+/// Relays what comes back to a session's outbound socket.
 async fn replies(
     relay: Weak<Relay>,
     session: Weak<Session>,
@@ -961,6 +749,9 @@ async fn replies(
             return;
         }
         let (Some(relay), Some(session)) = (relay.upgrade(), session.upgrade()) else {
+            return;
+        };
+        let Some(listener) = session.listener.borrow().upgrade() else {
             return;
         };
         let live = relay.state.live();
@@ -981,37 +772,14 @@ async fn replies(
                 }
             };
             last_active.set(Instant::now());
+            let source = unmap(from);
             if n > MAX_REPLY_PAYLOAD {
-                debug!(id = session.id, from = %unmap(from), "udp reply too long: dropped");
+                debug!(id = session.id, from = %source, "udp reply too long: dropped");
                 continue;
             }
-            let source = unmap(from);
-            let start = REPLY_PREFIX_MAX - server_prefix_len(source, 0);
-            let packet_id = session.next_packet_id.get();
-            session.next_packet_id.set(packet_id.wrapping_add(1));
-            let header = ServerPacketHeader {
-                separate: SeparateHeader {
-                    session_id: session.server_id,
-                    packet_id,
-                },
-                client_session_id: session.client_id,
-                source,
-                padding_len: 0,
-            };
-            let frame = &mut buf[start..REPLY_PREFIX_MAX + n + TAG_LEN];
-            seal_server_packet(
-                &live.header_key,
-                &session.server_key,
-                &header,
-                unix_time(),
-                frame,
-            );
-            let client = session.client.get();
+            let packet = session.seal_reply(&live, source, &mut buf, n);
             // A full send buffer drops the datagram, as the network would.
-            let Some(listener) = session.listener.borrow().upgrade() else {
-                return;
-            };
-            match ssp_net::send_to_now(&*listener, frame, client) {
+            match ssp_net::send_to_now(&*listener, packet, session.client.get()) {
                 Ok(_) => {
                     add(&relay.state.stats.bytes_down, n);
                     add(&session.down, n);
@@ -1027,156 +795,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_forbidden_address_explains_the_most_then_a_foreign_one() {
-        let mut passed = Passed::default();
-        assert_eq!(passed.why(), Unreachable::NoAddress);
-        passed.lookup = Some(LookupError::NotFound);
-        assert_eq!(passed.why(), Unreachable::Lookup(LookupError::NotFound));
-        passed.foreign = true;
-        assert_eq!(passed.why(), Unreachable::NoAddress);
-        passed.forbidden = true;
-        assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Forbidden));
-        let forbidden = Passed {
-            forbidden: true,
-            ..Passed::default()
-        };
-        assert_eq!(forbidden.why().to_string(), "private destination");
-    }
-
-    #[test]
-    fn a_family_unanswered_for_now_leaves_the_outcome_open() {
-        use LookupError::{Busy, Failed, NotFound, Timeout};
-        let passed = |errors: &[LookupError]| {
-            let mut passed = Passed::default();
-            for &e in errors {
-                passed.lookup_failed(e);
-            }
-            passed
-        };
-        for e in [Timeout, Failed, Busy] {
-            for errors in [[e, NotFound], [NotFound, e]] {
-                let mut passed = passed(&errors);
-                assert_eq!(passed.why(), Unreachable::Lookup(e));
-                assert!(passed.transient());
-                // The other family's address was private: that is the reason
-                // to give, and still not the last word.
-                passed.forbidden = true;
-                assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Forbidden));
-                assert!(passed.transient());
-            }
-        }
-        assert!(!passed(&[NotFound, NotFound]).transient());
-        assert!(!passed(&[]).transient());
-    }
-
-    #[test]
-    fn addresses_are_passed_over_by_family_before_the_guard() {
-        let private_v4: IpAddr = "10.0.0.1".parse().unwrap();
-        let private_v6: IpAddr = "fd00::1".parse().unwrap();
-        let mut passed = Passed::default();
-        assert_eq!(
-            first_usable([private_v6, private_v4], false, true, &mut passed),
-            None
-        );
-        assert!(passed.foreign && passed.forbidden);
-        let mut passed = Passed::default();
-        assert_eq!(first_usable([private_v6], false, true, &mut passed), None);
-        assert!(passed.foreign && !passed.forbidden);
-        let mut passed = Passed::default();
-        assert_eq!(
-            first_usable([private_v4], true, false, &mut passed),
-            Some(private_v4)
-        );
-        assert!(!passed.foreign && !passed.forbidden);
-    }
-
-    /// A pending route that waits, its first datagram charged if it fits.
-    fn held(first: &[u8], budget: Rc<Cell<usize>>) -> Option<Pending> {
-        fits(&budget, first.len()).then(|| {
-            let pending = Pending::new("a.test", 443, first, budget);
-            pending.hold();
-            pending
-        })
-    }
-
-    #[test]
-    fn an_unheld_route_charges_nothing() {
-        let budget = Rc::new(Cell::new(100));
-        drop(Pending::new("a.test", 443, &[0; 1200], Rc::clone(&budget)));
-        assert_eq!(budget.get(), 100);
-    }
-
-    #[test]
-    fn queued_bytes_stay_within_the_budget() {
-        let budget = Rc::new(Cell::new(MAX_QUEUED_TOTAL - 3000));
-        let a = held(&[0; 1200], Rc::clone(&budget)).unwrap();
-        assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 1800);
-        a.enqueue(&[0; 1200]);
-        assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 600);
-        // No room: neither a later datagram nor a new destination is held.
-        a.enqueue(&[0; 1200]);
-        assert!(held(&[0; 1200], Rc::clone(&budget)).is_none());
-        assert_eq!(a.queue.borrow().packets.len(), 2);
-        drop(a);
-        assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 3000);
-    }
-
-    #[test]
-    fn per_destination_limits_exclude_the_first_packet() {
-        let budget = Rc::new(Cell::new(0));
-        let p = held(&vec![0; 60_000], Rc::clone(&budget)).unwrap();
-        for _ in 0..20 {
-            p.enqueue(&[0; 1000]);
-        }
-        assert_eq!(p.queue.borrow().packets.len(), 1 + MAX_QUEUED_PACKETS);
-        p.enqueue(&[0; 1]);
-        assert_eq!(budget.get(), 60_000 + 1000 * MAX_QUEUED_PACKETS);
-    }
-
-    #[test]
-    fn short_protocols_close_early() {
-        let default = Duration::from_secs(300);
-        assert_eq!(protocol_timeout(53, default), Duration::from_secs(10));
-        assert_eq!(protocol_timeout(443, default), Duration::from_secs(30));
-        assert_eq!(protocol_timeout(8080, default), default);
-        assert_eq!(
-            protocol_timeout(53, Duration::from_secs(5)),
-            Duration::from_secs(5)
-        );
-    }
-
-    #[test]
-    fn queued_bytes_stop_exactly_at_the_per_destination_limit() {
-        let budget = Rc::new(Cell::new(0));
-        let p = held(&[0; 100], Rc::clone(&budget)).unwrap();
-        p.enqueue(&[0; MAX_QUEUED_BYTES / 2]);
-        p.enqueue(&[0; MAX_QUEUED_BYTES / 2]);
-        assert_eq!(p.queue.borrow().packets.len(), 3);
-        p.enqueue(&[0; 1]);
-        assert_eq!(p.queue.borrow().packets.len(), 3);
-        assert_eq!(budget.get(), 100 + MAX_QUEUED_BYTES);
-    }
-
-    #[test]
-    fn the_server_wide_budget_fills_exactly() {
-        let budget = Rc::new(Cell::new(MAX_QUEUED_TOTAL - 1000));
-        let p = held(&[0; 500], Rc::clone(&budget)).unwrap();
-        p.enqueue(&[0; 499]);
-        assert!(held(&[0; 1], Rc::clone(&budget)).is_some());
-        assert_eq!(budget.get(), MAX_QUEUED_TOTAL - 1);
-        p.enqueue(&[0; 1]);
-        assert_eq!(budget.get(), MAX_QUEUED_TOTAL);
-        p.enqueue(&[0; 1]);
-        assert!(held(&[0; 1], Rc::clone(&budget)).is_none());
-        assert_eq!(p.queue.borrow().packets.len(), 3);
-    }
-
-    #[test]
     fn limits_are_what_the_docs_say() {
         // 65 507 bytes less the 54-byte prefix of a reply from IPv6, less the tag.
         assert_eq!(REPLY_PREFIX_MAX, 54);
         assert_eq!(MAX_REPLY_PAYLOAD, 65_437);
-        assert_eq!(MAX_QUEUED_TOTAL, 8 << 20);
     }
 
     #[test]
@@ -1221,102 +843,6 @@ mod tests {
                 "a packet arriving {millis} ms into its second replays at {reading}"
             );
         }
-    }
-
-    #[test]
-    fn the_latest_destinations_are_remembered() {
-        let ip = |port| Target::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
-        let addr = |port| Address::Ip(SocketAddr::from(([192, 0, 2, 1], port)));
-        let route = |port| {
-            Some(Route {
-                addr: SocketAddr::from(([192, 0, 2, 1], port)),
-                timeout: Duration::from_secs(60),
-            })
-        };
-        let outcome = |port, route| Memo {
-            target: ip(port),
-            route,
-            until: None,
-        };
-        let now = Instant::now();
-        let mut memo = Vec::new();
-        let ports = 1..=u16::try_from(MEMO_TARGETS).unwrap() + 1;
-        for port in ports.clone() {
-            remember(&mut memo, outcome(port, route(port)));
-        }
-        assert_eq!(memo.len(), MEMO_TARGETS);
-        // The oldest is forgotten; the rest answer with their own route.
-        assert!(recall(&memo, &addr(1), now).is_none());
-        for port in ports.skip(1) {
-            let got = recall(&memo, &addr(port), now).unwrap().route.unwrap();
-            assert_eq!(got.addr.port(), port);
-        }
-        // Again: moves to the front, without a duplicate, and may change.
-        remember(&mut memo, outcome(5, None));
-        assert_eq!(memo.len(), MEMO_TARGETS);
-        assert_eq!(memo[0].target, ip(5));
-        assert_eq!(recall(&memo, &addr(5), now).unwrap().route, None);
-        assert_eq!(memo.iter().filter(|m| m.target == ip(5)).count(), 1);
-    }
-
-    #[test]
-    fn an_outcome_with_an_end_holds_until_then() {
-        let until = Instant::now() + RETRY_AFTER;
-        let memo = [Memo {
-            target: Target::Domain("example.com".into(), 53),
-            route: None,
-            until: Some(until),
-        }];
-        let name = Address::Domain("example.com", 53);
-        assert!(recall(&memo, &name, until - Duration::from_millis(1)).is_some());
-        assert!(recall(&memo, &name, until).is_none());
-    }
-
-    #[test]
-    fn a_memo_matches_only_its_destination() {
-        let ip = Target::Ip("192.0.2.1:53".parse().unwrap());
-        assert!(is_for(
-            &ip,
-            &Address::Ip("[::ffff:192.0.2.1]:53".parse().unwrap())
-        ));
-        assert!(!is_for(&ip, &Address::Ip("192.0.2.1:54".parse().unwrap())));
-        assert!(!is_for(&ip, &Address::Domain("192.0.2.1", 53)));
-        let domain = Target::Domain("example.com".into(), 53);
-        assert!(is_for(&domain, &Address::Domain("example.com", 53)));
-        assert!(!is_for(&domain, &Address::Domain("example.com", 54)));
-        assert!(!is_for(&domain, &Address::Domain("example.org", 53)));
-        assert!(!is_for(
-            &domain,
-            &Address::Ip("192.0.2.1:53".parse().unwrap())
-        ));
-    }
-
-    #[test]
-    fn ipv4_only_sockets_look_up_ipv4_only() {
-        use Family::{V4, V6};
-        assert_eq!(
-            udp_families(Strategy::PreferIpv6, true),
-            Some((V6, Some(V4)))
-        );
-        assert_eq!(udp_families(Strategy::PreferIpv6, false), Some((V4, None)));
-        assert_eq!(udp_families(Strategy::PreferIpv4, false), Some((V4, None)));
-        assert_eq!(udp_families(Strategy::Ipv4Only, false), Some((V4, None)));
-        assert_eq!(udp_families(Strategy::Ipv6Only, false), None);
-    }
-
-    #[test]
-    fn usable_addresses_follow_the_socket_family_and_block_private() {
-        let public4: IpAddr = "8.8.8.8".parse().unwrap();
-        let public6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
-        let private: IpAddr = "10.0.0.1".parse().unwrap();
-        let usable = |ip, dual_stack, block_private| {
-            first_usable([ip], dual_stack, block_private, &mut Passed::default()).is_some()
-        };
-        assert!(usable(public4, false, true));
-        assert!(!usable(public6, false, false));
-        assert!(usable(public6, true, true));
-        assert!(!usable(private, true, true));
-        assert!(usable(private, true, false));
     }
 
     #[test]
