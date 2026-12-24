@@ -8,7 +8,7 @@ use std::{fmt, fmt::Write as _, str::FromStr};
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
-use crate::config::LogLevel;
+use crate::config::{LogLevel, TomlError};
 
 /// Why a key path, a value or an edit was refused.
 #[derive(Debug, thiserror::Error)]
@@ -16,10 +16,7 @@ pub enum Error {
     #[error("key {0:?}: each part is a bare key, as in tcp.idle_timeout; an array is set whole")]
     Path(String),
     #[error(transparent)]
-    Parse(#[from] toml::de::Error),
-    /// The same, from the parser that keeps comments and layout.
-    #[error(transparent)]
-    Document(#[from] toml_edit::TomlError),
+    Parse(#[from] TomlError),
     #[error("encoding values: {0}")]
     Encode(#[from] toml::ser::Error),
     /// The parser's message; the text itself stays out: it may be a PSK.
@@ -123,7 +120,7 @@ impl Effective {
 /// # Errors
 /// The text is not TOML.
 pub fn effective(text: &str, reveal: bool) -> Result<Effective, Error> {
-    let mut config: toml::Table = text.parse()?;
+    let mut config: toml::Table = text.parse().map_err(TomlError::from)?;
     if !reveal && let Some(toml::Value::String(psk)) = config.get_mut("psk") {
         *psk = mask_psk(psk);
     }
@@ -414,7 +411,7 @@ fn find_or_make<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Holder<'a>, Er
 }
 
 fn document(text: &str) -> Result<DocumentMut, Error> {
-    Ok(text.parse()?)
+    Ok(text.parse().map_err(TomlError::from)?)
 }
 
 /// `text` with `key` set to `value`, and the value as it reads back. Comments
@@ -439,7 +436,7 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
     }
     let text = doc.to_string();
     // The edit must read back where it was meant to land.
-    let table: toml::Table = text.parse()?;
+    let table: toml::Table = text.parse().map_err(TomlError::from)?;
     let landed = get(&table, key)
         .map_err(|e| Error::NotLanded(Box::new(e)))?
         .clone();

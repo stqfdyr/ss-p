@@ -25,11 +25,29 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     #[error("parse: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(#[from] TomlError),
     #[error("psk: {0}")]
     Psk(#[from] PskError),
     #[error("{0}")]
     Invalid(String),
+}
+
+/// Text the TOML parser refused: what it said. Its own error holds the whole
+/// text, which may have a PSK in it, and shows it in `Debug`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct TomlError(String);
+
+impl From<toml::de::Error> for TomlError {
+    fn from(e: toml::de::Error) -> Self {
+        Self(e.to_string())
+    }
+}
+
+impl From<toml_edit::TomlError> for TomlError {
+    fn from(e: toml_edit::TomlError) -> Self {
+        Self(e.to_string())
+    }
 }
 
 fn invalid(message: impl Into<String>) -> ConfigError {
@@ -560,7 +578,7 @@ impl Config {
     /// # Errors
     /// The file cannot be read or parsed, or names no control socket.
     pub fn control_socket(path: &Path) -> Result<PathBuf, ConfigError> {
-        let raw: ControlOnly = toml::from_str(&read(path)?)?;
+        let raw: ControlOnly = toml::from_str(&read(path)?).map_err(TomlError::from)?;
         raw.control
             .socket
             .map(|s| base_of(path).join(s))
@@ -604,7 +622,7 @@ impl Config {
 
 impl RawConfig {
     fn parse(text: &str) -> Result<Self, ConfigError> {
-        let raw: Self = toml::from_str(text)?;
+        let raw: Self = toml::from_str(text).map_err(TomlError::from)?;
         check_listen(&raw.listen)?;
         Ok(raw)
     }
@@ -774,6 +792,20 @@ mod tests {
 
     fn parse(text: &str) -> Result<Config, ConfigError> {
         Config::parse(text, Path::new("."))
+    }
+
+    #[test]
+    fn toml_errors_hold_none_of_the_text_around_them() {
+        let text = format!("psk = \"{PSK16}\"\n[tcp]\nidle_timeout =\n");
+        let key = "tcp.keepalive".parse().unwrap();
+        for debug in [
+            format!("{:?}", parse(&text).unwrap_err()),
+            format!("{:?}", crate::keys::effective(&text, false).unwrap_err()),
+            format!("{:?}", crate::keys::unset(&text, &key).unwrap_err()),
+        ] {
+            assert!(debug.contains("line 3"), "{debug}");
+            assert!(!debug.contains(PSK16), "{debug}");
+        }
     }
 
     #[test]
