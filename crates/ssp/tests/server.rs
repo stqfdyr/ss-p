@@ -66,7 +66,7 @@ impl Running {
     /// Rewrites the configuration file and has the server read it.
     async fn reload(&self, config: &str) -> Result<(), String> {
         std::fs::write(self.dir.join("config.toml"), config).unwrap();
-        self.reloader.reload().await
+        self.reloader.reload().await.map_err(|e| e.to_string())
     }
 }
 

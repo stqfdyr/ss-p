@@ -47,7 +47,7 @@ pub(crate) fn dispatch(out: Out, command: ConfigCommand) -> Result<(), Failure> 
 /// `ssp config show`.
 fn show(out: Out, control: &ControlArgs, live: bool, reveal: bool) -> Result<(), Failure> {
     let values = values(control, live, reveal)?;
-    let text = keys::render(&values).map_err(Failure::Failed)?;
+    let text = keys::render(&values)?;
     out.emit(&values, |_| text)
 }
 
@@ -68,7 +68,7 @@ fn get(
     }
     let key = parse_key(key)?;
     let values = values(control, live, reveal)?;
-    let value = keys::get(&values.config, &key).map_err(Failure::Failed)?;
+    let value = keys::get(&values.config, &key)?;
     let key = key.to_string();
     let default = values.defaults.contains(&key);
     out.emit(
@@ -205,7 +205,7 @@ fn given(value: &str) -> Result<toml_edit::Value, Failure> {
     } else {
         value.to_owned()
     };
-    keys::parse_value(&value).map_err(Failure::Usage)
+    keys::parse_value(&value).map_err(|e| Failure::Usage(e.to_string()))
 }
 
 /// Checks the edited text `new` of the file at `path`, read as `old`;
@@ -338,7 +338,8 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
 const KEY_SETTINGS: [&str; 3] = ["method", "psk", "psk_file"];
 
 fn parse_key(key: &str) -> Result<KeyPath, Failure> {
-    key.parse().map_err(Failure::Usage)
+    key.parse()
+        .map_err(|e: keys::Error| Failure::Usage(e.to_string()))
 }
 
 fn read(path: &Path) -> Result<String, Failure> {

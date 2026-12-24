@@ -26,5 +26,5 @@ pub mod time;
 mod udp;
 
 pub use outbound::is_forbidden;
-pub use reload::{Reloader, Reloads, reloader};
+pub use reload::{ReloadError, Reloader, Reloads, reloader};
 pub use server::Listeners;

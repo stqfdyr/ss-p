@@ -14,7 +14,7 @@ use crate::{
     control::{self, Control, Socket},
     dns::{self, Resolver},
     logging, notify,
-    reload::Reloads,
+    reload::{ReloadError, Reloads},
     state::{AbortOnDrop, Live, State},
     tcp, udp,
 };
@@ -211,19 +211,16 @@ impl Running {
     /// servers, binding new addresses and the control socket) happens before
     /// anything changes. Closing a listen address leaves its accepted TCP
     /// connections open; its UDP sessions end.
-    async fn reload(&mut self) -> Result<(), String> {
+    async fn reload(&mut self) -> Result<(), ReloadError> {
         let path = self
             .state
             .live()
             .config
             .source
             .clone()
-            .ok_or("the running configuration was not loaded from a file")?;
-        let config = tokio::task::spawn_blocking(move || Config::load(&path))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        let ready = self.prepare(config).map_err(|e| e.to_string())?;
+            .ok_or(ReloadError::NoFile)?;
+        let config = tokio::task::spawn_blocking(move || Config::load(&path)).await??;
+        let ready = self.prepare(config)?;
         self.commit(ready);
         Ok(())
     }

@@ -10,6 +10,36 @@ use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::config::LogLevel;
 
+/// Why a key path, a value or an edit was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("key {0:?}: each part is a bare key, as in tcp.idle_timeout; an array is set whole")]
+    Path(String),
+    #[error(transparent)]
+    Parse(#[from] toml::de::Error),
+    /// The same, from the parser that keeps comments and layout.
+    #[error(transparent)]
+    Document(#[from] toml_edit::TomlError),
+    #[error("encoding values: {0}")]
+    Encode(#[from] toml::ser::Error),
+    /// The parser's message; the text itself stays out: it may be a PSK.
+    #[error("not a TOML value ({0}); a string that starts with \" ' [ or {{ must be quoted")]
+    Value(String),
+    #[error("{0} is not set, and has no default")]
+    Unset(KeyPath),
+    #[error("{at} has no key {name:?}; it has {keys}")]
+    Unknown {
+        at: String,
+        name: String,
+        /// Those it has.
+        keys: String,
+    },
+    #[error("{0} is a value: nothing is under it")]
+    NotATable(String),
+    #[error("the edit did not land ({0}); the file is left as it is")]
+    NotLanded(Box<Error>),
+}
+
 /// `a.b.c`, each part a bare key (letters, digits, `_`, `-`). An array is one
 /// value: no path leads into it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,9 +69,9 @@ impl KeyPath {
 }
 
 impl FromStr for KeyPath {
-    type Err = String;
+    type Err = Error;
 
-    fn from_str(s: &str) -> Result<Self, String> {
+    fn from_str(s: &str) -> Result<Self, Error> {
         let bare = |part: &str| {
             !part.is_empty()
                 && part
@@ -51,9 +81,7 @@ impl FromStr for KeyPath {
         if s.split('.').all(bare) {
             Ok(Self(s.to_owned()))
         } else {
-            Err(format!(
-                "key {s:?}: each part is a bare key, as in tcp.idle_timeout; an array is set whole"
-            ))
+            Err(Error::Path(s.to_owned()))
         }
     }
 }
@@ -94,8 +122,8 @@ impl Effective {
 ///
 /// # Errors
 /// The text is not TOML.
-pub fn effective(text: &str, reveal: bool) -> Result<Effective, String> {
-    let mut config: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+pub fn effective(text: &str, reveal: bool) -> Result<Effective, Error> {
+    let mut config: toml::Table = text.parse()?;
     if !reveal && let Some(toml::Value::String(psk)) = config.get_mut("psk") {
         *psk = mask_psk(psk);
     }
@@ -145,12 +173,12 @@ fn fill(table: &mut toml::Table, defaults: toml::Table, prefix: &str, filled: &m
 ///
 /// # Errors
 /// Nothing is there: the error names what is.
-pub fn get<'a>(table: &'a toml::Table, key: &KeyPath) -> Result<&'a toml::Value, String> {
+pub fn get<'a>(table: &'a toml::Table, key: &KeyPath) -> Result<&'a toml::Value, Error> {
     let (mut table, mut at) = (table, "the top level");
     for (name, path) in key.tables() {
         table = child(table, name, at, key)?
             .as_table()
-            .ok_or_else(|| not_a_table(path))?;
+            .ok_or_else(|| Error::NotATable(path.to_owned()))?;
         at = path;
     }
     child(table, key.name(), at, key)
@@ -162,10 +190,10 @@ fn child<'a>(
     name: &str,
     at: &str,
     key: &KeyPath,
-) -> Result<&'a toml::Value, String> {
+) -> Result<&'a toml::Value, Error> {
     table.get(name).ok_or_else(|| {
         if NO_DEFAULT.contains(&key.as_str()) {
-            return format!("{key} is not set, and has no default");
+            return Error::Unset(key.clone());
         }
         let keys: Vec<&str> = table.keys().map(String::as_str).collect();
         let keys = if keys.is_empty() {
@@ -173,12 +201,12 @@ fn child<'a>(
         } else {
             keys.join(", ")
         };
-        format!("{at} has no key {name:?}; it has {keys}")
+        Error::Unknown {
+            at: at.to_owned(),
+            name: name.to_owned(),
+            keys,
+        }
     })
-}
-
-fn not_a_table(path: &str) -> String {
-    format!("{path} is a value: nothing is under it")
 }
 
 /// One key whose value differs; `None` where a side does not have it.
@@ -262,8 +290,8 @@ fn leaves<'a>(table: &'a toml::Table, prefix: &str, out: &mut Vec<(String, &'a t
 ///
 /// # Errors
 /// The values do not make TOML; a bug.
-pub fn render(effective: &Effective) -> Result<String, String> {
-    let mut doc = document(&toml::to_string(&effective.config).map_err(|e| e.to_string())?)?;
+pub fn render(effective: &Effective) -> Result<String, Error> {
+    let mut doc = document(&toml::to_string(&effective.config)?)?;
     for key in &effective.defaults {
         if let Ok(key) = key.parse::<KeyPath>()
             && let Ok(Some(holder)) = find(doc.as_table_mut(), &key)
@@ -283,7 +311,7 @@ pub fn render(effective: &Effective) -> Result<String, String> {
 ///
 /// # Errors
 /// The text starts as TOML does and is not TOML.
-pub fn parse_value(text: &str) -> Result<Value, String> {
+pub fn parse_value(text: &str) -> Result<Value, Error> {
     let text = text.trim();
     match text.parse::<Value>() {
         Ok(Value::Datetime(_)) => Ok(Value::from(text)),
@@ -291,12 +319,8 @@ pub fn parse_value(text: &str) -> Result<Value, String> {
             value.decor_mut().clear();
             Ok(value)
         }
-        // The text itself stays out of the message: it may be a PSK.
         Err(e) if text.starts_with(['"', '\'', '[', '{']) && !bracketed_address(text) => {
-            Err(format!(
-                "not a TOML value ({}); a string that starts with \" ' [ or {{ must be quoted",
-                e.message().trim_end()
-            ))
+            Err(Error::Value(e.message().trim_end().to_owned()))
         }
         Err(_) => Ok(Value::from(text)),
     }
@@ -340,7 +364,7 @@ impl<'a> Holder<'a> {
     }
 
     /// The table `item`, at `path`; an error if it is something else.
-    fn new(item: &'a mut Item, path: &str) -> Result<Self, String> {
+    fn new(item: &'a mut Item, path: &str) -> Result<Self, Error> {
         match item {
             Item::Table(table) => Ok(Self::top(table)),
             Item::Value(Value::InlineTable(table)) => {
@@ -351,7 +375,7 @@ impl<'a> Holder<'a> {
                 };
                 Ok(Self { table, form })
             }
-            _ => Err(not_a_table(path)),
+            _ => Err(Error::NotATable(path.to_owned())),
         }
     }
 
@@ -368,7 +392,7 @@ impl<'a> Holder<'a> {
 }
 
 /// The table that holds `key`; `None` when the document lacks it.
-fn find<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Option<Holder<'a>>, String> {
+fn find<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Option<Holder<'a>>, Error> {
     let mut holder = Holder::top(root);
     for (name, path) in key.tables() {
         let Some(item) = holder.table.get_mut(name) else {
@@ -380,7 +404,7 @@ fn find<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Option<Holder<'a>>, St
 }
 
 /// The table that holds `key`, made with those on the way to it where missing.
-fn find_or_make<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Holder<'a>, String> {
+fn find_or_make<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Holder<'a>, Error> {
     let mut holder = Holder::top(root);
     for (name, path) in key.tables() {
         let empty = holder.empty_table();
@@ -389,9 +413,8 @@ fn find_or_make<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Holder<'a>, St
     Ok(holder)
 }
 
-fn document(text: &str) -> Result<DocumentMut, String> {
-    text.parse()
-        .map_err(|e: toml_edit::TomlError| e.to_string())
+fn document(text: &str) -> Result<DocumentMut, Error> {
+    Ok(text.parse()?)
 }
 
 /// `text` with `key` set to `value`, and the value as it reads back. Comments
@@ -401,7 +424,7 @@ fn document(text: &str) -> Result<DocumentMut, String> {
 ///
 /// # Errors
 /// The text is not TOML, or the path runs through a value.
-pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Value), String> {
+pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Value), Error> {
     let mut doc = document(text)?;
     let Holder { table, form } = find_or_make(doc.as_table_mut(), key)?;
     if let Some(old) = table.get_mut(key.name()) {
@@ -416,9 +439,9 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
     }
     let text = doc.to_string();
     // The edit must read back where it was meant to land.
-    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let table: toml::Table = text.parse()?;
     let landed = get(&table, key)
-        .map_err(|e| format!("the edit did not land ({e}); the file is left as it is"))?
+        .map_err(|e| Error::NotLanded(Box::new(e)))?
         .clone();
     Ok((text, landed))
 }
@@ -460,7 +483,7 @@ fn fresh(value: Value, form: Form) -> Item {
 ///
 /// # Errors
 /// The text is not TOML, or the path runs through a value.
-pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, String> {
+pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, Error> {
     let mut doc = document(text)?;
     let Some(Holder { table, form }) = find(doc.as_table_mut(), key)? else {
         return Ok(None);
@@ -570,7 +593,7 @@ mod tests {
         )
         .unwrap()
         .config;
-        let err = |text: &str| get(&values, &key(text)).unwrap_err();
+        let err = |text: &str| get(&values, &key(text)).unwrap_err().to_string();
         assert!(err("tcp.nope").starts_with("tcp has no key \"nope\"; it has connect_timeout,"));
         assert!(err("nope").starts_with("the top level has no key"));
         assert_eq!(
@@ -606,15 +629,11 @@ mod tests {
         assert!(parse_value("{ a = 1 }").unwrap().is_inline_table());
         assert_eq!(value("[::]:8388"), "\"[::]:8388\"");
         assert_eq!(value("[::1]"), "\"[::1]\"");
-        assert!(!parse_value("\"secret").unwrap_err().contains("secret"));
+        let err = |text: &str| parse_value(text).unwrap_err().to_string();
+        assert!(!err("\"secret").contains("secret"));
         // What starts as TOML must be TOML: no quotes or comments in strings.
         for bad in ["\"5m\" # moved", "\"x", "'x", "[1,", "{ a = }", "[::1"] {
-            assert!(
-                parse_value(bad)
-                    .unwrap_err()
-                    .starts_with("not a TOML value ("),
-                "{bad}"
-            );
+            assert!(err(bad).starts_with("not a TOML value ("), "{bad}");
         }
     }
 
@@ -664,7 +683,7 @@ mod tests {
         assert_eq!(out, "tcp = { idle_timeout = \"5m\", keepalive = \"9s\" }\n");
         // Nothing goes under a value.
         assert_eq!(
-            set_(text, "listen.x", "1").unwrap_err(),
+            set_(text, "listen.x", "1").unwrap_err().to_string(),
             "listen is a value: nothing is under it"
         );
         assert!(set_("a = ", "a", "1").is_err());

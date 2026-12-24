@@ -29,7 +29,7 @@ use crate::{
         Closed, Conns, DnsAnswer, DnsFlushed, FamilyAnswer, IpFamily, LogLevels, MAX_REQUEST,
         PROTOCOL, REQUEST_TIMEOUT, ReloadStatus, Request, Status, TcpStatus, Traffic, UdpStatus,
     },
-    reload::Reloader,
+    reload::{ReloadError, Reloader},
     state::{AbortOnDrop, State},
     stats,
     time::unix_time,
@@ -37,6 +37,27 @@ use crate::{
 
 /// Bytes read and dropped after an overlong request.
 const MAX_DISCARD: usize = 64 * 1024;
+
+/// Why a request got no answer; the client shows it.
+#[derive(Debug, thiserror::Error)]
+enum Refusal {
+    #[error("request longer than {MAX_REQUEST} bytes")]
+    TooLong,
+    #[error("not a control protocol {PROTOCOL} request; use the ssp binary of the running server")]
+    Foreign,
+    #[error(
+        "control protocol {0}; this server speaks {PROTOCOL}: use the ssp binary of the running server"
+    )]
+    Version(String),
+    #[error("bad request: {0}")]
+    Malformed(serde_json::Error),
+    #[error(transparent)]
+    Reload(#[from] ReloadError),
+    #[error(transparent)]
+    Config(#[from] keys::Error),
+    #[error("encoding the reply: {0}")]
+    Encode(serde_json::Error),
+}
 
 /// Binds the control socket, replacing the file a previous run left behind.
 ///
@@ -97,11 +118,11 @@ impl Control {
     }
 
     /// Records how a reload went.
-    pub(crate) fn reloaded(&self, result: &Result<(), String>) {
+    pub(crate) fn reloaded(&self, result: &Result<(), ReloadError>) {
         let mut reloads = self.reloads.borrow_mut();
         reloads.count += u64::from(result.is_ok());
         reloads.last_at = Some(unix_time());
-        reloads.last_error = result.as_ref().err().cloned();
+        reloads.last_error = result.as_ref().err().map(ToString::to_string);
     }
 
     pub(crate) fn set_log_level(&self, level: LogLevel) {
@@ -111,12 +132,12 @@ impl Control {
         }
     }
 
-    async fn answer(&self, request: Request) -> Result<Value, String> {
+    async fn answer(&self, request: Request) -> Result<Value, Refusal> {
         match request {
             Request::Status => encode(&self.status()),
             Request::Reload => {
-                let reloaded = self.reloader.reload().await;
-                reloaded.map(|()| Value::Null)
+                self.reloader.reload().await?;
+                Ok(Value::Null)
             }
             Request::Conns => encode(&Conns {
                 conns: self.state.conns.list(),
@@ -230,7 +251,7 @@ impl Control {
 
     /// The loaded configuration's values, the PSK masked, with the log level
     /// `ssp log level` set in place of the file's until the next reload.
-    fn config_in_force(&self) -> Result<Effective, String> {
+    fn config_in_force(&self) -> Result<Effective, keys::Error> {
         let live = self.state.live();
         let mut effective = keys::effective(live.config.text.as_str(), false)?;
         let level = self.log_level.get();
@@ -241,8 +262,8 @@ impl Control {
     }
 }
 
-fn encode(value: &impl Serialize) -> Result<Value, String> {
-    serde_json::to_value(value).map_err(|e| format!("encoding the reply: {e}"))
+fn encode(value: &impl Serialize) -> Result<Value, Refusal> {
+    serde_json::to_value(value).map_err(Refusal::Encode)
 }
 
 impl Socket {
@@ -284,7 +305,7 @@ async fn handle(control: Rc<Control>, mut stream: UnixStream) {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let parsed = match read_request(&mut stream, &mut buf, deadline).await {
         Some(Read::Request(len)) => parse(&buf[..len]),
-        Some(Read::TooLong) => Err(format!("request longer than {MAX_REQUEST} bytes")),
+        Some(Read::TooLong) => Err(Refusal::TooLong),
         None => return,
     };
     let answer = match parsed {
@@ -293,7 +314,7 @@ async fn handle(control: Rc<Control>, mut stream: UnixStream) {
     };
     let reply = match answer {
         Ok(value) => json!({ "v": PROTOCOL, "ok": value }),
-        Err(e) => json!({ "v": PROTOCOL, "error": e }),
+        Err(e) => json!({ "v": PROTOCOL, "error": e.to_string() }),
     };
     let _ = send(&mut stream, format!("{reply}\n").as_bytes()).await;
 }
@@ -357,22 +378,16 @@ async fn read_request(
 }
 
 /// A request line, checked for this protocol version.
-fn parse(line: &[u8]) -> Result<Request, String> {
-    let value: Value = serde_json::from_slice(line.trim_ascii()).map_err(|_| {
-        format!(
-            "not a control protocol {PROTOCOL} request; use the ssp binary of the running server"
-        )
-    })?;
+fn parse(line: &[u8]) -> Result<Request, Refusal> {
+    let value: Value = serde_json::from_slice(line.trim_ascii()).map_err(|_| Refusal::Foreign)?;
     match value.get("v") {
         Some(v) if v.as_u64() == Some(u64::from(PROTOCOL)) => {}
         v => {
-            return Err(format!(
-                "control protocol {}; this server speaks {PROTOCOL}: use the ssp binary of the running server",
-                v.map_or_else(|| "missing".to_owned(), Value::to_string)
-            ));
+            let version = v.map_or_else(|| "missing".to_owned(), Value::to_string);
+            return Err(Refusal::Version(version));
         }
     }
-    Request::deserialize(value).map_err(|e| format!("bad request: {e}"))
+    Request::deserialize(value).map_err(Refusal::Malformed)
 }
 
 #[cfg(test)]
