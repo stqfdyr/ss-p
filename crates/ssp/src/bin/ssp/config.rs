@@ -1,6 +1,9 @@
 //! `ssp config`: configuration values by key path.
 
-use std::{fmt::Write as _, path::Path};
+use std::{
+    fmt::{self, Write as _},
+    path::Path,
+};
 
 use serde::Serialize;
 use ssp::{
@@ -13,7 +16,7 @@ use ssp::{
 use crate::{
     cli::{ConfigCommand, ControlArgs},
     files, live,
-    out::{Failure, Out},
+    out::{Failure, Kind, Out},
 };
 
 pub(crate) fn dispatch(out: Out, command: ConfigCommand) -> Result<(), Failure> {
@@ -48,7 +51,7 @@ pub(crate) fn dispatch(out: Out, command: ConfigCommand) -> Result<(), Failure> 
 fn show(out: Out, control: &ControlArgs, live: bool, reveal: bool) -> Result<(), Failure> {
     let values = values(control, live, reveal)?;
     let text = keys::render(&values)?;
-    out.emit(&values, |_| text)
+    out.emit(&values, |_, out| out.write_str(&text))
 }
 
 /// `ssp config get`.
@@ -77,10 +80,13 @@ fn get(
             value,
             default,
         },
-        |g| match g.value {
-            toml::Value::String(s) => format!("{s}\n"),
-            toml::Value::Table(t) => toml::to_string(t).unwrap_or_else(|_| format!("{t}\n")),
-            value => format!("{value}\n"),
+        |g, text| match g.value {
+            toml::Value::String(s) => writeln!(text, "{s}"),
+            toml::Value::Table(t) => match toml::to_string(t) {
+                Ok(section) => text.write_str(&section),
+                Err(_) => writeln!(text, "{t}"),
+            },
+            value => writeln!(text, "{value}"),
         },
     )
 }
@@ -91,16 +97,36 @@ fn values(control: &ControlArgs, live: bool, reveal: bool) -> Result<Effective, 
         return live::ask(control, &Request::Config);
     }
     if control.socket.is_some() {
-        return Err(Failure::Usage(
-            "--socket asks the running server: add --live".to_owned(),
+        return Err(Failure::usage(
+            "--socket asks the running server: add --live",
         ));
     }
     let path = &control.config;
     keys::effective(&read(path)?, reveal).map_err(|e| at(path, e))
 }
 
-/// `ssp config set` with a value, `ssp config unset` without: the file is
-/// replaced only when the whole of it is then valid.
+/// `ssp config set` and `unset`, done.
+#[derive(Serialize)]
+struct Edited {
+    /// Lossy: JSON has no other form, and the file is written by then.
+    path: String,
+    key: String,
+    #[serde(flatten)]
+    edit: Edit,
+    /// Null unless --reload.
+    reload: Option<Reloaded>,
+}
+
+#[derive(Serialize)]
+struct Edit {
+    /// As it reads back from the file, a PSK masked; null for unset.
+    value: Option<toml::Value>,
+    /// Whether the file was rewritten.
+    changed: bool,
+    warnings: Vec<String>,
+}
+
+/// `ssp config set` with a value, `ssp config unset` without.
 fn edit(
     out: Out,
     path: &Path,
@@ -108,80 +134,79 @@ fn edit(
     key: &str,
     value: Option<&str>,
 ) -> Result<(), Failure> {
-    #[derive(Serialize)]
-    struct Edited {
-        /// Lossy: JSON has no other form, and the file is written by then.
-        path: String,
-        key: String,
-        /// As it reads back from the file, a PSK masked; null for unset.
-        value: Option<toml::Value>,
-        /// Whether the file was rewritten.
-        changed: bool,
-        warnings: Vec<String>,
-        /// Null unless --reload.
-        reload: Option<Reloaded>,
-    }
     let key = parse_key(key)?;
-    let stamp = Stamp::of(path);
-    let text = read(path)?;
     // Where the server reads requests now, before an edit can move it.
     let socket = if reload {
         Some(Config::control_socket(path).map_err(|e| crate::config_error(path, &e))?)
     } else {
         None
     };
-    let (new, value) = match value {
-        Some(value) => {
-            let (new, landed) = keys::set(&text, &key, given(value)?).map_err(|e| at(path, e))?;
-            (Some(new), Some(landed))
-        }
-        None => (keys::unset(&text, &key).map_err(|e| at(path, e))?, None),
-    };
-    let mut warnings = Vec::new();
-    let changed = new.as_ref().is_some_and(|new| *new != text);
-    if let Some(new) = new.filter(|_| changed) {
-        warnings = validate(path, &text, &new, &key)?;
-        // Another edit since the read would be lost.
-        if Stamp::of(path) != stamp {
-            return Err(at(
-                path,
-                "changed while being edited; left as it is, run again",
-            ));
-        }
-        // Replace the file a symlink points to.
-        let target = std::fs::canonicalize(path).map_err(|e| at(path, e))?;
-        files::replace_file(&target, new.as_bytes()).map_err(|e| at(&target, e))?;
-    }
+    let edit = rewrite(path, &key, value)?;
     let (reload, failure) = socket.map_or((None, None), |socket| reload_now(&socket));
     let edited = Edited {
         path: path.to_string_lossy().into_owned(),
         key: key.to_string(),
-        value,
-        changed,
-        warnings,
+        edit,
         reload,
     };
-    out.emit(&edited, |e| {
-        let mut text = String::new();
-        for warning in &e.warnings {
-            let _ = writeln!(text, "warning: {warning}");
-        }
-        let _ = match (&e.value, e.changed) {
-            (Some(value), true) => writeln!(text, "{} = {value}", e.key),
-            (Some(value), false) => writeln!(text, "{} = {value} (unchanged)", e.key),
-            (None, true) => writeln!(text, "removed {}", e.key),
-            (None, false) => writeln!(text, "{} is not in the file", e.key),
-        };
-        let _ = match &e.reload {
-            Some(Reloaded { error: None, .. }) => writeln!(text, "reloaded"),
-            Some(Reloaded {
-                error: Some(error), ..
-            }) => writeln!(text, "reload failed: {error}"),
-            None => Ok(()),
-        };
-        text
-    })?;
+    out.emit(&edited, edited_text)?;
     failure.map_or(Ok(()), Err)
+}
+
+fn edited_text(e: &Edited, text: &mut String) -> fmt::Result {
+    for warning in &e.edit.warnings {
+        writeln!(text, "warning: {warning}")?;
+    }
+    match (&e.edit.value, e.edit.changed) {
+        (Some(value), true) => writeln!(text, "{} = {value}", e.key),
+        (Some(value), false) => writeln!(text, "{} = {value} (unchanged)", e.key),
+        (None, true) => writeln!(text, "removed {}", e.key),
+        (None, false) => writeln!(text, "{} is not in the file", e.key),
+    }?;
+    match &e.reload {
+        Some(Reloaded { error: None, .. }) => writeln!(text, "reloaded"),
+        Some(Reloaded {
+            error: Some(error), ..
+        }) => writeln!(text, "reload failed: {error}"),
+        None => Ok(()),
+    }
+}
+
+/// Sets `key` in the file at `path`, or removes it without a `value`: the
+/// file is replaced only when the whole of it is then valid.
+fn rewrite(path: &Path, key: &KeyPath, value: Option<&str>) -> Result<Edit, Failure> {
+    let stamp = Stamp::of(path);
+    let old = read(path)?;
+    let (new, value) = match value {
+        Some(value) => {
+            let (new, landed) = keys::set(&old, key, given(value)?).map_err(|e| at(path, e))?;
+            (Some(new), Some(landed))
+        }
+        None => (keys::unset(&old, key).map_err(|e| at(path, e))?, None),
+    };
+    let Some(new) = new.filter(|new| *new != old) else {
+        return Ok(Edit {
+            value,
+            changed: false,
+            warnings: Vec::new(),
+        });
+    };
+    let warnings = validate(path, &old, &new, key)?;
+    // Another edit since the read would be lost.
+    if Stamp::of(path) != stamp {
+        return Err(at(
+            path,
+            "changed while being edited; left as it is, run again",
+        ));
+    }
+    // Replace the file a symlink points to.
+    let target = std::fs::canonicalize(path).map_err(|e| at(path, e))?;
+    files::replace_file(&target, new.as_bytes()).map_err(|e| at(&target, e))?;
+    Ok(Edit {
+        value,
+        changed: true,
+        warnings,
+    })
 }
 
 /// The value given on the command line; `-` reads it from stdin, which
@@ -191,16 +216,16 @@ fn given(value: &str) -> Result<toml_edit::Value, Failure> {
         use std::io::IsTerminal as _;
         // Typed at a terminal, a PSK would show on the screen.
         if std::io::stdin().is_terminal() {
-            return Err(Failure::Usage(
-                "- reads the value from a pipe, and stdin is a terminal".to_owned(),
+            return Err(Failure::usage(
+                "- reads the value from a pipe, and stdin is a terminal",
             ));
         }
         std::io::read_to_string(std::io::stdin())
-            .map_err(|e| Failure::Failed(format!("reading the value from stdin: {e}")))?
+            .map_err(|e| Failure::failed(format!("reading the value from stdin: {e}")))?
     } else {
         value.to_owned()
     };
-    keys::parse_value(&value).map_err(|e| Failure::Usage(e.to_string()))
+    keys::parse_value(&value).map_err(|e| Failure::usage(e.to_string()))
 }
 
 /// Checks the edited text `new` of the file at `path`, read as `old`;
@@ -250,17 +275,17 @@ fn reload_now(socket: &Path) -> (Option<Reloaded>, Option<Failure>) {
             None,
         ),
         Err(e) => {
-            let failure = if matches!(e, client::Error::Unreachable(_)) {
-                Failure::ReportedUnreachable
+            let kind = if matches!(e, client::Error::Unreachable(_)) {
+                Kind::Unreachable
             } else {
-                Failure::Reported
+                Kind::Failed
             };
             (
                 Some(Reloaded {
                     ok: false,
                     error: Some(e.to_string()),
                 }),
-                Some(failure),
+                Some(Failure::reported(kind)),
             )
         }
     }
@@ -302,29 +327,28 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
         changes: keys::diff(&running.config, &file.config),
         check,
     };
-    out.emit(&diffed, |d| {
+    out.emit(&diffed, |d, text| {
         let shown = |value: &Option<toml::Value>| {
             value
                 .as_ref()
                 .map_or_else(|| "(unset)".to_owned(), ToString::to_string)
         };
-        let mut text = String::new();
         for c in &d.changes {
-            let _ = writeln!(text, "{}: {} -> {}", c.key, shown(&c.from), shown(&c.to));
+            writeln!(text, "{}: {} -> {}", c.key, shown(&c.from), shown(&c.to))?;
         }
         if d.changes.is_empty() {
             text.push_str("no changes\n");
         }
         for warning in &d.check.warnings {
-            let _ = writeln!(text, "warning: {warning}");
+            writeln!(text, "warning: {warning}")?;
         }
         if let Some(error) = &d.check.error {
-            let _ = writeln!(text, "a reload would fail: {error}");
+            writeln!(text, "a reload would fail: {error}")?;
         }
-        text
+        Ok(())
     })?;
     if !ok {
-        return Err(Failure::Reported);
+        return Err(Failure::reported(Kind::Failed));
     }
     Ok(())
 }
@@ -334,7 +358,7 @@ const KEY_SETTINGS: [&str; 3] = ["method", "psk", "psk_file"];
 
 fn parse_key(key: &str) -> Result<KeyPath, Failure> {
     key.parse()
-        .map_err(|e: keys::Error| Failure::Usage(e.to_string()))
+        .map_err(|e: keys::Error| Failure::usage(e.to_string()))
 }
 
 fn read(path: &Path) -> Result<String, Failure> {
@@ -350,5 +374,5 @@ fn read(path: &Path) -> Result<String, Failure> {
 }
 
 fn at(path: &Path, e: impl std::fmt::Display) -> Failure {
-    Failure::Failed(format!("{}: {e}", path.display()))
+    Failure::failed(format!("{}: {e}", path.display()))
 }

@@ -1,7 +1,11 @@
 //! `ssp log stats`: what the `stats` and `serving` lines add up to, per
 //! interval.
 
-use std::{collections::BTreeMap, fmt::Write as _, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt::{self, Write as _},
+    time::Duration,
+};
 
 use serde::Serialize;
 use ssp::logging::{
@@ -108,17 +112,20 @@ pub(super) fn stats(out: Out, source: &LogSource, every: Duration) -> Result<(),
     out.emit(&report, stats_text)
 }
 
-fn stats_text(report: &StatsReport) -> String {
+fn stats_text(report: &StatsReport, text: &mut String) -> fmt::Result {
     if report.rows.is_empty() {
-        return "no timed stats lines in range: they come every 10 minutes while anything is open or happens\n"
-            .to_owned();
+        return writeln!(
+            text,
+            "no timed stats lines in range: they come every 10 minutes while anything is open or happens"
+        );
     }
     let rejected = |b: &Bucket| by_side(&b.tcp_rejected, &b.udp_rejected);
     // No row's is longer: the total has every reason, with the highest counts.
     let width = rejected(&report.total).len().max("rejected".len());
     let connect_width = pairs(&report.total.tcp_connect).len().max("connect".len());
-    let mut text = format!(
-        "{:<19} {:>6} {:>8} {:>8} {:>10} {:>10} {:>8} {:>8} {:>10}  {:<connect_width$}  {:<width$}  unreached\n",
+    writeln!(
+        text,
+        "{:<19} {:>6} {:>8} {:>8} {:>10} {:>10} {:>8} {:>8} {:>10}  {:<connect_width$}  {:<width$}  unreached",
         "UTC",
         "starts",
         "tcp_new",
@@ -130,9 +137,9 @@ fn stats_text(report: &StatsReport) -> String {
         "rss",
         "connect",
         "rejected"
-    );
-    let row = |text: &mut String, label: &str, b: &Bucket| {
-        let _ = writeln!(
+    )?;
+    let mut row = |label: &str, b: &Bucket| {
+        writeln!(
             text,
             "{label:<19} {:>6} {:>8} {:>8} {:>10} {:>10} {:>8} {:>8} {:>10}  {:<connect_width$}  {:<width$}  {}",
             b.starts,
@@ -146,14 +153,13 @@ fn stats_text(report: &StatsReport) -> String {
             pairs(&b.tcp_connect),
             rejected(b),
             by_side(&b.tcp_unreached, &b.udp_unreached)
-        );
+        )
     };
     for b in &report.rows {
         let label = b.start.map_or_else(String::new, read::format_time);
-        row(&mut text, &label, b);
+        row(&label, b)?;
     }
-    row(&mut text, "total", &report.total);
-    text
+    row("total", &report.total)
 }
 
 /// `auth=2 limit=1`, in the order of the names, or `-` when there are none.

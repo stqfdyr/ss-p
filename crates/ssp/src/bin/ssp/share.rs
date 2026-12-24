@@ -32,10 +32,10 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
     let listen = *config
         .listen
         .first()
-        .ok_or_else(|| Failure::Failed("no listen address".to_owned()))?;
+        .ok_or_else(|| Failure::failed("no listen address"))?;
     let port = options.port.unwrap_or(listen.port());
     if port == 0 {
-        return Err(Failure::Usage(format!(
+        return Err(Failure::usage(format!(
             "listen {listen} has no fixed port: give --port"
         )));
     }
@@ -46,7 +46,7 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
     } else {
         mask::psk(&psk)
     };
-    let (host, in_url) = url_host(&host).map_err(Failure::Usage)?;
+    let (host, in_url) = url_host(&host).map_err(Failure::usage)?;
     let mut url = format!("ss://{}:{secret}@{in_url}:{port}", percent_encode(method));
     if let Some(tag) = &options.tag {
         url.push('#');
@@ -60,15 +60,15 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         tag: options.tag,
         revealed: options.reveal,
     };
-    out.emit(&shared, |s| {
-        if s.revealed {
-            format!("{}\n", s.url)
-        } else {
-            format!(
-                "{}\nthe PSK is hidden: --reveal prints a link clients can import\n",
-                s.url
-            )
+    out.emit(&shared, |s, text| {
+        writeln!(text, "{}", s.url)?;
+        if !s.revealed {
+            writeln!(
+                text,
+                "the PSK is hidden: --reveal prints a link clients can import"
+            )?;
         }
+        Ok(())
     })
 }
 

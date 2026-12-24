@@ -2,6 +2,10 @@
 //! SIGTERM.
 
 #![expect(clippy::unwrap_used, reason = "a failure here fails the test")]
+#![expect(
+    clippy::too_many_lines,
+    reason = "a test walks one scenario from start to end"
+)]
 
 mod commands;
 #[path = "../common/mod.rs"]

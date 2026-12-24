@@ -238,12 +238,17 @@ impl Resolver {
     }
 
     async fn query(&self, name: &str, family: Family) -> Result<Answer, LookupError> {
-        let mut query = [0u8; MAX_QUERY_LEN];
+        let mut message = [0u8; MAX_QUERY_LEN];
         let mut id = [0u8; 2];
         random::fill(&mut id).map_err(|_| LookupError::Failed)?;
         let id = u16::from_ne_bytes(id);
-        let len = encode_query(id, name, family, &mut query).ok_or(LookupError::NotFound)?;
-        let query = &query[..len];
+        let len = encode_query(id, name, family, &mut message).ok_or(LookupError::NotFound)?;
+        let query = Query {
+            message: &message[..len],
+            id,
+            name,
+            family,
+        };
         let deadline = Instant::now() + self.timeout;
         let mut timed_out = false;
         for &server in self
@@ -257,7 +262,7 @@ impl Resolver {
                 break;
             }
             let attempt = deadline.min(now + ATTEMPT_TIMEOUT);
-            match timeout_at(attempt, exchange(server, query, id, name, family)).await {
+            match timeout_at(attempt, query.ask(server)).await {
                 Ok(Ok(answer)) => return Ok(answer),
                 Ok(Err(e)) => debug!(%server, error = %e, "dns attempt"),
                 Err(_) => timed_out = true,
@@ -299,48 +304,66 @@ pub(crate) fn servers(config: &DnsConfig) -> io::Result<Vec<SocketAddr>> {
     Ok(servers)
 }
 
-/// One query to one server: UDP, then TCP if the answer was truncated.
-async fn exchange(
-    server: SocketAddr,
-    query: &[u8],
+/// A query as sent, and what its answer must match.
+struct Query<'a> {
+    message: &'a [u8],
     id: u16,
-    name: &str,
+    name: &'a str,
     family: Family,
-) -> io::Result<Answer> {
-    let local: SocketAddr = if server.is_ipv4() {
-        (Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let socket = UdpSocket::bind(local).await?;
-    socket.connect(server).await?;
-    socket.send(query).await?;
-    // One byte over the limit tells a datagram that was cut short.
-    let mut buf = [0u8; MAX_RESPONSE + 1];
-    loop {
-        let n = socket.recv(&mut buf).await?;
-        match parse_response(&buf[..n], id, name, family) {
-            // Stray or spoofed: keep listening until the attempt times out.
-            Err(ResponseError::Mismatch) => {}
-            _ if n > MAX_RESPONSE => break,
-            Ok(answer) => return Ok(answer),
-            Err(ResponseError::Truncated) => break,
-            Err(e) => return Err(io::Error::other(e)),
+}
+
+impl Query<'_> {
+    /// Asks one server: over UDP, then over TCP if the answer was cut short.
+    async fn ask(&self, server: SocketAddr) -> io::Result<Answer> {
+        match self.over_udp(server).await? {
+            Some(answer) => Ok(answer),
+            None => self.over_tcp(server).await,
         }
     }
-    let mut stream = TcpStream::connect(server).await?;
-    let len = u16::try_from(query.len()).map_err(io::Error::other)?;
-    // One write, so the prefix and the query share a segment; this path
-    // already allocates for the answer.
-    stream
-        .write_all(&[&len.to_be_bytes()[..], query].concat())
-        .await?;
-    let mut len = [0u8; 2];
-    stream.read_exact(&mut len).await?;
-    let len = usize::from(u16::from_be_bytes(len));
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).await?;
-    parse_response(&body, id, name, family).map_err(io::Error::other)
+
+    /// `None` when the answer did not fit.
+    async fn over_udp(&self, server: SocketAddr) -> io::Result<Option<Answer>> {
+        let local: SocketAddr = if server.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let socket = UdpSocket::bind(local).await?;
+        socket.connect(server).await?;
+        socket.send(self.message).await?;
+        // One byte over the limit tells a datagram that was cut short.
+        let mut buf = [0u8; MAX_RESPONSE + 1];
+        loop {
+            let n = socket.recv(&mut buf).await?;
+            match self.parse(&buf[..n]) {
+                // Stray or spoofed: keep listening until the attempt times out.
+                Err(ResponseError::Mismatch) => {}
+                _ if n > MAX_RESPONSE => return Ok(None),
+                Ok(answer) => return Ok(Some(answer)),
+                Err(ResponseError::Truncated) => return Ok(None),
+                Err(e) => return Err(io::Error::other(e)),
+            }
+        }
+    }
+
+    async fn over_tcp(&self, server: SocketAddr) -> io::Result<Answer> {
+        let mut stream = TcpStream::connect(server).await?;
+        let len = u16::try_from(self.message.len()).map_err(io::Error::other)?;
+        // One write, so the prefix and the query share a segment; this path
+        // already allocates for the answer.
+        stream
+            .write_all(&[&len.to_be_bytes()[..], self.message].concat())
+            .await?;
+        let mut len = [0u8; 2];
+        stream.read_exact(&mut len).await?;
+        let mut body = vec![0u8; usize::from(u16::from_be_bytes(len))];
+        stream.read_exact(&mut body).await?;
+        self.parse(&body).map_err(io::Error::other)
+    }
+
+    fn parse(&self, response: &[u8]) -> Result<Answer, ResponseError> {
+        parse_response(response, self.id, self.name, self.family)
+    }
 }
 
 /// Lowercase without a trailing dot; `None` if too long.

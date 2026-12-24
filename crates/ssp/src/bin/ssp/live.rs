@@ -1,6 +1,11 @@
 //! Commands that ask the running server, over its control socket.
 
-use std::{fmt::Write as _, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fmt::{self, Write as _},
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
 
 use serde::Serialize;
 use ssp::{
@@ -15,7 +20,7 @@ use ssp::{
 
 use crate::{
     cli::{ConnFilter, ConnOrder, ControlArgs},
-    out::{Failure, Out, join, size},
+    out::{Failure, Kind, Out, join, size},
 };
 
 /// The control socket: given with -s, or named by the configuration.
@@ -41,7 +46,9 @@ pub(crate) fn reload(out: Out, args: &ControlArgs) -> Result<(), Failure> {
         reloaded: bool,
     }
     ask::<()>(args, &Request::Reload)?;
-    out.emit(&Reloaded { reloaded: true }, |_| "reloaded\n".to_owned())
+    out.emit(&Reloaded { reloaded: true }, |_, text| {
+        writeln!(text, "reloaded")
+    })
 }
 
 pub(crate) fn status(out: Out, args: &ControlArgs) -> Result<(), Failure> {
@@ -49,53 +56,51 @@ pub(crate) fn status(out: Out, args: &ControlArgs) -> Result<(), Failure> {
     out.emit(&status, status_text)
 }
 
-fn status_text(s: &Status) -> String {
-    let mut text = String::new();
-    let _ = write!(text, "version {}", s.version);
+fn status_text(s: &Status, text: &mut String) -> fmt::Result {
+    write!(text, "version {}", s.version)?;
     if let Some(commit) = &s.commit {
-        let _ = write!(text, " ({commit})");
+        write!(text, " ({commit})")?;
     }
     text.push('\n');
-    let _ = write!(text, "pid {} uptime {}s", s.pid, s.uptime_secs);
+    write!(text, "pid {} uptime {}s", s.pid, s.uptime_secs)?;
     if let Some(rss) = s.rss_bytes {
-        let _ = write!(text, " rss {}", size(rss));
+        write!(text, " rss {}", size(rss))?;
     }
     text.push('\n');
     if let Some(config) = &s.config {
-        let _ = writeln!(text, "config {config}");
+        writeln!(text, "config {config}")?;
     }
     let r = &s.reloads;
-    let _ = match (r.last_at, &r.last_error) {
+    match (r.last_at, &r.last_error) {
         (None, _) => writeln!(text, "reloads 0"),
         (Some(at), None) => writeln!(text, "reloads {}, last {} ok", r.count, ago(at)),
         (Some(at), Some(e)) => writeln!(text, "reloads {}, last {} failed: {e}", r.count, ago(at)),
-    };
-    let _ = writeln!(text, "log {}", s.log_level);
-    let _ = writeln!(text, "listen {}", join(&s.listen, " "));
-    let _ = writeln!(
+    }?;
+    writeln!(text, "log {}", s.log_level)?;
+    writeln!(text, "listen {}", join(&s.listen, " "))?;
+    writeln!(
         text,
         "tcp open={} accepted={} rejected: {} unreached: {}",
         s.tcp.open, s.tcp.accepted, s.tcp.rejected, s.tcp.unreached
-    );
+    )?;
     if !s.tcp.congestion.is_empty() {
         let counts = s.tcp.congestion.iter().map(|(cc, n)| format!("{cc}={n}"));
-        let _ = writeln!(text, "tcp cc {}", join(counts, " "));
+        writeln!(text, "tcp cc {}", join(counts, " "))?;
     }
-    let _ = writeln!(
+    writeln!(
         text,
         "udp sessions={} rejected: {} unreached: {}",
         s.udp.sessions, s.udp.rejected, s.udp.unreached
-    );
-    let _ = writeln!(text, "bytes up={} down={}", s.bytes.up, s.bytes.down);
-    let _ = writeln!(text, "salts {}", s.salts);
+    )?;
+    writeln!(text, "bytes up={} down={}", s.bytes.up, s.bytes.down)?;
+    writeln!(text, "salts {}", s.salts)?;
     let l = &s.limits;
-    let _ = writeln!(
+    writeln!(
         text,
         "limits connections={} udp_sessions={} salts={}",
         l.max_connections, l.max_udp_sessions, l.salt_pool
-    );
-    let _ = writeln!(text, "dns {}", join(&s.dns, " "));
-    text
+    )?;
+    writeln!(text, "dns {}", join(&s.dns, " "))
 }
 
 /// `ssp conns`, filtered and ordered on this side: the server lists all.
@@ -112,8 +117,8 @@ pub(crate) fn conns(out: Out, args: &ControlArgs, filter: &ConnFilter) -> Result
     if let Some(limit) = filter.limit {
         conns.truncate(limit);
     }
-    out.emit(&Conns { conns }, |c| {
-        c.conns.iter().map(conn_line).collect()
+    out.emit(&Conns { conns }, |c, text| {
+        c.conns.iter().try_for_each(|c| conn_line(c, text))
     })
 }
 
@@ -136,27 +141,27 @@ fn keeps(filter: &ConnFilter, c: &ConnInfo) -> bool {
 }
 
 /// One line of `ssp conns`.
-fn conn_line(c: &ConnInfo) -> String {
-    let mut text = format!(
+fn conn_line(c: &ConnInfo, text: &mut String) -> fmt::Result {
+    write!(
+        text,
         "{} {} {} -> {} age={}s",
         c.id,
         c.transport,
         c.peer,
         c.target.as_deref().unwrap_or("-"),
         c.age_secs
-    );
+    )?;
     if let Some(idle) = c.idle_secs {
-        let _ = write!(text, " idle={idle}s");
+        write!(text, " idle={idle}s")?;
     }
-    let _ = write!(text, " up={} down={}", c.up, c.down);
+    write!(text, " up={} down={}", c.up, c.down)?;
     if let Some(cc) = &c.congestion {
-        let _ = write!(text, " cc={cc}");
+        write!(text, " cc={cc}")?;
     }
     if let Some(session) = &c.session {
-        let _ = write!(text, " session={session}");
+        write!(text, " session={session}")?;
     }
-    text.push('\n');
-    text
+    writeln!(text)
 }
 
 /// `ssp conns close`: by ID, or every connection from one client.
@@ -164,7 +169,7 @@ pub(crate) fn close(
     out: Out,
     args: &ControlArgs,
     mut ids: Vec<u64>,
-    peer: Option<std::net::IpAddr>,
+    peer: Option<IpAddr>,
 ) -> Result<(), Failure> {
     if let Some(ip) = peer {
         let Conns { conns } = ask(args, &Request::Conns)?;
@@ -174,65 +179,18 @@ pub(crate) fn close(
             .map(|c| c.id)
             .collect();
         if ids.is_empty() {
-            return Err(Failure::Failed(format!("no connection from {ip}")));
+            return Err(Failure::failed(format!("no connection from {ip}")));
         }
     }
-    let socket = socket(args)?;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     ids.retain(|id| seen.insert(*id));
-    let list = |ids: &[u64]| {
-        if ids.is_empty() {
-            return "none".to_owned();
-        }
-        join(ids, " ")
-    };
-    let mut closed = Closed {
-        closed: Vec::new(),
-        unknown: Vec::new(),
-    };
-    for (i, batch) in ids.chunks(MAX_CLOSE_IDS).enumerate() {
-        let request = Request::Close {
-            ids: batch.to_vec(),
-        };
-        match client::request::<Closed>(&socket, &request) {
-            Ok(reply) => {
-                closed.closed.extend(reply.closed);
-                closed.unknown.extend(reply.unknown);
-            }
-            // Say what is known to be done, what may be, and what is not.
-            Err(e) => {
-                let start = i * MAX_CLOSE_IDS;
-                let (unconfirmed, pending) = if e.may_have_run() {
-                    (batch, &ids[start + batch.len()..])
-                } else {
-                    (&[][..], &ids[start..])
-                };
-                let mut done = String::new();
-                if i > 0 {
-                    let _ = write!(done, "; earlier batches closed {}", list(&closed.closed));
-                    if !closed.unknown.is_empty() {
-                        let _ = write!(done, " and found no connection {}", list(&closed.unknown));
-                    }
-                }
-                if !unconfirmed.is_empty() {
-                    let _ = write!(done, "; unconfirmed: {}", list(unconfirmed));
-                }
-                if !pending.is_empty() && pending.len() < ids.len() {
-                    let _ = write!(done, "; not sent: {}", list(pending));
-                }
-                let mut fields = crate::detail(&closed);
-                fields.insert("unconfirmed".to_owned(), serde_json::json!(unconfirmed));
-                fields.insert("pending".to_owned(), serde_json::json!(pending));
-                return Err(Failure::from(e).and(&done).with(fields));
-            }
-        }
-    }
+    let closed = close_batches(&socket(args)?, &ids)?;
     // By peer, one that ended meanwhile is no failure; all of them is.
     if let Some(ip) = peer
         && closed.closed.is_empty()
     {
         return Err(
-            Failure::Failed(format!("no connection from {ip}")).with(crate::detail(&closed))
+            Failure::failed(format!("no connection from {ip}")).with(crate::detail(&closed))
         );
     }
     if !closed.unknown.is_empty() && peer.is_none() {
@@ -240,9 +198,80 @@ pub(crate) fn close(
         if !closed.closed.is_empty() {
             let _ = write!(message, "; closed {}", list(&closed.closed));
         }
-        return Err(Failure::Failed(message).with(crate::detail(&closed)));
+        return Err(Failure::failed(message).with(crate::detail(&closed)));
     }
-    out.emit(&closed, |c| format!("closed {}\n", list(&c.closed)))
+    out.emit(&closed, |c, text| {
+        writeln!(text, "closed {}", list(&c.closed))
+    })
+}
+
+fn list(ids: &[u64]) -> String {
+    if ids.is_empty() {
+        "none".to_owned()
+    } else {
+        join(ids, " ")
+    }
+}
+
+/// Closes `ids`, as many at a time as one request takes.
+fn close_batches(socket: &Path, ids: &[u64]) -> Result<Closed, Failure> {
+    let mut closed = Closed {
+        closed: Vec::new(),
+        unknown: Vec::new(),
+    };
+    let mut left = ids;
+    while !left.is_empty() {
+        let (batch, rest) = left.split_at(left.len().min(MAX_CLOSE_IDS));
+        let request = Request::Close {
+            ids: batch.to_vec(),
+        };
+        match client::request::<Closed>(socket, &request) {
+            Ok(reply) => {
+                closed.closed.extend(reply.closed);
+                closed.unknown.extend(reply.unknown);
+            }
+            Err(e) => {
+                let (unconfirmed, pending) = if e.may_have_run() {
+                    (batch, rest)
+                } else {
+                    (&[][..], left)
+                };
+                let first = left.len() == ids.len();
+                return Err(cut_short(e, first, &closed, unconfirmed, pending));
+            }
+        }
+        left = rest;
+    }
+    Ok(closed)
+}
+
+/// The failure of a batch: what is known to be done, what may be, and what
+/// is not.
+fn cut_short(
+    e: client::Error,
+    first: bool,
+    closed: &Closed,
+    unconfirmed: &[u64],
+    pending: &[u64],
+) -> Failure {
+    let mut done = String::new();
+    if !first {
+        let _ = write!(done, "; earlier batches closed {}", list(&closed.closed));
+        if !closed.unknown.is_empty() {
+            let _ = write!(done, " and found no connection {}", list(&closed.unknown));
+        }
+    }
+    if !unconfirmed.is_empty() {
+        let _ = write!(done, "; unconfirmed: {}", list(unconfirmed));
+    }
+    let nothing_sent = first && unconfirmed.is_empty();
+    if !pending.is_empty() && !nothing_sent {
+        let _ = write!(done, "; not sent: {}", list(pending));
+    }
+    let mut fields = crate::detail(closed);
+    fields.insert("unconfirmed".to_owned(), serde_json::json!(unconfirmed));
+    fields.insert("pending".to_owned(), serde_json::json!(pending));
+    Failure::from(e).and(&done).with(fields)
 }
 
 /// `ssp dns lookup`: exit 1 when no family found an address.
@@ -253,8 +282,7 @@ pub(crate) fn dns_lookup(
     family: Option<IpFamily>,
 ) -> Result<(), Failure> {
     let answer: DnsAnswer = ask(args, &Request::DnsLookup { name, family })?;
-    out.emit(&answer, |a| {
-        let mut text = String::new();
+    out.emit(&answer, |a, text| {
         for f in &a.answers {
             let record = match f.family {
                 IpFamily::Ipv4 => "A",
@@ -265,20 +293,20 @@ pub(crate) fn dns_lookup(
             } else {
                 join(&f.addrs, " ")
             };
-            let _ = writeln!(text, "{record:<4} {found} (cache: {})", f.cache);
+            writeln!(text, "{record:<4} {found} (cache: {})", f.cache)?;
         }
-        text
+        Ok(())
     })?;
     if answer.answers.iter().all(|f| f.addrs.is_empty()) {
-        return Err(Failure::Reported);
+        return Err(Failure::reported(Kind::Failed));
     }
     Ok(())
 }
 
 pub(crate) fn dns_flush(out: Out, args: &ControlArgs) -> Result<(), Failure> {
     let flushed: DnsFlushed = ask(args, &Request::DnsFlush)?;
-    out.emit(&flushed, |f| {
-        format!("flushed {} cache entries\n", f.entries)
+    out.emit(&flushed, |f, text| {
+        writeln!(text, "flushed {} cache entries", f.entries)
     })
 }
 
@@ -288,12 +316,13 @@ pub(crate) fn log_level(
     level: Option<LogLevel>,
 ) -> Result<(), Failure> {
     let levels: LogLevels = ask(args, &Request::LogLevel { level })?;
-    out.emit(&levels, |l| {
+    out.emit(&levels, |l, text| {
         if l.level == l.configured {
-            format!("{}\n", l.level)
+            writeln!(text, "{}", l.level)
         } else {
-            format!(
-                "{} (configured {}, until the next reload)\n",
+            writeln!(
+                text,
+                "{} (configured {}, until the next reload)",
                 l.level, l.configured
             )
         }
@@ -353,11 +382,16 @@ mod tests {
         assert!(keeps(&cc(Some("Brutal")), &tcp));
         assert!(!keeps(&cc(Some("bbr")), &tcp));
         assert!(!keeps(&cc(Some("brutal")), &udp));
+        let line = |c| {
+            let mut text = String::new();
+            conn_line(c, &mut text).unwrap();
+            text
+        };
         assert_eq!(
-            conn_line(&tcp),
+            line(&tcp),
             "3 tcp [2001:db8::1]:5000 -> example.com:443 age=7s up=1 down=2 cc=brutal\n"
         );
-        assert!(!conn_line(&udp).contains("cc="));
+        assert!(!line(&udp).contains("cc="));
     }
 
     #[test]

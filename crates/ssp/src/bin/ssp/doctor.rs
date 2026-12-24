@@ -17,7 +17,7 @@ use ssp::{
 };
 
 use crate::{
-    out::{Failure, Out},
+    out::{Failure, Kind, Out},
     probe,
 };
 
@@ -68,8 +68,7 @@ pub(crate) fn doctor(out: Out, path: &Path, probe: bool) -> Result<(), Failure> 
     let mut report = Report::default();
     run(&mut report, path, probe);
     let failed = report.fail > 0;
-    out.emit(&report, |r| {
-        let mut text = String::new();
+    out.emit(&report, |r, text| {
         for c in &r.checks {
             let status = match c.status {
                 Status::Pass => "pass",
@@ -77,17 +76,16 @@ pub(crate) fn doctor(out: Out, path: &Path, probe: bool) -> Result<(), Failure> 
                 Status::Fail => "FAIL",
                 Status::Skip => "skip",
             };
-            let _ = writeln!(text, "{status}  {:<16} {}", c.name, c.detail);
+            writeln!(text, "{status}  {:<16} {}", c.name, c.detail)?;
         }
-        let _ = writeln!(
+        writeln!(
             text,
             "{} passed, {} warned, {} failed, {} skipped",
             r.pass, r.warn, r.fail, r.skip
-        );
-        text
+        )
     })?;
     if failed {
-        Err(Failure::Reported)
+        Err(Failure::reported(Kind::Failed))
     } else {
         Ok(())
     }
@@ -113,7 +111,6 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
             return;
         }
     };
-    let config = &checked.config;
     report.add(
         "config",
         Status::Pass,
@@ -121,7 +118,7 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
     );
     psk(report, &checked, path);
     clock(report);
-    match &config.control {
+    match &checked.config.control {
         None => report.add(
             "server",
             Status::Warn,
@@ -129,21 +126,25 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
         ),
         Some(socket) => server(report, socket, path, &text),
     }
-    if !probe {
-        return;
+    if probe {
+        round_trips(report, &checked);
     }
+}
+
+/// `ssp probe` with the file's own settings.
+fn round_trips(report: &mut Report, checked: &Checked) {
     if checked.key_unread.is_some() {
         report.add("probe", Status::Skip, "the PSK file could not be read");
         return;
     }
-    let options = match probe::Options::from_config(config, None) {
+    let options = match probe::Options::from_config(&checked.config, None) {
         Ok(options) => options,
         Err(e) => {
             report.add("probe", Status::Skip, e);
             return;
         }
     };
-    let probed = probe::probe(&config.psk, &options);
+    let probed = probe::probe(&checked.config.psk, &options);
     for (name, leg) in [("probe tcp", &probed.tcp), ("probe udp", &probed.udp)] {
         match leg {
             Some(leg) => report.add(
@@ -194,65 +195,71 @@ fn leg_status(leg: &probe::Leg) -> Status {
 /// Who can get at the key: group and others should have no access at all,
 /// except systemd credentials whose directory already isolates them.
 fn psk(report: &mut Report, checked: &Checked, path: &Path) {
-    let Some(file) = &checked.config.psk_file else {
-        // Inline: the configuration file is the key file.
-        match std::fs::metadata(path) {
-            Ok(meta) if meta.mode() & 0o077 != 0 => report.add(
-                "psk",
-                Status::Warn,
-                format!(
-                    "the PSK is inline and {} is open to group or others (mode {:o}): \
-                     move it to psk_file, or make the file 0600",
-                    path.display(),
-                    meta.mode() & 0o777
-                ),
-            ),
-            Ok(_) => report.add(
-                "psk",
-                Status::Pass,
-                "inline, in a file only its owner can open",
-            ),
-            Err(e) => report.add("psk", Status::Warn, format!("{}: {e}", path.display())),
-        }
-        return;
-    };
-    if checked.key_unread.is_some() {
-        // A lack of permission may be this process's alone, and systemd
-        // credentials exist only while the unit runs; anything else stops
-        // the server from loading the file too.
-        let (status, hint) = match config::read_psk_file(file) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
-                Status::Warn,
-                format!("{e}: run as root, or check it as the service user"),
-            ),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && is_credential(file)
-                    && file.parent().is_some_and(|dir| !dir.exists()) =>
-            {
-                (
-                    Status::Skip,
-                    format!("{e}: systemd provides it only while the unit runs"),
-                )
+    match &checked.config.psk_file {
+        None => inline_psk(report, path),
+        Some(file) if checked.key_unread.is_some() => unread_psk(report, file),
+        Some(file) => {
+            let credential = std::fs::canonicalize(file).is_ok_and(|p| is_credential(&p));
+            match std::fs::metadata(file) {
+                Ok(meta) => {
+                    let (status, detail) = psk_mode(file, credential, meta.mode());
+                    report.add("psk", status, detail);
+                }
+                Err(e) => report.add("psk", Status::Warn, format!("{}: {e}", file.display())),
             }
-            Err(e) => (Status::Fail, e.to_string()),
-            Ok(_) => (
-                Status::Fail,
-                "unreadable when the configuration was checked".to_owned(),
-            ),
-        };
-        let file = mask::within(&file.display().to_string());
-        report.add("psk", status, format!("{file}: {hint}"));
-        return;
-    }
-    let credential = std::fs::canonicalize(file).is_ok_and(|p| is_credential(&p));
-    match std::fs::metadata(file) {
-        Ok(meta) => {
-            let (status, detail) = psk_mode(file, credential, meta.mode());
-            report.add("psk", status, detail);
         }
-        Err(e) => report.add("psk", Status::Warn, format!("{}: {e}", file.display())),
     }
+}
+
+/// The configuration file is the key file.
+fn inline_psk(report: &mut Report, path: &Path) {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.mode() & 0o077 != 0 => report.add(
+            "psk",
+            Status::Warn,
+            format!(
+                "the PSK is inline and {} is open to group or others (mode {:o}): \
+                 move it to psk_file, or make the file 0600",
+                path.display(),
+                meta.mode() & 0o777
+            ),
+        ),
+        Ok(_) => report.add(
+            "psk",
+            Status::Pass,
+            "inline, in a file only its owner can open",
+        ),
+        Err(e) => report.add("psk", Status::Warn, format!("{}: {e}", path.display())),
+    }
+}
+
+/// A `psk_file` this process cannot read. A lack of permission may be its
+/// alone, and systemd credentials exist only while the unit runs; anything
+/// else stops the server from loading the file too.
+fn unread_psk(report: &mut Report, file: &Path) {
+    let (status, hint) = match config::read_psk_file(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
+            Status::Warn,
+            format!("{e}: run as root, or check it as the service user"),
+        ),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && is_credential(file)
+                && file.parent().is_some_and(|dir| !dir.exists()) =>
+        {
+            (
+                Status::Skip,
+                format!("{e}: systemd provides it only while the unit runs"),
+            )
+        }
+        Err(e) => (Status::Fail, e.to_string()),
+        Ok(_) => (
+            Status::Fail,
+            "unreadable when the configuration was checked".to_owned(),
+        ),
+    };
+    let file = mask::within(&file.display().to_string());
+    report.add("psk", status, format!("{file}: {hint}"));
 }
 
 /// Evaluates the mode of a `psk_file`. Systemd credentials live in a unit
@@ -340,35 +347,41 @@ fn server(report: &mut Report, socket: &Path, path: &Path, text: &str) {
             ),
         );
     }
+    dns(report, socket);
+}
+
+/// A lookup through the running server's resolver.
+fn dns(report: &mut Report, socket: &Path) {
     let lookup = Request::DnsLookup {
         name: "example.com".to_owned(),
         family: None,
     };
-    match client::request::<DnsAnswer>(socket, &lookup) {
-        Ok(answer) => {
-            let addrs: usize = answer.answers.iter().map(|a| a.addrs.len()).sum();
-            if addrs > 0 {
-                report.add(
-                    "dns",
-                    Status::Pass,
-                    format!("example.com: {addrs} address(es) through the server's resolver"),
-                );
-            } else {
-                let errors: Vec<String> = answer
-                    .answers
-                    .iter()
-                    .filter_map(|a| a.error.as_ref().map(|e| format!("{:?}: {e}", a.family)))
-                    .collect();
-                let why = if errors.is_empty() {
-                    "the name has no address (a negative answer)".to_owned()
-                } else {
-                    errors.join("; ")
-                };
-                report.add("dns", Status::Fail, format!("example.com: {why}"));
-            }
+    let answers = match client::request::<DnsAnswer>(socket, &lookup) {
+        Ok(answer) => answer.answers,
+        Err(e) => {
+            report.add("dns", Status::Fail, e.to_string());
+            return;
         }
-        Err(e) => report.add("dns", Status::Fail, e.to_string()),
+    };
+    let addrs: usize = answers.iter().map(|a| a.addrs.len()).sum();
+    if addrs > 0 {
+        report.add(
+            "dns",
+            Status::Pass,
+            format!("example.com: {addrs} address(es) through the server's resolver"),
+        );
+        return;
     }
+    let errors: Vec<String> = answers
+        .iter()
+        .filter_map(|a| a.error.as_ref().map(|e| format!("{:?}: {e}", a.family)))
+        .collect();
+    let why = if errors.is_empty() {
+        "the name has no address (a negative answer)".to_owned()
+    } else {
+        errors.join("; ")
+    };
+    report.add("dns", Status::Fail, format!("example.com: {why}"));
 }
 
 /// The file the server reads on reload; a relative path is the server's,
@@ -385,27 +398,26 @@ fn server_file(status: &ServerStatus) -> Option<std::path::PathBuf> {
 /// A temporary log level, reported on its own: a reload, which applies the
 /// file, also drops it. `None` when the levels are unknown.
 fn log_level(report: &mut Report, socket: &Path) -> Option<LogLevels> {
-    match client::request::<LogLevels>(socket, &Request::LogLevel { level: None }) {
-        Ok(levels) => {
-            if levels.level != levels.configured {
-                report.add(
-                    "log level",
-                    Status::Warn,
-                    format!(
-                        "{} for now, {} configured: until the next reload (ssp log level {})",
-                        levels.level.name(),
-                        levels.configured.name(),
-                        levels.configured.name()
-                    ),
-                );
-            }
-            Some(levels)
-        }
+    let levels: LogLevels = match client::request(socket, &Request::LogLevel { level: None }) {
+        Ok(levels) => levels,
         Err(e) => {
             report.add("log level", Status::Fail, e.to_string());
-            None
+            return None;
         }
+    };
+    if levels.level != levels.configured {
+        report.add(
+            "log level",
+            Status::Warn,
+            format!(
+                "{} for now, {} configured: until the next reload (ssp log level {})",
+                levels.level.name(),
+                levels.configured.name(),
+                levels.configured.name()
+            ),
+        );
     }
+    Some(levels)
 }
 
 /// Whether the server runs the file as it stands, a temporary log level

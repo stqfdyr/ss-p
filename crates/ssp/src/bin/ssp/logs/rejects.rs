@@ -2,12 +2,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Write as _,
+    fmt::{self, Write as _},
     net::{IpAddr, Ipv6Addr},
 };
 
 use serde::Serialize;
-use ssp::logging::visible;
+use ssp::logging::{read::Entry, visible};
 
 use super::{Seen, host_of, source::entries, when};
 use crate::{
@@ -44,6 +44,42 @@ struct Row {
     dated: u64,
 }
 
+impl Row {
+    fn new(client: String, net: &'static str, reason: String) -> Self {
+        Self {
+            client,
+            net,
+            reason,
+            count: 0,
+            seen: Seen::default(),
+            skew_min: None,
+            skew_max: None,
+            headers: None,
+            made_at: HashSet::new(),
+            dated: 0,
+        }
+    }
+
+    fn add(&mut self, entry: &Entry) {
+        let time = entry.secs();
+        self.count += 1;
+        self.seen.add(time);
+        let Some(skew) = entry.get("skew_s").and_then(|s| s.parse::<i64>().ok()) else {
+            return;
+        };
+        self.skew_min = Some(self.skew_min.map_or(skew, |m| m.min(skew)));
+        self.skew_max = Some(self.skew_max.map_or(skew, |m| m.max(skew)));
+        if self.net == "tcp"
+            && let Some(made_at) = time
+                .and_then(|t| i64::try_from(t).ok())
+                .and_then(|t| t.checked_add(skew))
+        {
+            self.made_at.insert(made_at);
+            self.dated += 1;
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct Report {
     /// Rejection lines read.
@@ -69,35 +105,9 @@ pub(super) fn rejects(out: Out, source: &LogSource, limit: usize) -> Result<(), 
         unlogged += entry.number("unlogged").unwrap_or(0);
         let client = entry.get("peer").map_or_else(|| "-".to_owned(), client_of);
         let reason = entry.get("reason").unwrap_or("-").to_owned();
-        let time = entry.secs();
-        let row = rows
-            .entry((client.clone(), net, reason.clone()))
-            .or_insert_with(|| Row {
-                client,
-                net,
-                reason,
-                count: 0,
-                seen: Seen::default(),
-                skew_min: None,
-                skew_max: None,
-                headers: None,
-                made_at: HashSet::new(),
-                dated: 0,
-            });
-        row.count += 1;
-        row.seen.add(time);
-        if let Some(skew) = entry.get("skew_s").and_then(|s| s.parse::<i64>().ok()) {
-            row.skew_min = Some(row.skew_min.map_or(skew, |m| m.min(skew)));
-            row.skew_max = Some(row.skew_max.map_or(skew, |m| m.max(skew)));
-            if net == "tcp"
-                && let Some(made_at) = time
-                    .and_then(|t| i64::try_from(t).ok())
-                    .and_then(|t| t.checked_add(skew))
-            {
-                row.made_at.insert(made_at);
-                row.dated += 1;
-            }
-        }
+        rows.entry((client.clone(), net, reason.clone()))
+            .or_insert_with(|| Row::new(client, net, reason))
+            .add(&entry);
     })?;
     let mut rows: Vec<Row> = rows.into_values().collect();
     for row in &mut rows {
@@ -120,21 +130,22 @@ pub(super) fn rejects(out: Out, source: &LogSource, limit: usize) -> Result<(), 
     )
 }
 
-fn text(report: &Report) -> String {
+fn text(report: &Report, text: &mut String) -> fmt::Result {
     if report.lines == 0 {
-        return "no rejection lines in range\n".to_owned();
+        return writeln!(text, "no rejection lines in range");
     }
-    let mut text = format!(
-        "{:<40} {:<3} {:<12} {:>6} {:>7} {:<19} skew_s\n",
+    writeln!(
+        text,
+        "{:<40} {:<3} {:<12} {:>6} {:>7} {:<19} skew_s",
         "client", "net", "reason", "count", "headers", "last (UTC)"
-    );
+    )?;
     for row in &report.rows {
         let skew = match (row.skew_min, row.skew_max) {
             (Some(min), Some(max)) if min == max => min.to_string(),
             (Some(min), Some(max)) => format!("{min}..{max}"),
             _ => "-".to_owned(),
         };
-        let _ = writeln!(
+        writeln!(
             text,
             "{:<40} {:<3} {:<12} {:>6} {:>7} {:<19} {skew}",
             visible(&row.client),
@@ -144,18 +155,17 @@ fn text(report: &Report) -> String {
             row.headers
                 .map_or_else(|| "-".to_owned(), |n| n.to_string()),
             when(row.seen.last),
-        );
+        )?;
     }
-    let _ = write!(text, "{} lines", report.lines);
+    write!(text, "{} lines", report.lines)?;
     if report.unlogged > 0 {
-        let _ = write!(
+        write!(
             text,
             ", {} more rejections not logged (ssp log stats counts them all)",
             report.unlogged
-        );
+        )?;
     }
-    text.push('\n');
-    text
+    writeln!(text)
 }
 
 /// The client a peer address stands for: an IPv4 address as it is, an IPv6

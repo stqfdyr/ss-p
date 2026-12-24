@@ -47,9 +47,8 @@ pub(super) fn top(
     limit: usize,
 ) -> Result<(), Failure> {
     if udp && (sort == TopSort::Bytes || by == TopBy::End) {
-        return Err(Failure::Usage(
-            "udp routed records carry no bytes or end: --sort bytes and --by end are for TCP"
-                .to_owned(),
+        return Err(Failure::usage(
+            "udp routed records carry no bytes or end: --sort bytes and --by end are for TCP",
         ));
     }
     let msg = if udp { UDP_ROUTED } else { TCP_CLOSED };
@@ -79,17 +78,18 @@ pub(super) fn top(
             .then_with(|| a.key.cmp(&b.key))
     });
     rows.truncate(limit);
-    out.emit(&TopReport { records, rows }, |report| {
+    out.emit(&TopReport { records, rows }, |report, text| {
         if report.records == 0 {
-            return no_records(msg);
+            return no_records(text, msg);
         }
-        let mut text = format!(
-            "{:<40} {:>8} {:>8} {:>10} {:>10}\n",
+        writeln!(
+            text,
+            "{:<40} {:>8} {:>8} {:>10} {:>10}",
             "key", "count", "failed", "up", "down"
-        );
+        )?;
         let traffic = |n| if udp { "-".to_owned() } else { size(n) };
         for r in &report.rows {
-            let _ = writeln!(
+            writeln!(
                 text,
                 "{:<40} {:>8} {:>8} {:>10} {:>10}",
                 visible(&r.key),
@@ -97,10 +97,9 @@ pub(super) fn top(
                 r.failed,
                 traffic(r.up),
                 traffic(r.down)
-            );
+            )?;
         }
-        let _ = writeln!(text, "{} records", report.records);
-        text
+        writeln!(text, "{} records", report.records)
     })
 }
 

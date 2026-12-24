@@ -68,108 +68,31 @@ fn main() -> Result<()> {
         let encoded = base64::engine::general_purpose::STANDARD.encode(&key);
         let psk = Arc::new(Psk::from_base64(method, &encoded)?);
 
-        let port = free_port()?;
-        let _server = Guard(
-            Command::new(dir.join("ssserver"))
-                .args([
-                    "-s",
-                    &format!("127.0.0.1:{port}"),
-                    "-m",
-                    method.name(),
-                    "-k",
-                    &encoded,
-                    "-U",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?,
-        );
-        let server: SocketAddr = format!("127.0.0.1:{port}").parse()?;
-        wait_listening(server)?;
+        let (_ssserver, server) = spawn_ssserver(&dir, method, &encoded)?;
         client_tcp(&psk, &rng, server, tcp_echo)?;
         println!("ok  {method}  client tcp -> ssserver");
         client_udp(&psk, &rng, server, udp_echo)?;
         println!("ok  {method}  client udp -> ssserver");
 
-        let ours = spawn_our_server(&psk)?;
-        let local_port = free_port()?;
-        let local: SocketAddr = format!("127.0.0.1:{local_port}").parse()?;
-        let tcp_local = spawn_sslocal(&dir, local, tcp_echo, ours, method, &encoded)?;
-        wait_listening(local)?;
-        via_sslocal_tcp(local)?;
-        println!("ok  {method}  sslocal tcp -> server");
-        drop(tcp_local);
-        let udp_port = free_port()?;
-        let udp_local: SocketAddr = format!("127.0.0.1:{udp_port}").parse()?;
-        let _udp_local = spawn_sslocal(&dir, udp_local, udp_echo, ours, method, &encoded)?;
-        wait_listening(udp_local)?;
-        via_sslocal_udp(udp_local)?;
-        println!("ok  {method}  sslocal udp -> server");
-
+        let sslocal = SsLocal {
+            dir: &dir,
+            method,
+            psk: &encoded,
+            tcp_echo,
+            udp_echo,
+        };
+        sslocal.check(spawn_our_server(&psk)?, "server")?;
         if let Some(ssp) = &ssp {
-            let port = free_port()?;
-            let config =
-                std::env::temp_dir().join(format!("ssp-interop-{}.toml", std::process::id()));
-            std::fs::write(
-                &config,
-                format!(
-                    "listen = [\"127.0.0.1:{port}\"]\nmethod = \"{method}\"\npsk = \"{encoded}\"\n\n\
-                     # The echo servers are on loopback.\n[outbound]\nblock_private = false\n"
-                ),
-            )?;
-            let _ssp = Guard(
-                Command::new(ssp)
-                    .args(["run", "-c"])
-                    .arg(&config)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()?,
-            );
-            let ssp_addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
-            wait_listening(ssp_addr)?;
-            std::fs::remove_file(&config)?;
-            let local: SocketAddr = format!("127.0.0.1:{}", free_port()?).parse()?;
-            let tcp_local = spawn_sslocal(&dir, local, tcp_echo, ssp_addr, method, &encoded)?;
-            wait_listening(local)?;
-            via_sslocal_tcp(local)?;
-            println!("ok  {method}  sslocal tcp -> ssp binary");
-            drop(tcp_local);
-            let udp_local: SocketAddr = format!("127.0.0.1:{}", free_port()?).parse()?;
-            let _udp_local = spawn_sslocal(&dir, udp_local, udp_echo, ssp_addr, method, &encoded)?;
-            wait_listening(udp_local)?;
-            via_sslocal_udp(udp_local)?;
-            println!("ok  {method}  sslocal udp -> ssp binary");
+            let (_ssp, server) = spawn_ssp(ssp, method, &encoded)?;
+            sslocal.check(server, "ssp binary")?;
         }
     }
     Ok(())
 }
 
-struct Guard(Child);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn spawn_sslocal(
-    dir: &Path,
-    local: SocketAddr,
-    forward: SocketAddr,
-    server: SocketAddr,
-    method: Method,
-    psk: &str,
-) -> Result<Guard> {
-    let child = Command::new(dir.join("sslocal"))
-        .args([
-            "-b",
-            &local.to_string(),
-            "--protocol",
-            "tunnel",
-            "-f",
-            &forward.to_string(),
-        ])
+fn spawn_ssserver(dir: &Path, method: Method, psk: &str) -> Result<(Guard, SocketAddr)> {
+    let server: SocketAddr = format!("127.0.0.1:{}", free_port()?).parse()?;
+    let child = Command::new(dir.join("ssserver"))
         .args([
             "-s",
             &server.to_string(),
@@ -182,7 +105,78 @@ fn spawn_sslocal(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    Ok(Guard(child))
+    let guard = Guard(child);
+    wait_listening(server)?;
+    Ok((guard, server))
+}
+
+fn spawn_ssp(ssp: &Path, method: Method, psk: &str) -> Result<(Guard, SocketAddr)> {
+    let server: SocketAddr = format!("127.0.0.1:{}", free_port()?).parse()?;
+    let config = std::env::temp_dir().join(format!("ssp-interop-{}.toml", std::process::id()));
+    std::fs::write(
+        &config,
+        format!(
+            "listen = [\"{server}\"]\nmethod = \"{method}\"\npsk = \"{psk}\"\n\n\
+             # The echo servers are on loopback.\n[outbound]\nblock_private = false\n"
+        ),
+    )?;
+    let child = Command::new(ssp)
+        .args(["run", "-c"])
+        .arg(&config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let guard = Guard(child);
+    wait_listening(server)?;
+    std::fs::remove_file(&config)?;
+    Ok((guard, server))
+}
+
+/// `sslocal` tunnels to the echo servers.
+struct SsLocal<'a> {
+    dir: &'a Path,
+    method: Method,
+    psk: &'a str,
+    tcp_echo: SocketAddr,
+    udp_echo: SocketAddr,
+}
+
+impl SsLocal<'_> {
+    /// A round trip over TCP and over UDP through `server`, `name` in the output.
+    fn check(&self, server: SocketAddr, name: &str) -> Result<()> {
+        let method = self.method;
+        let (tunnel, local) = self.tunnel(self.tcp_echo, server)?;
+        via_sslocal_tcp(local)?;
+        println!("ok  {method}  sslocal tcp -> {name}");
+        drop(tunnel);
+        let (_tunnel, local) = self.tunnel(self.udp_echo, server)?;
+        via_sslocal_udp(local)?;
+        println!("ok  {method}  sslocal udp -> {name}");
+        Ok(())
+    }
+
+    fn tunnel(&self, forward: SocketAddr, server: SocketAddr) -> Result<(Guard, SocketAddr)> {
+        let local: SocketAddr = format!("127.0.0.1:{}", free_port()?).parse()?;
+        let child = Command::new(self.dir.join("sslocal"))
+            .args(["-b", &local.to_string(), "--protocol", "tunnel"])
+            .args(["-f", &forward.to_string(), "-s", &server.to_string()])
+            .args(["-m", self.method.name(), "-k", self.psk, "-U"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let guard = Guard(child);
+        wait_listening(local)?;
+        Ok((guard, local))
+    }
+}
+
+struct Guard(Child);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn now() -> u64 {

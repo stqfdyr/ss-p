@@ -1,6 +1,6 @@
 //! `ssp commands`: every command with its arguments, for scripts and agents.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use clap::{ArgAction, CommandFactory as _};
 use serde::Serialize;
@@ -99,17 +99,17 @@ fn arg_info(arg: &clap::Arg) -> ArgInfo {
 }
 
 /// One line per command: its name and what it does.
-pub(crate) fn text(commands: &Commands) -> String {
+pub(crate) fn text(commands: &Commands, text: &mut String) -> fmt::Result {
     let width = commands
         .commands
         .iter()
         .map(|c| c.name.len())
         .max()
         .unwrap_or(0);
-    commands.commands.iter().fold(String::new(), |mut text, c| {
-        let _ = writeln!(text, "{:width$}  {}", c.name, c.about);
-        text
-    })
+    for c in &commands.commands {
+        writeln!(text, "{:width$}  {}", c.name, c.about)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

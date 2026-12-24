@@ -8,6 +8,8 @@ mod source;
 mod stats;
 mod top;
 
+use std::fmt::{self, Write as _};
+
 use serde::Serialize;
 use ssp::logging::read::{self, Entry};
 
@@ -88,8 +90,11 @@ fn when(secs: Option<u64>) -> String {
     secs.map_or_else(|| "-".to_owned(), read::format_time)
 }
 
-fn no_records(msg: &str) -> String {
-    format!("no {msg} records in range: the server writes them with [log] access = true\n")
+fn no_records(text: &mut String, msg: &str) -> fmt::Result {
+    writeln!(
+        text,
+        "no {msg} records in range: the server writes them with [log] access = true"
+    )
 }
 
 #[cfg(test)]
