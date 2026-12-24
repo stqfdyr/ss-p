@@ -15,6 +15,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use ss2022::{Method, Psk, PskError};
 use ssp_dns::{CacheConfig, Family};
 
+use crate::mask;
+
 pub use self::span::{InvalidSpan, Span};
 
 #[derive(Debug, thiserror::Error)]
@@ -41,9 +43,9 @@ pub struct TomlError(String);
 impl TomlError {
     /// For `message` about the bytes `span` of `text`.
     pub(crate) fn new(text: &str, span: Option<Range<usize>>, message: &str) -> Self {
-        let message = message.trim_end();
+        let message = mask::within(message.trim_end());
         let Some(before) = span.and_then(|span| text.get(..span.start)) else {
-            return Self(message.to_owned());
+            return Self(message);
         };
         let line = before.matches('\n').count() + 1;
         let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
@@ -636,7 +638,7 @@ impl RawConfig {
         Method::from_name(&self.method).ok_or_else(|| {
             invalid(format!(
                 "method {:?}: use {}",
-                self.method,
+                mask::within(&self.method),
                 Method::ALL.map(Method::name).join(" or ")
             ))
         })
@@ -651,7 +653,7 @@ impl RawConfig {
             (None, Some(file)) => {
                 let path = base.join(file);
                 read = read_psk_file(&path).map_err(|source| ConfigError::Read {
-                    path: path.display().to_string(),
+                    path: mask::within(&path.display().to_string()),
                     source,
                 })?;
                 &read
@@ -778,10 +780,9 @@ pub fn read_psk_file(path: &Path) -> std::io::Result<String> {
             format!("longer than {MAX_PSK_FILE} bytes"),
         ));
     }
-    // The error of `String::from_utf8` would hold the bytes.
-    std::str::from_utf8(&bytes)
-        .map(str::to_owned)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    // The whole error would hold the bytes.
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error()))
 }
 
 fn read(path: &Path) -> Result<String, ConfigError> {
@@ -804,6 +805,7 @@ mod tests {
 
     #[test]
     fn toml_errors_say_where_without_the_text() {
+        const START: &str = "listen = [\"[::]:1\"]\n";
         let key = "tcp.keepalive".parse().unwrap();
         for (text, at) in [
             // Not TOML: around the PSK's line, then on it.
@@ -842,6 +844,18 @@ mod tests {
             (
                 format!("listen = []\npsk = [\"{PSK16}\"]\n"),
                 "invalid type: sequence",
+            ),
+            // A PSK the message itself would quote.
+            (format!("listen = \"{PSK16}\"\n"), "invalid type: string"),
+            (format!("listen = []\n\"{PSK16}\" = 1\n"), "unknown field"),
+            (
+                format!("[tcp]\nidle_timeout = \"{PSK16}\"\n"),
+                "invalid duration",
+            ),
+            (format!("{START}method = \"{PSK16}\"\n"), "method \"<hidden"),
+            (
+                format!("{START}method = \"2022-blake3-aes-128-gcm\"\npsk_file = \"{PSK16}\"\n"),
+                "read ./<hidden",
             ),
         ] {
             let e = parse(&text).unwrap_err();

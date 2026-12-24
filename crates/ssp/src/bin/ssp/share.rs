@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 use serde::Serialize;
-use ssp::keys;
+use ssp::mask;
 
 use crate::{
     cli::ShareArgs,
@@ -44,7 +44,7 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
     let secret = if options.reveal {
         percent_encode(&psk)
     } else {
-        keys::mask_psk(&psk)
+        mask::psk(&psk)
     };
     let (host, in_url) = url_host(&host).map_err(Failure::Usage)?;
     let mut url = format!("ss://{}:{secret}@{in_url}:{port}", percent_encode(method));
