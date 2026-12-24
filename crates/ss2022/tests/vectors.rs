@@ -5,7 +5,7 @@
 //! Each vector is one TCP connection and one UDP exchange through a SOCKS5
 //! client to an echo server at `127.0.0.1:echo_port`.
 
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "a failure here fails the test")]
 
 use std::net::SocketAddr;
 

@@ -1,7 +1,5 @@
 //! Property tests: round trips over arbitrary inputs, and no panics on arbitrary bytes.
 
-#![allow(clippy::unwrap_used)]
-
 use std::net::{IpAddr, SocketAddr};
 
 use proptest::prelude::*;

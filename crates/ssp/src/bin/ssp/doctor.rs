@@ -131,7 +131,7 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
     if !probe {
         return;
     }
-    if !checked.key_checked {
+    if checked.key_unread.is_some() {
         report.add("probe", Status::Skip, "the PSK file could not be read");
         return;
     }
@@ -193,12 +193,7 @@ fn leg_status(leg: &probe::Leg) -> Status {
 /// Who can get at the key: group and others should have no access at all,
 /// except systemd credentials whose directory already isolates them.
 fn psk(report: &mut Report, checked: &Checked, path: &Path) {
-    let text: Option<toml::Table> = checked.config.text.as_str().parse().ok();
-    let file = text
-        .as_ref()
-        .and_then(|t| t.get("psk_file"))
-        .and_then(toml::Value::as_str);
-    let Some(file) = file else {
+    let Some(file) = &checked.config.psk_file else {
         // Inline: the configuration file is the key file.
         match std::fs::metadata(path) {
             Ok(meta) if meta.mode() & 0o077 != 0 => report.add(
@@ -220,19 +215,18 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
         }
         return;
     };
-    let file = path.parent().unwrap_or_else(|| Path::new(".")).join(file);
-    if !checked.key_checked {
+    if checked.key_unread.is_some() {
         // A lack of permission may be this process's alone, and systemd
         // credentials exist only while the unit runs; anything else stops
         // the server from loading the file too.
-        let (status, hint) = match config::read_psk_file(&file) {
+        let (status, hint) = match config::read_psk_file(file) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
                 Status::Warn,
                 format!("{e}: run as root, or check it as the service user"),
             ),
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
-                    && is_credential(&file)
+                    && is_credential(file)
                     && file.parent().is_some_and(|dir| !dir.exists()) =>
             {
                 (
@@ -249,10 +243,10 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
         report.add("psk", status, format!("{}: {hint}", file.display()));
         return;
     }
-    let credential = std::fs::canonicalize(&file).is_ok_and(|p| is_credential(&p));
-    match std::fs::metadata(&file) {
+    let credential = std::fs::canonicalize(file).is_ok_and(|p| is_credential(&p));
+    match std::fs::metadata(file) {
         Ok(meta) => {
-            let (status, detail) = psk_mode(&file, credential, meta.mode());
+            let (status, detail) = psk_mode(file, credential, meta.mode());
             report.add("psk", status, detail);
         }
         Err(e) => report.add("psk", Status::Warn, format!("{}: {e}", file.display())),
@@ -295,23 +289,11 @@ fn psk_mode(file: &Path, credential: bool, mode: u32) -> (Status, String) {
 /// gives it mode 0440 in a directory only the unit's user can enter, so its
 /// group bits say nothing.
 fn is_credential(file: &Path) -> bool {
-    let mut parts = file.components();
-    matches!(
-        (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ),
-        (
-            Some(Component::RootDir),
-            Some(Component::Normal(run)),
-            Some(Component::Normal(creds)),
-            Some(Component::Normal(_)),
-            Some(Component::Normal(_)),
-        ) if run == "run" && creds == "credentials"
-    ) && parts.next().is_none()
+    let Ok(credential) = file.strip_prefix("/run/credentials") else {
+        return false;
+    };
+    let parts: Vec<Component<'_>> = credential.components().collect();
+    matches!(parts[..], [Component::Normal(_), Component::Normal(_)])
 }
 
 /// The running server: alive, on this file, DNS working.
@@ -450,7 +432,7 @@ fn config_in_force(report: &mut Report, socket: &Path, text: &str, levels: Optio
         return;
     };
     if levels.level != levels.configured {
-        running.overlay(&["log", "level"], levels.configured.name().into());
+        running.set_log_level(levels.configured);
     }
     let changes = keys::diff(&running.config, &file.config);
     if changes.is_empty() {

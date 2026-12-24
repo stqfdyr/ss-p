@@ -1,6 +1,6 @@
 //! UDP packets: client encoder against server decoder, and every rejection path.
 
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "a failure here fails the test")]
 
 use std::net::SocketAddr;
 

@@ -6,23 +6,22 @@ use std::{
     fmt::Write as _,
     io::{self, Read as _, Write as _},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
-use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::Serialize;
 use ss2022::{
-    Address, Psk, Salt, TAG_LEN,
+    Address, Psk, TAG_LEN,
     client::{RequestSealer, open_response_head, open_server_packet, seal_client_packet},
     tcp::{Chunk, response_fixed_len},
     udp::{HeaderKey, SeparateHeader, SessionKey},
 };
-use ssp::config::Config;
+use ssp::{config::Config, random, time::unix_time};
 use ssp_dns::{Answer, Family, MAX_QUERY_LEN, ResponseError, encode_query, parse_response};
 
 use crate::{
     cli::ProbeArgs,
-    out::{Failure, Out},
+    out::{Failure, Out, join},
 };
 
 /// Queried when the configuration names no DNS server a probe may reach.
@@ -141,8 +140,7 @@ impl Leg {
         if let Some(note) = &self.note {
             text.push_str(note);
         } else {
-            let addrs: Vec<String> = self.addrs.iter().map(ToString::to_string).collect();
-            text.push_str(&addrs.join(" "));
+            text.push_str(&join(&self.addrs, " "));
         }
         text
     }
@@ -191,13 +189,12 @@ pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
 
 /// Probes each transport `options` asks for.
 pub(crate) fn probe(psk: &Psk, options: &Options) -> Probed {
-    let rng = SystemRandom::new();
     Probed {
         server: options.server,
         target: options.target,
         name: options.name.clone(),
-        tcp: options.tcp.then(|| leg(tcp(psk, options, &rng))),
-        udp: options.udp.then(|| leg(udp(psk, options, &rng))),
+        tcp: options.tcp.then(|| leg(tcp(psk, options))),
+        udp: options.udp.then(|| leg(udp(psk, options))),
     }
 }
 
@@ -234,21 +231,14 @@ fn leg(result: RoundTrip) -> Leg {
 }
 
 /// A query for `name` with a random ID.
-fn query(rng: &SystemRandom, name: &str) -> Result<(u16, Vec<u8>), String> {
+fn query(name: &str) -> Result<(u16, Vec<u8>), String> {
     let mut id = [0u8; 2];
-    rng.fill(&mut id)
-        .map_err(|_| "system random number generator failed")?;
+    random::fill(&mut id).map_err(|e| e.to_string())?;
     let id = u16::from_be_bytes(id);
     let mut buf = [0u8; MAX_QUERY_LEN];
     let len = encode_query(id, name, Family::V4, &mut buf)
         .ok_or_else(|| format!("{name:?} is not a host name"))?;
     Ok((id, buf[..len].to_vec()))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// What a silent server most likely means.
@@ -262,8 +252,8 @@ fn no_reply(options: &Options) -> String {
 }
 
 /// DNS over TCP inside one ss stream: the query rides in the request header.
-fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
-    let (id, query) = query(rng, &options.name)?;
+fn tcp(psk: &Psk, options: &Options) -> RoundTrip {
+    let (id, query) = query(&options.name)?;
     let start = Instant::now();
     let deadline = start + options.timeout;
     let mut stream = TcpStream::connect_timeout(&options.server, options.timeout)
@@ -277,17 +267,19 @@ fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
         }
     };
     let method = psk.method();
-    let mut salt = [0u8; 32];
-    let salt = &mut salt[..method.salt_len()];
-    rng.fill(salt)
-        .map_err(|_| "system random number generator failed")?;
-    let salt = Salt::new(salt);
+    let salt = random::salt(method).map_err(|e| e.to_string())?;
     let len = u16::try_from(query.len()).map_err(|_| "query too long")?;
     let mut payload = len.to_be_bytes().to_vec();
     payload.extend_from_slice(&query);
     let mut wire = Vec::new();
     RequestSealer::new(psk, salt)
-        .seal_head(&Address::Ip(options.target), 0, &payload, now(), &mut wire)
+        .seal_head(
+            &Address::Ip(options.target),
+            0,
+            &payload,
+            unix_time(),
+            &mut wire,
+        )
         .map_err(|e| e.to_string())?;
     left()
         .and_then(|left| stream.set_write_timeout(Some(left)))
@@ -337,7 +329,7 @@ fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
     };
     let mut head = vec![0u8; response_fixed_len(method)];
     read(&mut stream, &mut head, false)?;
-    let mut reader = open_response_head(psk, &mut head, &salt, now())
+    let mut reader = open_response_head(psk, &mut head, &salt, unix_time())
         .map_err(|e| format!("the reply did not authenticate: {e}"))?;
     let mut message = Vec::new();
     let mut buf = vec![0u8; 0xFFFF + TAG_LEN];
@@ -362,12 +354,9 @@ fn tcp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
 
 /// One ss UDP packet each way. Packets that are not the answer, or not
 /// for this session, are passed over until the time is up.
-fn udp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
-    let (id, query) = query(rng, &options.name)?;
-    let mut session = [0u8; 8];
-    rng.fill(&mut session)
-        .map_err(|_| "system random number generator failed")?;
-    let session = u64::from_be_bytes(session);
+fn udp(psk: &Psk, options: &Options) -> RoundTrip {
+    let (id, query) = query(&options.name)?;
+    let session = random::number().map_err(|e| e.to_string())?;
     let local: SocketAddr = if options.server.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
@@ -387,7 +376,7 @@ fn udp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
         &Address::Ip(options.target),
         0,
         &query,
-        now(),
+        unix_time(),
     );
     let start = Instant::now();
     let deadline = start + options.timeout;
@@ -421,7 +410,7 @@ fn udp(psk: &Psk, options: &Options, rng: &SystemRandom) -> RoundTrip {
             }
             Err(e) => return Err(e.to_string()),
         };
-        let Ok(packet) = open_server_packet(&key, psk, &mut buf[..n], now()) else {
+        let Ok(packet) = open_server_packet(&key, psk, &mut buf[..n], unix_time()) else {
             continue;
         };
         if packet.client_session_id != session {

@@ -5,10 +5,10 @@ use std::{collections::HashMap, fmt::Write as _};
 use serde::Serialize;
 use ssp::logging::{read::Entry, visible};
 
-use super::{TCP_CLOSED, UDP_ROUTED, failed, host_of, no_records, size, source::entries};
+use super::{TCP_CLOSED, UDP_ROUTED, failed, host_of, no_records, source::entries};
 use crate::{
     cli::{LogSource, TopBy, TopSort},
-    out::{Failure, Out},
+    out::{Failure, Out, size},
 };
 
 #[derive(Debug, Default, Serialize)]

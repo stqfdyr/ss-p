@@ -1,6 +1,6 @@
 //! The server end to end, in process, driven by the ss2022 client half.
 
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "a failure here fails the test")]
 
 mod common;
 
@@ -21,7 +21,7 @@ use ss2022::{
 };
 use ssp::{
     Listeners, Reloader, client,
-    config::{Config, DnsServer},
+    config::Config,
     proto::{Closed, Conns, Request, Status, Transport},
 };
 use tokio::{
@@ -54,10 +54,20 @@ struct Running {
     /// Every UDP listen address, `udp` first.
     udps: Vec<SocketAddr>,
     reloader: Reloader,
+    /// Holds `config.toml`, which reloads read, and what it names.
+    dir: Scratch,
     /// Dropping it starts shutdown.
     stop: oneshot::Sender<()>,
     /// Ends when `serve` returns.
     served: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    /// Rewrites the configuration file and has the server read it.
+    async fn reload(&self, config: &str) -> Result<(), String> {
+        std::fs::write(self.dir.join("config.toml"), config).unwrap();
+        self.reloader.reload().await
+    }
 }
 
 /// Test targets live on loopback, so the private-address guard is off
@@ -75,12 +85,12 @@ fn start_with_dns(dns: SocketAddr) -> Running {
 /// Port 9 (discard) as the DNS server: nothing answers, so a test that
 /// needs DNS must bring its own.
 fn start_with(dns: SocketAddr, extra: &str) -> Running {
-    start_config(config_with(&["127.0.0.1:0"], dns, extra))
+    start_config(&config_with(&["127.0.0.1:0"], dns, extra))
 }
 
 /// Extra `[tcp]` settings on top of the test defaults.
 fn start_tcp(tcp: &str) -> Running {
-    start_config(config_with_tcp(
+    start_config(&config_with_tcp(
         &["127.0.0.1:0"],
         "127.0.0.1:9".parse().unwrap(),
         tcp,
@@ -88,7 +98,11 @@ fn start_tcp(tcp: &str) -> Running {
     ))
 }
 
-fn start_config(config: Config) -> Running {
+fn start_config(config: &str) -> Running {
+    let dir = Scratch::new("server");
+    let file = dir.join("config.toml");
+    std::fs::write(&file, config).unwrap();
+    let config = Config::load(&file).unwrap();
     let listeners = Listeners::bind(&config).unwrap();
     let tcp = listeners.tcp_addrs().unwrap()[0];
     let udps = listeners.udp_addrs().unwrap();
@@ -108,29 +122,26 @@ fn start_config(config: Config) -> Running {
         udp,
         udps,
         reloader,
+        dir,
         stop,
         served,
     }
 }
 
 /// `extra` follows the `[dns]` section: keys there go into it.
-fn config_with(listen: &[&str], dns: SocketAddr, extra: &str) -> Config {
+fn config_with(listen: &[&str], dns: SocketAddr, extra: &str) -> String {
     config_with_tcp(listen, dns, "", extra)
 }
 
-fn config_with_tcp(listen: &[&str], dns: SocketAddr, tcp: &str, extra: &str) -> Config {
+fn config_with_tcp(listen: &[&str], dns: SocketAddr, tcp: &str, extra: &str) -> String {
     let listen: Vec<String> = listen.iter().map(|a| format!("\"{a}\"")).collect();
-    Config::parse(
-        &format!(
-            "listen = [{}]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-             [tcp]\nhandshake_timeout = \"1s\"\nreject_hold = \"2s\"\n{tcp}\
-             [dns]\nservers = [\"{dns}\"]\ntimeout = \"1s\"\n{extra}",
-            listen.join(", "),
-            METHOD.name()
-        ),
-        Path::new("."),
+    format!(
+        "listen = [{}]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
+         [tcp]\nhandshake_timeout = \"1s\"\nreject_hold = \"2s\"\n{tcp}\
+         [dns]\nservers = [\"{dns}\"]\ntimeout = \"1s\"\n{extra}",
+        listen.join(", "),
+        METHOD.name()
     )
-    .unwrap()
 }
 
 async fn tcp_echo() -> SocketAddr {
@@ -921,7 +932,7 @@ fn udp_holds_up_to_four_waiting_destinations() {
 /// A server with `max_udp_sessions` across two listen addresses.
 fn start_two_listeners(max_udp_sessions: usize, dns: SocketAddr) -> Running {
     let listen = [0; 2].map(|_| format!("127.0.0.1:{}", free_port()));
-    start_config(config_with(
+    start_config(&config_with(
         &[&listen[0], &listen[1]],
         dns,
         &format!("[limits]\nmax_udp_sessions = {max_udp_sessions}\n{OPEN}"),
@@ -976,9 +987,9 @@ fn udp_session_ended_while_its_route_waits_sends_nothing() {
         // back: the session waiting on its route does not keep it bound.
         let config = |listen: &[&str]| config_with(listen, dns, OPEN);
         let (a, b) = (a.to_string(), b.to_string());
-        server.reloader.reload(config(&[&a])).await.unwrap();
+        server.reload(&config(&[&a])).await.unwrap();
         tokio::task::yield_now().await;
-        server.reloader.reload(config(&[&a, &b])).await.unwrap();
+        server.reload(&config(&[&a, &b])).await.unwrap();
         // Once the lookup answers, the ended session sends nothing.
         let mut buf = [0u8; 64];
         assert!(
@@ -1139,14 +1150,14 @@ fn udp_sessions_span_listeners() {
         // Closing that listener ends the session, releasing the socket so
         // the address can come back, but keeps its window.
         let only_a = config_with(&[&a.to_string()], NO_DNS.parse().unwrap(), OPEN);
-        server.reloader.reload(only_a).await.unwrap();
+        server.reload(&only_a).await.unwrap();
         tokio::task::yield_now().await;
         let both = config_with(
             &[&a.to_string(), &b.to_string()],
             NO_DNS.parse().unwrap(),
             OPEN,
         );
-        server.reloader.reload(both).await.unwrap();
+        server.reload(&both).await.unwrap();
         socket
             .send_to(&client_packet(73, 1, echo, b"y"), a)
             .await
@@ -1207,18 +1218,14 @@ fn udp_session_limit_evicts_only_silent_clients() {
         let echo = udp_echo().await;
         let dir = Scratch::new("udp-limit");
         let control = dir.join("control.sock");
-        let config = Config::parse(
-            &format!(
-                "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-                 [limits]\nmax_udp_sessions = 1\n\
-                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n{OPEN}",
-                METHOD.name(),
-                control.display()
-            ),
-            Path::new("."),
-        )
-        .unwrap();
-        let server = start_config(config);
+        let config = format!(
+            "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
+             [limits]\nmax_udp_sessions = 1\n\
+             [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n{OPEN}",
+            METHOD.name(),
+            control.display()
+        );
+        let server = start_config(&config);
         let status = async || {
             let status: Status = self::control(&control, Request::Status).await.unwrap();
             format!(
@@ -1318,9 +1325,9 @@ fn a_server_that_does_not_recurse_is_skipped() {
     run(async || {
         let (lame, lame_queries) = fake_dns_server(Rc::new(Cell::new(Dns::Refer))).await;
         let (good, good_queries) = fake_dns().await;
-        let mut config = config_with(&["127.0.0.1:0"], lame, OPEN);
-        config.dns.servers.push(DnsServer(good));
-        let server = start_config(config);
+        let both = format!("[\"{lame}\", \"{good}\"]");
+        let config = config_with(&["127.0.0.1:0"], lame, OPEN);
+        let server = start_config(&config.replace(&format!("[\"{lame}\"]"), &both));
         let echo = tcp_echo().await;
         let mut stream = TcpStream::connect(server.tcp).await.unwrap();
         let wire = request_to(&Address::Domain("echo.test", echo.port()), 11, b"hi", &[]);
@@ -1433,17 +1440,13 @@ fn unreached_destinations_are_counted_by_reason() {
     run(async || {
         let dir = Scratch::new("unreached");
         let socket = dir.join("control.sock");
-        let config = Config::parse(
-            &format!(
-                "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n",
-                METHOD.name(),
-                socket.display()
-            ),
-            Path::new("."),
-        )
-        .unwrap();
-        let server = start_config(config);
+        let config = format!(
+            "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
+             [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n",
+            METHOD.name(),
+            socket.display()
+        );
+        let server = start_config(&config);
         let private = Address::Ip("127.0.0.1:1".parse().unwrap());
         let unresolved = Address::Domain("a.test", 1);
         for (salt, target) in [(91, &private), (92, &unresolved), (93, &private)] {
@@ -1599,8 +1602,7 @@ fn reload_keeps_the_dns_cache_unless_dns_changes() {
         assert_eq!(queries.get(), 2);
         let longer = format!("[limits]\nmax_connections = 100\n{OPEN}");
         server
-            .reloader
-            .reload(config_with(&["127.0.0.1:0"], dns, &longer))
+            .reload(&config_with(&["127.0.0.1:0"], dns, &longer))
             .await
             .unwrap();
         connect(82).await;
@@ -1608,8 +1610,7 @@ fn reload_keeps_the_dns_cache_unless_dns_changes() {
 
         let (other, other_queries) = fake_dns().await;
         server
-            .reloader
-            .reload(config_with(&["127.0.0.1:0"], other, OPEN))
+            .reload(&config_with(&["127.0.0.1:0"], other, OPEN))
             .await
             .unwrap();
         connect(83).await;
@@ -1619,8 +1620,7 @@ fn reload_keeps_the_dns_cache_unless_dns_changes() {
         // The same server under other settings starts afresh too.
         let shorter = format!("max_ttl = \"30m\"\n{OPEN}");
         server
-            .reloader
-            .reload(config_with(&["127.0.0.1:0"], other, &shorter))
+            .reload(&config_with(&["127.0.0.1:0"], other, &shorter))
             .await
             .unwrap();
         connect(84).await;
@@ -1634,12 +1634,11 @@ fn reload_says_when_the_psk_changes() {
     run(async || {
         let dns = NO_DNS.parse().unwrap();
         let server = start_with(dns, OPEN);
-        let same = config_with(&["127.0.0.1:0"], dns, OPEN);
-        server.reloader.reload(same).await.unwrap();
+        let config = config_with(&["127.0.0.1:0"], dns, OPEN);
+        server.reload(&config).await.unwrap();
         assert_eq!(written.lines("psk changed"), Vec::<String>::new());
-        let mut config = config_with(&["127.0.0.1:0"], dns, OPEN);
-        config.psk = Psk::from_base64(METHOD, "ZmVkY2JhOTg3NjU0MzIxMA==").unwrap();
-        server.reloader.reload(config).await.unwrap();
+        let other = config.replace(PSK, "ZmVkY2JhOTg3NjU0MzIxMA==");
+        server.reload(&other).await.unwrap();
         assert_eq!(written.lines("psk changed").len(), 1);
     });
 }
@@ -1649,11 +1648,10 @@ fn reload_names_a_closing_listener_it_clashes_with() {
     run(async || {
         let port = free_port();
         let v4 = format!("0.0.0.0:{port}");
-        let server = start_config(config_with(&[&v4], NO_DNS.parse().unwrap(), OPEN));
+        let server = start_config(&config_with(&[&v4], NO_DNS.parse().unwrap(), OPEN));
         let narrower = format!("127.0.0.1:{port}");
         let err = server
-            .reloader
-            .reload(config_with(&[&narrower], NO_DNS.parse().unwrap(), OPEN))
+            .reload(&config_with(&[&narrower], NO_DNS.parse().unwrap(), OPEN))
             .await
             .unwrap_err();
         assert!(err.contains(&format!("clashes with {v4}")), "{err}");
@@ -1674,15 +1672,14 @@ fn an_ipv4_wildcard_joins_an_ipv6_one_on_its_port() {
     run(async || {
         let port = free_port();
         let v6 = format!("[::]:{port}");
-        let server = start_config(config_with(&[&v6], NO_DNS.parse().unwrap(), OPEN));
+        let server = start_config(&config_with(&[&v6], NO_DNS.parse().unwrap(), OPEN));
         // The IPv6 wildcard serves IPv6 only.
         let local4: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         assert!(TcpStream::connect(local4).await.is_err());
         // TCP and UDP both bind the IPv4 wildcard beside it.
         let v4 = format!("0.0.0.0:{port}");
         server
-            .reloader
-            .reload(config_with(&[&v6, &v4], NO_DNS.parse().unwrap(), OPEN))
+            .reload(&config_with(&[&v6, &v4], NO_DNS.parse().unwrap(), OPEN))
             .await
             .unwrap();
         let echo = tcp_echo().await;
@@ -1737,8 +1734,7 @@ fn reload_swaps_settings_and_listeners_without_dropping_connections() {
         let port = free_port();
         let second = format!("127.0.0.1:{port}");
         server
-            .reloader
-            .reload(config_with(&["127.0.0.1:0", &second], dns, ""))
+            .reload(&config_with(&["127.0.0.1:0", &second], dns, ""))
             .await
             .unwrap();
         let second: SocketAddr = second.parse().unwrap();
@@ -1758,8 +1754,7 @@ fn reload_swaps_settings_and_listeners_without_dropping_connections() {
 
         // Dropping the first address closes its listener, not its connections.
         server
-            .reloader
-            .reload(config_with(&[&second.to_string()], dns, OPEN))
+            .reload(&config_with(&[&second.to_string()], dns, OPEN))
             .await
             .unwrap();
         assert!(TcpStream::connect(server.tcp).await.is_err());
@@ -1797,8 +1792,7 @@ fn failed_reload_changes_nothing() {
         // Had it applied, the guard would refuse the loopback echo.
         let busy = taken.1.to_string();
         let err = server
-            .reloader
-            .reload(config_with(
+            .reload(&config_with(
                 &["127.0.0.1:0", &busy],
                 NO_DNS.parse().unwrap(),
                 "",
@@ -1916,7 +1910,7 @@ fn control_socket_reports_status_and_reloads_from_disk() {
         let text = |outbound: &str| {
             format!(
                 "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"control.sock\"\n{outbound}",
+             [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"control.sock\"\n{outbound}",
                 METHOD.name()
             )
         };
@@ -2002,7 +1996,7 @@ fn conns_lists_and_closes_connections_and_sessions() {
         let config = Config::parse(
             &format!(
                 "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-                 [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n{OPEN}",
+             [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n{OPEN}",
                 METHOD.name(),
                 socket.display()
             ),

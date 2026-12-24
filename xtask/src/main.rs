@@ -1,6 +1,10 @@
 //! Project automation. `cargo xtask help` lists the commands.
 #![forbid(unsafe_code)]
-#![allow(clippy::print_stdout, clippy::print_stderr)]
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "a command-line tool"
+)]
 
 use std::{
     collections::{HashSet, VecDeque},

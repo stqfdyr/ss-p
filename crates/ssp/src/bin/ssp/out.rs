@@ -1,6 +1,6 @@
 //! Results on stdout, errors on stderr, exit codes; JSON with `--json`.
 
-use std::{io::Write as _, process::ExitCode};
+use std::{fmt, io::Write as _, process::ExitCode};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -94,6 +94,28 @@ impl From<client::Error> for Failure {
     }
 }
 
+/// `items` with `separator` between them.
+pub(crate) fn join<T: fmt::Display>(items: impl IntoIterator<Item = T>, separator: &str) -> String {
+    let items: Vec<String> = items.into_iter().map(|item| item.to_string()).collect();
+    items.join(separator)
+}
+
+/// Bytes in the largest binary unit that keeps a whole part.
+pub(crate) fn size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut unit = 0;
+    let mut scaled = u128::from(bytes) * 10;
+    while scaled >= 10 * 1024 && unit < UNITS.len() - 1 {
+        scaled /= 1024;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{}.{} {}", scaled / 10, scaled % 10, UNITS[unit])
+    }
+}
+
 /// Exit status when stdout's reader went away (`ssp conns | head`): the
 /// shell's for a process killed by SIGPIPE, which Rust ignores.
 const BROKEN_PIPE: i32 = 128 + 13;
@@ -169,5 +191,20 @@ impl Out {
             }
         }
         ExitCode::from(failure.code())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_keep_a_whole_part() {
+        assert_eq!(size(0), "0 B");
+        assert_eq!(size(1023), "1023 B");
+        assert_eq!(size(1024), "1.0 KiB");
+        assert_eq!(size(1536), "1.5 KiB");
+        assert_eq!(size(3_843_753_144), "3.5 GiB");
+        assert_eq!(size(u64::MAX), "16777215.9 TiB");
     }
 }

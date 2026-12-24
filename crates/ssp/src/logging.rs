@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+use serde::{Serialize, Serializer, ser::SerializeMap as _};
+use serde_json::Value;
 use tracing::{
     Event, Level, Subscriber,
     field::{Field, Visit},
@@ -215,41 +217,29 @@ impl Record<'_> {
         for (name, value) in &self.fields.values {
             write!(w, " {name}=")?;
             match value {
-                Value::Bare(s) => w.write_str(s)?,
-                Value::Text(s) => logfmt_value(w, s)?,
+                Value::String(s) => logfmt_value(w, s)?,
+                number => write!(w, "{number}")?,
             }
         }
         w.write_char('\n')
     }
 
     fn write_json(&self, w: &mut impl fmt::Write) -> fmt::Result {
-        w.write_str("{\"time\":")?;
-        json_string(w, self.time)?;
-        w.write_str(",\"level\":")?;
-        json_string(w, level_name(self.level))?;
-        w.write_str(",\"msg\":")?;
-        json_string(w, &self.fields.message)?;
-        for (name, value) in &self.fields.values {
-            w.write_char(',')?;
-            json_string(w, name)?;
-            w.write_char(':')?;
-            match value {
-                Value::Bare(s) => w.write_str(s)?,
-                Value::Text(s) => json_string(w, s)?,
-            }
-        }
-        w.write_str("}\n")
+        let line = serde_json::to_string(self).map_err(|_| fmt::Error)?;
+        writeln!(w, "{line}")
     }
 }
 
-/// The level as the configuration names it.
-const fn level_name(level: Level) -> &'static str {
-    match level {
-        Level::ERROR => "error",
-        Level::WARN => "warn",
-        Level::INFO => "info",
-        Level::DEBUG => "debug",
-        Level::TRACE => "trace",
+impl Serialize for Record<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut line = serializer.serialize_map(None)?;
+        line.serialize_entry("time", self.time)?;
+        line.serialize_entry("level", &self.level.as_str().to_ascii_lowercase())?;
+        line.serialize_entry("msg", &self.fields.message)?;
+        for (name, value) in &self.fields.values {
+            line.serialize_entry(name, value)?;
+        }
+        line.end()
     }
 }
 
@@ -260,11 +250,10 @@ struct Fields {
     values: Vec<(&'static str, Value)>,
 }
 
-#[derive(Debug, PartialEq)]
-enum Value {
-    /// A number or boolean: written as it is in both formats.
-    Bare(String),
-    Text(String),
+impl Fields {
+    fn push(&mut self, field: &Field, value: impl Into<Value>) {
+        self.values.push((field.name(), value.into()));
+    }
 }
 
 impl Visit for Fields {
@@ -272,8 +261,7 @@ impl Visit for Fields {
         if field.name() == "message" {
             let _ = write!(self.message, "{value:?}");
         } else {
-            self.values
-                .push((field.name(), Value::Text(format!("{value:?}"))));
+            self.push(field, format!("{value:?}"));
         }
     }
 
@@ -281,34 +269,20 @@ impl Visit for Fields {
         if field.name() == "message" {
             self.message.push_str(value);
         } else {
-            self.values
-                .push((field.name(), Value::Text(value.to_owned())));
+            self.push(field, value);
         }
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.values
-            .push((field.name(), Value::Bare(value.to_string())));
+        self.push(field, value);
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.values
-            .push((field.name(), Value::Bare(value.to_string())));
+        self.push(field, value);
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.values
-            .push((field.name(), Value::Bare(value.to_string())));
-    }
-
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        // JSON has no NaN or infinity.
-        let value = if value.is_finite() {
-            Value::Bare(value.to_string())
-        } else {
-            Value::Text(value.to_string())
-        };
-        self.values.push((field.name(), value));
+        self.push(field, value);
     }
 }
 
@@ -350,7 +324,7 @@ fn hidden(c: char) -> bool {
 
 /// A logfmt value: bare when it is a run of shown characters other than
 /// whitespace, `"` and `=`, else quoted.
-fn logfmt_value(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
+pub(crate) fn logfmt_value(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
     let bare = !s.is_empty()
         && s.chars()
             .all(|c| !c.is_whitespace() && !hidden(c) && c != '"' && c != '=');
@@ -375,17 +349,7 @@ pub fn visible(s: &str) -> Cow<'_, str> {
     }
     let mut shown = String::with_capacity(s.len() + 8);
     for c in s.chars() {
-        match c {
-            // Else a literal `\u{202e}` would read as an escaped one.
-            '\\' => shown.push_str("\\\\"),
-            '\n' => shown.push_str("\\n"),
-            '\r' => shown.push_str("\\r"),
-            '\t' => shown.push_str("\\t"),
-            c if hidden(c) => {
-                let _ = write!(shown, "\\u{{{:x}}}", u32::from(c));
-            }
-            c => shown.push(c),
-        }
+        let _ = escaped(&mut shown, c);
     }
     Cow::Owned(shown)
 }
@@ -396,32 +360,23 @@ fn quoted(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
     for c in s.chars() {
         match c {
             '"' => w.write_str("\\\"")?,
-            '\\' => w.write_str("\\\\")?,
-            '\n' => w.write_str("\\n")?,
-            '\r' => w.write_str("\\r")?,
-            '\t' => w.write_str("\\t")?,
-            c if hidden(c) => write!(w, "\\u{{{:x}}}", u32::from(c))?,
-            c => w.write_char(c)?,
+            c => escaped(w, c)?,
         }
     }
     w.write_char('"')
 }
 
-/// A JSON string (RFC 8259 7).
-fn json_string(w: &mut impl fmt::Write, s: &str) -> fmt::Result {
-    w.write_char('"')?;
-    for c in s.chars() {
-        match c {
-            '"' => w.write_str("\\\"")?,
-            '\\' => w.write_str("\\\\")?,
-            '\n' => w.write_str("\\n")?,
-            '\r' => w.write_str("\\r")?,
-            '\t' => w.write_str("\\t")?,
-            c if u32::from(c) < 0x20 => write!(w, "\\u{:04x}", u32::from(c))?,
-            c => w.write_char(c)?,
-        }
+/// `c`, as an escape when it is `\` or [`hidden`]: a bare `\` would make a
+/// literal `\u{202e}` read as an escaped one.
+fn escaped(w: &mut impl fmt::Write, c: char) -> fmt::Result {
+    match c {
+        '\\' => w.write_str("\\\\"),
+        '\n' => w.write_str("\\n"),
+        '\r' => w.write_str("\\r"),
+        '\t' => w.write_str("\\t"),
+        c if hidden(c) => write!(w, "\\u{{{:x}}}", u32::from(c)),
+        c => w.write_char(c),
     }
-    w.write_char('"')
 }
 
 #[cfg(test)]
@@ -444,10 +399,10 @@ mod tests {
         Fields {
             message: "tcp closed".to_owned(),
             values: vec![
-                ("id", Value::Bare("7".to_owned())),
-                ("target", Value::Text("example.com:443".to_owned())),
-                ("error", Value::Text("reset by \"peer\"\n=\\".to_owned())),
-                ("empty", Value::Text(String::new())),
+                ("id", 7.into()),
+                ("target", "example.com:443".into()),
+                ("error", "reset by \"peer\"\n=\\".into()),
+                ("empty", "".into()),
             ],
         }
     }
@@ -485,8 +440,9 @@ mod tests {
             let want: Vec<(String, String)> = fields
                 .values
                 .iter()
-                .map(|(k, v)| match v {
-                    Value::Bare(s) | Value::Text(s) => ((*k).to_owned(), s.clone()),
+                .map(|(k, v)| {
+                    let v = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+                    ((*k).to_owned(), v)
                 })
                 .collect();
             assert_eq!(entry.fields, want, "json: {json}");
@@ -495,10 +451,13 @@ mod tests {
 
     #[test]
     fn json_escapes_every_control_character() {
-        let all: String = (0u8..0x20).map(char::from).collect();
-        let mut out = String::new();
-        json_string(&mut out, &all).unwrap();
-        assert_eq!(serde_json::from_str::<String>(&out).unwrap(), all);
+        let fields = Fields {
+            message: (0u8..0x20).map(char::from).collect(),
+            values: Vec::new(),
+        };
+        let line = record(&fields, true);
+        assert_eq!(line.matches('\n').count(), 1);
+        assert_eq!(read::parse(&line).unwrap().msg, fields.message);
     }
 
     #[test]
@@ -535,7 +494,7 @@ mod tests {
         let line = |message: &str| {
             let fields = Fields {
                 message: message.to_owned(),
-                values: vec![("id", Value::Bare("1".to_owned()))],
+                values: vec![("id", 1.into())],
             };
             record(&fields, false)
         };
@@ -560,12 +519,9 @@ mod tests {
         let fields = Fields {
             message: "a\u{202e}b".to_owned(),
             values: vec![
-                ("target", Value::Text("\u{202e}moc.elpmaxe:443".to_owned())),
-                (
-                    "zero",
-                    Value::Text("a\u{200b}b\u{2028}\u{7f}\u{e0041}".to_owned()),
-                ),
-                ("name", Value::Text("例子.测试".to_owned())),
+                ("target", "\u{202e}moc.elpmaxe:443".into()),
+                ("zero", "a\u{200b}b\u{2028}\u{7f}\u{e0041}".into()),
+                ("name", "例子.测试".into()),
             ],
         };
         assert_eq!(
@@ -574,5 +530,11 @@ mod tests {
              target=\"\\u{202e}moc.elpmaxe:443\" zero=\"a\\u{200b}b\\u{2028}\\u{7f}\\u{e0041}\" \
              name=例子.测试\n"
         );
+    }
+
+    #[test]
+    fn visible_tells_a_hidden_character_from_its_escape_typed_out() {
+        assert_eq!(visible("a\u{202e}"), r"a\u{202e}");
+        assert_eq!(visible(r"a\u{202e}"), r"a\\u{202e}");
     }
 }

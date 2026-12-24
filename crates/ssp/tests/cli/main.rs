@@ -1,7 +1,7 @@
 //! The `ssp` binary: commands, exit codes, and a server run from start to
 //! SIGTERM.
 
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "a failure here fails the test")]
 
 mod commands;
 #[path = "../common/mod.rs"]

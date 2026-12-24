@@ -14,7 +14,6 @@ use std::{
 
 use serde::{Deserialize as _, Serialize};
 use serde_json::{Value, json};
-use ssp_dns::Family;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{UnixListener, UnixStream},
@@ -27,13 +26,13 @@ use crate::{
     keys::{self, Effective},
     logging,
     proto::{
-        Closed, Conns, DnsAnswer, DnsFlushed, FamilyAnswer, IpFamily, LimitsStatus, LogLevels,
-        MAX_REQUEST, PROTOCOL, REQUEST_TIMEOUT, ReloadStatus, Request, Status, TcpStatus, Traffic,
-        UdpStatus,
+        Closed, Conns, DnsAnswer, DnsFlushed, FamilyAnswer, IpFamily, LogLevels, MAX_REQUEST,
+        PROTOCOL, REQUEST_TIMEOUT, ReloadStatus, Request, Status, TcpStatus, Traffic, UdpStatus,
     },
     reload::Reloader,
-    state::{AbortOnDrop, State, unix_time},
+    state::{AbortOnDrop, State},
     stats,
+    time::unix_time,
 };
 
 /// Bytes read and dropped after an overlong request.
@@ -116,7 +115,7 @@ impl Control {
         match request {
             Request::Status => encode(&self.status()),
             Request::Reload => {
-                let reloaded = self.reloader.reload_from_disk().await;
+                let reloaded = self.reloader.reload().await;
                 reloaded.map(|()| Value::Null)
             }
             Request::Conns => encode(&Conns {
@@ -145,7 +144,6 @@ impl Control {
         let live = self.state.live();
         let stats = &self.state.stats;
         let uptime_secs = self.started.elapsed().as_secs();
-        let limits = &live.config.limits;
         Status {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             commit: option_env!("SSP_COMMIT").map(str::to_owned),
@@ -156,11 +154,7 @@ impl Control {
             config: live.config.source.as_ref().map(|p| p.display().to_string()),
             reloads: self.reloads.borrow().clone(),
             log_level: self.log_level.get(),
-            limits: LimitsStatus {
-                max_connections: limits.max_connections,
-                max_udp_sessions: limits.max_udp_sessions,
-                salt_pool: limits.salt_pool,
-            },
+            limits: live.config.limits.clone(),
             listen: live.config.listen.clone(),
             tcp: TcpStatus {
                 open: stats.tcp_open.get(),
@@ -201,12 +195,8 @@ impl Control {
         };
         let mut answers = Vec::new();
         for family in families {
-            let f = match family {
-                IpFamily::Ipv4 => Family::V4,
-                IpFamily::Ipv6 => Family::V6,
-            };
-            let cache = resolver.cached(&name, f);
-            let (addrs, error) = match resolver.lookup(&name, f).await {
+            let cache = resolver.cached(&name, family.into());
+            let (addrs, error) = match resolver.lookup(&name, family.into()).await {
                 Ok(addrs) => (addrs.to_vec(), None),
                 Err(e) => (Vec::new(), Some(io::Error::from(e).to_string())),
             };
@@ -245,7 +235,7 @@ impl Control {
         let mut effective = keys::effective(live.config.text.as_str(), false)?;
         let level = self.log_level.get();
         if level != live.config.log.level {
-            effective.overlay(&["log", "level"], level.name().into());
+            effective.set_log_level(level);
         }
         Ok(effective)
     }

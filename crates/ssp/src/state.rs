@@ -2,17 +2,14 @@
 
 use std::{
     cell::{Cell, RefCell},
-    io,
     rc::Rc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
-use ring::rand::{SecureRandom, SystemRandom};
-use ss2022::{Method, Salt, replay::SaltPool, udp::HeaderKey};
+use ss2022::{replay::SaltPool, udp::HeaderKey};
 use ssp_net::TcpOptions;
 use tokio::task::JoinHandle;
 
-use crate::{config::Config, conns::Registry, dns::Resolver, stats::Stats};
+use crate::{config::Config, conns::Registry, dns::Resolver, stats::Stats, time::unix_time};
 
 /// The configuration in force, and what survives its reloads: counters,
 /// replay protection and connection IDs.
@@ -22,7 +19,6 @@ pub(crate) struct State {
     /// Relayed TCP connections and UDP sessions, for `ssp conns`.
     pub(crate) conns: Rc<Registry>,
     pub(crate) salts: RefCell<SaltPool>,
-    rng: SystemRandom,
     next_id: Cell<u64>,
 }
 
@@ -61,7 +57,6 @@ impl State {
             stats: Stats::default(),
             conns: Rc::default(),
             salts: RefCell::new(salts),
-            rng: SystemRandom::new(),
             next_id: Cell::new(1),
         }
     }
@@ -86,32 +81,6 @@ impl State {
         self.next_id.set(id.wrapping_add(1));
         id
     }
-
-    pub(crate) fn random_salt(&self, method: Method) -> io::Result<Salt> {
-        let mut bytes = [0u8; 32];
-        let len = method.salt_len();
-        self.fill(&mut bytes[..len])?;
-        Ok(Salt::new(&bytes[..len]))
-    }
-
-    pub(crate) fn random_u64(&self) -> io::Result<u64> {
-        let mut bytes = [0u8; 8];
-        self.fill(&mut bytes)?;
-        Ok(u64::from_ne_bytes(bytes))
-    }
-
-    fn fill(&self, buf: &mut [u8]) -> io::Result<()> {
-        self.rng
-            .fill(buf)
-            .map_err(|_| io::Error::other("system random number generator failed"))
-    }
-}
-
-/// Unix time in seconds, as SIP022 timestamps use.
-pub(crate) fn unix_time() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// Aborts a task when dropped.

@@ -1,14 +1,10 @@
 //! Reading log lines back: the logfmt text and JSON that [`super`] writes,
 //! for `ssp log`.
 
-use std::{fmt, str::FromStr as _};
-
-use serde::{
-    Deserialize, Deserializer,
-    de::{MapAccess, Visitor},
-};
+use serde::Deserialize;
 use serde_json::Value;
 
+use super::logfmt_value;
 use crate::config::LogLevel;
 
 /// One event read from the log.
@@ -36,6 +32,27 @@ impl Entry {
     pub fn number(&self, key: &str) -> Option<u64> {
         self.get(key)?.parse().ok()
     }
+
+    /// Unix seconds, when the line says.
+    #[must_use]
+    pub fn secs(&self) -> Option<u64> {
+        self.time.map(|micros| micros / 1_000_000)
+    }
+
+    /// The fields as a text line writes them.
+    #[must_use]
+    pub fn logfmt(&self) -> String {
+        let mut text = String::new();
+        for (key, value) in &self.fields {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(key);
+            text.push('=');
+            let _ = logfmt_value(&mut text, value);
+        }
+        text
+    }
 }
 
 /// Reads a line in either format; `None` for anything else, such as a
@@ -60,7 +77,7 @@ fn parse_json(line: &str) -> Option<Entry> {
     };
     let mut entry = Entry {
         time: None,
-        level: LogLevel::from_str(text("level")?).ok()?,
+        level: LogLevel::from_name(text("level")?)?,
         msg: text("msg")?.to_owned(),
         fields: Vec::new(),
     };
@@ -81,31 +98,9 @@ fn parse_json(line: &str) -> Option<Entry> {
 }
 
 /// A JSON object's members in the order written; `serde_json::Map` sorts them.
-struct Ordered(Vec<(String, Value)>);
-
-impl<'de> Deserialize<'de> for Ordered {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Members;
-
-        impl<'de> Visitor<'de> for Members {
-            type Value = Ordered;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Ordered, A::Error> {
-                let mut members = Vec::new();
-                while let Some(member) = map.next_entry()? {
-                    members.push(member);
-                }
-                Ok(Ordered(members))
-            }
-        }
-
-        deserializer.deserialize_map(Members)
-    }
-}
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Ordered(#[serde(with = "crate::in_order")] Vec<(String, Value)>);
 
 fn parse_text(line: &str) -> Option<Entry> {
     let (first, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -116,14 +111,10 @@ fn parse_text(line: &str) -> Option<Entry> {
         }
         None => (None, first, rest),
     };
-    let level = match level {
-        "ERROR" => LogLevel::Error,
-        "WARN" => LogLevel::Warn,
-        "INFO" => LogLevel::Info,
-        "DEBUG" => LogLevel::Debug,
-        "TRACE" => LogLevel::Trace,
-        _ => return None,
-    };
+    // In capitals, which other programs' lines rarely start with.
+    let level = LogLevel::ALL
+        .into_iter()
+        .find(|l| l.name().to_ascii_uppercase() == level)?;
     let (msg, fields) = if let Some(quoted) = rest.strip_prefix('"') {
         let (msg, after) = unquote(quoted)?;
         (msg, after)
@@ -266,10 +257,9 @@ fn digits(text: &str, width: usize) -> Option<u64> {
     text.parse().ok()
 }
 
-/// `YYYY-MM-DD HH:MM:SS` in UTC.
+/// Unix seconds as `YYYY-MM-DD HH:MM:SS` in UTC.
 #[must_use]
-pub fn format_time(micros: u64) -> String {
-    let secs = micros / 1_000_000;
+pub fn format_time(secs: u64) -> String {
     let (y, m, d) = civil_from_days(secs / 86_400);
     let s = secs % 86_400;
     format!(
@@ -341,7 +331,7 @@ mod tests {
         ] {
             assert_eq!(parse_time(bad), None, "{bad}");
         }
-        assert_eq!(format_time(1_796_694_042_858_976), "2026-12-08 01:40:42");
+        assert_eq!(format_time(1_796_694_042), "2026-12-08 01:40:42");
         for days in [0, 59, 60, 365, 10_957, 20_430, 2_932_896] {
             let (y, m, d) = civil_from_days(days);
             assert_eq!(days_from_civil(y, m, d), days);
@@ -386,5 +376,16 @@ mod tests {
         assert_eq!(entry.get("rss"), Some("null"));
         assert_eq!(parse(r#"{"msg":"no level"}"#), None);
         assert_eq!(parse("{not json"), None);
+    }
+
+    #[test]
+    fn fields_are_written_back_as_they_were_read() {
+        for fields in [
+            r#"id=1 peer=192.0.2.7:1 target="a\u{1b}[2J.test:443" end=error"#,
+            r#"error="\u{202e}x\ny" tag=ads why="timed out" said="say \"hi\" \\""#,
+        ] {
+            let entry = parse(&format!("INFO tcp closed {fields}")).unwrap();
+            assert_eq!(entry.logfmt(), fields);
+        }
     }
 }

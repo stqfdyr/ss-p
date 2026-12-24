@@ -121,8 +121,9 @@ impl TcpConn {
         }
     }
 
-    pub(crate) fn set_target(&self, target: Target) {
-        let _ = self.target.set(target);
+    /// Records the destination, and gives it back; only the first counts.
+    pub(crate) fn set_target(&self, target: Target) -> &Target {
+        self.target.get_or_init(|| target)
     }
 
     /// What the client asked for, once the handshake has told.

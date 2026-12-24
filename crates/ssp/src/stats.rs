@@ -307,7 +307,7 @@ impl<R: Reason> Counter<R> {
     }
 }
 
-/// Counts one live UDP session until dropped.
+/// Counts one open TCP connection or UDP session until dropped.
 #[derive(Debug)]
 pub(crate) struct Counted(Rc<Cell<usize>>);
 
@@ -326,7 +326,9 @@ impl Drop for Counted {
 
 #[derive(Debug, Default)]
 pub(crate) struct Stats {
-    pub(crate) tcp_open: Cell<usize>,
+    /// Each connection holds a [`Counted`] for its whole life, handshake and
+    /// hold included.
+    pub(crate) tcp_open: Rc<Cell<usize>>,
     pub(crate) tcp_accepted: Cell<u64>,
     pub(crate) tcp_rejected: Counter<Reject>,
     /// One per connection whose dial failed.

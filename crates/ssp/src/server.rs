@@ -14,7 +14,7 @@ use crate::{
     control::{self, Control, Socket},
     dns::{self, Resolver},
     logging, notify,
-    reload::{Reloads, Request},
+    reload::Reloads,
     state::{AbortOnDrop, Live, State},
     tcp, udp,
 };
@@ -145,12 +145,9 @@ impl Listeners {
         loop {
             tokio::select! {
                 () = &mut shutdown => break,
-                Some(request) = reloads.recv() => {
+                Some(reply) = reloads.recv() => {
                     notify::reloading();
-                    let (result, reply) = match request {
-                        Request::Apply(config, reply) => (running.reload(*config), reply),
-                        Request::Load(reply) => (running.load().await, reply),
-                    };
+                    let result = running.reload().await;
                     if let Err(e) = &result {
                         error!(error = %e, "reload failed, keeping the running configuration");
                     }
@@ -210,8 +207,11 @@ impl Running {
     }
 
     /// Loads the file the running configuration came from, off the runtime
-    /// thread, and applies it.
-    async fn load(&mut self) -> Result<(), String> {
+    /// thread, and applies it. Everything that can fail (the file, DNS
+    /// servers, binding new addresses and the control socket) happens before
+    /// anything changes. Closing a listen address leaves its accepted TCP
+    /// connections open; its UDP sessions end.
+    async fn reload(&mut self) -> Result<(), String> {
         let path = self
             .state
             .live()
@@ -223,17 +223,9 @@ impl Running {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        self.reload(config)
-    }
-
-    /// Everything that can fail (DNS servers, binding new
-    /// addresses and the control socket) happens before anything changes.
-    /// Closing a listen address leaves its accepted TCP connections open;
-    /// its UDP sessions end.
-    fn reload(&mut self, config: Config) -> Result<(), String> {
-        self.prepare(config)
-            .map_err(|e| e.to_string())
-            .map(|ready| self.commit(ready))
+        let ready = self.prepare(config).map_err(|e| e.to_string())?;
+        self.commit(ready);
+        Ok(())
     }
 
     fn prepare(&self, config: Config) -> io::Result<Prepared> {
@@ -384,13 +376,14 @@ mod tests {
     use super::*;
     use crate::{reload, scratch::Scratch};
 
-    fn config(fast_open: u32) -> Config {
+    /// Writes a configuration with this `fast_open` to `file`.
+    fn configure(file: &Path, fast_open: u32) {
         let text = format!(
             "listen = [\"127.0.0.1:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
              psk = \"MDEyMzQ1Njc4OWFiY2RlZg==\"\n[dns]\nservers = [\"127.0.0.1:9\"]\n\
              [udp]\nenabled = false\n[tcp]\nfast_open = {fast_open}\n"
         );
-        Config::parse(&text, Path::new(".")).unwrap()
+        std::fs::write(file, text).unwrap();
     }
 
     /// The kernel's queue length cannot be read here, so the listener is a
@@ -412,11 +405,13 @@ mod tests {
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
-            let config_now = config(16);
-            let addr = config_now.listen[0];
-            let servers = dns::servers(&config_now.dns).unwrap();
-            let resolver = Rc::new(Resolver::new(&config_now.dns, servers));
-            let state = Rc::new(State::new(Rc::new(Live::new(config_now, resolver))));
+            let file = dir.join("config.toml");
+            configure(&file, 16);
+            let config = Config::load(&file).unwrap();
+            let addr = config.listen[0];
+            let servers = dns::servers(&config.dns).unwrap();
+            let resolver = Rc::new(Resolver::new(&config.dns, servers));
+            let state = Rc::new(State::new(Rc::new(Live::new(config, resolver))));
             let (reloader, _reloads) = reload::reloader();
             let unix = std::os::unix::net::UnixListener::bind(dir.join("listener")).unwrap();
             unix.set_nonblocking(true).unwrap();
@@ -434,9 +429,10 @@ mod tests {
                 }],
                 socket: None,
             };
-            running.reload(config(16)).unwrap();
+            running.reload().await.unwrap();
             assert_eq!(attempts(), 0);
-            running.reload(config(8)).unwrap();
+            configure(&file, 8);
+            running.reload().await.unwrap();
             assert_eq!(attempts(), 1);
         });
     }

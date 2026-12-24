@@ -226,7 +226,7 @@ fn validate(path: &Path, old: &str, new: &str, key: &KeyPath) -> Result<Vec<Stri
     })?;
     // Without the key, a change to it or to the method it must fit cannot be
     // checked, and `ssp check` would refuse what is written.
-    if !checked.key_checked && KEY_SETTINGS.contains(&key.as_str()) {
+    if checked.key_unread.is_some() && KEY_SETTINGS.contains(&key.as_str()) {
         return Err(at(
             path,
             format!(
@@ -234,7 +234,7 @@ fn validate(path: &Path, old: &str, new: &str, key: &KeyPath) -> Result<Vec<Stri
             ),
         ));
     }
-    Ok(checked.warnings)
+    Ok(Vec::from_iter(checked.key_unread))
 }
 
 #[derive(Serialize)]
@@ -294,7 +294,7 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
         Ok(checked) => Checked {
             ok: true,
             error: None,
-            warnings: checked.warnings,
+            warnings: Vec::from_iter(checked.key_unread),
         },
         Err(e) => Checked {
             ok: false,

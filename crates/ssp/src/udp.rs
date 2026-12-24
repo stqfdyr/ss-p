@@ -51,9 +51,11 @@ use crate::{
     logging::{self, access},
     outbound,
     proto::{ConnInfo, Transport},
-    state::{AbortOnDrop, Live, State, unix_time},
+    random,
+    state::{AbortOnDrop, Live, State},
     stats::{Counted, Reject, Rejection, Stats, Unreached, add},
     target::{Target, for_socket, unmap},
+    time::unix_time,
 };
 
 /// How long a session is remembered after its last client packet. SIP022
@@ -559,7 +561,7 @@ fn handle(
             }
             None => PacketWindow::starting_at(header.packet_id),
         };
-        let server_id = state.random_u64().map_err(|_| Reject::Limit)?;
+        let server_id = random::number().map_err(|_| Reject::Limit)?;
         // Last, so an eviction is never wasted on a session that fails to open.
         if relay.sessions.borrow().len() >= live.config.limits.max_udp_sessions {
             if !relay.evict(now) {

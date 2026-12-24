@@ -9,10 +9,10 @@ use ssp::logging::{
     visible,
 };
 
-use super::{SERVING, STATS, size, source::entries};
+use super::{SERVING, STATS, source::entries};
 use crate::{
     cli::LogSource,
-    out::{Failure, Out},
+    out::{Failure, Out, join, size},
 };
 
 #[derive(Debug, Default, Serialize)]
@@ -60,28 +60,6 @@ impl Bucket {
         add_counts(&mut self.tcp_unreached, entry.get("tcp_unreached"));
         add_counts(&mut self.udp_unreached, entry.get("udp_unreached"));
     }
-
-    fn merge(&mut self, other: &Self) {
-        self.starts += other.starts;
-        self.tcp_new += other.tcp_new;
-        self.udp_new += other.udp_new;
-        self.up += other.up;
-        self.down += other.down;
-        self.tcp_open = self.tcp_open.max(other.tcp_open);
-        self.udp_open = self.udp_open.max(other.udp_open);
-        self.rss = self.rss.max(other.rss);
-        for (mine, theirs) in [
-            (&mut self.tcp_connect, &other.tcp_connect),
-            (&mut self.tcp_rejected, &other.tcp_rejected),
-            (&mut self.udp_rejected, &other.udp_rejected),
-            (&mut self.tcp_unreached, &other.tcp_unreached),
-            (&mut self.udp_unreached, &other.udp_unreached),
-        ] {
-            for (reason, count) in theirs {
-                *mine.entry(reason.clone()).or_default() += count;
-            }
-        }
-    }
 }
 
 /// Adds `auth=2 limit=1` (or `none`) to the counts by reason.
@@ -105,6 +83,7 @@ struct StatsReport {
 pub(super) fn stats(out: Out, source: &LogSource, every: Duration) -> Result<(), Failure> {
     let width = every.as_micros().max(1);
     let mut rows = BTreeMap::<u64, Bucket>::new();
+    let mut total = Bucket::default();
     entries(source, |entry| {
         if entry.msg != STATS && entry.msg != SERVING {
             return;
@@ -119,11 +98,8 @@ pub(super) fn stats(out: Out, source: &LogSource, every: Duration) -> Result<(),
                 ..Bucket::default()
             })
             .add(&entry);
+        total.add(&entry);
     })?;
-    let mut total = Bucket::default();
-    for row in rows.values() {
-        total.merge(row);
-    }
     let report = StatsReport {
         every_secs: every.as_secs(),
         rows: rows.into_values().collect(),
@@ -173,9 +149,7 @@ fn stats_text(report: &StatsReport) -> String {
         );
     };
     for b in &report.rows {
-        let label = b
-            .start
-            .map_or_else(String::new, |s| read::format_time(s * 1_000_000));
+        let label = b.start.map_or_else(String::new, read::format_time);
         row(&mut text, &label, b);
     }
     row(&mut text, "total", &report.total);
@@ -187,11 +161,8 @@ fn pairs(counts: &BTreeMap<String, u64>) -> String {
     if counts.is_empty() {
         return "-".to_owned();
     }
-    let pairs: Vec<String> = counts
-        .iter()
-        .map(|(r, n)| format!("{}={n}", visible(r)))
-        .collect();
-    pairs.join(" ")
+    let pairs = counts.iter().map(|(r, n)| format!("{}={n}", visible(r)));
+    join(pairs, " ")
 }
 
 /// `tcp auth=2, udp limit=1`, or `-` when there are none.

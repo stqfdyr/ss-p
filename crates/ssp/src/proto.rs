@@ -10,13 +10,10 @@ use std::{
     time::Duration,
 };
 
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
-    de::{MapAccess, Visitor},
-    ser::SerializeMap as _,
-};
+use serde::{Deserialize, Serialize};
+use ssp_dns::Family;
 
-use crate::config::LogLevel;
+use crate::config::{Limits, LogLevel};
 
 /// Bumped on any change a client of another version would misread.
 pub const PROTOCOL: u32 = 3;
@@ -77,7 +74,7 @@ pub struct Status {
     pub reloads: ReloadStatus,
     /// In force: the configured one, or one set by `ssp log level` since.
     pub log_level: LogLevel,
-    pub limits: LimitsStatus,
+    pub limits: Limits,
     pub listen: Vec<SocketAddr>,
     pub tcp: TcpStatus,
     pub udp: UdpStatus,
@@ -95,13 +92,6 @@ pub struct ReloadStatus {
     pub last_at: Option<u64>,
     /// Why the last attempt failed; none when it succeeded.
     pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LimitsStatus {
-    pub max_connections: usize,
-    pub max_udp_sessions: usize,
-    pub salt_pool: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,8 +123,9 @@ pub struct Traffic {
 }
 
 /// Counts by name, every name present and in a fixed order; a JSON object.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Counts(pub Vec<(String, u64)>);
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Counts(#[serde(with = "crate::in_order")] pub Vec<(String, u64)>);
 
 impl Counts {
     /// The count under `name`; 0 when absent.
@@ -159,36 +150,6 @@ impl fmt::Display for Counts {
             any = true;
         }
         if any { Ok(()) } else { f.write_str("none") }
-    }
-}
-
-impl Serialize for Counts {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut map = s.serialize_map(Some(self.0.len()))?;
-        for (name, count) in &self.0 {
-            map.serialize_entry(name, count)?;
-        }
-        map.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for Counts {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct InOrder;
-        impl<'de> Visitor<'de> for InOrder {
-            type Value = Counts;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an object of counts")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Counts, A::Error> {
-                let mut counts = Vec::new();
-                while let Some(entry) = map.next_entry()? {
-                    counts.push(entry);
-                }
-                Ok(Counts(counts))
-            }
-        }
-        d.deserialize_map(InOrder)
     }
 }
 
@@ -248,6 +209,15 @@ pub struct Closed {
 pub enum IpFamily {
     Ipv4,
     Ipv6,
+}
+
+impl From<IpFamily> for Family {
+    fn from(family: IpFamily) -> Self {
+        match family {
+            IpFamily::Ipv4 => Self::V4,
+            IpFamily::Ipv6 => Self::V6,
+        }
+    }
 }
 
 /// The answer to [`Request::DnsLookup`], one entry per family asked.
