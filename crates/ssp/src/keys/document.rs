@@ -166,15 +166,18 @@ fn take_end(table: &mut InlineTable) -> String {
     end
 }
 
-/// Adds a pair at the end, on a line of its own if the last pair is on one.
+/// Adds a pair at the end: on a line of its own if that is where the brace is,
+/// or the last pair.
 fn insert_line(table: &mut InlineTable, name: &str, mut value: Value) {
     let end = take_end(table);
-    let last = table.iter().last().map(|(last, _)| lead(table, last));
-    let last = last.unwrap_or_else(|| "\n  ".to_owned());
-    let (lead, end) = if let Some(line) = last.rfind('\n') {
-        // A comment that ends the last pair's line stays there.
+    let leads: Vec<_> = table.iter().map(|(name, _)| lead(table, name)).collect();
+    let on_a_line = end.contains('\n') || leads.last().is_none_or(|lead| lead.contains('\n'));
+    let (lead, end) = if on_a_line {
+        // Indented as the pairs before; what ends the last one's line stays.
+        let indented = leads.iter().rev().find_map(|lead| lead.rsplit_once('\n'));
+        let indent = indented.map_or("  ", |(_, indent)| indent);
         let (comment, end) = end.split_at(end.find('\n').unwrap_or(0));
-        (format!("{comment}{}", &last[line..]), end)
+        (format!("{comment}\n{indent}"), end)
     } else {
         (" ".to_owned(), &*end)
     };
@@ -184,27 +187,62 @@ fn insert_line(table: &mut InlineTable, name: &str, mut value: Value) {
     table.set_trailing(end);
 }
 
-/// Removes a pair with its comments: those above it, and the one that ends its
-/// line unless it shares that with the pair before.
+/// Removes a pair with its comments: those above it, but for what a blank line
+/// sets apart, and the one that ends its line, unless another pair is on it.
 fn remove_line(table: &mut InlineTable, name: &str) {
     let before = lead(table, name);
-    let names = table.iter().map(|(name, _)| name);
-    let next = names.skip_while(|n| *n != name).nth(1).map(str::to_owned);
-    let after = match &next {
+    let names: Vec<_> = table.iter().map(|(name, _)| name.to_owned()).collect();
+    let at = names.iter().position(|n| n == name);
+    let next = at.and_then(|at| names.get(at + 1));
+    let after = match next {
         Some(next) => lead(table, next),
         None => take_end(table),
     };
     table.remove(name);
-    let joined = match (before.find('\n'), after.find('\n')) {
-        (Some(line), Some(own)) => format!("{}{}", &before[..line], &after[own..]),
-        // The next pair, or the brace, takes its place on the line.
-        (Some(_), None) => before,
+    let joined = match (before.split_once('\n'), after.split_once('\n')) {
+        (Some((line, above)), after) => {
+            // The next pair takes its place on the line, or the brace a line.
+            let indent = above.rsplit_once('\n').map_or(above, |(_, indent)| indent);
+            let below = match (after, next) {
+                (Some((_, below)), _) => below,
+                (None, Some(_)) => indent,
+                (None, None) => "",
+            };
+            let ends = below.starts_with('\n') || (below.is_empty() && next.is_none());
+            format!("{line}\n{}{below}", fitted(set_apart(above), ends))
+        }
+        (None, Some((_, below))) if at == Some(0) => format!("\n{below}"),
         (None, _) => after,
     };
     if let Some(next) = next {
-        set_lead(table, &next, joined);
+        set_lead(table, next, joined);
     } else {
         table.set_trailing(joined);
+    }
+}
+
+/// The comments in `above`, the lines before a key, that are not about it: a
+/// blank line follows them.
+fn set_apart(above: &str) -> &str {
+    let mut end = 0;
+    let mut at = 0;
+    for line in above.split_inclusive('\n') {
+        at += line.len();
+        if line.ends_with('\n') && line.trim().is_empty() {
+            end = at;
+        }
+    }
+    let apart = &above[..end];
+    if apart.contains('#') { apart } else { "" }
+}
+
+/// What was [`set_apart`], without its blank line if it `ends` what it is in or
+/// another blank line follows.
+fn fitted(apart: &str, ends: bool) -> String {
+    if ends && !apart.is_empty() {
+        format!("{}\n", apart.trim_end())
+    } else {
+        apart.to_owned()
     }
 }
 
@@ -255,7 +293,7 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
     } else {
         find_or_make(doc.as_table_mut(), key)?.insert(key.name(), value);
     }
-    let text = written(&doc, text);
+    let text = written(doc.to_string(), text);
     // The edit must read back where it was meant to land.
     let table = masked(from_toml(&text)?, Some(&config::defaults()?), "");
     let landed = get(&table, key)
@@ -296,20 +334,59 @@ fn section(value: Value) -> Item {
 }
 
 /// `text` without `key`; `None` when it does not set the key. Comments
-/// above the key go with it.
+/// above the key go with it, but for what a blank line sets apart.
 ///
 /// # Errors
 /// The text is not TOML, or the path runs through a value.
 pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, Error> {
     let mut doc = document(text)?;
+    let apart = match find(doc.as_table_mut(), key)? {
+        Some(Holder::Section(table)) => mark_set_apart(table, key.name()),
+        _ => None,
+    };
+    let marked = doc.to_string();
     let removed = find(doc.as_table_mut(), key)?.is_some_and(|table| table.remove(key.name()));
-    Ok(removed.then(|| written(&doc, text)))
+    if !removed {
+        return Ok(None);
+    }
+    let mut new = doc.to_string();
+    if let Some(apart) = apart
+        && let Some((above, _)) = marked.split_once(MARK)
+    {
+        // The text before it is the same as without the key.
+        let at = above.len() - apart.len();
+        let below = &new[at..];
+        let ends = below.is_empty() || below.starts_with('\n');
+        new.insert_str(at, &fitted(&apart, ends));
+    }
+    Ok(Some(written(new, text)))
 }
 
-/// `doc` with the byte order mark and the line ends of `text`, which the
+/// Stands in no TOML text.
+const MARK: char = '\0';
+
+/// Puts [`MARK`] in place of the comments above `name` that go with it, after
+/// those that stay, and returns these; `None` if there are none.
+fn mark_set_apart(table: &mut Table, name: &str) -> Option<String> {
+    let mark = |decor: &mut Decor| {
+        let apart = set_apart(decor.prefix()?.as_str()?).to_owned();
+        decor.set_prefix(format!("{apart}{MARK}"));
+        (!apart.is_empty()).then_some(apart)
+    };
+    match table.get_mut(name)? {
+        // Written key by key, so above the first one.
+        Item::Table(dotted) if dotted.is_dotted() => {
+            let first = dotted.iter().next()?.0.to_owned();
+            mark_set_apart(dotted, &first)
+        }
+        Item::Table(section) => mark(section.decor_mut()),
+        _ => mark(table.key_mut(name)?.leaf_decor_mut()),
+    }
+}
+
+/// `new` with the byte order mark and the line ends of `text`, which the
 /// parser drops: CR LF where every line of it ends so.
-fn written(doc: &DocumentMut, text: &str) -> String {
-    let mut new = doc.to_string();
+fn written(mut new: String, text: &str) -> String {
     let crlf = text.matches("\r\n").count();
     if crlf > 0 && crlf == text.matches('\n').count() {
         new = new.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -530,7 +607,7 @@ mod tests {
     /// each comment stays by the pair it is about, or goes with it.
     #[test]
     fn edits_keep_the_layout_of_a_table_over_lines() {
-        let cases = [
+        let lines = [
             // Lines that end with a comma, and a last one that does not.
             (
                 "{ # t\n  a = 1, # a\n  b = 2, # b\n  c = 3, # c\n}",
@@ -560,14 +637,31 @@ mod tests {
                     "{\n  # a\n  a = 1,\n  # b\n  b = 2,\n  # c\n  c = 3,\n  d = 4,\n  # end\n}",
                 ],
             ),
+        ];
+        check_edits(lines);
+    }
+
+    #[test]
+    fn edits_keep_the_layout_of_lines_that_pairs_share() {
+        let shared = [
             // Pairs that share a line share its comment.
             (
                 "{\n  a = 1, b = 2, # both\n  c = 3 }",
                 [
                     "{\n  b = 2, # both\n  c = 3 }",
                     "{\n  a = 1, # both\n  c = 3 }",
-                    "{\n  a = 1, b = 2 # both\n  }",
+                    "{\n  a = 1, b = 2 # both\n}",
                     "{\n  a = 1, b = 2, # both\n  c = 3,\n  d = 4 }",
+                ],
+            ),
+            // Pairs on the line of the brace.
+            (
+                "{ a = 1, # a\n  b = 2, c = 3, # both\n}",
+                [
+                    "{\n  b = 2, c = 3, # both\n}",
+                    "{ a = 1, # a\n  c = 3, # both\n}",
+                    "{ a = 1, # a\n  b = 2, # both\n}",
+                    "{ a = 1, # a\n  b = 2, c = 3, # both\n  d = 4,\n}",
                 ],
             ),
             // The lines are inside a value.
@@ -581,6 +675,11 @@ mod tests {
                 ],
             ),
         ];
+        check_edits(shared);
+    }
+
+    /// Each table without `a`, `b` and `c`, and with `d`.
+    fn check_edits<const N: usize>(cases: [(&str, [&str; 4]); N]) {
         for (table, [no_a, no_b, no_c, with_d]) in cases {
             let text = format!("tcp = {table}\n");
             for (name, left) in [("a", no_a), ("b", no_b), ("c", no_c)] {
@@ -589,6 +688,53 @@ mod tests {
             }
             let (out, _) = set(&text, &key("tcp.d"), parse_value("4").unwrap()).unwrap();
             assert_eq!(out, format!("tcp = {with_d}\n"));
+        }
+    }
+
+    #[test]
+    fn comments_a_blank_line_sets_apart_stay() {
+        let without = |text: &str, name: &str| unset(text, &key(name)).unwrap().unwrap();
+        for (text, name, left) in [
+            // Of a key, a dotted one, a section, and in an inline table.
+            (
+                "# notes\n\n# about a\na = 1 # a\nb = 2\n",
+                "a",
+                "# notes\n\nb = 2\n",
+            ),
+            (
+                "x = 1\n\n# notes\n\n# about a\n\ntcp.a = 1\ntcp.b = 2\n",
+                "tcp.a",
+                "x = 1\n\n# notes\n\n# about a\n\ntcp.b = 2\n",
+            ),
+            (
+                "# notes\n\ntcp.a = 1\ntcp.b = 2\nx = 1\n",
+                "tcp",
+                "# notes\n\nx = 1\n",
+            ),
+            (
+                "[log]\nx = 1\n\n# notes\n\n# about tcp\n[tcp]\na = 1\n\n[udp]\nb = 2\n",
+                "tcp",
+                "[log]\nx = 1\n\n# notes\n\n[udp]\nb = 2\n",
+            ),
+            (
+                "[tcp]\n# notes\n\n# about a\na = 1\n",
+                "tcp.a",
+                "[tcp]\n# notes\n",
+            ),
+            (
+                "tcp = {\n  # notes\n\n  # about a\n  a = 1,\n  b = 2,\n}\n",
+                "tcp.a",
+                "tcp = {\n  # notes\n\n  b = 2,\n}\n",
+            ),
+            (
+                "tcp = {\n  a = 1, # a\n  # notes\n\n  b = 2 }\n",
+                "tcp.b",
+                "tcp = {\n  a = 1 # a\n  # notes\n}\n",
+            ),
+            // A blank line alone goes.
+            ("a = 1\n\nb = 2\nc = 3\n", "b", "a = 1\nc = 3\n"),
+        ] {
+            assert_eq!(without(text, name), left, "{text}");
         }
     }
 

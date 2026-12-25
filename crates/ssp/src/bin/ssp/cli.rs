@@ -298,7 +298,7 @@ pub(crate) enum ConfigCommand {
         #[arg(allow_hyphen_values = true, help = VALUE_HELP)]
         value: String,
     },
-    /// Remove a key from the file, so the default applies; checked as for set
+    /// Remove a key from the file, with the comments right above it and on its line, so the default applies; checked as for set
     Unset {
         #[command(flatten)]
         config: ConfigArg,
