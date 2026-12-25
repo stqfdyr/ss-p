@@ -99,6 +99,14 @@ impl fmt::Display for KeyPath {
 /// unknown.
 const NO_DEFAULT: [&str; 5] = ["listen", "method", "psk", "psk_file", "control.socket"];
 
+/// Whether `path` is one of [`NO_DEFAULT`] or a section with nothing else.
+fn lacks_default(path: &str) -> bool {
+    NO_DEFAULT.iter().any(|key| {
+        key.strip_prefix(path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
 /// The values of a configuration: what the file sets, then every default it
 /// leaves out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -227,7 +235,7 @@ fn child<'a>(
     key: &KeyPath,
 ) -> Result<&'a toml::Value, Error> {
     table.get(name).ok_or_else(|| {
-        if NO_DEFAULT.contains(&key.as_str()) {
+        if lacks_default(key.as_str()) {
             return Error::Unset(key.clone());
         }
         let keys: Vec<&str> = table.keys().map(String::as_str).collect();
@@ -455,6 +463,8 @@ mod tests {
             "control.socket is not set, and has no default"
         );
         assert_eq!(err("psk_file"), "psk_file is not set, and has no default");
+        assert_eq!(err("control"), "control is not set, and has no default");
+        assert!(err("cont").starts_with("the top level has no key"));
         assert_eq!(err("method.x"), "method is a value: nothing is under it");
         assert_eq!(
             err("dns.servers.x"),

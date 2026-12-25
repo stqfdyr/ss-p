@@ -7,6 +7,7 @@ use std::{
     io::Read as _,
     net::{IpAddr, SocketAddr},
     ops::{Range, RangeInclusive},
+    os::unix,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -186,11 +187,7 @@ impl<'de> Deserialize<'de> for DnsServer {
             .or_else(|_| s.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
             .ok()
             .filter(|addr| addr.port() != 0)
-            // Without an interface a link-local address cannot be reached.
-            .filter(|addr| {
-                !matches!(addr, SocketAddr::V6(v6)
-                    if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
-            })
+            .filter(|addr| !lacks_interface(addr))
             // A mapped address is its IPv4 address, dialed over an IPv4
             // socket; any other address keeps its scope.
             .map(|addr| match addr.ip().to_canonical() {
@@ -204,6 +201,13 @@ impl<'de> Deserialize<'de> for DnsServer {
                 ))
             })
     }
+}
+
+/// Whether `addr` is link-local without an interface index: it can be neither
+/// reached nor bound.
+fn lacks_interface(addr: &SocketAddr) -> bool {
+    matches!(addr, SocketAddr::V6(v6)
+        if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
 }
 
 /// Address families for domain destinations, and their order.
@@ -492,6 +496,25 @@ struct RawControl {
     socket: Option<String>,
 }
 
+impl RawControl {
+    /// The path of the control socket, relative to `base`. One that no
+    /// socket can have is refused here, before a server tries to bind it.
+    fn path(self, base: &Path) -> Result<Option<PathBuf>, ConfigError> {
+        let Some(socket) = self.socket else {
+            return Ok(None);
+        };
+        if socket.is_empty() {
+            return Err(invalid(
+                "control.socket is empty; leave it out to have no control socket",
+            ));
+        }
+        let path = base.join(socket);
+        unix::net::SocketAddr::from_pathname(&path)
+            .map_err(|e| invalid(format!("control.socket: {e}")))?;
+        Ok(Some(path))
+    }
+}
+
 /// Only the control section, for clients: they need not read the PSK.
 #[derive(Deserialize)]
 struct ControlOnly {
@@ -563,8 +586,7 @@ impl Config {
     pub fn control_socket(path: &Path) -> Result<PathBuf, ConfigError> {
         let raw: ControlOnly = from_toml(&read(path)?)?;
         raw.control
-            .socket
-            .map(|s| base_of(path).join(s))
+            .path(base_of(path))?
             .ok_or_else(|| invalid("control.socket is not set"))
     }
 
@@ -663,7 +685,7 @@ impl RawConfig {
             log: self.log,
             dns: self.dns,
             outbound: self.outbound,
-            control: self.control.socket.map(|s| base.join(s)),
+            control: self.control.path(base)?,
             source: None,
             text: Text(text.into()),
         })
@@ -687,6 +709,11 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), ConfigError> {
             return Err(invalid(format!(
                 "listen: {addr} is IPv4-mapped; write {}",
                 SocketAddr::new(v4.into(), addr.port())
+            )));
+        }
+        if lacks_interface(addr) {
+            return Err(invalid(format!(
+                "listen: {addr} is link-local; add its interface index, as in [fe80::1%2]:8388"
             )));
         }
         for earlier in &listen[..i] {
@@ -1106,6 +1133,11 @@ mod tests {
             ("[dns]\nservers = [\"1.1.1.1:0\"]\n", "other than 0"),
             ("[dns]\nservers = [\"fe80::1\"]\n", "interface index"),
             ("[dns]\nservers = [\"[fe80::1]:53\"]\n", "interface index"),
+            ("[control]\nsocket = \"\"\n", "control.socket is empty"),
+            (
+                &format!("[control]\nsocket = \"/{}\"\n", "x".repeat(107)),
+                "control.socket: path must be shorter",
+            ),
         ] {
             rejected(extra, message);
         }
@@ -1117,6 +1149,7 @@ mod tests {
             "[dns]\nmin_ttl = \"1m\"\nmax_ttl = \"1m\"\ntimeout = \"20s\"\n",
             "[udp]\nenabled = false\ntimeout = \"0\"\n[limits]\nmax_udp_sessions = 0\n",
             "[dns]\nservers = [\"[fe80::1%2]:53\", \"169.254.0.1\"]\n",
+            &format!("[control]\nsocket = \"/{}\"\n", "x".repeat(106)),
         ] {
             with(extra).unwrap();
         }
@@ -1142,6 +1175,11 @@ mod tests {
                 "{mapped}"
             );
         }
+        assert!(
+            listen(&["[fe80::1]:1"])
+                .unwrap_err()
+                .contains("interface index")
+        );
         for clash in [
             ["[::]:1", "[::1]:1"],
             ["[::1]:1", "[::]:1"],
@@ -1159,6 +1197,7 @@ mod tests {
             ["0.0.0.0:1", "[::1]:1"],
             ["127.0.0.1:1", "[::1]:1"],
             ["[::]:0", "[::1]:0"],
+            ["[fe80::1%2]:1", "169.254.0.1:1"],
         ] {
             listen(&fine).unwrap();
         }
