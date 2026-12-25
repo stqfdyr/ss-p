@@ -383,9 +383,14 @@ fn now() -> std::time::Instant {
     Instant::now().into_std()
 }
 
-/// Lowercase without a trailing dot; `None` if too long.
+/// Lowercase without a trailing dot, or the brackets some clients leave
+/// around an IPv6 address, as in a URL (RFC 3986 3.2.2); `None` if too long.
 fn normalize<'a>(name: &str, buf: &'a mut [u8; 255]) -> Option<&'a str> {
-    let name = name.strip_suffix('.').unwrap_or(name);
+    let name = name
+        .strip_prefix('[')
+        .and_then(|name| name.strip_suffix(']'))
+        .filter(|name| name.parse::<Ipv6Addr>().is_ok())
+        .unwrap_or_else(|| name.strip_suffix('.').unwrap_or(name));
     let out = buf.get_mut(..name.len())?;
     out.copy_from_slice(name.as_bytes());
     out.make_ascii_lowercase();
@@ -724,14 +729,18 @@ mod tests {
                 ("192.0.2.1.", "192.0.2.1", Family::V4, Family::V6),
                 ("::ffff:192.0.2.1", "192.0.2.1", Family::V4, Family::V6),
                 ("2001:DB8::1", "2001:db8::1", Family::V6, Family::V4),
+                ("[2001:DB8::1]", "2001:db8::1", Family::V6, Family::V4),
+                ("[::ffff:192.0.2.1]", "192.0.2.1", Family::V4, Family::V6),
             ] {
                 let addrs = resolver.lookup(name, family).await.unwrap();
                 assert_eq!(*addrs, [ip.parse::<IpAddr>().unwrap()], "{name}");
                 let none = resolver.lookup(name, other).await;
                 assert_eq!(none, Err(LookupError::NotFound), "{name}");
             }
-            let queried = resolver.lookup("a.test", Family::V4).await;
-            assert_eq!(queried, Err(LookupError::Failed));
+            for name in ["a.test", "[192.0.2.1]", "[2001:db8::1", "2001:db8::1]"] {
+                let queried = resolver.lookup(name, Family::V4).await;
+                assert_eq!(queried, Err(LookupError::Failed), "{name}");
+            }
         });
     }
 }
