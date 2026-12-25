@@ -1408,7 +1408,7 @@ enum Dns {
     NoRoute,
 }
 
-/// An address no host has a route to: link-local without its interface.
+/// An address passed over on every host: link-local without its interface.
 const NO_ROUTE: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 
 /// A DNS server in `Dns::Answer` mode; counts the queries it gets.
@@ -1627,34 +1627,54 @@ fn unreached_destinations_are_counted_by_reason() {
         }
         // The kernel refuses to send to port 0: nothing leaves the host.
         let unsendable = Address::Ip("1.1.1.1:0".parse().unwrap());
-        let unsendable_name = Address::Domain("1.0.0.1", 0);
         // The session remembers each destination: its later datagrams are not
         // counted again.
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let targets = [
-            &private,
-            &private,
-            &unsendable,
-            &unsendable,
-            &unsendable_name,
-            &unresolved,
-        ];
+        let targets = [&private, &private, &unsendable, &unsendable, &unresolved];
         for (id, target) in targets.into_iter().enumerate() {
             let packet = client_packet_to(94, id as u64, target, b"x");
             client.send_to(&packet, server.udp).await.unwrap();
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            let status: Status = control(&socket, Request::Status).await.unwrap();
-            if status.udp.unreached.get("dns") > 0 || tokio::time::Instant::now() > deadline {
-                break status;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+        let status = status_after_failed_lookup(&socket).await;
         assert_eq!(status.tcp.unreached.to_string(), "dns=1 private=2");
-        assert_eq!(status.udp.unreached.to_string(), "dns=1 other=2 private=1");
+        assert_eq!(status.udp.unreached.to_string(), "dns=1 other=1 private=1");
         assert_eq!(status.tcp.rejected.to_string(), "none");
     });
+}
+
+/// Loopback, so that the outcome does not depend on the host's routes.
+#[test]
+fn a_domain_that_cannot_be_sent_to_is_counted_once() {
+    run(async || {
+        let dir = Scratch::new("unsendable-name");
+        let socket = dir.join("control.sock");
+        let extra = format!("[control]\nsocket = \"{}\"\n{OPEN}", socket.display());
+        let server = start_with(NO_DNS.parse().unwrap(), &extra);
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let unsendable = Address::Domain("127.0.0.1", 0);
+        let unresolved = Address::Domain("a.test", 1);
+        for (id, target) in [&unsendable, &unsendable, &unresolved]
+            .into_iter()
+            .enumerate()
+        {
+            let packet = client_packet_to(95, id as u64, target, b"x");
+            client.send_to(&packet, server.udp).await.unwrap();
+        }
+        let status = status_after_failed_lookup(&socket).await;
+        assert_eq!(status.udp.unreached.to_string(), "dns=1 other=1");
+    });
+}
+
+/// The status once a UDP destination's lookup has failed, or after 5 s.
+async fn status_after_failed_lookup(control_socket: &Path) -> Status {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status: Status = control(control_socket, Request::Status).await.unwrap();
+        if status.udp.unreached.get("dns") > 0 || tokio::time::Instant::now() > deadline {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// What a subscriber writes, kept for the test to read.

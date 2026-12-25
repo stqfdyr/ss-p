@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(why(&live(""), "127.0.0.1"), Err((forbidden, false)));
         assert_eq!(why(&live(OPEN), "127.0.0.1").unwrap(), "127.0.0.1:9");
         if host_is_dual_stack() {
-            // Link-local without its interface: no host can send there.
+            // Link-local without its interface: refused on every host.
             let no_route = Err((Unreachable::NoRoute, true));
             assert_eq!(why(&live(OPEN), "fe80::1"), no_route);
         }

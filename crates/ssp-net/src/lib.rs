@@ -131,7 +131,9 @@ pub fn configure_tcp(stream: &impl AsFd, options: &TcpOptions) -> io::Result<()>
 
 /// Whether the host has a route to `addr`: connecting a UDP socket looks it
 /// up and sends nothing. True when it cannot tell, no socket or no local port
-/// being left: a socket opened earlier may still send.
+/// being left: a socket opened earlier may still send. False for a link-local
+/// address without its interface, which TCP cannot connect to either; an
+/// unconnected socket would send to it through whichever the kernel picks.
 #[must_use]
 pub fn has_route(addr: SocketAddr) -> bool {
     let any: IpAddr = match addr {
@@ -467,7 +469,7 @@ mod tests {
             return; // No IPv6 on this host.
         }
         assert!(has_route("[::ffff:127.0.0.1]:53".parse().unwrap()));
-        // Link-local without its interface: no host can send there.
+        // Link-local without its interface: refused on every host.
         assert!(!has_route("[fe80::1]:53".parse().unwrap()));
     }
 
