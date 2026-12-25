@@ -310,12 +310,10 @@ async fn accept_loop(control: Rc<Control>, listener: UnixListener) {
 async fn handle(control: Rc<Control>, mut stream: UnixStream) {
     let mut buf = [0u8; MAX_REQUEST];
     let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let parsed = match read_request(&mut stream, &mut buf, deadline).await {
-        Some(Read::Request(len)) => parse(&buf[..len]),
-        Some(Read::TooLong) => Err(Refusal::TooLong),
-        None => return,
+    let Some(read) = read_request(&mut stream, &mut buf, deadline).await else {
+        return;
     };
-    let answer = match parsed {
+    let answer = match read.and_then(|len| parse(&buf[..len])) {
         Ok(request) => control.answer(request).await,
         Err(e) => Err(e),
     };
@@ -338,24 +336,16 @@ async fn send(stream: &mut UnixStream, reply: &[u8]) -> io::Result<()> {
     .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
-/// What [`read_request`] found.
-enum Read {
-    /// A request of this many bytes, up to a newline or EOF.
-    Request(usize),
-    /// More than `MAX_REQUEST` bytes.
-    TooLong,
-}
-
-/// Reads one request into `buf` by `deadline`; `None` when the client
-/// went quiet, closed early or failed. The rest of a request too long for
-/// `buf` is read and dropped, up to `MAX_DISCARD` bytes and within the
-/// deadline: closing with unread input makes the client's read fail with
-/// ECONNRESET before it sees the reply.
+/// Reads one request, up to a newline or EOF, into `buf` by `deadline` and
+/// returns its length; `None` when the client went quiet or failed. The
+/// rest of a request too long for `buf` is read and dropped, up to
+/// `MAX_DISCARD` bytes and within the deadline: closing with unread input
+/// makes the client's read fail with ECONNRESET before it sees the reply.
 async fn read_request(
     stream: &mut UnixStream,
     buf: &mut [u8; MAX_REQUEST],
     deadline: Instant,
-) -> Option<Read> {
+) -> Option<Result<usize, Refusal>> {
     let mut len = 0;
     while len < buf.len() {
         let n = timeout_at(deadline, stream.read(&mut buf[len..]))
@@ -363,11 +353,11 @@ async fn read_request(
             .ok()?
             .ok()?;
         if n == 0 {
-            return Some(Read::Request(len));
+            return Some(Ok(len));
         }
         // The request ends at its newline; anything after it is ignored.
         if let Some(i) = buf[len..len + n].iter().position(|&b| b == b'\n') {
-            return Some(Read::Request(len + i));
+            return Some(Ok(len + i));
         }
         len += n;
     }
@@ -376,12 +366,12 @@ async fn read_request(
     while discarded < MAX_DISCARD {
         match timeout_at(deadline, stream.read(&mut rest)).await {
             // The request filled `buf` exactly and ended at EOF.
-            Ok(Ok(0)) if discarded == 0 => return Some(Read::Request(len)),
+            Ok(Ok(0)) if discarded == 0 => return Some(Ok(len)),
             Ok(Ok(n)) if n > 0 && !rest[..n].contains(&b'\n') => discarded += n,
             _ => break,
         }
     }
-    Some(Read::TooLong)
+    Some(Err(Refusal::TooLong))
 }
 
 /// A request line, checked for this protocol version.
@@ -414,6 +404,40 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(started.elapsed(), REQUEST_TIMEOUT);
         drop(theirs);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_client_is_dropped_at_the_deadline() {
+        let (mut ours, _theirs) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let mut buf = [0; MAX_REQUEST];
+        let read = read_request(&mut ours, &mut buf, started + REQUEST_TIMEOUT).await;
+        assert!(read.is_none());
+        assert_eq!(started.elapsed(), REQUEST_TIMEOUT);
+    }
+
+    /// Whether the client goes quiet past the limit or never stops, it is
+    /// told that its request was too long.
+    #[tokio::test(start_paused = true)]
+    async fn an_overlong_request_is_dropped_up_to_a_deadline_and_a_limit() {
+        for (endless, waits) in [(false, REQUEST_TIMEOUT), (true, Duration::ZERO)] {
+            let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+            let client = AbortOnDrop(tokio::spawn(async move {
+                theirs.write_all(&[b'x'; MAX_REQUEST + 1]).await.unwrap();
+                if endless {
+                    loop {
+                        theirs.write_all(&[b'x'; 1024]).await.unwrap();
+                    }
+                }
+                std::future::pending::<()>().await;
+            }));
+            let started = Instant::now();
+            let mut buf = [0; MAX_REQUEST];
+            let read = read_request(&mut ours, &mut buf, started + REQUEST_TIMEOUT).await;
+            assert!(matches!(read, Some(Err(Refusal::TooLong))));
+            assert_eq!(started.elapsed(), waits);
+            drop(client);
+        }
     }
 
     #[test]

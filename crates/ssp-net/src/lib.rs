@@ -186,7 +186,7 @@ fn synchronized(max_error_us: libc::c_long) -> bool {
 }
 
 /// A TCP congestion control algorithm by name, as `TCP_CONGESTION` reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Congestion {
     /// The name, then zeros.
     name: [u8; CA_NAME_MAX],

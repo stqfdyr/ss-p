@@ -202,8 +202,6 @@ impl Running {
     }
 
     fn open_socket(&mut self, path: PathBuf, listener: UnixListener) {
-        // The old socket's file goes first: the new one may have the same path.
-        self.socket = None;
         self.socket = Some(Socket::serve(&self.control, path, listener));
     }
 
@@ -232,21 +230,8 @@ impl Running {
         let mut udp = Vec::new();
         for &addr in &config.listen {
             let slot = self.slots.iter().find(|s| s.addr == addr);
-            // A listener this reload closes is still open while it binds.
-            if let Some(old) =
-                self.slots.iter().map(|s| s.addr).find(|&old| {
-                    !config.listen.contains(&old) && config::clash(old, addr).is_some()
-                })
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!(
-                        "listen {addr} clashes with {old}, which stays open until the reload \
-                         succeeds: remove {old} in one reload and add {addr} in the next, or restart"
-                    ),
-                ));
-            }
             if slot.is_none() {
+                self.refuse_clash(addr, &config.listen)?;
                 let listener = bind_tcp(addr, config.tcp.fast_open)?;
                 tcp.push((addr, Rc::new(TcpListener::from_std(listener)?)));
             }
@@ -256,13 +241,12 @@ impl Running {
         }
         let current = self.socket.as_ref().map(Socket::path);
         let control = match &config.control {
-            Some(path) if Some(path.as_path()) != current => {
-                // Same path as before is kept as is; a new one must bind now.
+            None => ControlChange::Close,
+            Some(path) if Some(path.as_path()) == current => ControlChange::Keep,
+            Some(path) => {
                 let listener = control::bind(path)?;
                 ControlChange::Open(path.clone(), UnixListener::from_std(listener)?)
             }
-            None if current.is_some() => ControlChange::Close,
-            _ => ControlChange::Keep,
         };
         Ok(Prepared {
             config,
@@ -271,6 +255,26 @@ impl Running {
             udp,
             control,
         })
+    }
+
+    /// Refuses a new address that clashes with one this reload closes, which
+    /// is still open while the new one binds.
+    fn refuse_clash(&self, addr: SocketAddr, listen: &[SocketAddr]) -> io::Result<()> {
+        let mut closing = self
+            .slots
+            .iter()
+            .map(|s| s.addr)
+            .filter(|old| !listen.contains(old));
+        let Some(old) = closing.find(|&old| config::clash(old, addr).is_some()) else {
+            return Ok(());
+        };
+        Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!(
+                "listen {addr} clashes with {old}, which stays open until the reload succeeds: \
+                 remove {old} in one reload and add {addr} in the next, or restart"
+            ),
+        ))
     }
 
     fn commit(&mut self, ready: Prepared) {

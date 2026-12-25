@@ -37,18 +37,23 @@ impl Registry {
         }
     }
 
+    /// Every connection with its ID, oldest first. Collected, so that the
+    /// registry is not borrowed while they drop: a session's drop removes
+    /// its entry.
+    fn open(&self) -> Vec<(u64, Rc<dyn Conn>)> {
+        self.0
+            .borrow()
+            .iter()
+            .filter_map(|(id, conn)| Some((*id, conn.upgrade()?)))
+            .collect()
+    }
+
     /// Every connection, oldest first.
     pub(crate) fn list(&self) -> Vec<ConnInfo> {
         let now = Instant::now();
-        let conns: Vec<(u64, Rc<dyn Conn>)> = self
-            .0
-            .borrow()
+        self.open()
             .iter()
-            .filter_map(|(id, c)| c.upgrade().map(|c| (*id, c)))
-            .collect();
-        conns
-            .into_iter()
-            .map(|(id, conn)| conn.info(id, now))
+            .map(|(id, conn)| conn.info(*id, now))
             .collect()
     }
 
@@ -56,17 +61,11 @@ impl Registry {
     /// one (UDP, or a TCP connection whose algorithm could not be read) are
     /// left out.
     pub(crate) fn congestion(&self) -> BTreeMap<String, usize> {
-        // Not borrowed while the upgraded connections drop: a session's
-        // drop removes its entry.
-        let conns: Vec<Rc<dyn Conn>> = self.0.borrow().values().filter_map(Weak::upgrade).collect();
-        let mut counts = BTreeMap::<Congestion, usize>::new();
-        for congestion in conns.iter().filter_map(|c| c.congestion()) {
-            *counts.entry(congestion).or_default() += 1;
+        let mut counts = BTreeMap::new();
+        for congestion in self.open().iter().filter_map(|(_, c)| c.congestion()) {
+            *counts.entry(congestion.to_string()).or_default() += 1;
         }
         counts
-            .into_iter()
-            .map(|(congestion, n)| (congestion.to_string(), n))
-            .collect()
     }
 
     /// Closes the connection with this ID; false when there is none.

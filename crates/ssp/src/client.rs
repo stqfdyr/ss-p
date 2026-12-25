@@ -66,6 +66,24 @@ impl Error {
 /// no usable reply came, and the request may have been carried out, so
 /// retrying one that is not idempotent needs care ([`Error::may_have_run`]).
 pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<T, Error> {
+    let line = encode(request)?;
+    let unsent = |e: io::Error| Error::Unsent(format!("{}: {e}", socket.display()));
+    let failed = |e: io::Error| Error::Failed(format!("{}: {e}", socket.display()));
+    let mut stream = connect(socket)?;
+    stream
+        .set_read_timeout(Some(REPLY_TIMEOUT))
+        .map_err(unsent)?;
+    stream
+        .set_write_timeout(Some(REQUEST_TIMEOUT))
+        .map_err(unsent)?;
+    stream.write_all(line.as_bytes()).map_err(failed)?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).map_err(failed)?;
+    decode(&reply)
+}
+
+/// The request as sent, newline included.
+fn encode(request: &Request) -> Result<String, Error> {
     let mut line = serde_json::to_string(&Envelope {
         v: PROTOCOL,
         request,
@@ -78,9 +96,11 @@ pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<
             line.len()
         )));
     }
-    let unsent = |e: io::Error| Error::Unsent(format!("{}: {e}", socket.display()));
-    let failed = |e: io::Error| Error::Failed(format!("{}: {e}", socket.display()));
-    let mut stream = UnixStream::connect(socket).map_err(|e| {
+    Ok(line)
+}
+
+fn connect(socket: &Path) -> Result<UnixStream, Error> {
+    UnixStream::connect(socket).map_err(|e| {
         let hint = match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
                 " (is ssp running with this control socket?)"
@@ -88,16 +108,10 @@ pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<
             _ => "",
         };
         Error::Unreachable(format!("{}: {e}{hint}", socket.display()))
-    })?;
-    stream
-        .set_read_timeout(Some(REPLY_TIMEOUT))
-        .map_err(unsent)?;
-    stream
-        .set_write_timeout(Some(REQUEST_TIMEOUT))
-        .map_err(unsent)?;
-    stream.write_all(line.as_bytes()).map_err(failed)?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply).map_err(failed)?;
+    })
+}
+
+fn decode<T: DeserializeOwned>(reply: &str) -> Result<T, Error> {
     if reply.is_empty() {
         return Err(Error::Failed("no reply from the server".to_owned()));
     }
@@ -107,86 +121,67 @@ pub fn request<T: DeserializeOwned>(socket: &Path, request: &Request) -> Result<
             reply.lines().next().unwrap_or_default()
         ))
     };
-    let mut reply: Value = serde_json::from_str(&reply).map_err(|_| foreign())?;
-    if reply.get("v").and_then(Value::as_u64) != Some(u64::from(PROTOCOL)) {
+    let mut value: Value = serde_json::from_str(reply).map_err(|_| foreign())?;
+    if value.get("v").and_then(Value::as_u64) != Some(u64::from(PROTOCOL)) {
         return Err(foreign());
     }
-    if let Some(error) = reply.get("error") {
+    if let Some(error) = value.get("error") {
         return Err(Error::Refused(
             error
                 .as_str()
                 .map_or_else(|| error.to_string(), str::to_owned),
         ));
     }
-    let ok = reply.get_mut("ok").ok_or_else(foreign)?.take();
+    let ok = value.get_mut("ok").ok_or_else(foreign)?.take();
     serde_json::from_value(ok).map_err(|e| Error::Failed(format!("decoding the reply: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::UnixListener;
-
     use super::*;
-    use crate::{
-        proto::{Closed, MAX_CLOSE_IDS, Status},
-        scratch::Scratch,
-    };
+    use crate::proto::{Closed, MAX_CLOSE_IDS};
 
     #[test]
-    fn a_closed_connection_without_reply_is_an_error() {
-        let dir = Scratch::new("client-unit-silent");
-        let path = dir.join("control.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        // Reads the command, then closes without answering.
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            std::io::BufRead::read_line(&mut std::io::BufReader::new(stream), &mut line).unwrap();
-        });
-        let err = request::<Status>(&path, &Request::Status).unwrap_err();
-        assert!(
-            matches!(&err, Error::Failed(e) if e == "no reply from the server"),
-            "{err:?}"
+    fn replies_decode_or_say_why_not() {
+        let closed = |reply| decode::<Closed>(reply).map_err(|e| (e.may_have_run(), e.to_string()));
+        assert_eq!(
+            closed("{\"v\":3,\"ok\":{\"closed\":[1],\"unknown\":[]}}\n"),
+            Ok(Closed {
+                closed: vec![1],
+                unknown: Vec::new(),
+            })
         );
-        server.join().unwrap();
+        assert_eq!(
+            closed("{\"v\":3,\"error\":\"bad\"}\n"),
+            Err((false, "bad".to_owned()))
+        );
+        for (reply, why) in [
+            ("", "no reply"),
+            ("ok\nmore", "protocol 3 (it answered \"ok\")"),
+            ("{\"v\":2,\"ok\":null}", "protocol 3"),
+            ("{\"v\":3}", "protocol 3"),
+            ("{\"v\":3,\"ok\":null}", "decoding the reply"),
+        ] {
+            let (may_have_run, e) = closed(reply).unwrap_err();
+            assert!(may_have_run && e.contains(why), "{reply}: {e}");
+        }
     }
 
     #[test]
-    fn a_close_request_of_the_most_ids_fits() {
-        let ids = Request::Close {
+    fn a_request_is_encoded_up_to_the_limit() {
+        let most = Request::Close {
             ids: vec![u64::MAX; MAX_CLOSE_IDS],
         };
-        let line = serde_json::to_string(&Envelope {
-            v: PROTOCOL,
-            request: &ids,
-        })
-        .unwrap();
-        assert!(line.len() < MAX_REQUEST, "{}", line.len());
-        // A request of exactly MAX_REQUEST bytes, newline included, is sent;
-        // one byte more is refused before connecting.
-        let sized = |len: usize| {
-            let mut ids = vec![1; (len - 30) / 2];
-            loop {
-                let request = Request::Close { ids: ids.clone() };
-                let line = serde_json::to_string(&Envelope {
-                    v: PROTOCOL,
-                    request: &request,
-                })
-                .unwrap();
-                match (line.len() + 1).cmp(&len) {
-                    std::cmp::Ordering::Equal => return request,
-                    std::cmp::Ordering::Less => ids.push(1),
-                    std::cmp::Ordering::Greater => {
-                        ids.pop();
-                        ids[0] = 10;
-                    }
-                }
-            }
+        encode(&most).unwrap();
+        let named = |len| {
+            encode(&Request::DnsLookup {
+                name: "x".repeat(len),
+                family: None,
+            })
         };
-        let nowhere = Path::new("/nonexistent/control.sock");
-        let err = request::<Closed>(nowhere, &sized(MAX_REQUEST)).unwrap_err();
-        assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
-        let err = request::<Closed>(nowhere, &sized(MAX_REQUEST + 1)).unwrap_err();
+        let longest = MAX_REQUEST - named(0).unwrap().len();
+        assert_eq!(named(longest).unwrap().len(), MAX_REQUEST);
+        let err = named(longest + 1).unwrap_err();
         assert!(
             matches!(&err, Error::Unsent(e) if e.contains("limit of 4096")),
             "{err:?}"
