@@ -200,12 +200,13 @@ async fn pump_up(
         initial_payload,
         mut reader,
     } = upload;
+    let mut slice = Slice::default();
     let first = &ahead.buf[initial_payload];
     if !first.is_empty() {
         to.write_all(first).await?;
         flow.up(first.len());
+        slice.relayed(first.len()).await;
     }
-    let mut slice = Slice::default();
     loop {
         let need = reader.needed();
         if !ahead.fill(from, need).await? {
@@ -502,7 +503,7 @@ mod tests {
         let (_, reader) = head.open_variable(variable).unwrap();
         let upload = Upload {
             ahead: ReadAhead::new(),
-            initial_payload: 0..0,
+            initial_payload: 0..MAX_CHUNK_PAYLOAD,
             reader,
         };
 
@@ -512,7 +513,7 @@ mod tests {
         let mut to = tokio::io::sink();
         let pump = pump_up(&flow, upload, &mut from, &mut to);
         let largest = largest_run(&conn, pump);
-        assert_eq!(conn.up.get(), (chunks * MAX_CHUNK_PAYLOAD) as u64);
+        assert_eq!(conn.up.get(), ((1 + chunks) * MAX_CHUNK_PAYLOAD) as u64);
         assert!(largest < SLICE_BOUND, "{largest} bytes without yielding");
     }
 }

@@ -18,7 +18,7 @@ use base64::Engine as _;
 use clap::{FromArgMatches as _, error::ErrorKind};
 use serde::Serialize;
 use ss2022::Method;
-use ssp::{Listeners, Reloader, config::Limits, logging, proto::IpFamily, random};
+use ssp::{Listeners, Reloader, config::Config, logging, proto::IpFamily, random};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::{info, warn};
 
@@ -146,7 +146,7 @@ fn generate_psk(out: Out, method: Method) -> Result<(), Failure> {
 fn run(path: &Path) -> Result<(), Failure> {
     let config = config::load(path)?;
     logging::init(&config.log);
-    raise_open_files_limit(&config.limits);
+    raise_open_files_limit(&config);
     let listeners = Listeners::bind(&config).map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -176,15 +176,18 @@ fn run(path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Makes room for as many descriptors as `limits` allows: two per TCP
+/// Makes room for as many descriptors as `[limits]` allows: two per TCP
 /// connection, its client's and its destination's, and one per UDP session.
 /// Were they to run out first, unauthenticated connections would never be
 /// evicted and could lock users out.
-fn raise_open_files_limit(limits: &Limits) {
-    let needed = limits
-        .max_connections
-        .saturating_mul(2)
-        .saturating_add(limits.max_udp_sessions);
+fn raise_open_files_limit(config: &Config) {
+    let limits = &config.limits;
+    let udp = if config.udp.enabled {
+        limits.max_udp_sessions
+    } else {
+        0
+    };
+    let needed = limits.max_connections.saturating_mul(2).saturating_add(udp);
     match ssp_net::raise_open_files_limit() {
         Ok(limit) if usize::try_from(limit).is_ok_and(|limit| limit < needed) => warn!(
             limit,
