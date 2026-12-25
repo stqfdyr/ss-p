@@ -361,7 +361,7 @@ pub struct Limits {
     /// the session whose client has been silent longest, once that reaches
     /// the 61 s a session is kept; otherwise it is refused.
     pub max_udp_sessions: usize,
-    /// Salts remembered for replay protection (60 to 120 s each).
+    /// Salts remembered for replay protection (one to two minutes each).
     pub salt_pool: usize,
 }
 
