@@ -7,7 +7,6 @@ use std::{
     io::Read as _,
     net::{IpAddr, SocketAddr},
     ops::{Range, RangeInclusive},
-    os::unix,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -496,22 +495,27 @@ struct RawControl {
     socket: Option<String>,
 }
 
+/// Longest path of a Unix socket on Linux: `sun_path` less its final NUL.
+const MAX_SOCKET_PATH: usize = 107;
+
 impl RawControl {
-    /// The path of the control socket, relative to `base`. One that no
-    /// socket can have is refused here, before a server tries to bind it.
-    fn path(self, base: &Path) -> Result<Option<PathBuf>, ConfigError> {
-        let Some(socket) = self.socket else {
-            return Ok(None);
+    /// Judges the path as written: how long a relative one ends up depends on
+    /// how the configuration file was named.
+    fn check(&self) -> Result<(), ConfigError> {
+        let Some(socket) = &self.socket else {
+            return Ok(());
         };
         if socket.is_empty() {
             return Err(invalid(
                 "control.socket is empty; leave it out to have no control socket",
             ));
         }
-        let path = base.join(socket);
-        unix::net::SocketAddr::from_pathname(&path)
-            .map_err(|e| invalid(format!("control.socket: {e}")))?;
-        Ok(Some(path))
+        if socket.len() > MAX_SOCKET_PATH {
+            return Err(invalid(format!(
+                "control.socket must be at most {MAX_SOCKET_PATH} bytes long"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -586,7 +590,8 @@ impl Config {
     pub fn control_socket(path: &Path) -> Result<PathBuf, ConfigError> {
         let raw: ControlOnly = from_toml(&read(path)?)?;
         raw.control
-            .path(base_of(path))?
+            .socket
+            .map(|s| base_of(path).join(s))
             .ok_or_else(|| invalid("control.socket is not set"))
     }
 
@@ -675,6 +680,7 @@ impl RawConfig {
         self.udp.check()?;
         self.limits.check(self.udp.enabled)?;
         self.dns.check()?;
+        self.control.check()?;
         Ok(Config {
             listen: self.listen,
             psk,
@@ -685,7 +691,7 @@ impl RawConfig {
             log: self.log,
             dns: self.dns,
             outbound: self.outbound,
-            control: self.control.path(base)?,
+            control: self.control.socket.map(|s| base.join(s)),
             source: None,
             text: Text(text.into()),
         })
@@ -1063,6 +1069,18 @@ mod tests {
         );
     }
 
+    /// The server may run from there, given a shorter name for the file.
+    #[test]
+    fn a_short_control_socket_is_fine_in_a_deep_directory() {
+        let text = format!(
+            "listen = [\"[::]:1\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk = \"{PSK16}\"\n\
+             [control]\nsocket = \"c.sock\"\n"
+        );
+        let deep = PathBuf::from(format!("/{}", "x".repeat(107)));
+        let config = Config::parse(&text, &deep).unwrap();
+        assert_eq!(config.control, Some(deep.join("c.sock")));
+    }
+
     #[test]
     fn strategies_are_set_by_name() {
         for (name, strategy) in [
@@ -1136,7 +1154,7 @@ mod tests {
             ("[control]\nsocket = \"\"\n", "control.socket is empty"),
             (
                 &format!("[control]\nsocket = \"/{}\"\n", "x".repeat(107)),
-                "control.socket: path must be shorter",
+                "control.socket must be at most 107 bytes",
             ),
         ] {
             rejected(extra, message);

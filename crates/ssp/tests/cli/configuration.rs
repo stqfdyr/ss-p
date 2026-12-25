@@ -225,6 +225,17 @@ fn config_edits_guard_the_file() {
         "already invalid (tcp.keepalive must be whole seconds from 1s to 32767s), and with the edit, left as it is: ",
     );
 
+    // A control socket that cannot be is mended, though no server is there to
+    // reload.
+    fs::write(&file, text.replace("control.sock", "")).unwrap();
+    fails(&["check", "-c", cfg], "control.socket is empty");
+    let mended = run(&["config", "set", "--reload", "control.socket", "c.sock"]);
+    assert!(
+        stdout(&mended).starts_with("control.socket = \"c.sock\"\nreload failed: "),
+        "{}",
+        stdout(&mended)
+    );
+    assert_eq!(stdout(&run(&["check"])), "ok\n");
     // An unreadable psk_file: other keys can be edited, the key and the
     // method it must fit cannot.
     fs::write(&file, &text).unwrap();
