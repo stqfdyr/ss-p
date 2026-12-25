@@ -230,6 +230,23 @@ pub(super) fn recall<'a>(memo: &'a [Memo], target: &Address<'_>, now: Instant) -
         .find(|m| is_for(&m.target, target) && m.until.is_none_or(|until| now < until))
 }
 
+/// Whether `host` was looked up before without an address to send to.
+pub(super) fn has_failed(memo: &[Memo], host: &str, port: u16) -> bool {
+    let target = Address::Domain(host, port);
+    memo.iter()
+        .any(|m| m.route.is_none() && is_for(&m.target, &target))
+}
+
+/// Has a domain whose address lost its route looked up again, a little later:
+/// another of its addresses may have one.
+pub(super) fn route_anew(memo: &mut [Memo], target: &Address<'_>, now: Instant) {
+    if let Address::Domain(..) = target
+        && let Some(memo) = memo.iter_mut().find(|m| is_for(&m.target, target))
+    {
+        memo.until.get_or_insert(now + RETRY_AFTER);
+    }
+}
+
 /// Puts `new` first in place of an older outcome for its target. Past
 /// `MEMO_TARGETS` the oldest failure is forgotten, else the oldest: names that
 /// keep failing do not push out routes in use.
@@ -577,6 +594,42 @@ mod tests {
         let name = Address::Domain("example.com", 53);
         assert!(recall(&memo, &name, until - Duration::from_millis(1)).is_some());
         assert!(recall(&memo, &name, until).is_none());
+    }
+
+    #[test]
+    fn a_domain_whose_route_was_lost_is_looked_up_again() {
+        let now = Instant::now();
+        let route = Some(Route {
+            addr: "192.0.2.1:53".parse().unwrap(),
+            timeout: RETRY_AFTER,
+        });
+        let ip = "192.0.2.1:53".parse().unwrap();
+        let mut memo = [
+            Target::Domain("example.com".into(), 53),
+            Target::Domain("example.com".into(), 54),
+            Target::Ip(ip),
+        ]
+        .map(|target| Memo {
+            target,
+            route,
+            until: None,
+        });
+        let name = Address::Domain("example.com", 53);
+        for target in [name, Address::Ip(ip)] {
+            route_anew(&mut memo, &target, now);
+            // Later failures do not put it off.
+            route_anew(&mut memo, &target, now + RETRY_AFTER / 2);
+        }
+        assert_eq!(recall(&memo, &name, now).unwrap().route, route);
+        assert!(recall(&memo, &name, now + RETRY_AFTER).is_none());
+        // Its other port has not failed, and an address is all there is.
+        for target in [Address::Domain("example.com", 54), Address::Ip(ip)] {
+            assert!(recall(&memo, &target, now + RETRY_AFTER).is_some());
+        }
+        assert!(!has_failed(&memo, "example.com", 53));
+        memo[0].route = None;
+        assert!(has_failed(&memo, "example.com", 53));
+        assert!(!has_failed(&memo, "example.com", 54));
     }
 
     #[test]
