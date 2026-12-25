@@ -667,8 +667,9 @@ fn a_reload_binds_more_addresses_than_the_limit_so_far_allows() {
     let port = free_port();
     fs::write(&file, config(port, "warn", "")).unwrap();
     let (log, _) = log_file(&dir);
-    let mut server = Server::start_with_open_files(&file, &log, 64, 64);
+    let mut server = Server::start_with_open_files(&file, &log, 64, 1024);
     server.wait_until("the control socket", || dir.join("control.sock").exists());
+    // It raised the soft limit itself, and has to again.
     limit_open_files(&server, 64, 1024);
     let addrs: Vec<_> = (1..=40)
         .map(|host| format!("\"127.0.0.{host}:{port}\""))
@@ -769,7 +770,11 @@ fn crowded(file: &Path, port: u16, left: usize) -> (Server, Vec<TcpStream>) {
     while open_files(&server) < before + 20 {
         std::thread::sleep(Duration::from_millis(1));
     }
-    limit_open_files(&server, before + 20 + left, before + 20 + left);
+    // New descriptors take the lowest free numbers, all below the limit. Not
+    // every one the server was started with need be low.
+    let taken = |n: usize| Path::new(&format!("/proc/{}/fd/{n}", server.id())).is_symlink();
+    let limit = (0..).filter(|n| !taken(*n)).nth(left).unwrap();
+    limit_open_files(&server, limit, limit);
     (server, quiet)
 }
 
