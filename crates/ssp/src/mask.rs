@@ -23,7 +23,7 @@ pub fn psk(psk: &str) -> String {
 pub fn within(text: &str) -> String {
     let mut shown = text.to_owned();
     for method in Method::ALL {
-        while let Some(found) = find(&shown, method) {
+        while let Some(found) = find(&shown, method).or_else(|| find_unpadded(&shown, method)) {
             shown = shown.replace(&found, &psk(&found));
         }
     }
@@ -39,6 +39,29 @@ fn find(text: &str, method: Method) -> Option<String> {
         .filter(|window| window.ends_with(b"="))
         .filter_map(|window| std::str::from_utf8(window).ok())
         .find(|window| Psk::from_base64(method, window).is_ok())
+        .map(str::to_owned)
+}
+
+/// The first PSK for `method` in `text` that lacks its padding, as a copy
+/// that missed the end does: on its own, or as a part of a path. A part of a
+/// path that is just as long may pass for one, and is hidden too.
+fn find_unpadded(text: &str, method: Method) -> Option<String> {
+    let padding = &"=="[..method.key_len().next_multiple_of(3) - method.key_len()];
+    let len = method.key_len().div_ceil(3) * 4 - padding.len();
+    let bytes = text.as_bytes();
+    let base64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
+    let ends = |at: Option<usize>| {
+        let next = at.and_then(|at| bytes.get(at));
+        next.is_none_or(|b| *b == b'/' || !base64(b))
+    };
+    bytes
+        .windows(len)
+        .enumerate()
+        .filter(|(at, window)| {
+            window.iter().all(base64) && ends(at.checked_sub(1)) && ends(Some(at + len))
+        })
+        .filter_map(|(_, window)| std::str::from_utf8(window).ok())
+        .find(|key| Psk::from_base64(method, &format!("{key}{padding}")).is_ok())
         .map(str::to_owned)
 }
 
@@ -58,7 +81,8 @@ mod tests {
 
     #[test]
     fn a_psk_is_found_anywhere_in_a_text() {
-        for key in [PSK16, PSK32] {
+        let unpadded = [PSK16, PSK32].map(|key| key.trim_end_matches('='));
+        for key in [PSK16, PSK32].into_iter().chain(unpadded) {
             assert_eq!(within(key), psk(key));
             assert_eq!(
                 within(&format!("read /é/{key}: \"{key}\"")),
@@ -72,6 +96,8 @@ mod tests {
             "/etc/ssp/psk",
             "[::]:8388",
             &PSK16[1..],
+            &PSK16[1..22],
+            "/etc/shadowsocks/sspsk",
             "bm8ga2V5Cg==",
         ] {
             assert_eq!(within(plain), plain);

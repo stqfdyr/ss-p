@@ -58,7 +58,8 @@ impl Report {
         self.checks.push(Check {
             name: name.into(),
             status,
-            detail: detail.into(),
+            // A path in it may be a PSK, put there by mistake.
+            detail: mask::within(&detail.into()),
         });
     }
 }
@@ -268,8 +269,7 @@ fn unread_psk(report: &mut Report, file: &Path) {
             "unreadable when the configuration was checked".to_owned(),
         ),
     };
-    let file = mask::within(&file.display().to_string());
-    report.add("psk", status, format!("{file}: {hint}"));
+    report.add("psk", status, format!("{}: {hint}", file.display()));
 }
 
 /// Evaluates the mode of a `psk_file`. Systemd credentials live in a unit

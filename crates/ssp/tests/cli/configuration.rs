@@ -110,6 +110,51 @@ fn check_accepts_valid_files_and_rejects_invalid_ones() {
     fails(&["check", "-c", path], "parse");
 }
 
+/// With its padding or, as a copy that missed the end, without.
+#[test]
+fn a_psk_in_the_wrong_place_is_not_repeated() {
+    let dir = scratch("misplaced");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let bare = PSK.trim_end_matches('=');
+    let silent = |args: &[&str]| {
+        let out = ssp(args);
+        let shown = stdout(&out) + &stderr(&out);
+        assert!(!shown.contains(bare), "{args:?}: {shown}");
+        assert!(shown.contains("<hidden sha256:"), "{args:?}: {shown}");
+    };
+    for key in [PSK, bare] {
+        // Neither a socket nor another file's name.
+        let text = config(free_port(), "info", "").replace("control.sock", key);
+        fs::write(&file, text).unwrap();
+        fs::write(dir.join(key), "").unwrap();
+        silent(&["run", "-c", cfg]);
+        silent(&["status", "-c", cfg]);
+        silent(&["reload", "-c", cfg, "--json"]);
+        silent(&["doctor", "--no-probe", "-c", cfg]);
+
+        let text = config(free_port(), "info", "").replace(
+            &format!("psk = \"{PSK}\""),
+            &format!("psk_file = \"{key}\""),
+        );
+        fs::write(&file, text).unwrap();
+        fs::remove_file(dir.join(key)).unwrap();
+        silent(&["check", "-c", cfg]);
+        fs::write(dir.join(key), PSK).unwrap();
+        silent(&["doctor", "--no-probe", "-c", cfg]);
+        silent(&["config", "show", "-c", cfg]);
+
+        for args in [
+            &["config", "get", key][..],
+            &["config", "set", key, "1"],
+            &["config", "unset", key],
+        ] {
+            silent(&[args, &["-c", cfg]].concat());
+            silent(&[args, &["-c", cfg, "--json"]].concat());
+        }
+    }
+}
+
 #[test]
 fn config_reads_and_edits_the_file() {
     let dir = scratch("config");

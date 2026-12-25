@@ -4,7 +4,7 @@ use std::{fmt, io::Write as _, process::ExitCode};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
-use ssp::{client, keys, logging};
+use ssp::{client, keys, logging, mask};
 
 /// How a command failed; each kind has its exit status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +213,9 @@ impl Out {
         let Some(message) = message else {
             return status;
         };
+        // What it repeats of the command line or a file may hold a PSK, put
+        // where something else belongs.
+        let message = mask::within(&message);
         if self.json {
             error.insert("kind".to_owned(), kind.name().into());
             error.insert("message".to_owned(), message.trim_end().into());
