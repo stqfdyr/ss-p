@@ -797,6 +797,22 @@ mod tests {
     }
 
     #[test]
+    fn the_root_is_a_name_like_any_other() {
+        let parse = |records: &[&[u8]]| {
+            let msg = response(1, "a.test", Family::V4, 0x8180, records, &[]);
+            parse_response(&msg, 1, "a.test", Family::V4)
+        };
+        let roots = rr(&[0], TYPE_A, 60, &[192, 0, 2, 9]);
+        let own = rr(QNAME, TYPE_A, 60, &[192, 0, 2, 1]);
+        let alias = rr(QNAME, TYPE_CNAME, 60, &[0]);
+        for (records, last) in [([&*roots, &*own], 1), ([&*roots, &*alias], 9)] {
+            let addrs = vec![IpAddr::from([192, 0, 2, last])];
+            assert_eq!(parse(&records), Ok(Answer::Addresses { addrs, ttl: 60 }));
+        }
+        assert_eq!(parse(&[&alias]), Ok(Answer::Negative { ttl: None }));
+    }
+
+    #[test]
     fn addresses_are_capped_and_deduplicated() {
         let records: Vec<Vec<u8>> = (0..40u8)
             .map(|i| {
