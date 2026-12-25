@@ -9,7 +9,7 @@ const PORT: u16 = 53;
 /// Name servers listed in resolv.conf text, in order, without duplicates
 /// (an IPv4-mapped address counts as its IPv4 address): those of the first
 /// [`MAXNS`] usable `nameserver` lines, duplicates counting, as in the C
-/// library. Leading whitespace is allowed, as in Go. `interface` finds the
+/// library. The keyword must start its line. `interface` finds the
 /// index of the interface a link-local server is on, by its name or number.
 #[must_use]
 pub fn nameservers(text: &str, interface: impl Fn(&str) -> Option<u32>) -> Nameservers<'_> {
@@ -19,8 +19,11 @@ pub fn nameservers(text: &str, interface: impl Fn(&str) -> Option<u32>) -> Names
         if slots == MAXNS {
             break;
         }
-        let mut words = line.split_ascii_whitespace();
-        let (Some("nameserver"), Some(value)) = (words.next(), words.next()) else {
+        let Some(value) = line
+            .strip_prefix("nameserver")
+            .filter(|rest| rest.starts_with([' ', '\t']))
+            .and_then(|rest| rest.split_ascii_whitespace().next())
+        else {
             continue;
         };
         match parse(value, &interface) {
@@ -133,7 +136,7 @@ mod tests {
 
     #[test]
     fn parses_nameserver_lines() {
-        let text = "# generated\nsearch example\nnameserver 127.0.0.53\n nameserver ::1\n;nameserver 9.9.9.9\nnameserver 127.0.0.53\nnameserver\noptions edns0\n";
+        let text = "# generated\nsearch example\nnameserver 127.0.0.53\n nameserver 9.9.9.8\n;nameserver 9.9.9.9\nnameserver 127.0.0.53\nnameserver\nnameservers 9.9.9.7\nnameserver\t::1 \noptions edns0\n";
         assert_eq!(servers(text), ["127.0.0.53:53", "[::1]:53"]);
     }
 }

@@ -32,6 +32,11 @@ const NXDOMAIN: u16 = 3;
 const MAX_CNAME_HOPS: usize = 16;
 /// Pointers followed in one name: one before each label it has room for.
 const MAX_POINTERS: usize = MAX_WIRE_NAME / 2;
+/// Labels and pointers read in one message for the names compared. An answer
+/// of 4000 addresses, as many as fit, behind eight aliases stays within it;
+/// long names read again for alias after alias could take tens of
+/// milliseconds without it.
+const MAX_NAME_STEPS: usize = 1 << 18;
 const FLAG_TC: u16 = 0x0200;
 
 /// Address family of a query.
@@ -164,6 +169,7 @@ pub fn parse_response(
     let mut r = Reader {
         msg,
         at: HEADER_LEN,
+        name_steps: 0,
     };
     let name = r.question(name, family)?;
     if flags & FLAG_TC != 0 {
@@ -234,6 +240,8 @@ impl RecordHeader {
 struct Reader<'a> {
     msg: &'a [u8],
     at: usize,
+    /// Labels and pointers [`Reader::name`] has read.
+    name_steps: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -428,8 +436,8 @@ impl<'a> Reader<'a> {
 
     /// Reads a possibly compressed name into `out` for comparison. Every
     /// pointer must point before the one that led to it (RFC 1035 4.1.4
-    /// allows only prior names), and only [`MAX_POINTERS`] are followed, so
-    /// that a message full of them stays cheap. A name over 255 bytes in wire
+    /// allows only prior names), and only [`MAX_POINTERS`] are followed, and
+    /// [`MAX_NAME_STEPS`] taken in all, so that no message is slow to read. A name over 255 bytes in wire
     /// form is rejected (RFC 1035 3.1), and so is a label containing a dot:
     /// in dotted form it would alias another name.
     fn name(&mut self, out: &mut NameBuf) -> Result<(), ResponseError> {
@@ -438,6 +446,10 @@ impl<'a> Reader<'a> {
         let mut limit = self.at;
         let mut pointers = 0;
         loop {
+            self.name_steps += 1;
+            if self.name_steps > MAX_NAME_STEPS {
+                return Err(ResponseError::Malformed);
+            }
             let len = *self.msg.get(pos).ok_or(ResponseError::Malformed)?;
             match len & 0xC0 {
                 0x00 if len == 0 => {
@@ -1071,6 +1083,40 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn the_names_of_a_message_are_read_in_bounded_time() {
+        // `count` addresses of the last of `aliases` names, each owner a
+        // pointer; `label` leads every name.
+        let answer = |label: &[u8], aliases: u8, count: u16| {
+            let mut msg = vec![0, 7, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+            msg.extend_from_slice(&wire("www.example.com"));
+            msg.extend_from_slice(&[0, 1, 0, 1]);
+            // Where the owner of the next record is, after the 0xC0 bits.
+            let pointer = |at: usize| (0xC000 | u16::try_from(at).unwrap()).to_be_bytes();
+            let mut owner = pointer(HEADER_LEN);
+            for i in 0..aliases {
+                let name = [label, &[1, b'a' + i], &wire("cdn.test")[..]].concat();
+                msg.extend_from_slice(&rr(&owner, TYPE_CNAME, 60, &name));
+                owner = pointer(msg.len() - name.len());
+            }
+            for i in 0..count {
+                let ip = u32::from(i).to_be_bytes();
+                msg.extend_from_slice(&rr(&owner, TYPE_A, 60, &ip));
+            }
+            let records = u16::from(aliases) + count;
+            msg[6..8].copy_from_slice(&records.to_be_bytes());
+            assert!(u16::try_from(msg.len()).is_ok());
+            parse_response(&msg, 7, "www.example.com", Family::V4)
+        };
+        let Ok(Answer::Addresses { addrs, .. }) = answer(b"\x04edge", 8, 4000) else {
+            panic!("an answer of 4000 addresses is refused");
+        };
+        assert_eq!(addrs.len(), MAX_ADDRS);
+        // Names of over a hundred labels, all of them read for each alias.
+        let long = b"\x01x".repeat(110);
+        assert_eq!(answer(&long, 16, 3800), Err(ResponseError::Malformed));
     }
 
     #[test]
