@@ -44,6 +44,21 @@ fn check_accepts_valid_files_and_rejects_invalid_ones() {
         stdout(&ssp(&["config", "set", "log.level", "warn", "-c", path])),
         "warning: control.socket: Not a directory (os error 20)\nlog.level = \"warn\"\n"
     );
+    // A directory that never resolves, and one that is not there yet.
+    std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+    for (socket, warnings) in [
+        (
+            "loop/sock",
+            serde_json::json!(["control.socket: Too many levels of symbolic links (os error 40)"]),
+        ),
+        ("missing/sock", serde_json::json!([])),
+    ] {
+        fs::write(&file, text(socket)).unwrap();
+        assert_eq!(
+            json(&ssp(&["check", "-c", path, "--json"]))["warnings"],
+            warnings
+        );
+    }
     // Short enough as written, not with the directory it is in.
     let name = "s".repeat(107);
     let len = dir.join(&name).as_os_str().len();

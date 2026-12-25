@@ -296,8 +296,9 @@ fn warnings(checked: config::Checked) -> Vec<String> {
 }
 
 /// Whether `ssp run` would fail over what stands where the control socket
-/// goes. Not what may be otherwise by then: a missing directory, or a socket
-/// in use, that of the server about to be restarted.
+/// goes. Not what may be otherwise by then or for its user: a missing
+/// directory, one not open to this user, or a socket in use, that of the
+/// server about to be restarted.
 pub(crate) fn control_taken(config: &Config) -> Option<String> {
     let path = config.control.as_deref()?;
     let len = path.as_os_str().len();
@@ -309,8 +310,8 @@ pub(crate) fn control_taken(config: &Config) -> Option<String> {
     match std::fs::symlink_metadata(path) {
         Ok(found) if found.file_type().is_socket() => None,
         Ok(_) => Some("control.socket: something that is not a socket is there".to_owned()),
-        Err(e) if e.kind() == ErrorKind::NotADirectory => Some(format!("control.socket: {e}")),
-        Err(_) => None,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => None,
+        Err(e) => Some(format!("control.socket: {e}")),
     }
 }
 
