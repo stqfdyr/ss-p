@@ -15,7 +15,8 @@
 //! A destination is routed when a session first sends to it: an address on
 //! the spot, a domain once looked up. Until then later datagrams to it wait
 //! in a short queue, and go out in order. The session remembers the outcome,
-//! but a failure that may pass only for `RETRY_AFTER`.
+//! but a failure that may pass, or a domain's address that has lost its route,
+//! only for `RETRY_AFTER`.
 
 mod route;
 
@@ -44,7 +45,7 @@ use tokio::{
 use tracing::debug;
 
 use self::route::{
-    MEMO_TARGETS, Memo, Passed, Pending, Route, fits, is_cached, is_known, recall, remember,
+    MEMO_TARGETS, Memo, Passed, Pending, Route, fits, has_failed, is_cached, recall, remember,
     route_domain, route_ip,
 };
 use crate::{
@@ -53,7 +54,7 @@ use crate::{
     proto::{ConnInfo, Transport},
     random,
     state::{Live, State},
-    stats::{Counted, Reject, Rejection, Unreached, add},
+    stats::{Counted, Reject, Rejection, add},
     target::{Target, for_socket, unmap},
     task::AbortOnDrop,
     time::unix_time,
@@ -277,8 +278,7 @@ struct Session {
     outbound: RefCell<Option<Outbound>>,
     /// Destinations waiting on their route, at most `MAX_PENDING_ROUTES`.
     pending: RefCell<Vec<Rc<Pending>>>,
-    /// Latest routing outcomes, newest first: at most `MEMO_TARGETS` addresses
-    /// and as many failures.
+    /// Latest routing outcomes, newest first, at most `MEMO_TARGETS` of a kind.
     memo: RefCell<Vec<Memo>>,
     _counted: Counted,
     created: Instant,
@@ -397,8 +397,9 @@ impl Session {
         if let Some(why) = why {
             relay.state.stats.udp_unreached.add(why.into());
         }
-        let memo = Memo::new(target, routed);
-        let route = memo.route;
+        let mut memos = self.memo.borrow_mut();
+        let memo = remember(&mut memos, Memo::new(target, routed));
+        let route = memo.route.filter(|_| routed.is_ok());
         access!(
             id = self.id,
             peer = %unmap(self.client.get()),
@@ -407,7 +408,7 @@ impl Session {
             error = why.map(display),
             "udp routed"
         );
-        remember(&mut self.memo.borrow_mut(), memo);
+        drop(memos);
         if let Some(route) = route {
             self.send_first(relay, route, payloads);
         }
@@ -680,7 +681,9 @@ fn forward(
         };
         // A failure is logged; only a new destination's is counted.
         let sent = session.send(relay, route, payload);
-        let lost = sent.is_err_and(|e| Unreached::from(&e) == Unreached::NoRoute);
+        let lost = sent.is_err_and(|e| {
+            e.kind() != io::ErrorKind::WouldBlock && !ssp_net::has_route(route.addr)
+        });
         if !known.is_given_up(lost, now) {
             return;
         }
@@ -710,7 +713,7 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
     // Checked before the lookup starts: it runs in its own task, which
     // giving up the route would not cancel.
     let queued = &relay.queued;
-    let again = is_known(&session.memo.borrow(), host, port);
+    let again = has_failed(&session.memo.borrow(), host, port);
     let full = no_room(session, queued, payload.len(), again);
     let dropped = |reason| {
         debug!(
@@ -749,8 +752,8 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
     }
 }
 
-/// Why a destination may not wait for its route, if it may not. One looked up
-/// `again` leaves the last place free: names that keep failing would otherwise
+/// Why a destination may not wait for its route, if it may not. One that failed
+/// before leaves the last place free: names that keep failing would otherwise
 /// hold every place, one lookup after another, and keep new ones out.
 fn no_room(
     session: &Session,

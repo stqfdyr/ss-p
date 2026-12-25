@@ -1228,7 +1228,8 @@ fn udp_replies_in_a_row_let_other_tasks_run() {
         }
         let (mut relayed, mut most) = (0, 0);
         while relayed < REPLIES {
-            client.readable().await.unwrap();
+            let readable = tokio::time::timeout(Duration::from_secs(5), client.readable());
+            readable.await.expect("a reply was lost").unwrap();
             let mut waiting = 0;
             while client.try_recv(&mut [0; 128]).is_ok() {
                 waiting += 1;
