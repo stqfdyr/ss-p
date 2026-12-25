@@ -251,8 +251,8 @@ pub struct TcpConfig {
     pub keepalive_retries: u32,
     /// 0 disables the idle timeout; keepalive still reaps dead peers.
     pub idle_timeout: Span,
-    /// Idle limit once one direction has closed, unless `idle_timeout` is
-    /// shorter; 0 disables.
+    /// Idle limit once one direction has closed; `idle_timeout` still applies
+    /// if it is shorter, or if this is 0.
     pub half_close_timeout: Span,
     /// TCP Fast Open queue on listeners; 0 disables.
     pub fast_open: u32,

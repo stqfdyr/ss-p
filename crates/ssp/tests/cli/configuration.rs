@@ -368,7 +368,7 @@ fn config_compares_with_and_reloads_the_running_server() {
         )
     );
     server.terminate();
-    // A reload with no server: written, then reported, exit 1.
+    // A reload with no server: written, then reported, exit 3.
     fs::write(&file, &text).unwrap();
     let out = run(&["config", "set", "--reload", "log.level", "warn"]);
     assert_eq!(out.status.code(), Some(3));

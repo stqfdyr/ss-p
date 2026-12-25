@@ -188,10 +188,12 @@ fn fits(value: &toml::Value, default: Option<&toml::Value>, path: &str) -> bool 
     known && !nested
 }
 
-/// The path of `key` in the table at `prefix`, empty for the top level.
+/// The path of `key` in the table at `prefix`, empty for the top level. A key
+/// that is not a bare one is quoted: a dot in it leads nowhere.
 fn under(prefix: &str, key: &str) -> String {
+    let key = toml_edit::Key::new(key);
     if prefix.is_empty() {
-        key.to_owned()
+        key.to_string()
     } else {
         format!("{prefix}.{key}")
     }
@@ -506,6 +508,12 @@ mod tests {
         let keys = |changes: Vec<Change>| changes.into_iter().map(|c| c.key).collect::<Vec<_>>();
         // An array is one value, empty or not.
         assert_eq!(keys(diff(&table("a = []\n"), &table("a = [1]\n"))), ["a"]);
+        // A dot within a key is not a step into a table.
+        let dotted = "\"t.a\" = 2\n[t]\na = 1\n";
+        assert_eq!(
+            keys(diff(&table("[t]\na = 1\n"), &table(dotted))),
+            ["\"t.a\""]
+        );
         // An empty table sets nothing.
         assert_eq!(diff(&table("[t]\n"), &table("")), []);
         assert_eq!(keys(diff(&table("[t]\n"), &table("[t]\na = 1\n"))), ["t.a"]);
