@@ -74,11 +74,17 @@ pub(crate) fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> 
                 "exists and is not a socket",
             )));
         }
-        if std::os::unix::net::UnixStream::connect(path).is_ok() {
-            return Err(context(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "another process serves it",
-            )));
+        // Only a refused connection says that nobody serves it: connecting to
+        // a live datagram socket, or without permission, fails otherwise.
+        match std::os::unix::net::UnixStream::connect(path) {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+            Err(e) => return Err(context(e)),
+            Ok(_) => {
+                return Err(context(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another process serves it",
+                )));
+            }
         }
         std::fs::remove_file(path).map_err(context)?;
     }
@@ -418,6 +424,18 @@ mod tests {
         let err = bind(&path).unwrap_err();
         assert!(err.to_string().contains("not a socket"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+    }
+
+    #[test]
+    fn bind_leaves_another_kind_of_socket_alone() {
+        let dir = scratch("datagram");
+        let path = dir.join("control.sock");
+        let theirs = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        bind(&path).unwrap_err();
+        assert!(path.exists());
+        drop(theirs);
+        // Its file outlives it, and nobody is behind it any more.
+        bind(&path).unwrap();
     }
 
     #[test]

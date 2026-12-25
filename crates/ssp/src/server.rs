@@ -281,6 +281,11 @@ impl Running {
             udp,
             control,
         } = ready;
+        // First, so the lines below come out as the new settings say. Also
+        // undoes a level set through the control socket.
+        self.control.set_log_level(config.log.level);
+        logging::apply(&config.log);
+
         let old = self.state.live();
         let resolver = if old.config.dns == config.dns && *old.resolver.servers() == *servers {
             Rc::clone(&old.resolver)
@@ -297,9 +302,6 @@ impl Running {
         if old.config.psk.as_bytes() != config.psk.as_bytes() {
             info!("psk changed: clients still on the old key are refused");
         }
-        // Also undoes a level set through the control socket.
-        self.control.set_log_level(config.log.level);
-        logging::apply(&config.log);
         drop(old);
         let live = Rc::new(Live::new(config, resolver));
         self.state.replace(Rc::clone(&live));
