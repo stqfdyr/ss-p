@@ -56,6 +56,11 @@ fn raise_open_files_limit(config: &Config) -> usize {
     }
 }
 
+/// Descriptors open now, by the server itself if none came in yet.
+fn own_files() -> usize {
+    std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count)
+}
+
 /// Sockets bound for every configured address, before serving starts.
 #[derive(Debug)]
 pub struct Listeners {
@@ -133,7 +138,7 @@ impl Listeners {
         reloads: Reloads,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        let open_files = raise_open_files_limit(&config);
+        let open_files = raise_open_files_limit(&config).saturating_sub(own_files());
         let resolver = Rc::new(Resolver::new(&config.dns, dns::servers(&config.dns)?));
         let live = Rc::new(Live::new(config, resolver));
         let state = Rc::new(State::new(Rc::clone(&live)));

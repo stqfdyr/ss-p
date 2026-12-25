@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::{ErrorKind, Read as _, Write as _},
-    net::{SocketAddr, TcpStream, UdpSocket},
+    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::Path,
     process::Command,
     sync::{
@@ -14,8 +14,8 @@ use std::{
 };
 
 use ss2022::{
-    Address, Method, Psk,
-    client::seal_client_packet,
+    Address, Method, Psk, Salt,
+    client::{RequestSealer, seal_client_packet},
     udp::{HeaderKey, SeparateHeader, SessionKey},
 };
 
@@ -458,52 +458,96 @@ fn run_raises_the_open_files_limit_and_says_when_it_stays_short() {
     }
 }
 
+/// Peers without the key that come back as soon as they are evicted.
+struct Peers {
+    stop: Arc<AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Peers {
+    fn start(port: u16, count: usize) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads = (0..count)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+                            continue;
+                        };
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                        let _ = stream.write_all(b"x");
+                        while !stop.load(Ordering::Relaxed)
+                            && stream.read(&mut [0]).is_err_and(|e| {
+                                matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                            })
+                        {}
+                    }
+                })
+            })
+            .collect();
+        Self { stop, threads }
+    }
+
+    fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for thread in self.threads {
+            thread.join().unwrap();
+        }
+    }
+}
+
+/// A connection through the server at `port` to `target`, both ends of it.
+/// `id` makes its salt.
+fn open_connection(port: u16, id: u8, target: &TcpListener) -> [TcpStream; 2] {
+    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
+    let addr = Address::Ip(target.local_addr().unwrap());
+    let mut request = Vec::new();
+    RequestSealer::new(&psk, Salt::new(&[id; 16]))
+        .seal_head(&addr, 0, b"x", now(), &mut request)
+        .unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.write_all(&request).unwrap();
+    [stream, target.accept().unwrap().0]
+}
+
 /// Peers without the key take every descriptor long before the connection
-/// limit: they must still make way for a user.
+/// limit: they must still make way for a user, the last there is room for too.
 #[test]
 fn unauthenticated_connections_make_way_when_descriptors_run_out() {
     let dir = scratch("open-files-taken");
     let file = dir.join("config.toml");
-    let port = free_port();
-    fs::write(&file, config(port, "warn", "")).unwrap();
-    let (log, _) = log_file(&dir);
-    let mut server = Server::start_with_open_files(&file, &log, 48, 48);
-    server.wait_until("the control socket", || dir.join("control.sock").exists());
-    // Peers that come back as soon as they are evicted.
-    let stop = Arc::new(AtomicBool::new(false));
-    let peers: Vec<_> = (0..60)
-        .map(|_| {
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
-                        continue;
-                    };
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-                    let _ = stream.write_all(b"x");
-                    while !stop.load(Ordering::Relaxed)
-                        && stream.read(&mut [0]).is_err_and(|e| {
-                            matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-                        })
-                    {}
-                }
-            })
-        })
-        .collect();
-    let dns = dns_responder().to_string();
     let path = file.to_str().unwrap();
+    let dns = dns_responder().to_string();
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
     // Over TCP and UDP: descriptors are left for the destinations of both.
-    let failed: Vec<_> = (0..10)
-        .map(|_| ssp(&["probe", "-c", path, "--target", &dns]))
-        .filter(|out| !out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .collect();
-    stop.store(true, Ordering::Relaxed);
-    for peer in peers {
-        peer.join().unwrap();
+    for (limit, users, protocol) in [(48, 0, None), (64, 22, Some("--tcp"))] {
+        let port = free_port();
+        fs::write(&file, config(port, "warn", "")).unwrap();
+        let (log, _) = log_file(&dir);
+        let mut server = Server::start_with_open_files(&file, &log, limit, limit);
+        server.wait_until("the control socket", || dir.join("control.sock").exists());
+        let users: Vec<_> = (0..users)
+            .map(|id| open_connection(port, id, &target))
+            .collect();
+        let peers = Peers::start(port, 60);
+        let failed: Vec<_> = (0..10)
+            .map(|_| {
+                let probe = ["probe", "-c", path, "--target", &dns];
+                ssp(&Vec::from_iter(probe.into_iter().chain(protocol)))
+            })
+            .filter(|out| !out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .collect();
+        peers.stop();
+        drop(users);
+        assert!(
+            failed.is_empty(),
+            "{limit}: {failed:?}: {}",
+            server.read_log()
+        );
+        server.terminate();
     }
-    assert!(failed.is_empty(), "{failed:?}: {}", server.read_log());
-    server.terminate();
 }
 
 /// A session outlives its outbound socket by a minute or so: what counts
