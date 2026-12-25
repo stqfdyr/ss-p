@@ -158,8 +158,8 @@ jobs:
     name: Fuzz
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
-    # The weekly run is 10 targets x 600 s, 4 at a time whatever the runner
-    # has (2 cores on a private repository): 3 rounds of 10 minutes, plus a
+    # The weekly run is 6 targets x 600 s, 4 at a time whatever the runner
+    # has (2 cores on a private repository): 2 rounds of 10 minutes, plus a
     # sanitizer build of up to 5 minutes and a corpus merge after each target.
     timeout-minutes: 50
     steps:
