@@ -90,7 +90,8 @@ pub(super) async fn relay(
     record.remote = remote.peer_addr().ok().map(unmap);
     ssp_net::configure_tcp(&remote, &live.tcp_options)?;
     // Until the upload finishes, however the relay ends the destination sees
-    // RST: a FIN would pass off what it got as the whole.
+    // RST: a FIN would pass off what it got as the whole. The cost is what
+    // the kernel has yet to send it.
     let _ = ssp_net::set_linger_zero(&remote);
     let flow = Flow::new(&state.stats, record.conn);
     let psk = &live.config.psk;
