@@ -1,23 +1,21 @@
 //! UDP: sessions keyed by client session ID (SIP022 3.2).
 //!
 //! Each client session gets its own server session ID and one outbound
-//! socket. A packet only touches session state (replay window, last client
-//! address, creation of the session itself) after it fully validated
-//! (SIP022 3.2.4). Sessions are server-wide: a packet replayed to another
-//! listen address meets the same replay window, and replies leave through
-//! the listener the client last sent to. Two timeouts apply: the outbound
-//! socket closes after the protocol's idle timeout, while the session and
-//! its replay window stay at least 61 seconds after the last client packet.
-//! At `max_udp_sessions` a new session evicts the one whose client has been
-//! silent longest, once that silence reaches those 61 seconds: replies alone,
+//! socket. A packet touches session state (replay window, client address,
+//! the session's creation) only once it fully validated (SIP022 3.2.4).
+//! Sessions are server-wide: a packet replayed to another listen address
+//! meets the same replay window, and replies leave through the listener the
+//! client last sent to. The outbound socket closes after the protocol's idle
+//! timeout; the session and its replay window stay for `SESSION_KEEP` after
+//! the last client packet. At `max_udp_sessions` a new session evicts the
+//! one whose client has been silent longest, if for that long: replies,
 //! which anyone can send to an outbound port, never hold a slot against a
 //! new client.
 //!
 //! A destination is routed when a session first sends to it: an address on
-//! the spot, a domain once looked up. While the lookup runs, later datagrams
-//! to the destination wait in a short queue and go out in order once its
-//! address is known. The session remembers the outcome, but a failure that may
-//! pass just for `RETRY_AFTER`: then the next datagram asks again.
+//! the spot, a domain once looked up. Until then later datagrams to it wait
+//! in a short queue, and go out in order. The session remembers the outcome,
+//! but a failure that may pass only for `RETRY_AFTER`.
 
 mod route;
 
@@ -35,8 +33,8 @@ use ss2022::{
     Address, MAX_TIME_DIFF, TAG_LEN,
     replay::PacketWindow,
     udp::{
-        SeparateHeader, ServerPacketHeader, SessionKey, open_client_packet, open_separate_header,
-        seal_server_packet, server_prefix_len,
+        ClientPacket, SeparateHeader, ServerPacketHeader, SessionKey, open_client_packet,
+        open_separate_header, seal_server_packet, server_prefix_len,
     },
 };
 use tokio::{
@@ -54,7 +52,7 @@ use crate::{
     proto::{ConnInfo, Transport},
     random,
     state::{Live, State},
-    stats::{Counted, Reject, Rejection, Stats, add},
+    stats::{Counted, Reject, Rejection, add},
     target::{Target, for_socket, unmap},
     task::AbortOnDrop,
     time::unix_time,
@@ -358,18 +356,47 @@ impl Session {
         stays
     }
 
-    /// Logs what routing `target` came to, counts a failure and remembers
-    /// the outcome.
-    fn settled(
+    /// Checks a further packet against the window and opens it; only one that
+    /// validates is recorded.
+    fn open<'a>(
         &self,
-        stats: &Stats,
+        header: &SeparateHeader,
+        packet: &'a mut [u8],
+        wall: u64,
+    ) -> Result<ClientPacket<'a>, Rejection> {
+        if !self.window.borrow().check(header.packet_id) {
+            return Err(Reject::Replay.into());
+        }
+        let request = open_client_packet(&self.key, packet, wall)?;
+        if !self.window.borrow_mut().commit(header.packet_id) {
+            return Err(Reject::Replay.into());
+        }
+        Ok(request)
+    }
+
+    /// Replies go to where the last valid packet came from (SIP022 3.2.4).
+    fn heard(&self, arrival: &Arrival<'_>) {
+        self.client.set(arrival.from);
+        self.last_seen.set(arrival.now);
+        let mut listener = self.listener.borrow_mut();
+        if !std::ptr::eq(listener.as_ptr(), Rc::as_ptr(arrival.listener)) {
+            *listener = Rc::downgrade(arrival.listener);
+        }
+    }
+
+    /// Logs what routing `target` came to, counts a failure, remembers the
+    /// outcome and sends the datagrams that waited for it.
+    fn settled<'a>(
+        self: &Rc<Self>,
+        relay: &Rc<Relay>,
         target: Target,
         routed: &Result<Route, Passed>,
-    ) -> Option<Route> {
+        payloads: impl IntoIterator<Item = &'a [u8]>,
+    ) {
         self.routed.set(self.routed.get() + 1);
         let why = routed.as_ref().err().map(Passed::why);
         if let Some(why) = why {
-            stats.udp_unreached.add(why.into());
+            relay.state.stats.udp_unreached.add(why.into());
         }
         let memo = Memo::new(target, routed);
         let route = memo.route;
@@ -382,12 +409,14 @@ impl Session {
             "udp routed"
         );
         remember(&mut self.memo.borrow_mut(), memo);
-        route
+        if let Some(route) = route {
+            self.send_first(relay, route, payloads);
+        }
     }
 
-    /// Sends the datagrams that asked for a route just found. If any fails,
-    /// the destination counts as unreached once, as when routing fails; a
-    /// full send buffer says nothing about the destination.
+    /// Sends the datagrams that waited for a route. If any fails, the
+    /// destination counts as unreached once, as when routing fails; a full
+    /// send buffer says nothing about the destination.
     fn send_first<'a>(
         self: &Rc<Self>,
         relay: &Rc<Relay>,
@@ -607,31 +636,21 @@ fn handle(
     let live = relay.state.live();
     let (wall, now) = clocks();
     let header = open_separate_header(&live.header_key, packet)?;
+    let arrival = Arrival {
+        listener,
+        from,
+        now,
+    };
     let existing = relay.sessions.borrow().get(&header.session_id).cloned();
     let (session, request) = if let Some(session) = existing {
-        if !session.window.borrow().check(header.packet_id) {
-            return Err(Reject::Replay.into());
-        }
-        let request = open_client_packet(&session.key, packet, wall)?;
-        if !session.window.borrow_mut().commit(header.packet_id) {
-            return Err(Reject::Replay.into());
-        }
+        let request = session.open(&header, packet, wall)?;
+        session.heard(&arrival);
         (session, request)
     } else {
         let key = SessionKey::new(&live.config.psk, header.session_id);
         let request = open_client_packet(&key, packet, wall)?;
-        let arrival = Arrival {
-            listener,
-            from,
-            now,
-        };
         (relay.admit(&live, &header, key, &arrival)?, request)
     };
-    session.client.set(from);
-    if !std::ptr::eq(session.listener.borrow().as_ptr(), Rc::as_ptr(listener)) {
-        *session.listener.borrow_mut() = Rc::downgrade(listener);
-    }
-    session.last_seen.set(now);
     forward(relay, &session, &request.target, request.payload, now);
     Ok(())
 }
@@ -643,6 +662,7 @@ struct Arrival<'a> {
     now: Instant,
 }
 
+/// Sends a datagram where its destination is known to be, or routes it.
 fn forward(
     relay: &Rc<Relay>,
     session: &Rc<Session>,
@@ -657,17 +677,19 @@ fn forward(
         }
         return;
     }
-    let (host, port) = match *target {
+    match *target {
         Address::Ip(addr) => {
             let addr = unmap(addr);
             let routed = route_ip(&relay.state.live(), addr, relay.dual_stack);
-            if let Some(route) = session.settled(&relay.state.stats, Target::Ip(addr), &routed) {
-                session.send_first(relay, route, [payload]);
-            }
-            return;
+            session.settled(relay, Target::Ip(addr), &routed, [payload]);
         }
-        Address::Domain(host, port) => (host, port),
-    };
+        Address::Domain(host, port) => look_up(relay, session, host, port, payload),
+    }
+}
+
+/// Queues a datagram for a domain being looked up, starting the lookup with
+/// the first.
+fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payload: &[u8]) {
     if let Some(pending) = session
         .pending
         .borrow()
@@ -681,7 +703,12 @@ fn forward(
     // giving up the route would not cancel.
     let queued = &relay.queued;
     if let Some(full) = no_room(session, queued, payload.len()) {
-        debug!(id = session.id, %target, reason = full, "udp destination dropped");
+        debug!(
+            id = session.id,
+            target = %format_args!("{host}:{port}"),
+            reason = full,
+            "udp destination dropped"
+        );
         return;
     }
     let pending = Rc::new(Pending::new(host, port, payload, Rc::clone(queued)));
@@ -727,10 +754,9 @@ async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) 
         .borrow_mut()
         .retain(|p| !Rc::ptr_eq(p, &pending));
     let target = Target::Domain(host.clone(), port);
-    if let Some(route) = session.settled(&relay.state.stats, target, &routed) {
-        let queue = pending.queue.borrow();
-        session.send_first(&relay, route, queue.packets.iter().map(|p| &**p));
-    }
+    let queue = pending.queue.borrow();
+    let waited = queue.packets.iter().map(|p| &**p);
+    session.settled(&relay, target, &routed, waited);
 }
 
 /// Whether outbound sockets can be dual-stack: false on a host without IPv6.
@@ -797,7 +823,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn limits_are_what_the_docs_say() {
+    fn a_reply_carries_up_to_65437_bytes() {
         // 65 507 bytes less the 54-byte prefix of a reply from IPv6, less the tag.
         assert_eq!(REPLY_PREFIX_MAX, 54);
         assert_eq!(MAX_REPLY_PAYLOAD, 65_437);

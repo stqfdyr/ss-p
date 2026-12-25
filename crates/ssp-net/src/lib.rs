@@ -181,15 +181,13 @@ pub fn raise_open_files_limit() -> io::Result<u64> {
 /// `CLOCK_MONOTONIC` in microseconds, the clock of systemd's `MONOTONIC_USEC=`.
 #[must_use]
 pub fn monotonic_usec() -> u64 {
-    let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: `ts` points to writable memory for one timespec, which
-    // clock_gettime fills completely on success; it is read only then.
-    let ts = unsafe {
-        if libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) != 0 {
-            return 0;
-        }
-        ts.assume_init()
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
     };
+    // SAFETY: `ts` is a valid timespec, which the kernel overwrites. It does
+    // not fail for this clock.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
     let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
     let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
     secs * 1_000_000 + nanos / 1000
@@ -224,20 +222,19 @@ fn synchronized(max_error_us: libc::c_long) -> bool {
     max_error_us < MAX_ERROR_LIMIT_US
 }
 
-/// A TCP congestion control algorithm by name, as `TCP_CONGESTION` reports it.
+/// A TCP congestion control algorithm by name, as `TCP_CONGESTION` reports it:
+/// the name, then zeros.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Congestion {
-    /// The name, then zeros.
-    name: [u8; CA_NAME_MAX],
-    len: u8,
-}
+pub struct Congestion([u8; CA_NAME_MAX]);
 
 impl Congestion {
     /// The name, such as `bbr` or `cubic`.
     #[must_use]
     pub fn as_str(&self) -> &str {
         // Checked to be UTF-8 when read.
-        std::str::from_utf8(&self.name[..usize::from(self.len)]).unwrap_or_default()
+        std::str::from_utf8(&self.0)
+            .unwrap_or_default()
+            .trim_end_matches('\0')
     }
 }
 
@@ -258,20 +255,17 @@ impl std::fmt::Display for Congestion {
 pub fn tcp_congestion(stream: &impl AsFd) -> io::Result<Congestion> {
     let read = SockRef::from(stream).tcp_congestion()?;
     // The kernel pads the name with NULs up to the length asked for.
-    let read = &read[..read.len().min(CA_NAME_MAX)];
-    let end = read.iter().position(|&b| b == 0).unwrap_or(read.len());
     let mut name = [0u8; CA_NAME_MAX];
-    name[..end].copy_from_slice(&read[..end]);
-    if std::str::from_utf8(&name[..end]).is_err() {
+    for (to, &byte) in name.iter_mut().zip(read.iter().take_while(|&&b| b != 0)) {
+        *to = byte;
+    }
+    if std::str::from_utf8(&name).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "congestion control name not in UTF-8",
         ));
     }
-    Ok(Congestion {
-        name,
-        len: u8::try_from(end).unwrap_or(0),
-    })
+    Ok(Congestion(name))
 }
 
 /// Makes the next close send RST instead of FIN, whatever is left unread
@@ -453,8 +447,7 @@ mod tests {
         let reno = tcp_congestion(&client).unwrap();
         assert_eq!(reno.as_str(), "reno");
         assert_eq!(reno.to_string(), "reno");
-        assert_eq!(reno.len, 4);
-        assert!(reno.name[4..].iter().all(|&b| b == 0));
+        assert_eq!(reno.0, *b"reno\0\0\0\0\0\0\0\0\0\0\0\0");
         let udp = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
         assert!(tcp_congestion(&udp).is_err());
     }

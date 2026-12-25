@@ -645,16 +645,12 @@ fn salts_and_session_ids_differ_per_connection() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let psk = psk();
         let key = HeaderKey::new(&psk);
-        let mut buf = vec![0u8; 2048];
         let mut sessions = Vec::new();
         for client_session in [31, 32] {
             let packet = client_packet(client_session, 0, udp_target, b"x");
             socket.send_to(&packet, server.udp).await.unwrap();
-            let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
-            let reply = open_server_packet(&key, &psk, &mut buf[..n], now()).unwrap();
+            let (mut reply, _) = receive(&socket).await;
+            let reply = open_server_packet(&key, &psk, &mut reply, now()).unwrap();
             sessions.push(reply.separate.session_id);
         }
         assert_ne!(sessions[0], sessions[1]);
@@ -750,6 +746,43 @@ fn client_packet_to(session: u64, packet_id: u64, target: &Address<'_>, payload:
     )
 }
 
+/// Opens a reply from the server and returns its source and payload.
+fn open_reply(packet: &mut [u8]) -> (Address<'_>, &[u8]) {
+    let psk = psk();
+    let reply = open_server_packet(&HeaderKey::new(&psk), &psk, packet, now()).unwrap();
+    (reply.source, reply.payload)
+}
+
+/// The next datagram at `socket` within `wait`, and its sender.
+async fn receive_within(socket: &UdpSocket, wait: Duration) -> Option<(Vec<u8>, SocketAddr)> {
+    let mut buf = vec![0u8; 70_000];
+    let (n, from) = timeout(wait, socket.recv_from(&mut buf))
+        .await
+        .ok()?
+        .unwrap();
+    buf.truncate(n);
+    Some((buf, from))
+}
+
+/// The next datagram at `socket` and its sender.
+async fn receive(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    let received = receive_within(socket, Duration::from_secs(3)).await;
+    received.expect("a datagram within 3 s")
+}
+
+/// Asserts nothing reaches `socket` for 300 ms.
+async fn stays_silent(socket: &UdpSocket) {
+    let received = receive_within(socket, Duration::from_millis(300)).await;
+    assert!(received.is_none(), "{received:?}");
+}
+
+/// Whether `packet` gets a reply from `server` within 500 ms.
+async fn answered(socket: &UdpSocket, server: SocketAddr, packet: &[u8]) -> bool {
+    socket.send_to(packet, server).await.unwrap();
+    let reply = receive_within(socket, Duration::from_millis(500)).await;
+    reply.is_some()
+}
+
 #[test]
 fn udp_relays_and_rejects_replays() {
     run(async || {
@@ -758,17 +791,13 @@ fn udp_relays_and_rejects_replays() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let psk = psk();
         let key = HeaderKey::new(&psk);
-        let mut buf = vec![0u8; 2048];
         let mut server_session = None;
         for id in 0..3u64 {
             let payload = format!("packet {id}");
             let packet = client_packet(7, id, echo, payload.as_bytes());
             socket.send_to(&packet, server.udp).await.unwrap();
-            let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
-            let reply = open_server_packet(&key, &psk, &mut buf[..n], now()).unwrap();
+            let (mut reply, _) = receive(&socket).await;
+            let reply = open_server_packet(&key, &psk, &mut reply, now()).unwrap();
             assert_eq!(reply.client_session_id, 7);
             assert_eq!(reply.payload, payload.as_bytes());
             assert_eq!(reply.source, Address::Ip(echo));
@@ -781,11 +810,7 @@ fn udp_relays_and_rejects_replays() {
         // Replaying packet 1 gets no answer.
         let replay = client_packet(7, 1, echo, b"packet 1");
         socket.send_to(&replay, server.udp).await.unwrap();
-        assert!(
-            timeout(Duration::from_millis(300), socket.recv(&mut buf))
-                .await
-                .is_err()
-        );
+        stays_silent(&socket).await;
     });
 }
 
@@ -796,16 +821,12 @@ fn udp_relays_empty_datagrams() {
         let server = start();
         let echo = udp_echo().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = vec![0u8; 2048];
         socket
             .send_to(&client_packet(80, 0, echo, b""), server.udp)
             .await
             .unwrap();
-        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(open_reply(&mut buf[..n]), (Address::Ip(echo), &b""[..]));
+        let (mut reply, _) = receive(&socket).await;
+        assert_eq!(open_reply(&mut reply), (Address::Ip(echo), &b""[..]));
     });
 }
 
@@ -818,24 +839,13 @@ fn udp_relays_to_ipv6_destinations() {
         };
         let server = start();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = vec![0u8; 2048];
         socket
             .send_to(&client_packet(91, 0, echo, b"v6"), server.udp)
             .await
             .unwrap();
-        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(open_reply(&mut buf[..n]), (Address::Ip(echo), &b"v6"[..]));
+        let (mut reply, _) = receive(&socket).await;
+        assert_eq!(open_reply(&mut reply), (Address::Ip(echo), &b"v6"[..]));
     });
-}
-
-/// Opens a reply from the server and returns its source and payload.
-fn open_reply(buf: &mut [u8]) -> (Address<'_>, &[u8]) {
-    let psk = psk();
-    let reply = open_server_packet(&HeaderKey::new(&psk), &psk, buf, now()).unwrap();
-    (reply.source, reply.payload)
 }
 
 #[test]
@@ -852,14 +862,10 @@ fn udp_routes_many_new_destinations_at_once() {
             let packet = client_packet(51, id as u64, *echo, b"x");
             socket.send_to(&packet, server.udp).await.unwrap();
         }
-        let mut buf = vec![0u8; 2048];
         let mut sources = Vec::new();
         for _ in &echoes {
-            let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
-            let (Address::Ip(source), _) = open_reply(&mut buf[..n]) else {
+            let (mut reply, _) = receive(&socket).await;
+            let (Address::Ip(source), _) = open_reply(&mut reply) else {
                 panic!("reply from a domain");
             };
             sources.push(source);
@@ -876,23 +882,15 @@ fn udp_drops_oversized_replies_whole() {
         let server = start();
         let echo = udp_echo().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = vec![0u8; 70_000];
         // One byte more than a reply can carry: dropped, not cut short.
         let packet = client_packet(52, 0, echo, &vec![1; 65_438]);
         socket.send_to(&packet, server.udp).await.unwrap();
-        assert!(
-            timeout(Duration::from_millis(300), socket.recv(&mut buf))
-                .await
-                .is_err()
-        );
+        stays_silent(&socket).await;
         // The longest that fits comes back whole.
         let packet = client_packet(52, 1, echo, &vec![2; 65_437]);
         socket.send_to(&packet, server.udp).await.unwrap();
-        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(open_reply(&mut buf[..n]).1, vec![2; 65_437]);
+        let (mut reply, _) = receive(&socket).await;
+        assert_eq!(open_reply(&mut reply).1, vec![2; 65_437]);
     });
 }
 
@@ -937,7 +935,6 @@ fn udp_route_outlives_its_outbound_closing_meanwhile() {
         let server = start_with(dns, &extra);
         let echo = udp_echo().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = vec![0u8; 2048];
         // The first sweep runs 5 s after the start; an outbound socket last
         // used at 3.2 s is past its 1 s timeout then.
         tokio::time::sleep_until(started + Duration::from_millis(3200)).await;
@@ -945,10 +942,7 @@ fn udp_route_outlives_its_outbound_closing_meanwhile() {
             .send_to(&client_packet(53, 0, echo, b"ip"), server.udp)
             .await
             .unwrap();
-        timeout(Duration::from_secs(1), socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        receive(&socket).await;
         // A new destination at 4.5 s: its lookup (0.8 s) spans that sweep.
         tokio::time::sleep_until(started + Duration::from_millis(4500)).await;
         let target = Address::Domain("echo.test", echo.port());
@@ -957,11 +951,9 @@ fn udp_route_outlives_its_outbound_closing_meanwhile() {
                 .send_to(&client_packet_to(53, id, &target, b"name"), server.udp)
                 .await
                 .unwrap();
-            let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-                .await
-                .expect("the queued packet and the next one both go out")
-                .unwrap();
-            assert_eq!(open_reply(&mut buf[..n]).1, b"name");
+            // The queued packet and the next one both go out.
+            let (mut reply, _) = receive(&socket).await;
+            assert_eq!(open_reply(&mut reply).1, b"name");
         }
     });
 }
@@ -973,7 +965,6 @@ fn udp_holds_up_to_four_waiting_destinations() {
         let server = start_with(dns, OPEN);
         let echo = udp_echo().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = vec![0u8; 2048];
         let send_to = async |id: u64, target: &Address<'_>| {
             let packet = client_packet_to(57, id, target, b"x");
             socket.send_to(&packet, server.udp).await.unwrap();
@@ -987,17 +978,12 @@ fn udp_holds_up_to_four_waiting_destinations() {
         send_to(5, &Address::Ip(echo)).await;
         send_to(6, &Address::Domain("e.test", echo.port())).await;
         let started = tokio::time::Instant::now();
-        let n = timeout(Duration::from_secs(3), socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(open_reply(&mut buf[..n]).0, Address::Ip(echo));
+        let (mut reply, _) = receive(&socket).await;
+        assert_eq!(open_reply(&mut reply).0, Address::Ip(echo));
         assert!(started.elapsed() < Duration::from_millis(800));
         let mut answered = 0;
-        while timeout(Duration::from_secs(3), socket.recv(&mut buf))
-            .await
-            .is_ok()
-        {
+        let wait = Duration::from_secs(3);
+        while receive_within(&socket, wait).await.is_some() {
             answered += 1;
         }
         assert_eq!(answered, 4, "a.test to d.test, not e.test");
@@ -1035,13 +1021,8 @@ fn udp_queues_for_a_waiting_domain_by_port() {
             let packet = client_packet_to(78, packet_id, &target, payload);
             client.send_to(&packet, server.udp).await.unwrap();
         }
-        let mut buf = [0u8; 64];
         for (remote, payload) in [(0, b"a1"), (0, b"a2"), (1, b"b1")] {
-            let n = timeout(Duration::from_secs(3), remotes[remote].recv(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(&buf[..n], payload);
+            assert_eq!(receive(&remotes[remote]).await.0, payload);
         }
     });
 }
@@ -1069,12 +1050,8 @@ fn udp_session_ended_while_its_route_waits_sends_nothing() {
         tokio::task::yield_now().await;
         server.reload(&config(&[&a, &b])).await.unwrap();
         // Once the lookup answers, the ended session sends nothing.
-        let mut buf = [0u8; 64];
-        assert!(
-            timeout(Duration::from_secs(2), sink.recv(&mut buf))
-                .await
-                .is_err()
-        );
+        let late = receive_within(&sink, Duration::from_secs(2)).await;
+        assert!(late.is_none(), "{late:?}");
     });
 }
 
@@ -1091,14 +1068,13 @@ fn udp_session_closed_while_a_route_waits_is_gone_at_once() {
         let server = start_with(dns, &extra);
         let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = [0u8; 2048];
         // One destination is being talked to, another waits on its lookup.
         let target = Address::Ip(remote.local_addr().unwrap());
         client
             .send_to(&client_packet_to(76, 0, &target, b"hi"), server.udp)
             .await
             .unwrap();
-        let (_, outbound) = remote.recv_from(&mut buf).await.unwrap();
+        let (_, outbound) = receive(&remote).await;
         let waiting = Address::Domain("x.test", 9);
         client
             .send_to(&client_packet_to(76, 1, &waiting, b"hi"), server.udp)
@@ -1124,8 +1100,7 @@ fn udp_session_closed_while_a_route_waits_is_gone_at_once() {
         assert_eq!(close(id).await.unknown, [id]);
         // Nor is its outbound socket there to relay a reply.
         let _ = remote.send_to(b"late", outbound).await;
-        let reply = timeout(Duration::from_millis(200), client.recv(&mut buf)).await;
-        assert!(reply.is_err(), "{reply:?}");
+        stays_silent(&client).await;
     });
 }
 
@@ -1141,15 +1116,9 @@ fn udp_asks_again_after_a_lookup_that_failed_for_now() {
             let echo = udp_echo().await;
             let target = Address::Domain("echo.test", echo.port());
             let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let mut buf = [0u8; 2048];
-            let mut answered = async |packet_id| {
-                client
-                    .send_to(&client_packet_to(77, packet_id, &target, b"x"), server.udp)
-                    .await
-                    .unwrap();
-                timeout(Duration::from_millis(500), client.recv(&mut buf))
-                    .await
-                    .is_ok()
+            let answered = async |id| {
+                let packet = client_packet_to(77, id, &target, b"x");
+                answered(&client, server.udp, &packet).await
             };
             assert!(!answered(0).await);
             let asked = queries.get();
@@ -1173,17 +1142,13 @@ fn udp_passes_over_an_address_without_a_route() {
         let echo = udp_echo().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = Address::Domain("echo.test", echo.port());
-        let mut buf = vec![0u8; 2048];
         socket
             .send_to(&client_packet_to(79, 0, &target, b"x"), server.udp)
             .await
             .unwrap();
         // The preferred family's address cannot be sent to; the other's can.
-        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(open_reply(&mut buf[..n]), (Address::Ip(echo), &b"x"[..]));
+        let (mut reply, _) = receive(&socket).await;
+        assert_eq!(open_reply(&mut reply), (Address::Ip(echo), &b"x"[..]));
     });
 }
 
@@ -1194,13 +1159,8 @@ fn udp_session_limit_evicts_across_listeners() {
         let server = start_two_listeners(1, NO_DNS.parse().unwrap());
         let (a, b) = (server.udps[0], server.udps[1]);
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = vec![0u8; 2048];
-        let mut answered = async |listener: SocketAddr, session: u64, id: u64| {
-            let packet = client_packet(session, id, echo, b"x");
-            socket.send_to(&packet, listener).await.unwrap();
-            timeout(Duration::from_millis(500), socket.recv(&mut buf))
-                .await
-                .is_ok()
+        let answered = async |listener, session, id| {
+            answered(&socket, listener, &client_packet(session, id, echo, b"x")).await
         };
         let first = tokio::time::Instant::now();
         assert!(answered(a, 71, 0).await);
@@ -1221,31 +1181,20 @@ fn udp_sessions_span_listeners() {
         let server = start_two_listeners(16, NO_DNS.parse().unwrap());
         let (a, b) = (server.udps[0], server.udps[1]);
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = vec![0u8; 2048];
         let packet = client_packet(73, 0, echo, b"x");
         socket.send_to(&packet, a).await.unwrap();
-        let (_, from) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, from) = receive(&socket).await;
         assert_eq!(from, a);
         // The same packet replayed to the other listener meets the same window.
         socket.send_to(&packet, b).await.unwrap();
-        assert!(
-            timeout(Duration::from_millis(300), socket.recv(&mut buf))
-                .await
-                .is_err()
-        );
+        stays_silent(&socket).await;
         // A client moving to the other listener gets its replies from there.
         socket
             .send_to(&client_packet(73, 1, echo, b"y"), b)
             .await
             .unwrap();
-        let (n, from) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!((from, open_reply(&mut buf[..n]).1), (b, &b"y"[..]));
+        let (mut reply, from) = receive(&socket).await;
+        assert_eq!((from, open_reply(&mut reply).1), (b, &b"y"[..]));
 
         // Closing that listener ends the session, releasing the socket so
         // the address can come back, but keeps its window.
@@ -1262,20 +1211,13 @@ fn udp_sessions_span_listeners() {
             .send_to(&client_packet(73, 1, echo, b"y"), a)
             .await
             .unwrap();
-        assert!(
-            timeout(Duration::from_millis(300), socket.recv(&mut buf))
-                .await
-                .is_err()
-        );
+        stays_silent(&socket).await;
         socket
             .send_to(&client_packet(73, 2, echo, b"z"), a)
             .await
             .unwrap();
-        let (n, from) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!((from, open_reply(&mut buf[..n]).1), (a, &b"z"[..]));
+        let (mut reply, from) = receive(&socket).await;
+        assert_eq!((from, open_reply(&mut reply).1), (a, &b"z"[..]));
     });
 }
 
@@ -1288,27 +1230,16 @@ fn udp_outbound_closes_once_idle() {
         );
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = vec![0u8; 2048];
         let packet = client_packet(54, 0, target.local_addr().unwrap(), b"hi");
         client.send_to(&packet, server.udp).await.unwrap();
-        let (_, outbound) = timeout(Duration::from_secs(1), target.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, outbound) = receive(&target).await;
         target.send_to(b"early", outbound).await.unwrap();
-        let n = timeout(Duration::from_secs(1), client.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(open_reply(&mut buf[..n]).1, b"early");
+        let (mut reply, _) = receive(&client).await;
+        assert_eq!(open_reply(&mut reply).1, b"early");
         // Idle past 1 s when the sweep runs at 5 s: the socket is gone.
         tokio::time::sleep(Duration::from_secs(6)).await;
         target.send_to(b"late", outbound).await.unwrap();
-        assert!(
-            timeout(Duration::from_secs(1), client.recv(&mut buf))
-                .await
-                .is_err()
-        );
+        stays_silent(&client).await;
     });
 }
 
@@ -1334,13 +1265,8 @@ fn udp_session_limit_evicts_only_silent_clients() {
             )
         };
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = vec![0u8; 2048];
-        let mut answered = async |session: u64, id: u64| {
-            let packet = client_packet(session, id, echo, b"x");
-            socket.send_to(&packet, server.udp).await.unwrap();
-            timeout(Duration::from_millis(500), socket.recv(&mut buf))
-                .await
-                .is_ok()
+        let answered = async |session, id| {
+            answered(&socket, server.udp, &client_packet(session, id, echo, b"x")).await
         };
         assert!(answered(61, 0).await);
         // While its client is recent the one session holds its slot. A
@@ -1373,13 +1299,8 @@ fn a_reload_that_lowers_the_session_limit_evicts_down_to_it() {
         };
         let server = start_config(&config(3));
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = vec![0u8; 2048];
-        let mut answered = async |session: u64| {
-            let packet = client_packet(session, 0, echo, b"x");
-            socket.send_to(&packet, server.udp).await.unwrap();
-            timeout(Duration::from_millis(500), socket.recv(&mut buf))
-                .await
-                .is_ok()
+        let answered = async |session| {
+            answered(&socket, server.udp, &client_packet(session, 0, echo, b"x")).await
         };
         for session in [81, 82, 83] {
             assert!(answered(session).await);
@@ -1509,14 +1430,8 @@ fn domains_resolve_through_the_cache() {
             b"ping",
         );
         socket.send_to(&packet, server.udp).await.unwrap();
-        let mut buf = vec![0u8; 2048];
-        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let psk = psk();
-        let reply = open_server_packet(&HeaderKey::new(&psk), &psk, &mut buf[..n], now()).unwrap();
-        assert_eq!(reply.payload, b"ping");
+        let (mut reply, _) = receive(&socket).await;
+        assert_eq!(open_reply(&mut reply).1, b"ping");
         assert_eq!(queries.get(), 2);
 
         // An unknown name fails the connection without hanging.
@@ -1695,9 +1610,15 @@ impl std::io::Write for Written {
 impl Written {
     /// Logs into what it returns, on this thread, until the guard goes.
     fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        Self::capture_up_to(tracing::Level::INFO)
+    }
+
+    /// Access records are at debug here: only the binary turns them on.
+    fn capture_up_to(level: tracing::Level) -> (Self, tracing::subscriber::DefaultGuard) {
         let written = Self::default();
         let writer = written.clone();
         let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
@@ -1716,6 +1637,38 @@ impl Written {
     fn stats_lines(&self) -> Vec<String> {
         self.lines(" stats ")
     }
+}
+
+/// A session closed by hand or by the server stopping is covered with the
+/// binary.
+#[test]
+fn udp_records_say_why_a_session_ended() {
+    let (written, _default) = Written::capture_up_to(tracing::Level::DEBUG);
+    run_paused(async || {
+        let echo = udp_echo().await;
+        let server = start_two_listeners(1, NO_DNS.parse().unwrap());
+        let (a, b) = (server.udps[0], server.udps[1]);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let opens = async |listener, session| {
+            let packet = client_packet(session, 0, echo, b"x");
+            assert!(answered(&socket, listener, &packet).await);
+        };
+        opens(a, 92).await;
+        // Its client silent for 61 s, it gives way to a new session.
+        tokio::time::sleep(Duration::from_secs(62)).await;
+        opens(a, 93).await;
+        // Its outbound socket idle for 5 min too, a sweep removes it.
+        tokio::time::sleep(Duration::from_secs(310)).await;
+        opens(b, 94).await;
+        let only_a = config_with(&[&a.to_string()], NO_DNS.parse().unwrap(), OPEN);
+        server.reload(&only_a).await.unwrap();
+        tokio::task::yield_now().await;
+        let closed = written.lines("udp closed");
+        assert_eq!(closed.len(), 3, "{closed:?}");
+        for (line, end) in closed.iter().zip(["evicted", "idle", "listener"]) {
+            assert!(line.contains(&format!("end=\"{end}\"")), "{line}");
+        }
+    });
 }
 
 #[test]
@@ -1962,14 +1915,8 @@ fn reload_swaps_settings_and_listeners_without_dropping_connections() {
             .send_to(&client_packet(21, 0, udp_echo, b"u"), second)
             .await
             .unwrap();
-        let mut buf = vec![0u8; 2048];
-        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let key = HeaderKey::new(&psk());
-        let reply = open_server_packet(&key, &psk(), &mut buf[..n], now()).unwrap();
-        assert_eq!(reply.payload, b"u");
+        let (mut reply, _) = receive(&socket).await;
+        assert_eq!(open_reply(&mut reply).1, b"u");
         drop(stream);
     });
 }
@@ -1987,12 +1934,7 @@ fn reload_turns_udp_off_and_on() {
         let server = start_config(&config(true));
         let answers = async |session| {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            socket.connect(server.udp).await.unwrap();
-            let packet = client_packet(session, 0, echo, b"u");
-            socket.send(&packet).await.unwrap();
-            let mut buf = [0; 2048];
-            let reply = timeout(Duration::from_secs(2), socket.recv(&mut buf)).await;
-            reply.is_ok_and(|received| received.is_ok())
+            answered(&socket, server.udp, &client_packet(session, 0, echo, b"u")).await
         };
         assert!(answers(61).await);
         server.reload(&config(false)).await.unwrap();
@@ -2210,11 +2152,7 @@ fn conns_lists_and_closes_connections_and_sessions() {
             .send_to(&client_packet(31, 0, udp_target, b"u"), udp)
             .await
             .unwrap();
-        let mut buf = vec![0u8; 2048];
-        timeout(Duration::from_secs(2), client.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        receive(&client).await;
 
         let list = conns().await;
         let tcp_conn = list.iter().find(|c| c.transport == Transport::Tcp).unwrap();
@@ -2247,19 +2185,12 @@ fn conns_lists_and_closes_connections_and_sessions() {
             .send_to(&client_packet(31, 0, udp_target, b"u"), udp)
             .await
             .unwrap();
-        assert!(
-            timeout(Duration::from_millis(300), client.recv(&mut buf))
-                .await
-                .is_err()
-        );
+        stays_silent(&client).await;
         client
             .send_to(&client_packet(31, 1, udp_target, b"v"), udp)
             .await
             .unwrap();
-        timeout(Duration::from_secs(2), client.recv(&mut buf))
-            .await
-            .expect("a new packet ID reopens the session")
-            .unwrap();
+        receive(&client).await;
         let closed = close(999_999).await;
         assert_eq!((closed.closed, closed.unknown), (vec![], vec![999_999]));
     });
