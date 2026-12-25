@@ -61,14 +61,20 @@ impl Relay {
         if stats.tcp_open.get() < live.config.limits.max_connections {
             return true;
         }
+        let evicted = self.evict();
+        if !evicted {
+            stats.tcp_refused(None, peer, Reject::Limit.into(), None);
+        }
+        evicted
+    }
+
+    /// Ends a connection that has not authenticated, if there is one.
+    fn evict(&self) -> bool {
         match self.pending.evict() {
-            Some(Stage::Handshake) => stats.tcp_rejected.add(Reject::Limit),
+            Some(Stage::Handshake) => self.state.stats.tcp_rejected.add(Reject::Limit),
             // Already counted under the reason it was rejected for.
             Some(Stage::Held) => {}
-            None => {
-                stats.tcp_refused(None, peer, Reject::Limit.into(), None);
-                return false;
-            }
+            None => return false,
         }
         true
     }
@@ -100,9 +106,18 @@ pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
+            // Out of descriptors before the connection limit is reached. Two
+            // make way: a newcomer needs one more to reach its destination.
+            Err(e) if ssp_net::out_of_files(&e) && relay.evict() => {
+                relay.evict();
+                debug!(error = %e, "accept failed: evicted");
+                // They let go of theirs once their tasks have run.
+                tokio::task::yield_now().await;
+                continue;
+            }
             Err(e) => {
-                // EMFILE and friends: back off instead of spinning.
                 warn!(error = %e, "accept failed");
+                // Back off instead of spinning.
                 sleep(Duration::from_millis(100)).await;
                 continue;
             }

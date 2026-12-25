@@ -2,7 +2,8 @@
 
 use std::{
     fs,
-    net::{SocketAddr, UdpSocket},
+    io::Write as _,
+    net::{SocketAddr, TcpStream, UdpSocket},
     path::Path,
     process::Command,
 };
@@ -16,8 +17,8 @@ use ss2022::{
 use crate::{
     PSK, Server,
     common::{free_port, now},
-    config, fails, json, log_file, misused, read, read_log, scratch, ssp, stderr, stdout,
-    try_notification,
+    config, dns_responder, fails, json, log_file, misused, read, read_log, scratch, ssp, stderr,
+    stdout, try_notification,
 };
 
 /// A control socket that closes the IDs of one request. Then it goes away,
@@ -420,8 +421,8 @@ fn sessions_open_at_shutdown_are_recorded_as_stopped() {
 #[test]
 fn run_raises_the_open_files_limit_and_says_when_it_stays_short() {
     // What the default [limits] can take: two per TCP connection, one per
-    // UDP session; and DNS queries and the rest.
-    let tcp = 2 * 4096 + 256 + 64;
+    // UDP session; and the DNS queries of two resolvers and the rest.
+    let tcp = 2 * 4096 + 2 * 256 + 64;
     let both = tcp + 4096;
     let tcp_only = "[udp]\nenabled = false\n";
     for (needed, hard, more) in [
@@ -452,6 +453,39 @@ fn run_raises_the_open_files_limit_and_says_when_it_stays_short() {
     }
 }
 
+/// Peers without the key take every descriptor long before the connection
+/// limit: they must still make way for a user.
+#[test]
+fn unauthenticated_connections_make_way_when_descriptors_run_out() {
+    let dir = scratch("open-files-taken");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    fs::write(&file, config(port, "warn", "")).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start_with_open_files(&file, &log, 48, 48);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let _held: Vec<_> = (0..100)
+        .map(|_| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.write_all(b"x").unwrap();
+            stream
+        })
+        .collect();
+    let dns = dns_responder().to_string();
+    let path = file.to_str().unwrap();
+    // The connection that gets the last descriptor has none for its target,
+    // so not every one goes through.
+    let answered = (0..4)
+        .filter(|_| {
+            ssp(&["probe", "-c", path, "--target", &dns, "--tcp"])
+                .status
+                .success()
+        })
+        .count();
+    assert!(answered >= 2, "{answered}: {}", server.read_log());
+    server.terminate();
+}
+
 #[test]
 fn a_reload_says_when_open_files_fall_short_of_what_it_changed() {
     let dir = scratch("open-files-reload");
@@ -460,7 +494,7 @@ fn a_reload_says_when_open_files_fall_short_of_what_it_changed() {
     let tcp_only = "[udp]\nenabled = false\n";
     fs::write(&file, config(port, "warn", tcp_only)).unwrap();
     let (log, _) = log_file(&dir);
-    let others = 256 + 64;
+    let others = 2 * 256 + 64;
     let hard = 2 * 4096 + others;
     let mut server = Server::start_with_open_files(&file, &log, 256, hard);
     server.wait_until("the control socket", || dir.join("control.sock").exists());

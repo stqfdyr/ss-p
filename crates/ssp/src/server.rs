@@ -29,7 +29,8 @@ const OTHER_FILES: usize = 64;
 
 /// Makes room for as many descriptors as `[limits]` allows: two per TCP
 /// connection, its client's and its destination's, and one per UDP session;
-/// and for DNS queries and the rest. Were they to run out first,
+/// and for DNS queries, those of a resolver just replaced by a reload too,
+/// and the rest. Were they to run out first,
 /// unauthenticated connections would never be evicted and could lock users
 /// out.
 fn raise_open_files_limit(config: &Config) {
@@ -43,7 +44,7 @@ fn raise_open_files_limit(config: &Config) {
         .max_connections
         .saturating_mul(2)
         .saturating_add(udp)
-        .saturating_add(dns::MAX_INFLIGHT + OTHER_FILES);
+        .saturating_add(2 * dns::MAX_INFLIGHT + OTHER_FILES);
     match ssp_net::raise_open_files_limit() {
         Ok(limit) if usize::try_from(limit).is_ok_and(|limit| limit < needed) => warn!(
             limit,
