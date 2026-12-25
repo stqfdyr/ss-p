@@ -8,7 +8,7 @@ use std::{
 use serde::Serialize;
 use ssp::{
     client,
-    config::{Config, ConfigError},
+    config::{self, Config, ConfigError},
     keys::{self, Change, Effective, KeyPath},
     proto::Request,
 };
@@ -17,7 +17,7 @@ use crate::{
     cli::{ConfigCommand, ControlArgs},
     files::{self, Stamp},
     live,
-    out::{Failure, Kind, Out},
+    out::{Failure, Out},
 };
 
 pub(crate) fn dispatch(out: Out, command: ConfigCommand) -> Result<(), Failure> {
@@ -56,7 +56,7 @@ pub(crate) fn load(path: &Path) -> Result<Config, Failure> {
 /// A configuration error; the hint only when the file itself is missing,
 /// not one it names.
 pub(crate) fn failure(config: &Path, e: &ConfigError) -> Failure {
-    let hint = match &e {
+    let hint = match e {
         ConfigError::Read { path, source } if *path == config.display().to_string() => hint(source),
         _ => "",
     };
@@ -168,15 +168,18 @@ fn edit(
         None
     };
     let edit = rewrite(path, &key, value)?;
-    let (reload, failure) = socket.map_or((None, None), |socket| reload_now(&socket));
+    let reloaded = socket.map(|socket| client::request::<()>(&socket, &Request::Reload));
     let edited = Edited {
         path: path.to_string_lossy().into_owned(),
         key: key.to_string(),
         edit,
-        reload,
+        reload: reloaded.as_ref().map(Reloaded::new),
     };
     out.emit(&edited, edited_text)?;
-    failure.map_or(Ok(()), Err)
+    match reloaded {
+        Some(Err(e)) => Err(Failure::from(e).printed()),
+        _ => Ok(()),
+    }
 }
 
 fn edited_text(e: &Edited, text: &mut String) -> fmt::Result {
@@ -289,30 +292,11 @@ struct Reloaded {
     error: Option<String>,
 }
 
-/// Asks the server at `socket` to reload: the outcome to print and, when
-/// it failed, how to exit after printing it.
-fn reload_now(socket: &Path) -> (Option<Reloaded>, Option<Failure>) {
-    match client::request::<()>(socket, &Request::Reload) {
-        Ok(()) => (
-            Some(Reloaded {
-                ok: true,
-                error: None,
-            }),
-            None,
-        ),
-        Err(e) => {
-            let kind = if matches!(e, client::Error::Unreachable(_)) {
-                Kind::Unreachable
-            } else {
-                Kind::Failed
-            };
-            (
-                Some(Reloaded {
-                    ok: false,
-                    error: Some(e.to_string()),
-                }),
-                Some(Failure::reported(kind)),
-            )
+impl Reloaded {
+    fn new(outcome: &Result<(), client::Error>) -> Self {
+        Self {
+            ok: outcome.is_ok(),
+            error: outcome.as_ref().err().map(ToString::to_string),
         }
     }
 }
@@ -374,7 +358,7 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
         Ok(())
     })?;
     if !ok {
-        return Err(Failure::reported(Kind::Failed));
+        return Err(Failure::reported());
     }
     Ok(())
 }
@@ -388,17 +372,9 @@ fn parse_key(key: &str) -> Result<KeyPath, Failure> {
 }
 
 fn read(path: &Path) -> Result<String, Failure> {
-    std::fs::read_to_string(path).map_err(|source| {
-        failure(
-            path,
-            &ConfigError::Read {
-                path: path.display().to_string(),
-                source,
-            },
-        )
-    })
+    config::read(path).map_err(|e| failure(path, &e))
 }
 
-fn at(path: &Path, e: impl std::fmt::Display) -> Failure {
+fn at(path: &Path, e: impl fmt::Display) -> Failure {
     Failure::failed(format!("{}: {e}", path.display()))
 }

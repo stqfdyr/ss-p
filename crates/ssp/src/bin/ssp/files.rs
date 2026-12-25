@@ -1,8 +1,9 @@
 //! Replacing a file in one step, and telling whether another edit came between.
 
 use std::{
-    io::Write as _,
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    fs::{self, File, Metadata},
+    io::{self, Write as _},
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, fchown},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -19,7 +20,7 @@ pub(crate) struct Stamp {
 impl Stamp {
     /// `None` when the file cannot be read.
     pub(crate) fn of(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
+        let meta = fs::metadata(path).ok()?;
         Some(Self {
             modified: meta.modified().ok(),
             len: meta.len(),
@@ -28,43 +29,67 @@ impl Stamp {
     }
 }
 
-/// Replaces `target` with `contents` through a temporary file beside it,
-/// keeping its permissions; the rename makes the change atomic for a server
-/// reloading it.
-pub(crate) fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let metadata = std::fs::metadata(target)?;
-    let permissions = metadata.permissions();
+/// Replaces `target` with `contents` through a temporary file beside it, which
+/// takes its owner, group and mode, but not an access control list. The rename
+/// makes the change atomic for a server reloading it.
+pub(crate) fn replace_file(target: &Path, contents: &[u8]) -> io::Result<()> {
+    let metadata = fs::metadata(target)?;
     let mut temporary = target.as_os_str().to_owned();
     temporary.push(format!(".ssp-new.{}", std::process::id()));
     let temporary = PathBuf::from(temporary);
     // Created with the target's mode (the umask can only narrow it), so the
-    // content, a PSK perhaps, is never readable by more users than before.
-    let mut file = std::fs::OpenOptions::new()
+    // content, a PSK perhaps, is at no time open to more users than that.
+    let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(permissions.mode())
+        .mode(metadata.permissions().mode())
         .open(&temporary)?;
-    // The owner and group too, so the group that could read it still can and
-    // no other group can. Only root may give a file to another user; anyone
-    // else keeps it as their own, as with any other edit, but must keep the
-    // group. Before the chmod, which a chown may clear bits of.
-    let result = std::os::unix::fs::fchown(&file, Some(metadata.uid()), Some(metadata.gid()))
-        .or_else(|_| std::os::unix::fs::fchown(&file, None, Some(metadata.gid())))
-        .map_err(|e| {
-            std::io::Error::new(e.kind(), format!("keeping group {}: {e}", metadata.gid()))
-        })
-        .and_then(|()| file.set_permissions(permissions))
-        .and_then(|()| file.write_all(contents))
-        .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::rename(&temporary, target));
+    let result = fill(&file, &metadata, contents).and_then(|()| fs::rename(&temporary, target));
     if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+        let _ = fs::remove_file(&temporary);
         return result;
     }
     // The rename survives a crash only once the directory is on disk. Best
     // effort: the file has been replaced either way.
     if let Some(dir) = target.parent() {
-        let _ = std::fs::File::open(dir).and_then(|dir| dir.sync_all());
+        let _ = File::open(dir).and_then(|dir| dir.sync_all());
     }
     Ok(())
+}
+
+/// Gives `file` the owner, group and mode in `like`, then `contents`.
+fn fill(mut file: &File, like: &Metadata, contents: &[u8]) -> io::Result<()> {
+    // Only root may give a file to another user; anyone else keeps it as their
+    // own, as with any other edit. The group must be kept: another one could
+    // read the file, and the one that could no longer would.
+    let (owner, group) = (like.uid(), like.gid());
+    fchown(file, Some(owner), Some(group))
+        .or_else(|_| fchown(file, None, Some(group)))
+        .map_err(|e| io::Error::new(e.kind(), format!("keeping group {group}: {e}")))?;
+    // After the chown, which may clear bits of the mode.
+    file.set_permissions(like.permissions())?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::Scratch;
+
+    #[test]
+    fn a_stamp_changes_with_the_file() {
+        let dir = Scratch::new("stamp");
+        let file = dir.join("file");
+        assert_eq!(Stamp::of(&file), None);
+        fs::write(&file, "one").unwrap();
+        let first = Stamp::of(&file).unwrap();
+        assert_eq!(Stamp::of(&file), Some(first));
+        // Rewritten in place, then replaced by another file as long.
+        fs::write(&file, "three").unwrap();
+        let second = Stamp::of(&file).unwrap();
+        assert_ne!(second, first);
+        replace_file(&file, b"other").unwrap();
+        assert_ne!(Stamp::of(&file), Some(second));
+    }
 }

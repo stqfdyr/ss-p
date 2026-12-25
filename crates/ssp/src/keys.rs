@@ -5,7 +5,11 @@
 
 mod document;
 
-use std::{fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -260,67 +264,33 @@ pub struct Change {
     pub to: Option<toml::Value>,
 }
 
-/// What differs from `from` to `to`, key by key, in the order of
-/// `from` and then of what only `to` has. Arrays are compared whole.
+/// What differs from `from` to `to`, key by key. Arrays are compared whole; an
+/// empty table is as good as none.
 #[must_use]
 pub fn diff(from: &toml::Table, to: &toml::Table) -> Vec<Change> {
-    let (mut old, mut new) = (Vec::new(), Vec::new());
+    let (mut old, mut new) = (BTreeMap::new(), BTreeMap::new());
     leaves(from, "", &mut old);
     leaves(to, "", &mut new);
-    let find = |side: &[(String, &toml::Value)], key: &str| {
-        side.iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| (*v).clone())
-    };
-    let mut changes: Vec<Change> = old
-        .iter()
-        .filter_map(|(key, value)| {
-            let to = find(&new, key);
-            (to.as_ref() != Some(*value)).then(|| Change {
-                key: key.clone(),
-                from: Some((*value).clone()),
-                to,
-            })
+    let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    keys.into_iter()
+        .filter(|&key| old.get(key) != new.get(key))
+        .map(|key| Change {
+            key: key.clone(),
+            from: old.get(key).copied().cloned(),
+            to: new.get(key).copied().cloned(),
         })
-        .collect();
-    changes.extend(
-        new.iter()
-            .filter(|(key, _)| find(&old, key).is_none())
-            .map(|(key, value)| Change {
-                key: key.clone(),
-                from: None,
-                to: Some((*value).clone()),
-            }),
-    );
-    // An empty table against what is under it on the other side: those
-    // keys tell it.
-    let under = |side: &[(String, &toml::Value)], key: &str| {
-        side.iter().any(|(k, _)| {
-            k.strip_prefix(key)
-                .is_some_and(|rest| rest.starts_with('.'))
-        })
-    };
-    let hollow = |value: &toml::Value| matches!(value, toml::Value::Table(t) if t.is_empty());
-    changes.retain(|c| match (&c.from, &c.to) {
-        (Some(value), None) if hollow(value) => !under(&new, &c.key),
-        (None, Some(value)) if hollow(value) => !under(&old, &c.key),
-        _ => true,
-    });
-    changes
+        .collect()
 }
 
-/// The leaves under a value; an empty table is a leaf itself, so that it
-/// still shows.
-fn branch<'a>(value: &'a toml::Value, path: String, out: &mut Vec<(String, &'a toml::Value)>) {
-    match value {
-        toml::Value::Table(t) if !t.is_empty() => leaves(t, &path, out),
-        _ => out.push((path, value)),
-    }
-}
-
-fn leaves<'a>(table: &'a toml::Table, prefix: &str, out: &mut Vec<(String, &'a toml::Value)>) {
+/// Every value under `table`, at `prefix`, that is not a table, by its path.
+fn leaves<'a>(table: &'a toml::Table, prefix: &str, out: &mut BTreeMap<String, &'a toml::Value>) {
     for (key, value) in table {
-        branch(value, under(prefix, key), out);
+        let path = under(prefix, key);
+        if let toml::Value::Table(inner) = value {
+            leaves(inner, &path, out);
+        } else {
+            out.insert(path, value);
+        }
     }
 }
 
@@ -403,6 +373,43 @@ mod tests {
         let odd = effective("tcp = 1\n", true).unwrap();
         assert_eq!(odd.config["tcp"].as_integer(), Some(1));
         assert!(effective("a = ", false).is_err());
+    }
+
+    /// The defaults and `NO_DEFAULT` say what a key is, so together they name
+    /// every key there is.
+    #[test]
+    fn every_key_has_a_default_or_is_listed_as_having_none() {
+        // An unknown key is refused with the names of the known ones.
+        let known = |section: &str| {
+            let e = crate::config::Config::parse(
+                &format!("{section}\nunknown = 1\n"),
+                std::path::Path::new("."),
+            )
+            .unwrap_err()
+            .to_string();
+            let names = e.split('`').skip(1).step_by(2).map(str::to_owned);
+            let mut names = Vec::from_iter(names);
+            assert_eq!(names.remove(0), "unknown", "{e}");
+            names.sort();
+            names
+        };
+        let mut without = Vec::new();
+        let defaults = crate::config::defaults().unwrap();
+        for name in known("") {
+            let within = || known(&format!("[{name}]"));
+            if let Some(section) = defaults.get(&name) {
+                let section = section.as_table().unwrap();
+                assert_eq!(within(), Vec::from_iter(section.keys().cloned()), "{name}");
+            } else if name == "control" {
+                without.extend(within().iter().map(|key| under(&name, key)));
+            } else {
+                without.push(name);
+            }
+        }
+        without.sort();
+        let mut listed = NO_DEFAULT;
+        listed.sort_unstable();
+        assert_eq!(without, listed);
     }
 
     #[test]
@@ -499,8 +506,8 @@ mod tests {
         let keys = |changes: Vec<Change>| changes.into_iter().map(|c| c.key).collect::<Vec<_>>();
         // An array is one value, empty or not.
         assert_eq!(keys(diff(&table("a = []\n"), &table("a = [1]\n"))), ["a"]);
-        // An empty table still shows, and gives way to the keys under it.
-        assert_eq!(keys(diff(&table("[t]\n"), &table(""))), ["t"]);
+        // An empty table sets nothing.
+        assert_eq!(diff(&table("[t]\n"), &table("")), []);
         assert_eq!(keys(diff(&table("[t]\n"), &table("[t]\na = 1\n"))), ["t.a"]);
         assert_eq!(
             keys(diff(&table("t = 1\n"), &table("[t]\na = 1\n"))),

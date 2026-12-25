@@ -10,6 +10,9 @@ mod live;
 mod logs;
 mod out;
 mod probe;
+#[cfg(test)]
+#[path = "../../scratch.rs"]
+mod scratch;
 mod share;
 
 use std::{fmt::Write as _, path::Path, process::ExitCode};

@@ -138,10 +138,10 @@ fn document(text: &str) -> Result<DocumentMut, Error> {
 }
 
 /// `text` with `key` set to `value`, and the value as it reads back, masked
-/// as by [`super::effective`]. Comments and layout are kept, the comment trailing a
-/// replaced value included; those inside it go with it. Missing tables are
-/// made. A table given inline is written as a section where the file has
-/// sections.
+/// as by [`super::effective`]. Comments and layout are kept, the comment
+/// trailing a replaced value included; those inside it go with it. Missing
+/// tables are made. A table given inline is written as a section where the
+/// file has sections.
 ///
 /// # Errors
 /// The text is not TOML, or the path runs through a value.

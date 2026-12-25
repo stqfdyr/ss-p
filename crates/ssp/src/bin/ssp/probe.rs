@@ -21,7 +21,7 @@ use ssp_dns::{Answer, Family, MAX_QUERY_LEN, ResponseError, encode_query, parse_
 
 use crate::{
     cli::ProbeArgs,
-    out::{Failure, Kind, Out, join},
+    out::{Failure, Out, join},
 };
 
 /// Queried when the configuration names no DNS server a probe may reach.
@@ -185,11 +185,7 @@ pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
         }
         Ok(())
     })?;
-    if ok {
-        Ok(())
-    } else {
-        Err(Failure::reported(Kind::Failed))
-    }
+    if ok { Ok(()) } else { Err(Failure::reported()) }
 }
 
 /// Probes each transport `options` asks for.

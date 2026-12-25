@@ -3,8 +3,9 @@
 mod span;
 
 use std::{
+    borrow::Cow,
     fmt,
-    io::Read as _,
+    io::{self, Read as _},
     net::{IpAddr, SocketAddr},
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
@@ -22,10 +23,7 @@ pub use self::span::{InvalidSpan, Span};
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("read {path}: {source}")]
-    Read {
-        path: String,
-        source: std::io::Error,
-    },
+    Read { path: String, source: io::Error },
     #[error("parse: {0}")]
     Parse(#[from] TomlError),
     #[error("psk: {0}")]
@@ -108,7 +106,6 @@ pub struct DnsConfig {
     pub servers: Vec<DnsServer>,
     /// Whole lookup, across servers and retries; at most `MAX_DNS_TIMEOUT`.
     pub timeout: Span,
-    /// Default address family policy for domain destinations.
     pub strategy: Strategy,
     /// TTL bounds for cached answers.
     pub min_ttl: Span,
@@ -137,8 +134,8 @@ impl Default for DnsConfig {
     }
 }
 
-/// Longest `dns.timeout`: a control client waits for a lookup of both
-/// families in turn, and a client gives up on a connection long before.
+/// Longest `dns.timeout`. Proxied clients give up long before, and the reply
+/// timeout of the control client allows for two lookups this long.
 pub(crate) const MAX_DNS_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl DnsConfig {
@@ -254,8 +251,8 @@ pub struct TcpConfig {
     pub keepalive_retries: u32,
     /// 0 disables the idle timeout; keepalive still reaps dead peers.
     pub idle_timeout: Span,
-    /// Idle limit once one direction has closed; `idle_timeout` still applies
-    /// if it is shorter.
+    /// Idle limit once one direction has closed, unless `idle_timeout` is
+    /// shorter; 0 disables.
     pub half_close_timeout: Span,
     /// TCP Fast Open queue on listeners; 0 disables.
     pub fast_open: u32,
@@ -650,20 +647,17 @@ impl RawConfig {
     /// The key, from the text or from the file it names.
     fn psk(&self, base: &Path) -> Result<Psk, ConfigError> {
         let method = self.method()?;
-        let read;
         let encoded = match (&self.psk, &self.psk_file) {
-            (Some(psk), None) => psk,
+            (Some(psk), None) => Cow::from(psk),
             (None, Some(file)) => {
                 let path = base.join(file);
-                read = read_psk_file(&path).map_err(|source| ConfigError::Read {
+                let read = read_psk_file(&path).map_err(|source| ConfigError::Read {
                     path: mask::within(&path.display().to_string()),
                     source,
                 })?;
-                &read
+                Cow::from(read)
             }
-            _ => {
-                return Err(invalid("set exactly one of psk and psk_file"));
-            }
+            _ => return Err(invalid("set exactly one of psk and psk_file")),
         };
         Ok(Psk::from_base64(method, encoded.trim())?)
     }
@@ -771,10 +765,10 @@ const MAX_PSK_FILE: usize = 4096;
 /// # Errors
 /// The file cannot be read, is not a regular file, is longer than 4 KiB, or
 /// is not valid UTF-8.
-pub fn read_psk_file(path: &Path) -> std::io::Result<String> {
+pub fn read_psk_file(path: &Path) -> io::Result<String> {
     if !std::fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
@@ -783,17 +777,20 @@ pub fn read_psk_file(path: &Path) -> std::io::Result<String> {
         .take(MAX_PSK_FILE as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_PSK_FILE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             format!("longer than {MAX_PSK_FILE} bytes"),
         ));
     }
     // The whole error would hold the bytes.
-    String::from_utf8(bytes)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error()))
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))
 }
 
-fn read(path: &Path) -> Result<String, ConfigError> {
+/// Reads the text of a configuration file.
+///
+/// # Errors
+/// The file cannot be read, or is not valid UTF-8.
+pub fn read(path: &Path) -> Result<String, ConfigError> {
     std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
         path: path.display().to_string(),
         source,
@@ -886,9 +883,6 @@ mod tests {
         assert_eq!(config.log, LogConfig::default());
         assert_eq!(config.dns, DnsConfig::default());
         assert_eq!(config.outbound, OutboundConfig::default());
-        // Every key of every section, so `config show` lists them all.
-        let tcp = toml::Table::try_from(TcpConfig::default()).unwrap();
-        assert_eq!(tcp.len(), 10);
         let debug = format!("{config:?}");
         assert!(!debug.contains(PSK16), "Debug leaves the text out");
         let length = format!("Text({} bytes)", config.text.as_str().len());

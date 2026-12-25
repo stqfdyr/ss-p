@@ -22,7 +22,7 @@ use ssp::{
 use crate::{
     cli::{ConnFilter, ConnOrder, ControlArgs},
     config,
-    out::{Failure, Kind, Out, detail, join, size},
+    out::{Failure, Out, detail, join, size},
 };
 
 /// The control socket: given with -s, or named by the configuration.
@@ -307,7 +307,7 @@ pub(crate) fn dns_lookup(
         Ok(())
     })?;
     if answer.answers.iter().all(|f| f.addrs.is_empty()) {
-        return Err(Failure::reported(Kind::Failed));
+        return Err(Failure::reported());
     }
     Ok(())
 }
