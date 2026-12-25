@@ -8,6 +8,7 @@
 )]
 
 use std::{
+    ffi::CStr,
     fs::{File, Permissions},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
@@ -225,6 +226,66 @@ fn open_files_limits() -> io::Result<libc::rlimit> {
         return Err(io::Error::last_os_error());
     }
     Ok(limit)
+}
+
+/// The extended attribute that holds a file's access control list.
+const ACL: &CStr = c"system.posix_acl_access";
+/// The most an extended attribute holds (`XATTR_SIZE_MAX`).
+const XATTR_SIZE_MAX: usize = 65536;
+
+/// A file's access control list, as the kernel gives it; `None` when the mode
+/// says it all.
+///
+/// # Errors
+/// Reading it failed.
+pub fn acl(file: &impl AsFd) -> io::Result<Option<Vec<u8>>> {
+    let mut acl = vec![0u8; XATTR_SIZE_MAX];
+    // SAFETY: `ACL` ends in NUL, and the kernel writes at most `acl.len()`
+    // bytes to `acl`.
+    let len = unsafe {
+        libc::fgetxattr(
+            file.as_fd().as_raw_fd(),
+            ACL.as_ptr(),
+            acl.as_mut_ptr().cast(),
+            acl.len(),
+        )
+    };
+    let Ok(len) = usize::try_from(len) else {
+        let e = io::Error::last_os_error();
+        // The second: the filesystem has none.
+        return match e.raw_os_error() {
+            Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(None),
+            _ => Err(e),
+        };
+    };
+    acl.truncate(len);
+    Ok(Some(acl))
+}
+
+/// Gives a file the access control list [`acl`] returned, and with it the
+/// permission bits of its mode; `None` takes away the one it has.
+///
+/// # Errors
+/// The filesystem has none, or the file is another user's.
+pub fn set_acl(file: &impl AsFd, acl: Option<&[u8]>) -> io::Result<()> {
+    let fd = file.as_fd().as_raw_fd();
+    let done = match acl {
+        // SAFETY: `ACL` ends in NUL, and the kernel only reads `acl.len()`
+        // bytes of `acl`.
+        Some(acl) => unsafe {
+            libc::fsetxattr(fd, ACL.as_ptr(), acl.as_ptr().cast(), acl.len(), 0)
+        },
+        // SAFETY: `ACL` ends in NUL.
+        None => unsafe { libc::fremovexattr(fd, ACL.as_ptr()) },
+    };
+    if done == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENODATA | libc::EOPNOTSUPP) if acl.is_none() => Ok(()),
+        _ => Err(e),
+    }
 }
 
 /// `CLOCK_MONOTONIC` in microseconds, the clock of systemd's `MONOTONIC_USEC=`.
@@ -469,6 +530,33 @@ mod tests {
             SockRef::from(&socket).device().unwrap().as_deref(),
             Some(&b"lo"[..])
         );
+    }
+
+    #[test]
+    fn an_access_control_list_is_set_and_taken_away() {
+        let path = std::env::temp_dir().join(format!("ssp-net-acl.{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(acl(&file).unwrap(), None);
+        set_acl(&file, None).unwrap();
+        // Version 2, then tag, permissions and ID of the owner, user 1000,
+        // the group, the mask and others.
+        let mut list = vec![2, 0, 0, 0];
+        for (tag, permissions, id) in [
+            (0x01, 6, u32::MAX),
+            (0x02, 4, 1000),
+            (0x04, 0, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            list.extend([tag, 0, permissions, 0]);
+            list.extend(id.to_le_bytes());
+        }
+        set_acl(&file, Some(&list)).unwrap();
+        assert_eq!(acl(&file).unwrap(), Some(list));
+        set_acl(&file, None).unwrap();
+        assert_eq!(acl(&file).unwrap(), None);
+        assert!(set_acl(&file, Some(&[0; 4])).is_err());
     }
 
     #[test]
