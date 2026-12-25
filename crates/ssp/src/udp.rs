@@ -398,7 +398,8 @@ impl Session {
             relay.state.stats.udp_unreached.add(why.into());
         }
         let mut memos = self.memo.borrow_mut();
-        let memo = remember(&mut memos, Memo::new(target, routed));
+        let new = Memo::new(target, routed);
+        let (memo, is_new) = remember(&mut memos, new, Instant::now());
         let route = memo.route.filter(|_| routed.is_ok());
         access!(
             id = self.id,
@@ -409,7 +410,9 @@ impl Session {
             "udp routed"
         );
         drop(memos);
-        if let Some(route) = route {
+        // What waited for a domain that keeps its address had failed to go
+        // there, and later datagrams may have got through.
+        if is_new && let Some(route) = route {
             self.send_first(relay, route, payloads);
         }
     }
@@ -681,10 +684,7 @@ fn forward(
         };
         // A failure is logged; only a new destination's is counted.
         let sent = session.send(relay, route, payload);
-        let lost = sent.is_err_and(|e| {
-            e.kind() != io::ErrorKind::WouldBlock && !ssp_net::has_route(route.addr)
-        });
-        if !known.is_given_up(lost, now) {
+        if !known.is_given_up(sent, now) {
             return;
         }
     }
