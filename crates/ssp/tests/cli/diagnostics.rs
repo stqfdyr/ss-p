@@ -1,10 +1,15 @@
 //! `ssp probe` and `ssp doctor`.
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 use crate::{
     PSK, Server, common::free_port, config, dns_responder, json, log_file, read, scratch, ssp,
-    stdout,
+    stderr, stdout,
 };
 
 /// The status of doctor's check `name`, if it ran.
@@ -300,6 +305,42 @@ fn doctor_checks_who_can_open_the_psk() {
         "{report}"
     );
     assert_eq!(check_status(&report, "psk").as_deref(), Some("skip"));
+}
+
+/// Stopped and continued, as by Ctrl-Z and `fg`, a probe waits on: the kernel
+/// interrupts a read that has a timeout.
+#[test]
+fn a_probe_that_was_stopped_waits_on() {
+    let dir = scratch("probe-stopped");
+    let file = dir.join("config.toml");
+    // Connections wait unaccepted, datagrams unread.
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let _udp = std::net::UdpSocket::bind(addr).unwrap();
+    fs::write(&file, config(addr.port(), "info", "")).unwrap();
+    let started = Instant::now();
+    let probe = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["probe", "--timeout", "2", "-c", file.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // TCP is probed first, then UDP.
+    for (signal, at) in [
+        ("-STOP", 500),
+        ("-CONT", 700),
+        ("-STOP", 2500),
+        ("-CONT", 2700),
+    ] {
+        std::thread::sleep(Duration::from_millis(at).saturating_sub(started.elapsed()));
+        let pid = probe.id().to_string();
+        let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+        assert!(sent.success());
+    }
+    let out = probe.wait_with_output().unwrap();
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert_eq!(text.matches("no reply within 2s").count(), 2, "{text}");
 }
 
 #[test]

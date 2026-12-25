@@ -132,6 +132,9 @@ fn find_or_make<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Holder<'a>, Er
     Ok(holder)
 }
 
+/// The byte order mark some editors start a file with.
+const BOM: char = '\u{feff}';
+
 fn document(text: &str) -> Result<DocumentMut, Error> {
     text.parse()
         .map_err(|e: toml_edit::TomlError| TomlError::new(text, e.span(), e.message()).into())
@@ -158,7 +161,7 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
             table.fmt();
         }
     }
-    let text = doc.to_string();
+    let text = written(&doc, text);
     // The edit must read back where it was meant to land.
     let table = masked(from_toml(&text)?, Some(&config::defaults()?), "");
     let landed = get(&table, key)
@@ -215,7 +218,21 @@ pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, Error> {
     if form == Form::Line {
         table.fmt();
     }
-    Ok(Some(doc.to_string()))
+    Ok(Some(written(&doc, text)))
+}
+
+/// `doc` with the byte order mark and the line ends of `text`, which the
+/// parser drops: CR LF where every line of it ends so.
+fn written(doc: &DocumentMut, text: &str) -> String {
+    let mut new = doc.to_string();
+    let crlf = text.matches("\r\n").count();
+    if crlf > 0 && crlf == text.matches('\n').count() {
+        new = new.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    if text.starts_with(BOM) && !new.starts_with(BOM) {
+        new.insert(0, BOM);
+    }
+    new
 }
 
 #[cfg(test)]
@@ -254,6 +271,24 @@ mod tests {
         for bad in ["\"5m\" # moved", "\"x", "'x", "[1,", "{ a = }", "[::1"] {
             assert!(err(bad).starts_with("not a TOML value ("), "{bad}");
         }
+    }
+
+    #[test]
+    fn edits_keep_line_ends_and_the_byte_order_mark() {
+        let text = "\u{feff}# top\nlog = { level = \"info\" }\n[tcp]\nkeepalive = 5 # s\n";
+        let crlf = text.replace('\n', "\r\n");
+        let edited = |text: &str| {
+            let (text, _) = set(text, &key("tcp.keepalive"), parse_value("7").unwrap()).unwrap();
+            let (text, _) = set(&text, &key("udp.enabled"), parse_value("true").unwrap()).unwrap();
+            unset(&text, &key("log")).unwrap().unwrap()
+        };
+        let plain = edited(text);
+        assert!(plain.starts_with(BOM), "{plain:?}");
+        assert!(plain.contains("keepalive = 7 # s\n"), "{plain:?}");
+        assert_eq!(edited(&crlf), plain.replace('\n', "\r\n"));
+        // Nothing to change: the text as it was.
+        let (same, _) = set(&crlf, &key("tcp.keepalive"), parse_value("5").unwrap()).unwrap();
+        assert_eq!(same, crlf);
     }
 
     #[test]

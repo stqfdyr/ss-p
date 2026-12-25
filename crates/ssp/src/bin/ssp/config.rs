@@ -368,13 +368,16 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
     let running: Effective = live::ask(control, &Request::Config)?;
     let path = &control.config;
     let text = read(path)?;
-    let file = keys::effective(&text, false).map_err(|e| at(path, e))?;
+    let mut file = keys::effective(&text, false).map_err(|e| at(path, e))?;
     let check = match Config::check(&text, path) {
-        Ok(checked) => Checked {
-            ok: true,
-            error: None,
-            warnings: warnings(checked),
-        },
+        Ok(checked) => {
+            file.file_psk = checked.file_psk();
+            Checked {
+                ok: true,
+                error: None,
+                warnings: warnings(checked),
+            }
+        }
         Err(e) => Checked {
             ok: false,
             error: Some(e.to_string()),
@@ -383,7 +386,7 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
     };
     let ok = check.ok;
     let diffed = Diffed {
-        changes: keys::diff(&running.config, &file.config),
+        changes: keys::diff(&running, &file),
         check,
     };
     out.emit(&diffed, |d, text| {

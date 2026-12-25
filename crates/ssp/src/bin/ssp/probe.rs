@@ -421,17 +421,21 @@ fn udp(psk: &Psk, options: &Options, edns: bool, deadline: Instant) -> RoundTrip
         .map_err(|e| format!("send to {}: {e}", options.server))?;
     let mut buf = vec![0u8; 0xFFFF];
     loop {
-        let n = left(deadline)
+        let received = left(deadline)
             .and_then(|left| socket.set_read_timeout(Some(left)))
-            .and_then(|()| socket.recv(&mut buf))
-            .map_err(|e| match e.kind() {
-                _ if timed_out(&e) => no_reply(options),
-                io::ErrorKind::ConnectionRefused => format!(
+            .and_then(|()| socket.recv(&mut buf));
+        let n = match received {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if timed_out(&e) => return Err(no_reply(options)),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                return Err(format!(
                     "nothing receives UDP at {} (udp.enabled = false?)",
                     options.server
-                ),
-                _ => e.to_string(),
-            })?;
+                ));
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let Ok(packet) = open_server_packet(&key, psk, &mut buf[..n], unix_time()) else {
             continue;
         };

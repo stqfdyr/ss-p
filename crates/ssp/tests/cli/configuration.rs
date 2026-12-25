@@ -398,6 +398,45 @@ fn config_edit_reports_a_non_utf8_path() {
     assert_eq!(edited["changed"], true);
 }
 
+/// A key put into `psk_file` since the server read it is a change a reload
+/// makes.
+#[test]
+fn config_diff_tells_another_key_in_the_psk_file() {
+    let dir = scratch("config-psk-file");
+    let file = dir.join("config.toml");
+    let text = config(free_port(), "info", "[tcp]\nidle_timeout = \"5m\"\n")
+        .replace(&format!("psk = \"{PSK}\""), "psk_file = \"psk\"");
+    fs::write(&file, &text).unwrap();
+    let key = dir.join("psk");
+    fs::write(&key, format!("{PSK}\n")).unwrap();
+    let run = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["-c", file.to_str().unwrap()]);
+        ssp(&all)
+    };
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    // The same timeout and the same key, written another way.
+    fs::write(&file, text.replace("5m", "300s")).unwrap();
+    fs::write(&key, PSK).unwrap();
+    assert_eq!(stdout(&run(&["config", "diff"])), "no changes\n");
+
+    let other = "AAAAAAAAAAAAAAAAAAAAAA==";
+    fs::write(&key, other).unwrap();
+    let diff = stdout(&run(&["config", "diff"]));
+    let (from, to) = (ssp::mask::psk(PSK), ssp::mask::psk(other));
+    assert_eq!(diff, format!("psk: \"{from}\" -> \"{to}\"\n"));
+    let doctor = stdout(&run(&["doctor", "--no-probe"]));
+    assert!(
+        doctor.contains("1 key(s) differ from the file (psk)"),
+        "{doctor}"
+    );
+    assert_eq!(stdout(&run(&["reload"])), "reloaded\n");
+    assert_eq!(stdout(&run(&["config", "diff"])), "no changes\n");
+    server.terminate();
+}
+
 /// What a reload would change, and edits that reload.
 #[test]
 fn config_compares_with_and_reloads_the_running_server() {

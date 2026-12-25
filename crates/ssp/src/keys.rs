@@ -14,7 +14,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{LogLevel, TomlError, from_toml},
+    config::{LogLevel, Span, TomlError, from_toml},
     mask,
 };
 
@@ -119,6 +119,10 @@ pub struct Effective {
     /// Keys whose value is a default, sections the file leaves out
     /// included.
     pub defaults: Vec<String>,
+    /// The PSK read from `psk_file`, masked; the text of a configuration
+    /// does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_psk: Option<String>,
 }
 
 impl Effective {
@@ -147,7 +151,11 @@ pub fn effective(text: &str, reveal: bool) -> Result<Effective, Error> {
     }
     let mut defaults = Vec::new();
     fill(&mut config, default, "", &mut defaults);
-    Ok(Effective { config, defaults })
+    Ok(Effective {
+        config,
+        defaults,
+        file_psk: None,
+    })
 }
 
 /// `table`, at `prefix`, with its PSK masked, wherever that was put.
@@ -286,32 +294,42 @@ pub struct Change {
     pub to: Option<toml::Value>,
 }
 
-/// What differs from `from` to `to`, key by key. Arrays are compared whole; an
-/// empty table is as good as none.
+/// What differs from `from` to `to`, key by key: `psk` too when each read one
+/// from its `psk_file`. Arrays are compared whole; an empty table is as good as
+/// none, and a duration is the same however it is written.
 #[must_use]
-pub fn diff(from: &toml::Table, to: &toml::Table) -> Vec<Change> {
+pub fn diff(from: &Effective, to: &Effective) -> Vec<Change> {
     let (mut old, mut new) = (BTreeMap::new(), BTreeMap::new());
-    leaves(from, "", &mut old);
-    leaves(to, "", &mut new);
+    leaves(&from.config, "", &mut old);
+    leaves(&to.config, "", &mut new);
+    if let (Some(from), Some(to)) = (&from.file_psk, &to.file_psk) {
+        old.insert("psk".to_owned(), from.as_str().into());
+        new.insert("psk".to_owned(), to.as_str().into());
+    }
     let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
     keys.into_iter()
-        .filter(|&key| old.get(key) != new.get(key))
+        .filter(|&key| !same(old.get(key), new.get(key)))
         .map(|key| Change {
             key: key.clone(),
-            from: old.get(key).copied().cloned(),
-            to: new.get(key).copied().cloned(),
+            from: old.get(key).cloned(),
+            to: new.get(key).cloned(),
         })
         .collect()
 }
 
+fn same(a: Option<&toml::Value>, b: Option<&toml::Value>) -> bool {
+    let span = |value: Option<&toml::Value>| value?.as_str()?.parse::<Span>().ok();
+    a == b || span(a).is_some_and(|a| Some(a) == span(b))
+}
+
 /// Every value under `table`, at `prefix`, that is not a table, by its path.
-fn leaves<'a>(table: &'a toml::Table, prefix: &str, out: &mut BTreeMap<String, &'a toml::Value>) {
+fn leaves(table: &toml::Table, prefix: &str, out: &mut BTreeMap<String, toml::Value>) {
     for (key, value) in table {
         let path = under(prefix, key);
         if let toml::Value::Table(inner) = value {
             leaves(inner, &path, out);
         } else {
-            out.insert(path, value);
+            out.insert(path, value.clone());
         }
     }
 }
@@ -513,8 +531,13 @@ mod tests {
 
     #[test]
     fn diff_goes_key_by_key() {
-        let from = table("a = 1\nlist = [1, 2]\n[t]\nb = \"x\"\n");
-        let to = table("a = 1\nlist = [1, 3]\n[t]\nb = \"y\"\nnew = true\n");
+        let values = |text: &str| Effective {
+            config: table(text),
+            defaults: Vec::new(),
+            file_psk: None,
+        };
+        let from = values("a = 1\nlist = [1, 2]\n[t]\nb = \"x\"\n");
+        let to = values("a = 1\nlist = [1, 3]\n[t]\nb = \"y\"\nnew = true\n");
         let changes: Vec<(String, Option<String>, Option<String>)> = diff(&from, &to)
             .into_iter()
             .map(|c| {
@@ -537,19 +560,39 @@ mod tests {
         assert_eq!(diff(&from, &from), []);
         let keys = |changes: Vec<Change>| changes.into_iter().map(|c| c.key).collect::<Vec<_>>();
         // An array is one value, empty or not.
-        assert_eq!(keys(diff(&table("a = []\n"), &table("a = [1]\n"))), ["a"]);
+        assert_eq!(keys(diff(&values("a = []\n"), &values("a = [1]\n"))), ["a"]);
         // A dot within a key is not a step into a table.
         let dotted = "\"t.a\" = 2\n[t]\na = 1\n";
         assert_eq!(
-            keys(diff(&table("[t]\na = 1\n"), &table(dotted))),
+            keys(diff(&values("[t]\na = 1\n"), &values(dotted))),
             ["\"t.a\""]
         );
         // An empty table sets nothing.
-        assert_eq!(diff(&table("[t]\n"), &table("")), []);
-        assert_eq!(keys(diff(&table("[t]\n"), &table("[t]\na = 1\n"))), ["t.a"]);
+        assert_eq!(diff(&values("[t]\n"), &values("")), []);
         assert_eq!(
-            keys(diff(&table("t = 1\n"), &table("[t]\na = 1\n"))),
+            keys(diff(&values("[t]\n"), &values("[t]\na = 1\n"))),
+            ["t.a"]
+        );
+        assert_eq!(
+            keys(diff(&values("t = 1\n"), &values("[t]\na = 1\n"))),
             ["t", "t.a"]
         );
+        // A duration written another way.
+        let (minutes, seconds) = (values("t = \"5m\"\n"), values("t = \"300s\"\n"));
+        assert_eq!(diff(&minutes, &seconds), []);
+        assert_eq!(keys(diff(&minutes, &values("t = \"301s\"\n"))), ["t"]);
+        assert_eq!(keys(diff(&minutes, &values("t = \"x\"\n"))), ["t"]);
+        assert_eq!(
+            keys(diff(&values("t = \"y\"\n"), &values("t = \"x\"\n"))),
+            ["t"]
+        );
+        // The key in `psk_file`, where both have one.
+        let holding = |psk: &str| Effective {
+            file_psk: Some(psk.to_owned()),
+            ..values("psk_file = \"psk\"\n")
+        };
+        assert_eq!(diff(&holding("a"), &holding("a")), []);
+        assert_eq!(keys(diff(&holding("a"), &holding("b"))), ["psk"]);
+        assert_eq!(diff(&holding("a"), &values("psk_file = \"psk\"\n")), []);
     }
 }

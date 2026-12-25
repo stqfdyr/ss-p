@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use base64::Engine as _;
 use ss2022::{Method, Psk};
 
 /// A PSK as it is shown: the first 32 bits of the SHA-256 of its text,
@@ -16,6 +17,12 @@ pub fn psk(psk: &str) -> String {
             text
         })
         + ">"
+}
+
+/// `key` as [`psk`] shows its text.
+#[must_use]
+pub fn key(key: &Psk) -> String {
+    psk(&base64::engine::general_purpose::STANDARD.encode(key.as_bytes()))
 }
 
 /// `text` with whatever would do as a PSK in it shown as by [`psk`].

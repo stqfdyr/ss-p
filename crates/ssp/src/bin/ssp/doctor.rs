@@ -3,6 +3,7 @@
 
 use std::{
     fmt::Write as _,
+    io,
     os::unix::fs::MetadataExt as _,
     path::{Component, Path},
 };
@@ -135,7 +136,7 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
             Status::Warn,
             "control.socket is not set: status, reload and the runtime commands are unavailable",
         ),
-        Some(socket) => server(report, socket, path, &text),
+        Some(socket) => server(report, socket, path, &text, checked.file_psk()),
     }
     if probe {
         round_trips(report, &checked);
@@ -208,7 +209,9 @@ fn leg_status(leg: &probe::Leg) -> Status {
 fn psk(report: &mut Report, checked: &Checked, path: &Path) {
     match &checked.config.psk_file {
         None => inline_psk(report, path),
-        Some(file) if checked.key_unread.is_some() => unread_psk(report, file),
+        Some(file) if checked.key_unread.is_some() => {
+            unread_psk(report, file, config::read_psk_file(file));
+        }
         Some(file) => {
             let credential = std::fs::canonicalize(file).is_ok_and(|p| is_credential(&p));
             match std::fs::metadata(file) {
@@ -244,17 +247,18 @@ fn inline_psk(report: &mut Report, path: &Path) {
     }
 }
 
-/// A `psk_file` this process cannot read. A lack of permission may be its
-/// alone, and systemd credentials exist only while the unit runs; anything
-/// else stops the server from loading the file too.
-fn unread_psk(report: &mut Report, file: &Path) {
-    let (status, hint) = match config::read_psk_file(file) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
+/// A `psk_file` this process cannot read, and what reading it again came to.
+/// A lack of permission may be this process's alone, and systemd credentials
+/// exist only while the unit runs; anything else stops the server from loading
+/// the file too.
+fn unread_psk(report: &mut Report, file: &Path, again: io::Result<String>) {
+    let (status, hint) = match again {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => (
             Status::Warn,
             format!("{e}: run as root, or check it as the service user"),
         ),
         Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
+            if e.kind() == io::ErrorKind::NotFound
                 && is_credential(file)
                 && file.parent().is_some_and(|dir| !dir.exists()) =>
         {
@@ -304,19 +308,22 @@ fn psk_mode(file: &Path, credential: bool, mode: u32) -> (Status, String) {
     (Status::Pass, detail)
 }
 
-/// A systemd credential path (`/run/credentials/<unit>/<name>`): systemd
-/// gives it mode 0440 in a directory only the unit's user can enter, so its
-/// group bits say nothing.
+/// A systemd credential path (`/run/credentials/<unit>/<name>`, or through
+/// `/var/run`, the same directory): systemd gives it mode 0440 in a directory
+/// only the unit's user can enter, so its group bits say nothing.
 fn is_credential(file: &Path) -> bool {
-    let Ok(credential) = file.strip_prefix("/run/credentials") else {
+    let below = |dir| file.strip_prefix(dir).ok();
+    let Some(credential) = below("/run/credentials").or_else(|| below("/var/run/credentials"))
+    else {
         return false;
     };
     let parts: Vec<Component<'_>> = credential.components().collect();
     matches!(parts[..], [Component::Normal(_), Component::Normal(_)])
 }
 
-/// The running server: alive, on this file, DNS working.
-fn server(report: &mut Report, socket: &Path, path: &Path, text: &str) {
+/// The running server: alive, on this file, whose `psk_file` holds
+/// `file_psk`, DNS working.
+fn server(report: &mut Report, socket: &Path, path: &Path, text: &str, file_psk: Option<String>) {
     let status: ServerStatus = match client::request(socket, &Request::Status) {
         Ok(status) => status,
         Err(e) => {
@@ -339,13 +346,13 @@ fn server(report: &mut Report, socket: &Path, path: &Path, text: &str) {
             format!("the last reload failed: {error}"),
         );
     }
-    let same_file = server_file(&status).is_none_or(|running| {
+    let same_file = status.config.as_ref().is_none_or(|running| {
         std::fs::canonicalize(path)
-            .is_ok_and(|path| std::fs::canonicalize(&running).is_ok_and(|running| running == path))
+            .is_ok_and(|path| std::fs::canonicalize(running).is_ok_and(|running| running == path))
     });
     let configured = log_level(report, socket);
     if same_file {
-        config_in_force(report, socket, text, configured);
+        config_in_force(report, socket, text, file_psk, configured);
     } else {
         report.add(
             "config in force",
@@ -394,17 +401,6 @@ fn dns(report: &mut Report, socket: &Path) {
     report.add("dns", Status::Fail, format!("example.com: {why}"));
 }
 
-/// The file the server reads on reload; a relative path is the server's,
-/// resolved against its working directory. `None` when that is unknown.
-fn server_file(status: &ServerStatus) -> Option<std::path::PathBuf> {
-    let file = Path::new(status.config.as_deref()?);
-    if file.is_absolute() {
-        return Some(file.to_owned());
-    }
-    let cwd = std::fs::read_link(format!("/proc/{}/cwd", status.pid)).ok()?;
-    Some(cwd.join(file))
-}
-
 /// A temporary log level, reported on its own: a reload, which applies the
 /// file, also drops it. `None` when the levels are unknown.
 fn log_level(report: &mut Report, socket: &Path) -> Option<LogLevels> {
@@ -432,7 +428,13 @@ fn log_level(report: &mut Report, socket: &Path) -> Option<LogLevels> {
 
 /// Whether the server runs the file as it stands, a temporary log level
 /// aside.
-fn config_in_force(report: &mut Report, socket: &Path, text: &str, levels: Option<LogLevels>) {
+fn config_in_force(
+    report: &mut Report,
+    socket: &Path,
+    text: &str,
+    file_psk: Option<String>,
+    levels: Option<LogLevels>,
+) {
     let mut running = match client::request::<Effective>(socket, &Request::Config) {
         Ok(running) => running,
         Err(e) => {
@@ -441,7 +443,7 @@ fn config_in_force(report: &mut Report, socket: &Path, text: &str, levels: Optio
         }
     };
     let file = match keys::effective(text, false) {
-        Ok(file) => file,
+        Ok(file) => Effective { file_psk, ..file },
         Err(e) => {
             report.add("config in force", Status::Fail, e.to_string());
             return;
@@ -458,12 +460,16 @@ fn config_in_force(report: &mut Report, socket: &Path, text: &str, levels: Optio
     if levels.level != levels.configured {
         running.set_log_level(levels.configured);
     }
-    let changes = keys::diff(&running.config, &file.config);
+    let changes = keys::diff(&running, &file);
     if changes.is_empty() {
         report.add(
             "config in force",
             Status::Pass,
-            "the server runs this file as it is (the contents of psk_file are not compared)",
+            if running.file_psk.is_some() && file.file_psk.is_none() {
+                "the server runs this file as it is, unless psk_file holds another key now"
+            } else {
+                "the server runs this file as it is"
+            },
         );
     } else {
         let keys: Vec<&str> = changes.iter().map(|c| c.key.as_str()).collect();
@@ -502,10 +508,24 @@ mod tests {
     }
 
     #[test]
+    fn a_key_only_this_process_cannot_read_warns() {
+        for (kind, status) in [
+            (io::ErrorKind::PermissionDenied, Status::Warn),
+            (io::ErrorKind::NotFound, Status::Fail),
+            (io::ErrorKind::InvalidData, Status::Fail),
+        ] {
+            let mut report = Report::default();
+            unread_psk(&mut report, Path::new("/etc/ssp/psk"), Err(kind.into()));
+            assert_eq!(report.checks[0].status, status, "{kind}");
+        }
+    }
+
+    #[test]
     fn credential_paths_are_under_a_unit_directory() {
         for yes in [
             "/run/credentials/ssp.service/psk",
             "/run/credentials/ssp.service/./psk",
+            "/var/run/credentials/ssp.service/psk",
         ] {
             assert!(is_credential(Path::new(yes)), "{yes}");
         }

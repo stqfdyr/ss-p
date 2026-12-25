@@ -37,7 +37,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 # Random salts and session IDs; already in the tree through ss2022.
 ring = { version = "0.17", default-features = false }
-# `ssp generate psk` prints base64.
+# A PSK as text: `ssp generate psk`, `ssp share`, and to mask it.
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 thiserror = "2"
 # `ssp config set` edits the configuration file and keeps its comments and

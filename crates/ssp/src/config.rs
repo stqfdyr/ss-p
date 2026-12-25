@@ -75,7 +75,7 @@ pub struct Config {
     pub outbound: OutboundConfig,
     /// Unix socket for `ssp status` and `ssp reload`; none when unset.
     pub control: Option<PathBuf>,
-    /// The file this was loaded from; reloads read it again.
+    /// The file this was loaded from, its path absolute; reloads read it again.
     pub source: Option<PathBuf>,
     /// The text it was parsed from, for `ssp config show --live` and
     /// `ssp config diff`; kept as text, the smallest form of it.
@@ -627,7 +627,7 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = read(path)?;
         let mut config = Self::parse(&text, base_of(path))?;
-        config.source = Some(path.to_owned());
+        config.source = Some(std::path::absolute(path).unwrap_or_else(|_| path.to_owned()));
         Ok(config)
     }
 
@@ -675,6 +675,20 @@ impl Config {
             config: raw.validate(psk, text, base)?,
             key_unread,
         })
+    }
+
+    /// The PSK read from `psk_file`, masked; none when it is in the text.
+    #[must_use]
+    pub fn file_psk(&self) -> Option<String> {
+        self.psk_file.as_ref().map(|_| mask::key(&self.psk))
+    }
+}
+
+impl Checked {
+    /// As [`Config::file_psk`]; none for a key that could not be read.
+    #[must_use]
+    pub fn file_psk(&self) -> Option<String> {
+        self.config.file_psk().filter(|_| self.key_unread.is_none())
     }
 }
 
@@ -1119,6 +1133,11 @@ mod tests {
         .unwrap();
         let config = Config::load(&path).unwrap();
         assert_eq!(config.source.as_deref(), Some(path.as_path()));
+        // A path given relative to the working directory.
+        let up = "../".repeat(std::env::current_dir().unwrap().components().count() - 1);
+        let relative = Path::new(&up).join(path.strip_prefix("/").unwrap());
+        let source = Config::load(&relative).unwrap().source.unwrap();
+        assert!(source.is_absolute() && source.ends_with(path.strip_prefix("/").unwrap()));
         assert_eq!(config.psk.as_bytes(), b"0123456789abcdef");
         std::fs::write(
             &path,

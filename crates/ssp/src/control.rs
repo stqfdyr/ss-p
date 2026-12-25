@@ -303,6 +303,7 @@ impl Control {
     fn config_in_force(&self) -> Result<Effective, keys::Error> {
         let live = self.state.live();
         let mut effective = keys::effective(live.config.text.as_str(), false)?;
+        effective.file_psk = live.config.file_psk();
         let level = self.log_level.get();
         if level != live.config.log.level {
             effective.set_log_level(level);
