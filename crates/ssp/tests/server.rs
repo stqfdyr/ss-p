@@ -1930,7 +1930,10 @@ fn a_reload_that_hangs_gives_way_to_the_next() {
         }
         // Each has a thread of its own, so there is an end to it.
         let refused = server.reloader.reload().await.unwrap_err().to_string();
-        assert!(refused.contains("4 earlier ones still wait"), "{refused}");
+        assert!(
+            refused.contains("4 earlier ones still wait for a disk"),
+            "{refused}"
+        );
 
         // Lets the readers go, for which the runtime would wait at the end, those
         // that have yet to open the file too.

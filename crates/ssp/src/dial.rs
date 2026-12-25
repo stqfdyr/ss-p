@@ -16,9 +16,10 @@
 //! lookup, nor does a failure, which hurries the next address, hurry them.
 //! IP targets get a single attempt, `connect_one`.
 
-use std::{collections::VecDeque, future::Future, io, net::SocketAddr, pin::pin, time::Duration};
+use std::{
+    collections::VecDeque, future::Future, io, net::SocketAddr, pin::pin, rc::Rc, time::Duration,
+};
 
-use ssp_dns::Family;
 use tokio::{
     net::TcpStream,
     task::JoinSet,
@@ -27,7 +28,7 @@ use tokio::{
 
 use crate::{
     config::Config,
-    dns::{Addrs, LookupError},
+    dns::{Addrs, LookupError, Resolver},
     outbound::is_forbidden,
 };
 
@@ -35,11 +36,12 @@ use crate::{
 /// the other one has answered.
 const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 
-/// Connects to `port` of the name that `lookup` looks up, `connect` making each
-/// attempt. Lookups are bounded by the resolver's own timeout.
+/// Connects to `name:port`, `connect` making each attempt. Lookups are bounded
+/// by the resolver's own timeout.
 pub(crate) async fn dial_name<F>(
+    resolver: &Rc<Resolver>,
     config: &Config,
-    lookup: impl AsyncFn(Family) -> Result<Addrs, LookupError>,
+    name: &str,
     port: u16,
     connect: impl Fn(SocketAddr) -> F,
 ) -> io::Result<TcpStream>
@@ -48,13 +50,15 @@ where
 {
     let (preferred, other) = config.dns.strategy.families();
     let block_private = config.outbound.block_private;
-    let allowed = async |family| {
-        let addrs = lookup(family).await?;
-        guard(block_private, addrs)
+    let lookup = |family| async move {
+        resolver
+            .lookup(name, family)
+            .await
+            .and_then(|a| guard(block_private, a))
     };
     race(
-        allowed(preferred),
-        other.map(allowed),
+        lookup(preferred),
+        other.map(lookup),
         port,
         config.tcp.fallback_delay.get(),
         connect,
@@ -302,7 +306,6 @@ mod tests {
     use std::{
         cell::RefCell,
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
-        rc::Rc,
         sync::Arc,
     };
 

@@ -305,8 +305,13 @@ impl Running {
         }
         self.limit = limit;
         self.share_out_files();
-        // Each turn ends one at least; more may be evicted meanwhile.
-        for _ in 0..self.tcp.leaving() {
+        // A turn runs many tasks, so this many are enough for those evicted here;
+        // waiting for all that others evict meanwhile might never end.
+        let stats = &self.state.stats;
+        for _ in 0..stats.tcp_open.get() + stats.udp_sessions.get() {
+            if self.tcp.leaving() == 0 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     }
@@ -333,10 +338,10 @@ impl Running {
             .source
             .clone()
             .ok_or(ReloadError::NoFile)?;
+        self.update_open_files_limit().await;
         if Arc::strong_count(&self.hanging) > MAX_HANGING {
             return Err(ReloadError::Hanging);
         }
-        self.update_open_files_limit().await;
         let prepared = timeout(RELOAD_TIMEOUT, async {
             let config = self.off_thread(move || Config::load(&path)).await??;
             Ok::<_, ReloadError>(self.prepare(config).await?)

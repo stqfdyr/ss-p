@@ -32,7 +32,7 @@ pub enum ReloadError {
     Prepare(#[from] io::Error),
     #[error("took longer than {} s: is the configuration file on a disk that does not answer?", RELOAD_TIMEOUT.as_secs())]
     TimedOut,
-    #[error("{MAX_HANGING} earlier ones still wait for a disk that does not answer")]
+    #[error("{MAX_HANGING} earlier ones still wait for a disk to answer: restart if it never will")]
     Hanging,
     #[error("server is not running")]
     Stopped,

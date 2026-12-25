@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::{
     config::Strategy,
-    dns::{Addrs, LookupError},
+    dns::LookupError,
     outbound,
     state::Live,
     stats::Unreached,
@@ -86,13 +86,13 @@ pub(super) fn route_ip(live: &Live, addr: SocketAddr, dual_stack: bool) -> Resul
     Ok(Route::new(live, addr))
 }
 
-/// The route to the first usable address `lookup` finds, family by family in the
+/// The route to a domain's first usable address, family by family in the
 /// order `dns.strategy` gives. Hosts often have IPv6 without a route to the
 /// internet, and nothing but the route tells: UDP has no connection attempt
 /// that fails.
 pub(super) async fn route_domain(
     live: &Live,
-    lookup: impl AsyncFn(Family) -> Result<Addrs, LookupError>,
+    host: &str,
     port: u16,
     dual_stack: bool,
 ) -> Result<Route, Passed> {
@@ -102,7 +102,7 @@ pub(super) async fn route_domain(
         return Err(passed);
     };
     for family in [Some(first), second].into_iter().flatten() {
-        match lookup(family).await {
+        match live.resolver.lookup(host, family).await {
             Ok(addrs) => {
                 for &ip in addrs.iter() {
                     let addr = SocketAddr::new(ip, port);
@@ -196,6 +196,11 @@ impl Passed {
             _ if self.unroutable => Unreachable::NoRoute,
             _ => Unreachable::NoAddress,
         }
+    }
+
+    /// Whether there was no socket to look the name up with.
+    pub(super) fn lacked_socket(&self) -> bool {
+        self.lookup == Some(LookupError::NoSocket)
     }
 
     /// Whether a family went unanswered for now or an address had no route,
@@ -485,12 +490,7 @@ mod tests {
             tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap()
-                .block_on(route_domain(
-                    live,
-                    async |family| live.resolver.lookup(host, family).await,
-                    9,
-                    true,
-                ))
+                .block_on(route_domain(live, host, 9, true))
                 .map(|route| route.addr.to_string())
                 .map_err(|passed| (passed.why(), passed.transient()))
         };

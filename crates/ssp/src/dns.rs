@@ -50,7 +50,7 @@ pub(crate) enum LookupError {
     /// Every server failed (SERVFAIL, REFUSED, unreachable, malformed).
     #[error("dns failed")]
     Failed,
-    /// There was no socket to ask with.
+    /// There was no socket to ask with, at the last attempt.
     #[error("no socket left for dns")]
     NoSocket,
     /// Too many lookups in flight.
@@ -259,10 +259,10 @@ impl Resolver {
             match timeout_at(attempt, query.ask(server)).await {
                 Ok(Ok(answer)) => return Ok(answer),
                 Ok(Err(e)) => {
-                    no_socket |= ssp_net::out_of_sockets(&e);
+                    no_socket = ssp_net::out_of_sockets(&e);
                     debug!(%server, error = %e, "dns attempt");
                 }
-                Err(_) => timed_out = true,
+                Err(_) => (timed_out, no_socket) = (true, false),
             }
         }
         Err(if no_socket {

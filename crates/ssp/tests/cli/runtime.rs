@@ -812,7 +812,7 @@ fn unauthenticated_connections_make_way_where_the_count_is_wrong() {
 }
 
 /// A name's address is asked for from a socket too, and no connection comes in
-/// that would have made room.
+/// that would have made room: the client's first datagram is lost, as above.
 #[test]
 fn unauthenticated_connections_make_way_for_a_lookup() {
     let dir = scratch("open-files-lookup");
@@ -826,14 +826,17 @@ fn unauthenticated_connections_make_way_for_a_lookup() {
     fs::write(&file, config).unwrap();
     let path = file.to_str().unwrap();
     let (server, quiet) = crowded(&file, port, 0);
-    let _client = open_udp_session_to(&Address::Domain("a.test", 53), port, 1);
+    let target = Address::Domain("a.test", 53);
+    let _lost = open_udp_session_to(&target, port, 1);
+    std::thread::sleep(Duration::from_millis(250));
+    let _found = open_udp_session_to(&target, port, 2);
     // Asking the server would make room as well, so not before it is done.
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(250));
     let status = json(&ssp(&["status", "-c", path, "--json"]));
     let unreached = &status["udp"]["unreached"];
     assert_eq!(
         (&unreached["dns"], &unreached["private"]),
-        (&0.into(), &1.into()),
+        (&1.into(), &1.into()),
         "{}",
         server.read_log()
     );

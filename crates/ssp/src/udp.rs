@@ -789,12 +789,14 @@ fn no_room(
 /// ended meanwhile is gone and sends nothing more.
 async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) {
     let (host, port) = (&pending.host, pending.port);
-    let live = relay.state.live();
-    let lookup = async |family| relay.tcp.lookup(&live, host, family).await;
-    let routed = route_domain(&live, lookup, port, relay.dual_stack).await;
+    let routed = route_domain(&relay.state.live(), host, port, relay.dual_stack).await;
     let Some(session) = session.upgrade() else {
         return;
     };
+    if routed.as_ref().is_err_and(Passed::lacked_socket) {
+        // For the client's next datagram.
+        relay.tcp.make_room();
+    }
     session
         .pending
         .borrow_mut()

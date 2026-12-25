@@ -15,7 +15,6 @@ use ss2022::{
     Method, TAG_LEN,
     tcp::{RequestHead, request_fixed_len},
 };
-use ssp_dns::Family;
 use tokio::{
     io::AsyncReadExt as _,
     net::{TcpListener, TcpStream},
@@ -29,7 +28,7 @@ use self::{
     relay::{Accepted, ReadAhead, Upload, relay},
 };
 use crate::{
-    dns::{self, Addrs, LookupError},
+    dns,
     state::{Live, State},
     stats::{Counted, Reject, Rejection, add},
     target::{Target, unmap},
@@ -88,24 +87,6 @@ impl Relay {
     /// connections as that asks for, but at least one; whether there was any.
     pub(crate) fn make_room(&self) -> bool {
         self.spare_files(1) || self.evict()
-    }
-
-    /// Looks `name` up, a second time where descriptors ran out and a connection
-    /// that has not authenticated makes way.
-    pub(crate) async fn lookup(
-        &self,
-        live: &Live,
-        name: &str,
-        family: Family,
-    ) -> Result<Addrs, LookupError> {
-        match live.resolver.lookup(name, family).await {
-            Err(LookupError::NoSocket) if self.make_room() => {
-                // Its descriptor is free once its task has run.
-                tokio::task::yield_now().await;
-                live.resolver.lookup(name, family).await
-            }
-            result => result,
-        }
     }
 
     /// Evicted connections that still hold their descriptors: until their tasks
@@ -565,17 +546,21 @@ mod tests {
                 quiet.push(TcpStream::connect(addrs[0]).await.unwrap());
             }
             accepted(&relay, 3).await;
-            // The count has room, so only one goes; and with none left, none.
+            // The count has room, so only one goes.
             assert!(!relay.spare_files(1));
-            for left in [2, 1, 0] {
-                assert!(relay.make_room());
-                assert_eq!(relay.pending.len(), left);
-            }
+            assert!(relay.make_room());
+            assert_eq!(relay.pending.len(), 2);
+            // It has room for two, one of them new, so again only one goes.
+            relay.open_files.set(24);
+            assert!(relay.make_room());
+            assert_eq!(relay.pending.len(), 1);
+            assert!(relay.make_room());
             assert!(!relay.make_room());
         });
     }
 
-    /// Only for want of a descriptor does anyone make way for an attempt.
+    /// Only for want of a descriptor does anyone make way for an attempt, and is
+    /// there another.
     #[test]
     fn a_refused_connection_evicts_nobody() {
         run(async || {
@@ -587,7 +572,10 @@ mod tests {
                 listener.local_addr().unwrap()
             };
             let attempt = relay::attempt(Rc::clone(&relay), closed, Duration::from_secs(5));
-            assert!(attempt.await.is_err());
+            // Would let a second attempt through.
+            let open = async { std::net::TcpListener::bind(closed).unwrap() };
+            let (attempted, _open) = tokio::join!(attempt, open);
+            assert!(attempted.is_err());
             assert_eq!(relay.pending.len(), 1);
         });
     }

@@ -228,7 +228,11 @@ impl<'a> Flow<'a> {
             // With nothing queued there is nothing to look at until a write, so
             // a quiet connection costs nothing.
             let quiet = before == [0; 2];
-            let next = if quiet { limit } else { PROGRESS_CHECK };
+            let next = if quiet {
+                limit
+            } else {
+                PROGRESS_CHECK.min(limit / 2)
+            };
             tokio::select! {
                 () = sleep_until(expires.min(now + next)) => {}
                 () = self.wrote.notified(), if quiet => {}
@@ -453,8 +457,7 @@ async fn connect(shared: &Rc<Relay>, live: &Live, target: &Target) -> io::Result
                     connected
                 }
             };
-            let lookup = async |family| shared.lookup(live, host, family).await;
-            dial::dial_name(&live.config, lookup, *port, connect).await
+            dial::dial_name(&live.resolver, &live.config, host, *port, connect).await
         }
     }
 }
@@ -702,6 +705,29 @@ mod tests {
                 } => {}
             }
             assert_eq!(started.elapsed().as_secs(), 118);
+        });
+    }
+
+    /// How late progress shows adds to the limit, so a short one is looked at
+    /// more often.
+    #[test]
+    fn a_short_limit_is_at_most_half_as_long_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let tcp = TcpConfig {
+            idle_timeout: "1s".parse().unwrap(),
+            ..TcpConfig::default()
+        };
+        let (conn, stats) = (test_conn(), Stats::default());
+        runtime.block_on(async {
+            let started = Instant::now();
+            let taken = Duration::from_millis(100);
+            let queued = || [usize::from(started.elapsed() < taken), 0];
+            Flow::new(&stats, &conn).idle(&tcp, queued).await;
+            assert_eq!(started.elapsed().as_millis(), 1500);
         });
     }
 
