@@ -494,6 +494,7 @@ pub(crate) fn rss_bytes() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::captured::Captured;
 
     #[test]
     fn protocol_errors_map_to_their_reason() {
@@ -580,15 +581,10 @@ mod tests {
     fn filtered_rejections_spend_no_line_budget() {
         let stats = Stats::default();
         let peer = "192.0.2.1:1".parse().unwrap();
-        let warn = tracing_subscriber::fmt()
-            .with_max_level(Level::WARN)
-            .with_writer(std::io::sink)
-            .finish();
-        tracing::subscriber::with_default(warn, || {
-            for _ in 0..=REJECT_LINES {
-                stats.udp_refused(peer, Reject::Auth.into(), 1);
-            }
-        });
+        let (_written, _default) = Captured::start(Level::WARN);
+        for _ in 0..=REJECT_LINES {
+            stats.udp_refused(peer, Reject::Auth.into(), 1);
+        }
         assert_eq!(
             stats.udp_rejected.totals().get("auth"),
             u64::from(REJECT_LINES) + 1
@@ -596,51 +592,9 @@ mod tests {
         assert_eq!(stats.udp_lines.admit(Instant::now()), Some(0));
     }
 
-    /// What a subscriber writes, kept for the test to read.
-    #[derive(Clone, Default)]
-    struct Written(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Written {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl tracing_subscriber::fmt::MakeWriter<'_> for Written {
-        type Writer = Self;
-
-        fn make_writer(&self) -> Self {
-            self.clone()
-        }
-    }
-
-    /// Logs at `level` into what it returns, on this thread, until the guard
-    /// goes.
-    fn capture(level: Level) -> (Written, tracing::subscriber::DefaultGuard) {
-        let written = Written::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(level)
-            .with_ansi(false)
-            .without_time()
-            .with_writer(written.clone())
-            .finish();
-        (written, tracing::subscriber::set_default(subscriber))
-    }
-
-    impl Written {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn rejection_lines_keep_to_the_budget_and_report_what_it_left_out() {
-        let (written, _default) = capture(Level::INFO);
+        let (written, _default) = Captured::start(Level::INFO);
         let stats = Stats::default();
         let peer = "192.0.2.1:1".parse().unwrap();
         let over = REJECT_LINES + 2;
@@ -674,7 +628,7 @@ mod tests {
 
     #[test]
     fn at_debug_every_rejection_gets_a_line() {
-        let (written, _default) = capture(Level::DEBUG);
+        let (written, _default) = Captured::start(Level::DEBUG);
         let stats = Stats::default();
         let peer = "192.0.2.1:1".parse().unwrap();
         for _ in 0..REJECT_LINES + 2 {

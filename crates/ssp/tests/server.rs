@@ -6,6 +6,8 @@
     reason = "a test walks one scenario from start to end"
 )]
 
+#[path = "../src/captured.rs"]
+mod captured;
 mod common;
 
 use std::{
@@ -13,7 +15,6 @@ use std::{
     net::{Ipv6Addr, SocketAddr},
     path::Path,
     rc::Rc,
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -35,8 +36,12 @@ use tokio::{
     task::LocalSet,
     time::timeout,
 };
+use tracing::Level;
 
-use crate::common::{Scratch, free_port, now};
+use crate::{
+    captured::Captured,
+    common::{Scratch, free_port, now},
+};
 
 const PSK: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
 const METHOD: Method = Method::Aes128Gcm;
@@ -661,7 +666,7 @@ fn salts_and_session_ids_differ_per_connection() {
 /// 5 s grace, then returns with them still open.
 #[test]
 fn shutdown_gives_open_relays_a_grace_period() {
-    let (written, _default) = Written::capture();
+    let (written, _default) = Captured::start(Level::INFO);
     run_paused(async || {
         let server = start();
         let target = tcp_echo().await;
@@ -1592,58 +1597,12 @@ async fn status_after_failed_lookup(control_socket: &Path) -> Status {
     }
 }
 
-/// What a subscriber writes, kept for the test to read.
-#[derive(Clone, Default)]
-struct Written(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Written {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Written {
-    /// Logs into what it returns, on this thread, until the guard goes.
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-        Self::capture_up_to(tracing::Level::INFO)
-    }
-
-    /// Access records are at debug here: only the binary turns them on.
-    fn capture_up_to(level: tracing::Level) -> (Self, tracing::subscriber::DefaultGuard) {
-        let written = Self::default();
-        let writer = written.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(level)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        (written, tracing::subscriber::set_default(subscriber))
-    }
-
-    /// The lines that contain `part`.
-    fn lines(&self, part: &str) -> Vec<String> {
-        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
-        text.lines()
-            .filter(|line| line.contains(part))
-            .map(str::to_owned)
-            .collect()
-    }
-
-    fn stats_lines(&self) -> Vec<String> {
-        self.lines(" stats ")
-    }
-}
-
 /// A session closed by hand or by the server stopping is covered with the
 /// binary.
 #[test]
 fn udp_records_say_why_a_session_ended() {
-    let (written, _default) = Written::capture_up_to(tracing::Level::DEBUG);
+    // Access records are at debug here: only the binary turns them on.
+    let (written, _default) = Captured::start(Level::DEBUG);
     run_paused(async || {
         let echo = udp_echo().await;
         let server = start_two_listeners(1, NO_DNS.parse().unwrap());
@@ -1673,7 +1632,7 @@ fn udp_records_say_why_a_session_ended() {
 
 #[test]
 fn stats_lines_tell_how_long_destinations_took_to_reach() {
-    let (written, _default) = Written::capture();
+    let (written, _default) = Captured::start(Level::INFO);
     run_paused(async || {
         let server = start_with(NO_DNS.parse().unwrap(), OPEN);
         let echo = Address::Ip(tcp_echo().await);
@@ -1682,7 +1641,7 @@ fn stats_lines_tell_how_long_destinations_took_to_reach() {
             assert_eq!(outcome.as_deref(), Ok(&b"hi"[..]));
         }
         tokio::time::sleep(Duration::from_secs(601)).await;
-        let lines = written.stats_lines();
+        let lines = written.lines(" stats ");
         assert_eq!(lines.len(), 1, "{lines:?}");
         // The clock is paused: no time passes while connecting.
         assert!(lines[0].contains("tcp_connect=\"<0.1s=2\""), "{}", lines[0]);
@@ -1692,8 +1651,8 @@ fn stats_lines_tell_how_long_destinations_took_to_reach() {
 
 #[test]
 fn stats_lines_report_failures_and_skip_quiet_intervals() {
-    let (written, _default) = Written::capture();
-    let stats_lines = || written.stats_lines();
+    let (written, _default) = Captured::start(Level::INFO);
+    let stats_lines = || written.lines(" stats ");
     run_paused(async || {
         let server = start_with(NO_DNS.parse().unwrap(), "");
         // Past the line due at the interval's end, not level with it.
@@ -1775,7 +1734,7 @@ fn reload_keeps_the_dns_cache_unless_dns_changes() {
 
 #[test]
 fn reload_says_when_the_psk_changes() {
-    let (written, _default) = Written::capture();
+    let (written, _default) = Captured::start(Level::INFO);
     run(async || {
         let dns = NO_DNS.parse().unwrap();
         let server = start_with(dns, OPEN);
