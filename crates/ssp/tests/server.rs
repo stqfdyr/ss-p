@@ -1010,6 +1010,23 @@ fn udp_holds_up_to_four_waiting_destinations() {
     });
 }
 
+#[test]
+fn udp_routes_a_domain_in_use_once() {
+    let (written, _default) = Captured::start(Level::DEBUG);
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::ZERO).await;
+        let server = start_with(dns, OPEN);
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = Address::Domain("echo.test", echo.port());
+        for id in 0..3 {
+            let packet = client_packet_to(60, id, &target, b"x");
+            assert!(answered(&socket, server.udp, &packet).await);
+        }
+        assert_eq!(written.lines("udp routed").len(), 1);
+    });
+}
+
 /// Names that keep failing are looked up again and again; a new one still
 /// finds a place to wait.
 #[test]
