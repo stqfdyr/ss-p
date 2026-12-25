@@ -45,7 +45,8 @@ pub struct TcpOptions {
 /// Binds a TCP listener. An IPv6 address accepts IPv6 only; IPv4 needs a
 /// listener of its own.
 ///
-/// `fast_open` is the TCP Fast Open queue length; 0 leaves TFO off. The
+/// `fast_open` is the TCP Fast Open queue length; 0 turns TFO off, also where
+/// `net.ipv4.tcp_fastopen` has it on for every listener. To turn it on the
 /// kernel also needs `net.ipv4.tcp_fastopen` bit 2 for server-side TFO.
 ///
 /// # Errors
@@ -58,10 +59,10 @@ pub fn tcp_listener(addr: SocketAddr, fast_open: u32) -> io::Result<TcpListener>
     }
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
-    if fast_open > 0 {
-        set_fast_open(&socket, fast_open)?;
-    }
     socket.listen(BACKLOG)?;
+    // After `listen`, which gives a socket without a queue one if the sysctl
+    // says so.
+    set_fast_open(&socket, fast_open)?;
     Ok(socket.into())
 }
 
@@ -637,8 +638,14 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_state_is_readable() {
-        assert!(clock_synchronized().is_ok());
+    fn the_clock_state_is_the_kernels() {
+        // SAFETY: as in `clock_synchronized`.
+        let timex = unsafe {
+            let mut timex: libc::timex = std::mem::zeroed();
+            assert_ne!(libc::adjtimex(&raw mut timex), -1);
+            timex
+        };
+        assert_eq!(clock_synchronized().unwrap(), synchronized(timex.maxerror));
     }
 
     #[test]
@@ -731,19 +738,11 @@ mod tests {
     }
 
     #[test]
-    fn fast_open_is_set_only_when_asked() {
+    fn a_listener_has_the_fast_open_queue_asked_for_and_no_other() {
         let on = tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap();
         assert_eq!(fast_open_queue(&on), 16);
         let off = tcp_listener("127.0.0.1:0".parse().unwrap(), 0).unwrap();
-        // Hosts whose sysctl enables server TFO without the option give
-        // every listener a queue.
-        let without_option = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_fastopen")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .is_some_and(|flags| flags & 0x402 == 0x402);
-        if !without_option {
-            assert_eq!(fast_open_queue(&off), 0);
-        }
+        assert_eq!(fast_open_queue(&off), 0);
         set_fast_open(&off, 8).unwrap();
         assert_eq!(fast_open_queue(&off), 8);
     }
