@@ -8,6 +8,7 @@
 )]
 
 use std::{
+    ffi::CString,
     fs::{File, Permissions},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
@@ -366,6 +367,16 @@ pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
     usize::try_from(queued).map_err(io::Error::other)
 }
 
+/// The index of the interface called `name`, if there is one.
+#[must_use]
+pub fn interface_index(name: &str) -> Option<u32> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: `name` is NUL-terminated and outlives the call, which only
+    // reads it.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
 /// Makes the next close send RST instead of FIN, whatever is left unread
 /// (SIP022 3.1.4, strategy 1).
 ///
@@ -441,6 +452,14 @@ mod tests {
             let _ = peer.read(&mut block);
         }
         assert_eq!(unacknowledged(&stream).unwrap(), 0);
+    }
+
+    #[test]
+    fn interfaces_are_found_by_name() {
+        assert_eq!(interface_index("lo"), Some(1));
+        for name in ["", "no-such-interface", "lo\0"] {
+            assert_eq!(interface_index(name), None, "{name:?}");
+        }
     }
 
     #[test]

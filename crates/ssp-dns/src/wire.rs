@@ -27,6 +27,7 @@ const TYPE_SOA: u16 = 6;
 const TYPE_AAAA: u16 = 28;
 const TYPE_OPT: u16 = 41;
 const NOERROR: u16 = 0;
+const FORMERR: u16 = 1;
 const NXDOMAIN: u16 = 3;
 const MAX_CNAME_HOPS: usize = 16;
 /// Pointers followed in one name: one before each label it has room for.
@@ -77,6 +78,23 @@ pub enum ResponseError {
     Referral,
     #[error("malformed response")]
     Malformed,
+}
+
+impl ResponseError {
+    /// Whether this is how a server without EDNS answers (RFC 6891 section 7),
+    /// which may answer the query [`without_edns`].
+    #[must_use]
+    pub fn refuses_edns(self) -> bool {
+        self == Self::Rcode(FORMERR)
+    }
+}
+
+/// `query`, as [`encode_query`] wrote it, without its OPT record.
+#[must_use]
+pub fn without_edns(mut query: [u8; MAX_QUERY_LEN], len: usize) -> ([u8; MAX_QUERY_LEN], usize) {
+    // No additional records.
+    query[10..HEADER_LEN].fill(0);
+    (query, len - OPT_LEN)
 }
 
 /// Writes a query for `name` into `out` and returns its length. `None` if
@@ -136,6 +154,10 @@ pub fn parse_response(
     }
     let count = |i: usize| u16::from_be_bytes([header[i], header[i + 1]]);
     let (qd, an, ns, ar) = (count(4), count(6), count(8), count(10));
+    if qd == 0 && flags & 0x000F == FORMERR {
+        // From a server that did not make out the question.
+        return Err(ResponseError::Rcode(FORMERR));
+    }
     if qd != 1 {
         return Err(ResponseError::Mismatch);
     }

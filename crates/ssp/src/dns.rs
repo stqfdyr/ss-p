@@ -15,6 +15,7 @@ use std::{
 
 use ssp_dns::{
     Answer, Cache, Family, Lookup, MAX_QUERY_LEN, ResponseError, encode_query, parse_response,
+    without_edns,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -238,7 +239,8 @@ impl Resolver {
         let id = u16::from_ne_bytes(id);
         let len = encode_query(id, name, family, &mut message).ok_or(LookupError::NotFound)?;
         let query = Query {
-            message: &message[..len],
+            message,
+            len,
             id,
             name,
             family,
@@ -282,46 +284,55 @@ pub(crate) fn servers(config: &DnsConfig) -> io::Result<Vec<SocketAddr>> {
     }
     let text = std::fs::read_to_string(RESOLV_CONF)
         .map_err(|e| io::Error::new(e.kind(), format!("{RESOLV_CONF}: {e}; set dns.servers")))?;
-    let found = ssp_dns::nameservers(&text);
+    let found = ssp_dns::nameservers(&text, |interface| {
+        ssp_net::interface_index(interface).or_else(|| interface.parse().ok())
+    });
     for value in found.skipped {
         warn!(
             nameserver = value,
-            "{RESOLV_CONF}: skipped: scoped and link-local IPv6 servers are not supported; set dns.servers"
+            "{RESOLV_CONF}: skipped: a link-local server needs the interface it is on, as in fe80::1%eth0"
         );
     }
-    let servers: Vec<SocketAddr> = found
-        .servers
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, 53))
-        .collect();
-    if servers.is_empty() {
+    if found.servers.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no usable nameserver in {RESOLV_CONF}; set dns.servers"),
         ));
     }
-    Ok(servers)
+    Ok(found.servers)
 }
 
 /// A query as sent, and what its answer must match.
 struct Query<'a> {
-    message: &'a [u8],
+    message: [u8; MAX_QUERY_LEN],
+    /// How much of `message` is the query.
+    len: usize,
     id: u16,
     name: &'a str,
     family: Family,
 }
 
 impl Query<'_> {
-    /// Asks one server: over UDP, then over TCP if the answer was cut short.
+    /// Asks one server: over UDP, again without EDNS if it may not know that,
+    /// then over TCP if the answer was cut short.
     async fn ask(&self, server: SocketAddr) -> io::Result<Answer> {
-        match self.over_udp(server).await? {
-            Some(answer) => Ok(answer),
-            None => self.over_tcp(server).await,
+        let (mut message, mut len) = (self.message, self.len);
+        let mut answer = self.over_udp(server, &message[..len]).await?;
+        if answer.as_ref().is_err_and(|e| e.refuses_edns()) {
+            (message, len) = without_edns(message, len);
+            answer = self.over_udp(server, &message[..len]).await?;
         }
+        if answer == Err(ResponseError::Truncated) {
+            answer = self.over_tcp(server, &message[..len]).await?;
+        }
+        answer.map_err(io::Error::other)
     }
 
-    /// `None` when the answer did not fit.
-    async fn over_udp(&self, server: SocketAddr) -> io::Result<Option<Answer>> {
+    async fn over_udp(
+        &self,
+        server: SocketAddr,
+        message: &[u8],
+    ) -> io::Result<Result<Answer, ResponseError>> {
         let local: SocketAddr = if server.is_ipv4() {
             (Ipv4Addr::UNSPECIFIED, 0).into()
         } else {
@@ -329,7 +340,7 @@ impl Query<'_> {
         };
         let socket = UdpSocket::bind(local).await?;
         socket.connect(server).await?;
-        socket.send(self.message).await?;
+        socket.send(message).await?;
         // One byte over the limit tells a datagram that was cut short.
         let mut buf = [0u8; MAX_RESPONSE + 1];
         loop {
@@ -337,27 +348,29 @@ impl Query<'_> {
             match self.parse(&buf[..n]) {
                 // Stray or spoofed: keep listening until the attempt times out.
                 Err(ResponseError::Mismatch) => {}
-                _ if n > MAX_RESPONSE => return Ok(None),
-                Ok(answer) => return Ok(Some(answer)),
-                Err(ResponseError::Truncated) => return Ok(None),
-                Err(e) => return Err(io::Error::other(e)),
+                _ if n > MAX_RESPONSE => return Ok(Err(ResponseError::Truncated)),
+                answer => return Ok(answer),
             }
         }
     }
 
-    async fn over_tcp(&self, server: SocketAddr) -> io::Result<Answer> {
+    async fn over_tcp(
+        &self,
+        server: SocketAddr,
+        message: &[u8],
+    ) -> io::Result<Result<Answer, ResponseError>> {
         let mut stream = TcpStream::connect(server).await?;
-        let len = u16::try_from(self.message.len()).map_err(io::Error::other)?;
+        let len = u16::try_from(message.len()).map_err(io::Error::other)?;
         // One write, so the prefix and the query share a segment; this path
         // already allocates for the answer.
         stream
-            .write_all(&[&len.to_be_bytes()[..], self.message].concat())
+            .write_all(&[&len.to_be_bytes()[..], message].concat())
             .await?;
         let mut len = [0u8; 2];
         stream.read_exact(&mut len).await?;
         let mut body = vec![0u8; usize::from(u16::from_be_bytes(len))];
         stream.read_exact(&mut body).await?;
-        self.parse(&body).map_err(io::Error::other)
+        Ok(self.parse(&body))
     }
 
     fn parse(&self, response: &[u8]) -> Result<Answer, ResponseError> {
@@ -419,6 +432,9 @@ mod tests {
         First(u32),
         /// SERVFAIL.
         Fail,
+        /// FORMERR to a query with an OPT record, with the question or without;
+        /// 192.0.2.7 to one without.
+        NoEdns { question: bool },
         /// NOERROR without records.
         NoData,
         /// Truncated over UDP; 192.0.2.7 over TCP.
@@ -429,16 +445,26 @@ mod tests {
         Stray,
     }
 
-    /// The reply to `query` (header, question, OPT) with `flags` and, if
-    /// `a`, one A record for the question name.
+    /// The reply to `query` (header, question, perhaps OPT) with `flags` and,
+    /// if `a`, one A record for the question name.
     fn reply(query: &[u8], flags: u16, a: bool) -> Vec<u8> {
-        let question = &query[12..query.len() - 11];
+        let question = &query[12..query.len() - 11 * usize::from(query[11])];
         let mut out = query[..2].to_vec();
         out.extend_from_slice(&flags.to_be_bytes());
         out.extend_from_slice(&[0, 1, 0, u8::from(a), 0, 0, 0, 0]);
         out.extend_from_slice(question);
         if a {
             out.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+        }
+        out
+    }
+
+    /// FORMERR, with the question or the header alone.
+    fn no_edns(query: &[u8], question: bool) -> Vec<u8> {
+        let mut out = reply(query, 0x8181, false);
+        if !question {
+            out.truncate(12);
+            out[5] = 0;
         }
         out
     }
@@ -466,10 +492,11 @@ mod tests {
                     continue;
                 }
                 let mut out = match mode {
+                    Mode::NoEdns { question } if buf[11] == 1 => no_edns(&buf[..n], question),
                     Mode::Fail => reply(&buf[..n], 0x8182, false),
                     Mode::NoData => reply(&buf[..n], 0x8180, false),
                     Mode::Truncated => reply(&buf[..n], 0x8380, false),
-                    Mode::First(_) | Mode::Padded(_) | Mode::Stray => {
+                    Mode::First(_) | Mode::Padded(_) | Mode::Stray | Mode::NoEdns { .. } => {
                         reply(&buf[..n], 0x8180, true)
                     }
                 };
@@ -539,6 +566,22 @@ mod tests {
                 let addrs = resolver(&[addr]).lookup("big.test", Family::V4).await;
                 assert_eq!(*addrs.unwrap(), [HIT]);
                 assert_eq!((udp.get(), tcp.get()), (1, tcp_queries), "{len}");
+            });
+        }
+    }
+
+    /// One that does not know EDNS says so with FORMERR (RFC 6891 section 7),
+    /// often with nothing but the header.
+    #[test]
+    fn a_server_without_edns_is_asked_again_without() {
+        for question in [true, false] {
+            run(async || {
+                let (addr, udp, tcp) = server(Mode::NoEdns { question }).await;
+                let started = Instant::now();
+                let addrs = resolver(&[addr]).lookup("a.test", Family::V4).await;
+                assert_eq!(*addrs.unwrap(), [HIT]);
+                assert_eq!((udp.get(), tcp.get()), (2, 0));
+                assert!(started.elapsed() < Duration::from_secs(1));
             });
         }
     }
