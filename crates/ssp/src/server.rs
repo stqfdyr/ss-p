@@ -23,10 +23,15 @@ use crate::{
 /// How long shutdown waits for open TCP connections to finish.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// Descriptors beside those of connections, sessions and DNS queries:
+/// listeners, control clients, the log, the runtime's own.
+const OTHER_FILES: usize = 64;
+
 /// Makes room for as many descriptors as `[limits]` allows: two per TCP
-/// connection, its client's and its destination's, and one per UDP session.
-/// Were they to run out first, unauthenticated connections would never be
-/// evicted and could lock users out.
+/// connection, its client's and its destination's, and one per UDP session;
+/// and for DNS queries and the rest. Were they to run out first,
+/// unauthenticated connections would never be evicted and could lock users
+/// out.
 fn raise_open_files_limit(config: &Config) {
     let limits = &config.limits;
     let udp = if config.udp.enabled {
@@ -34,7 +39,11 @@ fn raise_open_files_limit(config: &Config) {
     } else {
         0
     };
-    let needed = limits.max_connections.saturating_mul(2).saturating_add(udp);
+    let needed = limits
+        .max_connections
+        .saturating_mul(2)
+        .saturating_add(udp)
+        .saturating_add(dns::MAX_INFLIGHT + OTHER_FILES);
     match ssp_net::raise_open_files_limit() {
         Ok(limit) if usize::try_from(limit).is_ok_and(|limit| limit < needed) => warn!(
             limit,

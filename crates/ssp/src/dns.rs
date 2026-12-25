@@ -30,7 +30,7 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 
 /// Queries in flight at once, one for each name and family; lookups beyond
 /// this fail fast instead of piling up tasks and sockets.
-const MAX_INFLIGHT: usize = 256;
+pub(crate) const MAX_INFLIGHT: usize = 256;
 /// How often a lookup goes round the servers before it gives up.
 const ROUNDS: usize = 3;
 /// One try at one server; the lookup moves to the next server after it.

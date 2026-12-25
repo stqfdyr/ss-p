@@ -420,8 +420,8 @@ fn sessions_open_at_shutdown_are_recorded_as_stopped() {
 #[test]
 fn run_raises_the_open_files_limit_and_says_when_it_stays_short() {
     // What the default [limits] can take: two per TCP connection, one per
-    // UDP session.
-    let tcp = 2 * 4096;
+    // UDP session; and DNS queries and the rest.
+    let tcp = 2 * 4096 + 256 + 64;
     let both = tcp + 4096;
     let tcp_only = "[udp]\nenabled = false\n";
     for (needed, hard, more) in [
@@ -460,13 +460,17 @@ fn a_reload_says_when_open_files_fall_short_of_what_it_changed() {
     let tcp_only = "[udp]\nenabled = false\n";
     fs::write(&file, config(port, "warn", tcp_only)).unwrap();
     let (log, _) = log_file(&dir);
-    let hard = 2 * 4096;
+    let others = 256 + 64;
+    let hard = 2 * 4096 + others;
     let mut server = Server::start_with_open_files(&file, &log, 256, hard);
     server.wait_until("the control socket", || dir.join("control.sock").exists());
     let path = file.to_str().unwrap();
     for (more, needed) in [
         ("", hard + 4096),
-        ("[limits]\nmax_connections = 5000\n", 2 * 5000 + 4096),
+        (
+            "[limits]\nmax_connections = 5000\n",
+            2 * 5000 + 4096 + others,
+        ),
     ] {
         fs::write(&file, config(port, "warn", more)).unwrap();
         assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");

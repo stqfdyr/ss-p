@@ -36,7 +36,8 @@ const _: () = assert!(
     "ReadAhead::fill needs room for the largest chunk"
 );
 
-/// Bytes one relay direction moves before it yields: one full chunk. The
+/// Bytes one relay direction moves before it yields, those of an upload
+/// counted as the client sends them, encrypted: one full chunk. The
 /// runtime is single-threaded, and tokio's per-task budget (128 ready
 /// operations, some 4 MiB of relaying) would let a download whose sockets stay
 /// ready hold up every other connection for milliseconds. The check follows
@@ -263,9 +264,11 @@ async fn pump_up(
             Chunk::Payload(payload) => {
                 flow.write(to, payload).await?;
                 flow.up(payload.len());
-                slice.relayed(payload.len()).await;
             }
         }
+        // As read, not the payload alone: chunks may have none, and opening
+        // them takes time too.
+        slice.relayed(need).await;
     }
 }
 
@@ -475,9 +478,9 @@ mod tests {
         });
     }
 
-    /// Runs `pump` to its end beside a task that yields in a loop; returns
-    /// the most bytes `conn` relayed between two turns of that task.
-    fn largest_run(conn: &Rc<TcpConn>, pump: impl Future<Output = io::Result<()>>) -> u64 {
+    /// Runs `pump` to its end beside a task that yields in a loop and calls
+    /// `turn` each time it runs, the last one after the end.
+    fn beside(pump: impl Future<Output = io::Result<()>>, mut turn: impl FnMut() + 'static) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -485,15 +488,12 @@ mod tests {
         tokio::task::LocalSet::new().block_on(&runtime, async {
             let done = Rc::new(Cell::new(false));
             let watcher = tokio::task::spawn_local({
-                let (conn, done) = (Rc::clone(conn), Rc::clone(&done));
+                let done = Rc::clone(&done);
                 async move {
-                    let (mut last, mut largest) = (0, 0);
                     loop {
-                        let relayed = conn.up.get() + conn.down.get();
-                        largest = largest.max(relayed - last);
-                        last = relayed;
+                        turn();
                         if done.get() {
-                            return largest;
+                            return;
                         }
                         tokio::task::yield_now().await;
                     }
@@ -501,8 +501,24 @@ mod tests {
             });
             pump.await.unwrap();
             done.set(true);
-            watcher.await.unwrap()
-        })
+            watcher.await.unwrap();
+        });
+    }
+
+    /// Runs `pump` to its end; returns the most bytes `conn` relayed between
+    /// two turns of another task.
+    fn largest_run(conn: &Rc<TcpConn>, pump: impl Future<Output = io::Result<()>>) -> u64 {
+        let largest = Rc::new(Cell::new(0));
+        beside(pump, {
+            let (conn, largest) = (Rc::clone(conn), Rc::clone(&largest));
+            let mut last = 0;
+            move || {
+                let relayed = conn.up.get() + conn.down.get();
+                largest.set(largest.get().max(relayed - last));
+                last = relayed;
+            }
+        });
+        largest.get()
     }
 
     fn test_conn() -> Rc<TcpConn> {
@@ -604,18 +620,17 @@ mod tests {
         assert!(largest < SLICE_BOUND, "{largest} bytes without yielding");
     }
 
-    #[test]
-    fn an_upload_that_never_waits_lets_other_tasks_run() {
+    /// An upload of `chunks` chunks of `len` bytes, the first of them read
+    /// already, and the stream the others come from.
+    fn upload(chunks: usize, len: usize) -> (Upload, std::io::Cursor<Vec<u8>>) {
         let psk = Psk::new(Method::Aes128Gcm, &[7; 16]).unwrap();
         let target = Address::Ip(SocketAddr::from(([127, 0, 0, 1], 1)));
         let mut wire = Vec::new();
         let mut sealer = RequestSealer::new(&psk, Salt::new(&[3; 16]))
             .seal_head(&target, 0, b"x", unix_time(), &mut wire)
             .unwrap();
-        let chunks = 128;
-        let mut chunk = vec![0u8; ChunkSealer::PREFIX_LEN + MAX_CHUNK_PAYLOAD + TAG_LEN];
-        for _ in 0..chunks {
-            chunk[ChunkSealer::PREFIX_LEN..ChunkSealer::PREFIX_LEN + MAX_CHUNK_PAYLOAD].fill(0);
+        for _ in 1..chunks {
+            let mut chunk = vec![0u8; ChunkSealer::PREFIX_LEN + len + TAG_LEN];
             sealer.seal(&mut chunk).unwrap();
             wire.extend_from_slice(&chunk);
         }
@@ -625,17 +640,43 @@ mod tests {
         let (_, reader) = head.open_variable(variable).unwrap();
         let upload = Upload {
             ahead: ReadAhead::new(),
-            initial_payload: 0..MAX_CHUNK_PAYLOAD,
+            initial_payload: 0..len,
             reader,
         };
+        (upload, std::io::Cursor::new(stream.to_vec()))
+    }
 
+    #[test]
+    fn an_upload_that_never_waits_lets_other_tasks_run() {
+        let chunks = 128;
+        let (upload, mut from) = upload(chunks, MAX_CHUNK_PAYLOAD);
         let (conn, stats) = (test_conn(), Stats::default());
         let flow = Flow::new(&stats, &conn);
-        let mut from = std::io::Cursor::new(stream.to_vec());
         let mut to = tokio::io::sink();
-        let pump = pump_up(&flow, upload, &mut from, &mut to);
-        let largest = largest_run(&conn, pump);
-        assert_eq!(conn.up.get(), ((1 + chunks) * MAX_CHUNK_PAYLOAD) as u64);
+        let largest = largest_run(&conn, pump_up(&flow, upload, &mut from, &mut to));
+        assert_eq!(conn.up.get(), (chunks * MAX_CHUNK_PAYLOAD) as u64);
         assert!(largest < SLICE_BOUND, "{largest} bytes without yielding");
+    }
+
+    #[test]
+    fn an_upload_counts_what_it_reads_not_its_payload_alone() {
+        // Writes of its payload would yield in time, but chunks without any
+        // are not written.
+        let (upload, mut from) = upload(20_000, 1);
+        let slices = from.get_ref().len() / RELAY_SLICE;
+        let (conn, stats) = (test_conn(), Stats::default());
+        let flow = Flow::new(&stats, &conn);
+        let turns = Rc::new(Cell::new(0));
+        // Always has room, and unlike tokio's own never makes a writer yield.
+        let mut to = Full {
+            since: Instant::now(),
+            queued: 0,
+            rate: 0,
+        };
+        beside(pump_up(&flow, upload, &mut from, &mut to), {
+            let turns = Rc::clone(&turns);
+            move || turns.set(turns.get() + 1)
+        });
+        assert!(turns.get() >= slices, "{} turns", turns.get());
     }
 }
