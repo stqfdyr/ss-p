@@ -21,8 +21,30 @@ fn check_accepts_valid_files_and_rejects_invalid_ones() {
     assert_eq!(stdout(&ssp(&["check", "-c", path])), "ok\n");
     assert_eq!(
         json(&ssp(&["check", "-c", path, "--json"])),
-        serde_json::json!({})
+        serde_json::json!({"warnings": []})
     );
+    // What is where the control socket goes: a socket, a file, and a file
+    // for its directory.
+    let socket = dir.join("control.sock");
+    let text = |name: &str| config(8388, "info", "").replace("control.sock", name);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert_eq!(stdout(&ssp(&["check", "-c", path])), "ok\n");
+    drop(listener);
+    fs::write(&file, text("config.toml")).unwrap();
+    assert_eq!(
+        stdout(&ssp(&["check", "-c", path])),
+        "warning: control.socket: something that is not a socket is there\nok\n"
+    );
+    fs::write(&file, text("config.toml/sock")).unwrap();
+    assert_eq!(
+        json(&ssp(&["check", "-c", path, "--json"]))["warnings"],
+        serde_json::json!(["control.socket: Not a directory (os error 20)"])
+    );
+    assert_eq!(
+        stdout(&ssp(&["config", "set", "log.level", "warn", "-c", path])),
+        "warning: control.socket: Not a directory (os error 20)\nlog.level = \"warn\"\n"
+    );
+    fs::write(&file, text("control.sock")).unwrap();
     // The default path, from the environment.
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
         .arg("check")

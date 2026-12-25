@@ -124,8 +124,17 @@ fn version(out: Out) -> Result<(), Failure> {
 
 /// `ssp check`: runs as `ExecStartPre`, whose output goes to the journal.
 fn check(out: Out, path: &Path) -> Result<(), Failure> {
-    config::load(path)?;
-    out.emit(&serde_json::json!({}), |_, text| writeln!(text, "ok"))
+    #[derive(Serialize)]
+    struct Checked {
+        warnings: Vec<String>,
+    }
+    let warnings = Vec::from_iter(config::control_taken(&config::load(path)?));
+    out.emit(&Checked { warnings }, |checked, text| {
+        for warning in &checked.warnings {
+            writeln!(text, "warning: {warning}")?;
+        }
+        writeln!(text, "ok")
+    })
 }
 
 fn generate_psk(out: Out, method: Method) -> Result<(), Failure> {

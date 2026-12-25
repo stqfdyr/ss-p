@@ -219,12 +219,12 @@ impl Running {
             .clone()
             .ok_or(ReloadError::NoFile)?;
         let config = tokio::task::spawn_blocking(move || Config::load(&path)).await??;
-        let ready = self.prepare(config)?;
+        let ready = self.prepare(config).await?;
         self.commit(ready);
         Ok(())
     }
 
-    fn prepare(&self, config: Config) -> io::Result<Prepared> {
+    async fn prepare(&self, config: Config) -> io::Result<Prepared> {
         let servers = dns::servers(&config.dns)?;
         let mut tcp = Vec::new();
         let mut udp = Vec::new();
@@ -245,8 +245,11 @@ impl Running {
                 ControlChange::Keep
             }
             Some(path) => {
-                let listener = control::bind(path)?;
-                ControlChange::Open(path.clone(), UnixListener::from_std(listener)?)
+                let path = path.clone();
+                // Off the runtime thread too: it may wait for a lock.
+                let bind = move || control::bind(&path).map(|listener| (path, listener));
+                let (path, listener) = tokio::task::spawn_blocking(bind).await??;
+                ControlChange::Open(path, UnixListener::from_std(listener)?)
             }
         };
         // Last: it changes what is in use, and nothing after it can fail.

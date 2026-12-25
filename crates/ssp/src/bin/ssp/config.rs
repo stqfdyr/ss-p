@@ -2,6 +2,8 @@
 
 use std::{
     fmt::{self, Write as _},
+    io::ErrorKind,
+    os::unix::fs::FileTypeExt as _,
     path::Path,
 };
 
@@ -284,7 +286,25 @@ fn validate(path: &Path, old: &str, new: &str, key: &KeyPath) -> Result<Vec<Stri
             ),
         ));
     }
-    Ok(Vec::from_iter(checked.key_unread))
+    Ok(warnings(checked))
+}
+
+/// What to say of a valid configuration.
+fn warnings(checked: config::Checked) -> Vec<String> {
+    let taken = control_taken(&checked.config);
+    checked.key_unread.into_iter().chain(taken).collect()
+}
+
+/// Whether `ssp run` would fail over what stands where the control socket
+/// goes. Not what may be otherwise by then: a missing directory, or a socket
+/// in use, that of the server about to be restarted.
+pub(crate) fn control_taken(config: &Config) -> Option<String> {
+    match std::fs::symlink_metadata(config.control.as_deref()?) {
+        Ok(found) if found.file_type().is_socket() => None,
+        Ok(_) => Some("control.socket: something that is not a socket is there".to_owned()),
+        Err(e) if e.kind() == ErrorKind::NotADirectory => Some(format!("control.socket: {e}")),
+        Err(_) => None,
+    }
 }
 
 #[derive(Serialize)]
@@ -325,7 +345,7 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
         Ok(checked) => Checked {
             ok: true,
             error: None,
-            warnings: Vec::from_iter(checked.key_unread),
+            warnings: warnings(checked),
         },
         Err(e) => Checked {
             ok: false,
