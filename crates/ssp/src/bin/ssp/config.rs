@@ -224,16 +224,9 @@ fn rewrite(path: &Path, key: &KeyPath, value: Option<&str>) -> Result<Edit, Fail
         });
     };
     let warnings = validate(path, &old, &new, key)?;
-    // Another edit since the read would be lost.
-    if Stamp::of(path) != stamp {
-        return Err(at(
-            path,
-            "changed while being edited; left as it is, run again",
-        ));
-    }
     // Replace the file a symlink points to.
     let target = std::fs::canonicalize(path).map_err(|e| at(path, e))?;
-    files::replace_file(&target, new.as_bytes()).map_err(|e| at(&target, e))?;
+    files::replace_file(&target, stamp, new.as_bytes()).map_err(|e| at(&target, e))?;
     Ok(Edit {
         value,
         changed: true,

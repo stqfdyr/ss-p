@@ -1,7 +1,7 @@
 //! Replacing a file in one step, and telling whether another edit came between.
 
 use std::{
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io::{self, Write as _},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, fchown},
     path::{Path, PathBuf},
@@ -29,13 +29,12 @@ impl Stamp {
     }
 }
 
-/// Replaces `target` with `contents` through a temporary file beside it, which
-/// takes its owner, group, mode and access control list. The rename makes the
-/// change atomic for a server reloading it.
-pub(crate) fn replace_file(target: &Path, contents: &[u8]) -> io::Result<()> {
+/// Replaces `target`, unless it has changed since it was `read`, with
+/// `contents` through a temporary file beside it, which takes its owner,
+/// group, mode, access control list and `user.*` attributes. The rename makes
+/// the change atomic for a server reloading it.
+pub(crate) fn replace_file(target: &Path, read: Option<Stamp>, contents: &[u8]) -> io::Result<()> {
     let old = File::open(target)?;
-    let metadata = old.metadata()?;
-    let acl = ssp_net::acl(&old)?;
     let mut temporary = target.as_os_str().to_owned();
     temporary.push(format!(".ssp-new.{}", std::process::id()));
     let temporary = PathBuf::from(temporary);
@@ -46,8 +45,15 @@ pub(crate) fn replace_file(target: &Path, contents: &[u8]) -> io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&temporary)?;
-    let result = fill(&file, &metadata, acl.as_deref(), contents)
-        .and_then(|()| fs::rename(&temporary, target));
+    let result = fill(&file, &old, contents).and_then(|()| {
+        // As late as can be: an edit from here to the rename is lost.
+        if Stamp::of(target) != read {
+            return Err(io::Error::other(
+                "changed while being edited; left as it is, run again",
+            ));
+        }
+        fs::rename(&temporary, target)
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
         return result;
@@ -60,9 +66,10 @@ pub(crate) fn replace_file(target: &Path, contents: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Gives `file` the owner, group and mode in `like` and the access control
-/// list `acl`, then `contents`.
-fn fill(mut file: &File, like: &Metadata, acl: Option<&[u8]>, contents: &[u8]) -> io::Result<()> {
+/// Gives `file` what `old` has but its content, then `contents`.
+fn fill(mut file: &File, old: &File, contents: &[u8]) -> io::Result<()> {
+    let like = old.metadata()?;
+    let acl = ssp_net::acl(old)?;
     // Only root may give a file to another user; anyone else keeps it as their
     // own, as with any other edit. The group must be kept: another one could
     // read the file, and the one that could no longer would.
@@ -73,10 +80,15 @@ fn fill(mut file: &File, like: &Metadata, acl: Option<&[u8]>, contents: &[u8]) -
     // A list the directory gave the new file goes. With one of its own, the
     // group's bits of the mode are the most the list may grant: on their own
     // they could open the file to a group the list keeps out.
-    ssp_net::set_acl(&file, acl)?;
+    ssp_net::set_acl(&file, acl.as_deref())?;
     if acl.is_none() {
         // After the chown, which may clear bits of the mode.
         file.set_permissions(like.permissions())?;
+    }
+    for name in ssp_net::user_attributes(old)? {
+        if let Some(value) = ssp_net::attribute(old, &name)? {
+            ssp_net::set_attribute(&file, &name, &value)?;
+        }
     }
     file.write_all(contents)?;
     file.sync_all()
@@ -90,7 +102,7 @@ mod tests {
     use crate::scratch::Scratch;
 
     #[test]
-    fn a_replaced_file_keeps_its_access_control_list() {
+    fn a_replaced_file_keeps_its_access_control_list_and_attributes() {
         let dir = Scratch::new("acl");
         let path = dir.join("file");
         fs::write(&path, "one").unwrap();
@@ -114,10 +126,14 @@ mod tests {
         ] {
             acl.extend(entry(tag, permissions, id));
         }
-        ssp_net::set_acl(&File::open(&path).unwrap(), Some(&acl)).unwrap();
-
-        replace_file(&path, b"two").unwrap();
         let file = File::open(&path).unwrap();
+        ssp_net::set_acl(&file, Some(&acl)).unwrap();
+        ssp_net::set_attribute(&file, c"user.origin", b"here").unwrap();
+
+        replace_file(&path, Stamp::of(&path), b"two").unwrap();
+        let file = File::open(&path).unwrap();
+        let origin = ssp_net::attribute(&file, c"user.origin").unwrap();
+        assert_eq!(origin.as_deref(), Some(&b"here"[..]));
         assert_eq!(fs::read(&path).unwrap(), b"two");
         assert_eq!(ssp_net::acl(&file).unwrap(), Some(acl));
         let mode = file.metadata().unwrap().permissions().mode();
@@ -130,7 +146,7 @@ mod tests {
         let path = dir.join("file");
         fs::write(&path, "one").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o604)).unwrap();
-        replace_file(&path, b"two").unwrap();
+        replace_file(&path, Stamp::of(&path), b"two").unwrap();
         let file = File::open(&path).unwrap();
         assert_eq!(ssp_net::acl(&file).unwrap(), None);
         let mode = file.metadata().unwrap().permissions().mode();
@@ -149,7 +165,11 @@ mod tests {
         fs::write(&file, "three").unwrap();
         let second = Stamp::of(&file).unwrap();
         assert_ne!(second, first);
-        replace_file(&file, b"other").unwrap();
+        // Changed since the first reading: not replaced, nothing left over.
+        assert!(replace_file(&file, Some(first), b"other").is_err());
+        assert_eq!(Stamp::of(&file), Some(second));
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1);
+        replace_file(&file, Some(second), b"other").unwrap();
         assert_ne!(Stamp::of(&file), Some(second));
     }
 }

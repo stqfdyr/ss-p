@@ -92,6 +92,10 @@ impl<'a> Holder<'a> {
                 } else {
                     Form::Line
                 };
+                if form == Form::Line && table.is_empty() {
+                    // The space in `{ }` would follow that of the first key.
+                    table.set_trailing("");
+                }
                 Ok(Self { table, form })
             }
             _ => Err(Error::NotATable(path.to_owned())),
@@ -407,8 +411,7 @@ mod tests {
             "tcp = {\n  a = 1}\n"
         );
         // One line is laid out afresh. The space toml_edit keeps in a dotted
-        // key's table or an empty table stays: odd, but the values are
-        // right.
+        // key's table stays: odd, but the values are right.
         let one = |text: &str, k: &str, v: Option<&str>| match v {
             Some(v) => set(text, &key(k), parse_value(v).unwrap()).unwrap().0,
             None => unset(text, &key(k)).unwrap().unwrap(),
@@ -417,7 +420,10 @@ mod tests {
             one("tcp = { x.y = 1 }\n", "tcp.z", Some("2")),
             "tcp = { x.y = 1 , z = 2 }\n"
         );
-        assert_eq!(one("tcp = { }\n", "tcp.z", Some("2")), "tcp = { z = 2  }\n");
+        for empty in ["{}", "{ }", "{   }"] {
+            let text = format!("tcp = {empty} # kept\n");
+            assert_eq!(one(&text, "tcp.z", Some("2")), "tcp = { z = 2 } # kept\n");
+        }
         assert_eq!(
             one("tcp = { x.y = 1, z = 2 }\n", "tcp.z", None),
             "tcp = { x.y = 1}\n"
