@@ -522,6 +522,31 @@ mod tests {
         out
     }
 
+    #[test]
+    fn a_query_goes_without_its_opt_record() {
+        let mut query = [0; MAX_QUERY_LEN];
+        let len = encode_query(7, "example.com", Family::V6, &mut query).unwrap();
+        let (plain, plain_len) = without_edns(query, len);
+        assert_eq!(plain_len, len - OPT_LEN);
+        // One question, no additional record; the rest as it was.
+        assert_eq!(plain[4..HEADER_LEN], [0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(plain[..4], query[..4]);
+        assert_eq!(plain[HEADER_LEN..plain_len], query[HEADER_LEN..plain_len]);
+    }
+
+    #[test]
+    fn only_formerr_refuses_edns() {
+        assert!(ResponseError::Rcode(1).refuses_edns());
+        for other in [
+            ResponseError::Rcode(2),
+            ResponseError::Rcode(5),
+            ResponseError::Malformed,
+            ResponseError::Mismatch,
+        ] {
+            assert!(!other.refuses_edns(), "{other}");
+        }
+    }
+
     /// Pointer to the question name.
     const QNAME: &[u8] = &[0xC0, 12];
 
