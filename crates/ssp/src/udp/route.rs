@@ -3,7 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     rc::Rc,
     time::Duration,
 };
@@ -31,11 +31,11 @@ const MAX_QUEUED_BYTES: usize = 16 * 1024;
 /// would otherwise route every packet anew, a cache lookup for a domain;
 /// a longer list makes each miss scan further.
 pub(super) const MEMO_TARGETS: usize = 8;
-/// How long a lookup that failed only for now is remembered. Forgotten at
-/// once, every datagram to a name that keeps failing would query every
-/// server again, or take back its place among `MAX_PENDING_ROUTES` as soon
-/// as it left it; remembered for long, the name would stay unreachable after
-/// DNS has recovered.
+/// How long a failure that may pass is remembered. Forgotten at once, every
+/// datagram to a name that keeps failing would query every server again, or
+/// take back its place among `MAX_PENDING_ROUTES` as soon as it left it;
+/// remembered for long, the name would stay unreachable after DNS or the
+/// network has recovered.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// Datagram bytes held across all sessions for routes that wait, first
 /// packets included. Beyond it such destinations and later datagrams are
@@ -70,17 +70,24 @@ fn protocol_timeout(port: u16, default: Duration) -> Duration {
     short.min(default)
 }
 
+/// The route to an address. One the host has no route to is not passed over:
+/// there is no other to try, and sending reports it.
 pub(super) fn route_ip(live: &Live, addr: SocketAddr, dual_stack: bool) -> Result<Route, Passed> {
     let mut passed = Passed::default();
-    let block_private = live.config.outbound.block_private;
-    match first_usable([addr.ip()], dual_stack, block_private, &mut passed) {
-        Some(_) => Ok(Route::new(live, addr)),
-        None => Err(passed),
+    if !dual_stack && addr.is_ipv6() {
+        return Err(passed);
     }
+    if live.config.outbound.block_private && outbound::is_forbidden(addr.ip()) {
+        passed.forbidden = true;
+        return Err(passed);
+    }
+    Ok(Route::new(live, addr))
 }
 
 /// The route to a domain's first usable address, family by family in the
-/// order `dns.strategy` gives.
+/// order `dns.strategy` gives. Hosts often have IPv6 without a route to the
+/// internet, and nothing but the route tells: UDP has no connection attempt
+/// that fails.
 pub(super) async fn route_domain(
     live: &Live,
     host: &str,
@@ -95,34 +102,21 @@ pub(super) async fn route_domain(
     for family in [Some(first), second].into_iter().flatten() {
         match live.resolver.lookup(host, family).await {
             Ok(addrs) => {
-                let addrs = addrs.iter().copied();
-                if let Some(ip) = first_usable(addrs, dual_stack, block_private, &mut passed) {
-                    return Ok(Route::new(live, SocketAddr::new(ip, port)));
+                for &ip in addrs.iter() {
+                    let addr = SocketAddr::new(ip, port);
+                    if block_private && outbound::is_forbidden(ip) {
+                        passed.forbidden = true;
+                    } else if !ssp_net::has_route(addr) {
+                        passed.unroutable = true;
+                    } else {
+                        return Ok(Route::new(live, addr));
+                    }
                 }
             }
             Err(e) => passed.lookup_failed(e),
         }
     }
     Err(passed)
-}
-
-fn first_usable(
-    addrs: impl IntoIterator<Item = IpAddr>,
-    dual_stack: bool,
-    block_private: bool,
-    passed: &mut Passed,
-) -> Option<IpAddr> {
-    addrs.into_iter().find(|&ip| {
-        if !dual_stack && ip.is_ipv6() {
-            passed.foreign = true;
-            false
-        } else if block_private && outbound::is_forbidden(ip) {
-            passed.forbidden = true;
-            false
-        } else {
-            true
-        }
-    })
 }
 
 /// Families to try for a UDP domain destination, in order. A socket that is
@@ -143,8 +137,11 @@ fn udp_families(strategy: Strategy, dual_stack: bool) -> Option<(Family, Option<
 pub(super) enum Unreachable {
     #[error(transparent)]
     Lookup(LookupError),
-    /// Every address found is of a family the socket lacks, or no family
-    /// is left to try.
+    /// The host has no route to any address found.
+    #[error("no route")]
+    NoRoute,
+    /// The address is of a family the socket lacks, or no family is left to
+    /// try.
     #[error("no usable address")]
     NoAddress,
 }
@@ -153,23 +150,24 @@ impl From<Unreachable> for Unreached {
     fn from(why: Unreachable) -> Self {
         match why {
             Unreachable::Lookup(e) => e.into(),
+            Unreachable::NoRoute => Self::NoRoute,
             Unreachable::NoAddress => Self::NoAddress,
         }
     }
 }
 
 /// What routing passed over without finding an address to send to: a
-/// forbidden address explains the most, then one of a family the socket
-/// lacks, then a family whose lookup failed. A forbidden destination reads
-/// as it does for TCP.
+/// forbidden address explains the most, then a family left unanswered for
+/// now, then an address without a route, then a family without addresses. A
+/// forbidden destination reads as it does for TCP.
 #[derive(Debug, Default)]
 pub(super) struct Passed {
     /// The more telling of the failed lookups' errors.
     lookup: Option<LookupError>,
-    /// An address the socket could reach, refused by `outbound.block_private`.
+    /// An address refused by `outbound.block_private`.
     forbidden: bool,
-    /// An address of a family the socket lacks.
-    foreign: bool,
+    /// An address the host has no route to.
+    unroutable: bool,
 }
 
 impl Passed {
@@ -180,15 +178,16 @@ impl Passed {
     pub(super) const fn why(&self) -> Unreachable {
         match self.lookup {
             _ if self.forbidden => Unreachable::Lookup(LookupError::Forbidden),
-            Some(e) if !self.foreign => Unreachable::Lookup(e),
+            Some(e) if e.is_transient() || !self.unroutable => Unreachable::Lookup(e),
+            _ if self.unroutable => Unreachable::NoRoute,
             _ => Unreachable::NoAddress,
         }
     }
 
-    /// Whether a family went unanswered for now, whatever the other one
-    /// gave: it may yet have a usable address.
+    /// Whether a family went unanswered for now or an address had no route,
+    /// whatever else was passed over: either may yet be usable.
     fn transient(&self) -> bool {
-        self.lookup.is_some_and(LookupError::is_transient)
+        self.unroutable || self.lookup.is_some_and(LookupError::is_transient)
     }
 }
 
@@ -305,16 +304,23 @@ pub(super) fn fits(queued: &Cell<usize>, bytes: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+    use crate::{config::Config, dns::Resolver, udp::host_is_dual_stack};
 
     #[test]
-    fn a_forbidden_address_explains_the_most_then_a_foreign_one() {
+    fn the_most_telling_reason_is_given() {
         let mut passed = Passed::default();
         assert_eq!(passed.why(), Unreachable::NoAddress);
         passed.lookup = Some(LookupError::NotFound);
         assert_eq!(passed.why(), Unreachable::Lookup(LookupError::NotFound));
-        passed.foreign = true;
-        assert_eq!(passed.why(), Unreachable::NoAddress);
+        passed.unroutable = true;
+        assert_eq!(passed.why(), Unreachable::NoRoute);
+        passed.lookup = None;
+        assert_eq!(passed.why(), Unreachable::NoRoute);
+        passed.lookup = Some(LookupError::Timeout);
+        assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Timeout));
         passed.forbidden = true;
         assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Forbidden));
         let forbidden = Passed {
@@ -348,42 +354,63 @@ mod tests {
         }
         assert!(!passed(&[NotFound, NotFound]).transient());
         assert!(!passed(&[]).transient());
+        let mut unroutable = passed(&[NotFound]);
+        unroutable.unroutable = true;
+        assert!(unroutable.transient());
     }
 
-    #[test]
-    fn addresses_are_passed_over_by_family_before_the_guard() {
-        let private_v4: IpAddr = "10.0.0.1".parse().unwrap();
-        let private_v6: IpAddr = "fd00::1".parse().unwrap();
-        let mut passed = Passed::default();
-        assert_eq!(
-            first_usable([private_v6, private_v4], false, true, &mut passed),
-            None
+    /// `extra` configured, and no DNS server to ask.
+    fn live(extra: &str) -> Live {
+        let config = format!(
+            "listen = [\"[::1]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n\
+             psk = \"MDEyMzQ1Njc4OWFiY2RlZg==\"\n{extra}"
         );
-        assert!(passed.foreign && passed.forbidden);
-        let mut passed = Passed::default();
-        assert_eq!(first_usable([private_v6], false, true, &mut passed), None);
-        assert!(passed.foreign && !passed.forbidden);
-        let mut passed = Passed::default();
-        assert_eq!(
-            first_usable([private_v4], true, false, &mut passed),
-            Some(private_v4)
-        );
-        assert!(!passed.foreign && !passed.forbidden);
+        let config = Config::parse(&config, Path::new(".")).unwrap();
+        let resolver = Rc::new(Resolver::new(&config.dns, Vec::new()));
+        Live::new(config, resolver)
     }
 
+    const OPEN: &str = "[outbound]\nblock_private = false\n";
+
     #[test]
-    fn usable_addresses_follow_the_socket_family_and_block_private() {
-        let public4: IpAddr = "8.8.8.8".parse().unwrap();
-        let public6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
-        let private: IpAddr = "10.0.0.1".parse().unwrap();
-        let usable = |ip, dual_stack, block_private| {
-            first_usable([ip], dual_stack, block_private, &mut Passed::default()).is_some()
+    fn an_address_must_suit_the_socket_and_pass_the_guard() {
+        let why = |live: &Live, addr: &str, dual_stack| {
+            route_ip(live, addr.parse().unwrap(), dual_stack)
+                .map(|route| route.addr.to_string())
+                .map_err(|passed| (passed.why(), passed.transient()))
         };
-        assert!(usable(public4, false, true));
-        assert!(!usable(public6, false, false));
-        assert!(usable(public6, true, true));
-        assert!(!usable(private, true, true));
-        assert!(usable(private, true, false));
+        let forbidden = Unreachable::Lookup(LookupError::Forbidden);
+        let guarded = live("");
+        assert_eq!(why(&guarded, "8.8.8.8:9", false).unwrap(), "8.8.8.8:9");
+        assert_eq!(why(&guarded, "10.0.0.1:9", true), Err((forbidden, false)));
+        assert_eq!(why(&guarded, "[fd00::1]:9", true), Err((forbidden, false)));
+        assert_eq!(
+            why(&guarded, "[fd00::1]:9", false),
+            Err((Unreachable::NoAddress, false))
+        );
+        let open = live(OPEN);
+        assert_eq!(why(&open, "10.0.0.1:9", true).unwrap(), "10.0.0.1:9");
+    }
+
+    #[test]
+    fn a_domains_addresses_must_pass_the_guard_and_have_a_route() {
+        // Literal addresses as names: they resolve without a server.
+        let why = |live: &Live, host: &str| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(route_domain(live, host, 9, true))
+                .map(|route| route.addr.to_string())
+                .map_err(|passed| (passed.why(), passed.transient()))
+        };
+        let forbidden = Unreachable::Lookup(LookupError::Forbidden);
+        assert_eq!(why(&live(""), "127.0.0.1"), Err((forbidden, false)));
+        assert_eq!(why(&live(OPEN), "127.0.0.1").unwrap(), "127.0.0.1:9");
+        if host_is_dual_stack() {
+            // Link-local without its interface: refused on every host.
+            let no_route = Err((Unreachable::NoRoute, true));
+            assert_eq!(why(&live(OPEN), "fe80::1"), no_route);
+        }
     }
 
     #[test]

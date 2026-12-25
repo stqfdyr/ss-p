@@ -16,8 +16,8 @@
 //! A destination is routed when a session first sends to it: an address on
 //! the spot, a domain once looked up. While the lookup runs, later datagrams
 //! to the destination wait in a short queue and go out in order once its
-//! address is known. The session remembers the outcome, but for a lookup that
-//! failed only for now just `RETRY_AFTER`: then the next datagram asks again.
+//! address is known. The session remembers the outcome, but a failure that may
+//! pass just for `RETRY_AFTER`: then the next datagram asks again.
 
 mod route;
 
@@ -247,9 +247,10 @@ impl Relay {
         }
     }
 
-    /// Evicts a session if `limit` are open.
+    /// Evicts sessions until fewer than `limit` are open: several once a
+    /// reload has lowered it.
     fn make_room(&self, limit: usize, now: Instant) -> Result<(), Reject> {
-        if self.sessions.borrow().len() >= limit {
+        while self.sessions.borrow().len() >= limit {
             if !self.evict(now) {
                 return Err(Reject::Limit);
             }

@@ -10,7 +10,7 @@ mod common;
 
 use std::{
     cell::{Cell, RefCell},
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -789,6 +789,26 @@ fn udp_relays_and_rejects_replays() {
     });
 }
 
+/// An empty datagram is a datagram: keepalives and hole punching send them.
+#[test]
+fn udp_relays_empty_datagrams() {
+    run(async || {
+        let server = start();
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        socket
+            .send_to(&client_packet(80, 0, echo, b""), server.udp)
+            .await
+            .unwrap();
+        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_reply(&mut buf[..n]), (Address::Ip(echo), &b""[..]));
+    });
+}
+
 #[test]
 fn udp_relays_to_ipv6_destinations() {
     run(async || {
@@ -1146,6 +1166,28 @@ fn udp_asks_again_after_a_lookup_that_failed_for_now() {
 }
 
 #[test]
+fn udp_passes_over_an_address_without_a_route() {
+    run(async || {
+        let (dns, _) = fake_dns_server(Rc::new(Cell::new(Dns::NoRoute))).await;
+        let server = start_with_dns(dns);
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = Address::Domain("echo.test", echo.port());
+        let mut buf = vec![0u8; 2048];
+        socket
+            .send_to(&client_packet_to(79, 0, &target, b"x"), server.udp)
+            .await
+            .unwrap();
+        // The preferred family's address cannot be sent to; the other's can.
+        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_reply(&mut buf[..n]), (Address::Ip(echo), &b"x"[..]));
+    });
+}
+
+#[test]
 fn udp_session_limit_evicts_across_listeners() {
     run_paused(async || {
         let echo = udp_echo().await;
@@ -1315,6 +1357,43 @@ fn udp_session_limit_evicts_only_silent_clients() {
     });
 }
 
+#[test]
+fn a_reload_that_lowers_the_session_limit_evicts_down_to_it() {
+    run_paused(async || {
+        let echo = udp_echo().await;
+        let dir = Scratch::new("udp-lower-limit");
+        let control_socket = dir.join("control.sock");
+        let listen = format!("127.0.0.1:{}", free_port());
+        let config = |limit: usize| {
+            let extra = format!(
+                "[limits]\nmax_udp_sessions = {limit}\n[control]\nsocket = \"{}\"\n{OPEN}",
+                control_socket.display()
+            );
+            config_with(&[&listen], NO_DNS.parse().unwrap(), &extra)
+        };
+        let server = start_config(&config(3));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let mut answered = async |session: u64| {
+            let packet = client_packet(session, 0, echo, b"x");
+            socket.send_to(&packet, server.udp).await.unwrap();
+            timeout(Duration::from_millis(500), socket.recv(&mut buf))
+                .await
+                .is_ok()
+        };
+        for session in [81, 82, 83] {
+            assert!(answered(session).await);
+        }
+        server.reload(&config(1)).await.unwrap();
+        assert!(!answered(84).await);
+        // Their clients silent, all three give way to one new session.
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert!(answered(85).await);
+        let status: Status = control(&control_socket, Request::Status).await.unwrap();
+        assert_eq!(status.udp.sessions, 1);
+    });
+}
+
 /// How `fake_dns_server` answers.
 #[derive(Clone, Copy, PartialEq)]
 enum Dns {
@@ -1325,7 +1404,12 @@ enum Dns {
     Refer,
     /// A queries with SERVFAIL, everything else with NODATA.
     FailA,
+    /// Like `Answer`, and AAAA queries for `echo.test` with `NO_ROUTE`.
+    NoRoute,
 }
+
+/// An address passed over on every host: link-local without its interface.
+const NO_ROUTE: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 
 /// A DNS server in `Dns::Answer` mode; counts the queries it gets.
 async fn fake_dns() -> (SocketAddr, Rc<Cell<u32>>) {
@@ -1348,9 +1432,12 @@ async fn fake_dns_server(mode: Rc<Cell<Dns>>) -> (SocketAddr, Rc<Cell<u32>>) {
                 u16::from_be_bytes([question[question.len() - 4], question[question.len() - 3]]);
             let refer = mode.get() == Dns::Refer;
             let fail = mode.get() == Dns::FailA && qtype == 1;
-            let hit = mode.get() == Dns::Answer
-                && qtype == 1
-                && &question[..11] == b"\x04echo\x04test\x00";
+            let known = &question[..11] == b"\x04echo\x04test\x00";
+            let answer: Option<&[u8]> = match (mode.get(), qtype) {
+                (Dns::Answer | Dns::NoRoute, 1) if known => Some(&[127, 0, 0, 1]),
+                (Dns::NoRoute, 28) if known => Some(&NO_ROUTE.octets()),
+                _ => None,
+            };
             let mut reply = buf[..2].to_vec();
             reply.extend_from_slice(match (refer, fail) {
                 (true, _) => &[0x80, 0x00],
@@ -1358,10 +1445,13 @@ async fn fake_dns_server(mode: Rc<Cell<Dns>>) -> (SocketAddr, Rc<Cell<u32>>) {
                 _ => &[0x81, 0x80],
             });
             let (ns, ar) = (u8::from(refer), 2 * u8::from(refer));
-            reply.extend_from_slice(&[0, 1, 0, u8::from(hit), 0, ns, 0, ar]);
+            reply.extend_from_slice(&[0, 1, 0, u8::from(answer.is_some()), 0, ns, 0, ar]);
             reply.extend_from_slice(question);
-            if hit {
-                reply.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            if let Some(addr) = answer {
+                let len = u8::try_from(addr.len()).unwrap();
+                reply.extend_from_slice(&[0xC0, 12, 0, question[question.len() - 3], 0, 1]);
+                reply.extend_from_slice(&[0, 0, 0, 60, 0, len]);
+                reply.extend_from_slice(addr);
             }
             if refer {
                 reply.extend_from_slice(
@@ -1537,34 +1627,54 @@ fn unreached_destinations_are_counted_by_reason() {
         }
         // The kernel refuses to send to port 0: nothing leaves the host.
         let unsendable = Address::Ip("1.1.1.1:0".parse().unwrap());
-        let unsendable_name = Address::Domain("1.0.0.1", 0);
         // The session remembers each destination: its later datagrams are not
         // counted again.
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let targets = [
-            &private,
-            &private,
-            &unsendable,
-            &unsendable,
-            &unsendable_name,
-            &unresolved,
-        ];
+        let targets = [&private, &private, &unsendable, &unsendable, &unresolved];
         for (id, target) in targets.into_iter().enumerate() {
             let packet = client_packet_to(94, id as u64, target, b"x");
             client.send_to(&packet, server.udp).await.unwrap();
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            let status: Status = control(&socket, Request::Status).await.unwrap();
-            if status.udp.unreached.get("dns") > 0 || tokio::time::Instant::now() > deadline {
-                break status;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+        let status = status_after_failed_lookup(&socket).await;
         assert_eq!(status.tcp.unreached.to_string(), "dns=1 private=2");
-        assert_eq!(status.udp.unreached.to_string(), "dns=1 other=2 private=1");
+        assert_eq!(status.udp.unreached.to_string(), "dns=1 other=1 private=1");
         assert_eq!(status.tcp.rejected.to_string(), "none");
     });
+}
+
+/// Loopback, so that the outcome does not depend on the host's routes.
+#[test]
+fn a_domain_that_cannot_be_sent_to_is_counted_once() {
+    run(async || {
+        let dir = Scratch::new("unsendable-name");
+        let socket = dir.join("control.sock");
+        let extra = format!("[control]\nsocket = \"{}\"\n{OPEN}", socket.display());
+        let server = start_with(NO_DNS.parse().unwrap(), &extra);
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let unsendable = Address::Domain("127.0.0.1", 0);
+        let unresolved = Address::Domain("a.test", 1);
+        for (id, target) in [&unsendable, &unsendable, &unresolved]
+            .into_iter()
+            .enumerate()
+        {
+            let packet = client_packet_to(95, id as u64, target, b"x");
+            client.send_to(&packet, server.udp).await.unwrap();
+        }
+        let status = status_after_failed_lookup(&socket).await;
+        assert_eq!(status.udp.unreached.to_string(), "dns=1 other=1");
+    });
+}
+
+/// The status once a UDP destination's lookup has failed, or after 5 s.
+async fn status_after_failed_lookup(control_socket: &Path) -> Status {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status: Status = control(control_socket, Request::Status).await.unwrap();
+        if status.udp.unreached.get("dns") > 0 || tokio::time::Instant::now() > deadline {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// What a subscriber writes, kept for the test to read.

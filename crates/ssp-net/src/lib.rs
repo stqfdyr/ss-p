@@ -9,7 +9,7 @@
 
 use std::{
     io,
-    net::{SocketAddr, TcpListener, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
     os::fd::{AsFd, AsRawFd},
     time::Duration,
 };
@@ -127,6 +127,24 @@ pub fn configure_tcp(stream: &impl AsFd, options: &TcpOptions) -> io::Result<()>
         socket.set_tcp_keepalive(&keepalive)?;
     }
     Ok(())
+}
+
+/// Whether the host has a route to `addr`: connecting a UDP socket looks it
+/// up and sends nothing. True when it cannot tell, no socket or no local port
+/// being left: a socket opened earlier may still send. False for a link-local
+/// address without its interface, which TCP cannot connect to either; an
+/// unconnected socket would send to it through whichever the kernel picks.
+#[must_use]
+pub fn has_route(addr: SocketAddr) -> bool {
+    let any: IpAddr = match addr {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    // Bound first: connecting an unbound socket fails for want of a port too.
+    match udp_socket(SocketAddr::new(any, 0)) {
+        Ok(socket) => socket.connect(addr).is_ok(),
+        Err(_) => true,
+    }
 }
 
 /// Sends one datagram with a plain non-blocking `sendto`, bypassing the async
@@ -439,6 +457,20 @@ mod tests {
         assert!(reno.name[4..].iter().all(|&b| b == 0));
         let udp = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
         assert!(tcp_congestion(&udp).is_err());
+    }
+
+    #[test]
+    fn a_route_is_known_without_sending() {
+        let target = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert!(has_route(target.local_addr().unwrap()));
+        let nothing = target.recv(&mut [0; 1]).unwrap_err();
+        assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);
+        if udp_socket("[::]:0".parse().unwrap()).is_err() {
+            return; // No IPv6 on this host.
+        }
+        assert!(has_route("[::ffff:127.0.0.1]:53".parse().unwrap()));
+        // Link-local without its interface: refused on every host.
+        assert!(!has_route("[fe80::1]:53".parse().unwrap()));
     }
 
     #[test]
