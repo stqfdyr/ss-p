@@ -105,6 +105,9 @@ mod tests {
             &PSK16[1..],
             &PSK16[1..22],
             "/etc/shadowsocks/sspsk",
+            // Longer than a key, on either side.
+            &format!("x{}", &PSK16[..22]),
+            &format!("{}x", &PSK16[..22]),
             "bm8ga2V5Cg==",
         ] {
             assert_eq!(within(plain), plain);
