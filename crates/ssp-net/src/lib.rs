@@ -9,7 +9,7 @@
 
 use std::{
     io,
-    net::{SocketAddr, TcpListener, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
     os::fd::{AsFd, AsRawFd},
     time::Duration,
 };
@@ -130,11 +130,17 @@ pub fn configure_tcp(stream: &impl AsFd, options: &TcpOptions) -> io::Result<()>
 }
 
 /// Whether the host has a route to `addr`: connecting a UDP socket looks it
-/// up and sends nothing. True when it cannot tell, no socket being left.
+/// up and sends nothing. True when it cannot tell, no socket or no local port
+/// being left: a socket opened earlier may still send.
 #[must_use]
 pub fn has_route(addr: SocketAddr) -> bool {
-    match Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP)) {
-        Ok(socket) => socket.connect(&addr.into()).is_ok(),
+    let any: IpAddr = match addr {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    // Bound first: connecting an unbound socket fails for want of a port too.
+    match udp_socket(SocketAddr::new(any, 0)) {
+        Ok(socket) => socket.connect(addr).is_ok(),
         Err(_) => true,
     }
 }
@@ -460,6 +466,7 @@ mod tests {
         if udp_socket("[::]:0".parse().unwrap()).is_err() {
             return; // No IPv6 on this host.
         }
+        assert!(has_route("[::ffff:127.0.0.1]:53".parse().unwrap()));
         // Link-local without its interface: no host can send there.
         assert!(!has_route("[fe80::1]:53".parse().unwrap()));
     }
