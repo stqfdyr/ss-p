@@ -447,6 +447,9 @@ fn sessions_open_at_shutdown_are_recorded_as_stopped() {
     let closed: Vec<_> = text.lines().filter(|l| l.contains("udp closed")).collect();
     assert_eq!(closed.len(), 1, "{text}");
     assert!(closed[0].contains("end=stopped"), "{}", closed[0]);
+    let stats: Vec<_> = text.lines().filter(|l| l.contains("INFO stats")).collect();
+    assert_eq!(stats.len(), 1, "{text}");
+    assert!(stats[0].contains(" udp_open=0 udp_new=1 "), "{}", stats[0]);
 }
 
 #[test]

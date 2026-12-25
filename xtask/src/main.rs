@@ -559,9 +559,35 @@ mod tests {
         assert!(peak.load(Ordering::SeqCst) > 1, "items ran one at a time");
     }
 
+    /// A new directory, gone when the test ends, failed or not.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = env::temp_dir().join(format!("xtask-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&*dir);
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
     #[test]
     fn adopting_a_merge_keeps_only_its_inputs() {
-        let dir = env::temp_dir().join(format!("xtask-adopt-{}", std::process::id()));
+        let dir = Scratch::new("adopt");
         let (corpus, merged) = (dir.join("t"), dir.join("merging").join("t"));
         for (path, names) in [(&corpus, &["a", "b", "c"][..]), (&merged, &["b", "d"])] {
             fs::create_dir_all(path).unwrap();
@@ -577,7 +603,6 @@ mod tests {
         left.sort();
         assert_eq!(left, ["b", "d", "e"]);
         assert!(!merged.exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A stand-in for a fuzz target's merge: `script` runs with libFuzzer's
@@ -606,8 +631,7 @@ mod tests {
 
     #[test]
     fn merges_keep_coverage_and_report_inputs_that_fail() {
-        let dir = env::temp_dir().join(format!("xtask-merge-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = Scratch::new("merge");
         let ab = &["a", "b"][..];
         let clean = r#"cp "$4/a" "$3/"; echo 'MERGE-OUTER: attempt 1'; echo 'MERGE-OUTER: successful in 1 attempt(s)'"#;
         assert_eq!(fake_merge(&dir, ab, clean).ok().unwrap(), "2 -> 1 inputs");
@@ -615,14 +639,14 @@ mod tests {
         assert!(!dir.join("merging").join("t").exists());
 
         // With no inputs libFuzzer exits 0 before the first attempt.
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&*dir);
         assert_eq!(
             fake_merge(&dir, &[], "exit 0").ok().unwrap(),
             "0 -> 0 inputs"
         );
 
         // libFuzzer restarted past a crashing input and still exited 0.
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&*dir);
         let restarted = r#"cp "$4/a" "$3/"; printf 'MERGE-OUTER: attempt %s\n' 1 2; echo 'MERGE-OUTER: successful in 2 attempt(s)'"#;
         assert!(matches!(
             fake_merge(&dir, ab, restarted),
@@ -631,27 +655,26 @@ mod tests {
         assert_eq!(names(&dir.join("t")).unwrap().len(), 2, "corpus kept");
 
         // A restart is still seen when the log is not UTF-8.
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&*dir);
         let binary_log = r"printf '\377'; printf 'MERGE-OUTER: attempt %s\n' 1 2";
         assert!(matches!(
             fake_merge(&dir, ab, binary_log),
             Err(MergeError::Finding(_))
         ));
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&*dir);
         let artifact = r#"p=${2#-artifact_prefix=}; echo x > "${p}crash-1"; echo 'MERGE-OUTER: successful in 1 attempt(s)'"#;
         assert!(matches!(
             fake_merge(&dir, ab, artifact),
             Err(MergeError::Finding(_))
         ));
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&*dir);
         assert!(matches!(
             fake_merge(&dir, ab, "exit 3"),
             Err(MergeError::Failed(_))
         ));
         assert_eq!(names(&dir.join("t")).unwrap().len(), 2, "corpus kept");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The command line: every command, argument and help text.
 
-use std::{error::Error, path::PathBuf, sync::OnceLock, time::Duration};
+use std::{error::Error, num::NonZeroUsize, path::PathBuf, sync::OnceLock, time::Duration};
 
 use clap::{
     Args, CommandFactory as _, Parser, Subcommand, ValueEnum,
@@ -209,7 +209,7 @@ pub(crate) struct ConnFilter {
     /// Only those from this client address
     #[arg(long, value_name = "IP")]
     pub(crate) peer: Option<std::net::IpAddr>,
-    /// Only those whose destination contains this text
+    /// Only those whose destination contains this text, any case
     #[arg(long, value_name = "TEXT")]
     pub(crate) target: Option<String>,
     /// Only TCP connections sent to with this congestion control algorithm, as `cc=` shows it (bbr, brutal); case ignored
@@ -346,9 +346,8 @@ pub(crate) enum LogCommand {
     /// connect counts the TCP destinations reached by how long that took, the lookup included:
     /// <0.3s is 0.1 s to 0.3 s, >2s is 2 s or more.
     ///
-    /// A stats line covers the 10 minutes before it and counts in the row it was written in, so
-    /// rows not much wider than that can be off by one. What happens between the last line and a
-    /// stop is in no row.
+    /// A stats line covers the 10 minutes before it, or less when the server stops, and counts
+    /// whole in the row that has the middle of that time.
     Stats {
         #[command(flatten)]
         source: LogSource,
@@ -370,8 +369,8 @@ pub(crate) enum LogCommand {
         #[arg(long)]
         udp: bool,
         /// Rows to show
-        #[arg(short = 'n', long, default_value_t = 20)]
-        limit: usize,
+        #[arg(short = 'n', long, default_value = "20")]
+        limit: NonZeroUsize,
     },
     /// Access records that match, oldest first
     Conns {
@@ -383,8 +382,8 @@ pub(crate) enum LogCommand {
         #[arg(long)]
         udp: bool,
         /// The last this many
-        #[arg(short = 'n', long, default_value_t = 50)]
-        limit: usize,
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: NonZeroUsize,
     },
     /// Warnings and errors, grouped by message, the most frequent first
     Errors {
@@ -400,8 +399,8 @@ pub(crate) enum LogCommand {
         #[command(flatten)]
         source: LogSource,
         /// Rows to show
-        #[arg(short = 'n', long, default_value_t = 20)]
-        limit: usize,
+        #[arg(short = 'n', long, default_value = "20")]
+        limit: NonZeroUsize,
     },
 }
 
@@ -425,7 +424,7 @@ pub(crate) struct LogSource {
 /// Which access records `ssp log conns` shows.
 #[derive(Debug, Args)]
 pub(crate) struct RecordFilter {
-    /// Destination host (without its port) containing this, any case
+    /// Destination host containing this, any case; with a port, that port too
     #[arg(long)]
     pub(crate) host: Option<String>,
     /// From this client IP

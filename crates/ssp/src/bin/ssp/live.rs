@@ -127,10 +127,12 @@ fn keeps(filter: &ConnFilter, c: &ConnInfo) -> bool {
     (!filter.tcp || c.transport == Transport::Tcp)
         && (!filter.udp || c.transport == Transport::Udp)
         && filter.peer.is_none_or(|ip| is_from(c, ip))
-        && filter
-            .target
-            .as_deref()
-            .is_none_or(|text| c.target.as_deref().is_some_and(|t| t.contains(text)))
+        && filter.target.as_deref().is_none_or(|text| {
+            let text = text.to_ascii_lowercase();
+            c.target
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains(&text))
+        })
         && filter.cc.as_deref().is_none_or(|name| {
             c.congestion
                 .as_deref()
@@ -391,6 +393,12 @@ mod tests {
         assert!(keeps(&cc(Some("Brutal")), &tcp));
         assert!(!keeps(&cc(Some("bbr")), &tcp));
         assert!(!keeps(&cc(Some("brutal")), &udp));
+        let to = |target: &str| ConnFilter {
+            target: Some(target.to_owned()),
+            ..cc(None)
+        };
+        assert!(keeps(&to("EXAMPLE.com:4"), &tcp));
+        assert!(!keeps(&to("example.org"), &tcp));
         let line = |c| {
             let mut text = String::new();
             conn_line(c, &mut text).unwrap();
@@ -410,6 +418,35 @@ mod tests {
             line(&hostile),
             "3 udp [2001:db8::1]:5000 -> a\\n4 tcp\\u{1b}[2J:53 age=7s up=1 down=2\n"
         );
+    }
+
+    #[test]
+    fn status_counts_connections_by_congestion_control() {
+        let mut status: Status = serde_json::from_value(serde_json::json!({
+            "version": "1", "commit": null, "pid": 1, "started_at": 0, "uptime_secs": 0,
+            "rss_bytes": null, "config": null,
+            "reloads": {"count": 0, "last_at": null, "last_error": null},
+            "log_level": "info",
+            "limits": {"max_connections": 1, "max_udp_sessions": 1, "salt_pool": 1},
+            "listen": [],
+            "tcp": {
+                "open": 0, "accepted": 0, "rejected": {}, "unreached": {},
+                "congestion": {"brutal": 1, "bbr": 2},
+            },
+            "udp": {"sessions": 0, "rejected": {}, "unreached": {}},
+            "bytes": {"up": 0, "down": 0},
+            "salts": 0,
+            "dns": [],
+        }))
+        .unwrap();
+        let shown = |status: &Status| {
+            let mut text = String::new();
+            status_text(status, &mut text).unwrap();
+            text
+        };
+        assert!(shown(&status).contains("\ntcp cc bbr=2 brutal=1\n"));
+        status.tcp.congestion.clear();
+        assert!(!shown(&status).contains("tcp cc"));
     }
 
     #[test]

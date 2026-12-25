@@ -612,6 +612,22 @@ fn log_stats_and_top_read_both_formats() {
 }
 
 #[test]
+fn log_stats_puts_a_line_in_the_row_it_mostly_covers() {
+    let dir = scratch("log-stats-rows");
+    let file = dir.join("ssp.log");
+    let line = |time, tcp_new| {
+        format!("2026-12-08T{time}Z INFO stats interval_s=600 tcp_open=0 tcp_new={tcp_new}\n")
+    };
+    let text = line("02:04:59", 1) + &line("02:05:00", 2) + &line("02:14:59", 4);
+    fs::write(&file, text).unwrap();
+    let stats = analyse(&file, &["stats", "--every", "1h"]);
+    let rows = stats["rows"].as_array().unwrap();
+    let rows: Vec<_> = rows.iter().map(|r| (&r["start"], &r["tcp_new"])).collect();
+    let (one, two) = (1_796_691_600.into(), 1_796_695_200.into());
+    assert_eq!(rows, [(&one, &1.into()), (&two, &6.into())]);
+}
+
+#[test]
 fn log_conns_and_errors_read_both_formats() {
     let (_dir, file) = analysed("log-conns");
     for (args, want) in [
@@ -621,6 +637,7 @@ fn log_conns_and_errors_read_both_formats() {
         (&["--peer", "::ffff:192.0.2.7"], &[1, 2]),
         (&["--host", "EXAMPLE"], &[1]),
         (&["--host", "443"], &[]),
+        (&["--host", "example.com:443"], &[1]),
         (&["--end", "aborted,eof"], &[1, 3]),
         (&["--id", "3"], &[3]),
         (&["-n", "1"], &[3]),
@@ -702,6 +719,9 @@ fn log_conns_and_errors_read_both_formats() {
     misused(&["log", "conns", "--since", "2026-03-00T00:00"], "UTC time");
     misused(&["log", "conns", "--since", "yesterday"], "UTC time");
     misused(&["log", "conns", "--since", "-1h"], "UTC time");
+    for command in ["conns", "top", "rejects"] {
+        misused(&["log", command, "-n", "0"], "non-zero");
+    }
     misused(&["log", "top", "--udp", "--sort", "bytes"], "for TCP");
     misused(&["log", "top", "--udp", "--by", "end"], "for TCP");
     misused(&["log", "conns", "--udp", "--end", "eof"], "for TCP");
@@ -716,6 +736,8 @@ fn log_conns_and_errors_read_both_formats() {
             .any(|l| l.starts_with("dns.test ") && l.ends_with(" -          -")),
         "{udp}"
     );
+    let udp = analyse(&file, &["top", "--udp"]);
+    assert_eq!(udp["rows"][0].get("up"), None, "{udp}");
 }
 
 #[test]
