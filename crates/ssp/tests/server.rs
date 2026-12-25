@@ -317,6 +317,8 @@ fn every_failed_handshake_looks_the_same() {
             .unwrap();
         let mut tampered = valid.clone();
         tampered[20] ^= 1;
+        let mut variable = request(echo, 7, b"x", &[]);
+        variable[fixed] ^= 1;
         let random: Vec<u8> = (0..fixed + 100).map(|i| (i * 7).to_le_bytes()[0]).collect();
 
         // The valid request goes through once; its replay is a probe like any other.
@@ -331,6 +333,7 @@ fn every_failed_handshake_looks_the_same() {
             ("tampered", &tampered[..]),
             ("stale", &stale[..]),
             ("replay", &valid[..]),
+            ("tampered variable header", &variable[..]),
         ] {
             assert_eq!(probe(server.tcp, bytes).await, (0, "rst"), "{name}");
         }
@@ -546,6 +549,86 @@ fn idle_and_half_closed_connections_time_out() {
             Duration::from_secs(3),
         )
         .await;
+    });
+}
+
+/// A target for one connection: what it was sent, and how that ended.
+async fn tcp_record() -> (
+    SocketAddr,
+    tokio::task::JoinHandle<(Vec<u8>, Result<(), std::io::ErrorKind>)>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received = tokio::task::spawn_local(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        let end = stream.read_to_end(&mut received).await;
+        (received, end.map(drop).map_err(|e| e.kind()))
+    });
+    (addr, received)
+}
+
+#[test]
+fn a_target_can_tell_a_cut_upload_from_a_finished_one() {
+    run(async || {
+        let server = start();
+        for (salt, (name, missing, tampered)) in (41..).zip([
+            ("finished", 0, false),
+            ("cut after a length", b"chunk".len() + TAG_LEN, false),
+            ("cut inside a payload", 1, false),
+            ("tampered", 0, true),
+        ]) {
+            let (target, received) = tcp_record().await;
+            let mut wire = request(target, salt, b"head", &[b"chunk"]);
+            wire.truncate(wire.len() - missing);
+            if tampered {
+                *wire.last_mut().unwrap() ^= 1;
+            }
+            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+            stream.write_all(&wire).await.unwrap();
+            stream.shutdown().await.unwrap();
+
+            let received = timeout(Duration::from_secs(3), received).await;
+            let expected = if missing == 0 && !tampered {
+                (b"headchunk".to_vec(), Ok(()))
+            } else {
+                (b"head".to_vec(), Err(std::io::ErrorKind::ConnectionReset))
+            };
+            assert_eq!(received.expect(name).unwrap(), expected, "{name}");
+        }
+    });
+}
+
+/// The relay ends while the target still has most of a finished upload to
+/// read: it must get all of it.
+#[test]
+fn a_finished_upload_outlives_the_relay() {
+    run(async || {
+        let server = start_tcp("half_close_timeout = \"1s\"\n");
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(16 * 1024).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let target = listener.local_addr().unwrap();
+        let upload = vec![7u8; 60_000];
+        let chunks = [&upload[..]; 8];
+
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(target, 45, b"x", &chunks))
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        ends_between(
+            &mut stream,
+            Duration::from_millis(700),
+            Duration::from_secs(3),
+        )
+        .await;
+        let mut received = Vec::new();
+        accepted.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.len(), 1 + chunks.len() * upload.len());
     });
 }
 

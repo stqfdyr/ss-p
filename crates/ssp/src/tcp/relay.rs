@@ -47,10 +47,16 @@ const RELAY_SLICE: usize = MAX_CHUNK_PAYLOAD;
 
 /// An authenticated request, besides its target.
 pub(super) struct Accepted {
-    pub(super) upstream: ReadAhead,
+    pub(super) upload: Upload,
+    pub(super) request_salt: Salt,
+}
+
+/// What the client sends the destination.
+pub(super) struct Upload {
+    pub(super) ahead: ReadAhead,
+    /// Where `ahead` holds the payload that came inside the request header.
     pub(super) initial_payload: Range<usize>,
     pub(super) reader: ChunkReader,
-    pub(super) request_salt: Salt,
 }
 
 /// Holds the configuration generation only until the relay starts, so a
@@ -64,9 +70,7 @@ pub(super) async fn relay(
     record: &mut Record<'_>,
 ) -> io::Result<End> {
     let Accepted {
-        mut upstream,
-        initial_payload,
-        mut reader,
+        upload,
         request_salt,
     } = accepted;
     let dialing = Instant::now();
@@ -85,12 +89,10 @@ pub(super) async fn relay(
     };
     record.remote = remote.peer_addr().ok().map(unmap);
     ssp_net::configure_tcp(&remote, &live.tcp_options)?;
+    // Until the upload finishes, however the relay ends the destination sees
+    // RST: a FIN would pass off what it got as the whole.
+    let _ = ssp_net::set_linger_zero(&remote);
     let flow = Flow::new(&state.stats, record.conn);
-    let first = &upstream.buf[initial_payload];
-    if !first.is_empty() {
-        remote.write_all(first).await?;
-        flow.up(first.len());
-    }
     let psk = &live.config.psk;
     let mut sealer = ResponseSealer::new(psk, random::salt(psk.method())?, request_salt);
     let mut down_buf = vec![0u8; response_fixed_len(psk.method()) + MAX_CHUNK_PAYLOAD + TAG_LEN];
@@ -99,13 +101,10 @@ pub(super) async fn relay(
 
     let (mut client_read, mut client_write) = client.split();
     let (mut remote_read, mut remote_write) = remote.split();
-    let up = pump_up(
-        &flow,
-        &mut upstream,
-        &mut reader,
-        &mut client_read,
-        &mut remote_write,
-    );
+    let up = async {
+        pump_up(&flow, upload, &mut client_read, &mut remote_write).await?;
+        ssp_net::clear_linger(remote_write.as_ref())
+    };
     let down = pump_down(
         &flow,
         &mut sealer,
@@ -192,15 +191,24 @@ impl<'a> Flow<'a> {
 
 async fn pump_up(
     flow: &Flow<'_>,
-    upstream: &mut ReadAhead,
-    reader: &mut ChunkReader,
+    upload: Upload,
     from: &mut (impl AsyncRead + Unpin),
     to: &mut (impl AsyncWrite + Unpin),
 ) -> io::Result<()> {
+    let Upload {
+        mut ahead,
+        initial_payload,
+        mut reader,
+    } = upload;
+    let first = &ahead.buf[initial_payload];
+    if !first.is_empty() {
+        to.write_all(first).await?;
+        flow.up(first.len());
+    }
     let mut slice = Slice::default();
     loop {
         let need = reader.needed();
-        if !upstream.fill(from, need).await? {
+        if !ahead.fill(from, need).await? {
             if !reader.at_boundary() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
@@ -208,8 +216,8 @@ async fn pump_up(
             flow.finished();
             return Ok(());
         }
-        let chunk = upstream.take(need);
-        match reader.open(&mut upstream.buf[chunk]).map_err(invalid)? {
+        let chunk = ahead.take(need);
+        match reader.open(&mut ahead.buf[chunk]).map_err(invalid)? {
             Chunk::Length(_) => {}
             Chunk::Payload(payload) => {
                 to.write_all(payload).await?;
@@ -491,14 +499,18 @@ mod tests {
         let (fixed, rest) = wire.split_at_mut(request_fixed_len(psk.method()));
         let head = RequestHead::open(&psk, fixed, unix_time()).unwrap();
         let (variable, stream) = rest.split_at_mut(head.variable_chunk_len());
-        let (_, mut reader) = head.open_variable(variable).unwrap();
+        let (_, reader) = head.open_variable(variable).unwrap();
+        let upload = Upload {
+            ahead: ReadAhead::new(),
+            initial_payload: 0..0,
+            reader,
+        };
 
         let (conn, stats) = (test_conn(), Stats::default());
         let flow = Flow::new(&stats, &conn);
-        let mut upstream = ReadAhead::new();
         let mut from = std::io::Cursor::new(stream.to_vec());
         let mut to = tokio::io::sink();
-        let pump = pump_up(&flow, &mut upstream, &mut reader, &mut from, &mut to);
+        let pump = pump_up(&flow, upload, &mut from, &mut to);
         let largest = largest_run(&conn, pump);
         assert_eq!(conn.up.get(), (chunks * MAX_CHUNK_PAYLOAD) as u64);
         assert!(largest < SLICE_BOUND, "{largest} bytes without yielding");

@@ -100,7 +100,22 @@ impl Server {
     /// `ssp run` with these variables set; `JOURNAL_STREAM` and
     /// `NOTIFY_SOCKET` are cleared otherwise.
     fn start_with_env(config: &Path, log: &Path, env: &[(&str, &str)]) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ssp"));
+        Self::spawn(Command::new(env!("CARGO_BIN_EXE_ssp")), config, log, env)
+    }
+
+    /// `ssp run` with these limits on open files.
+    fn start_with_open_files(config: &Path, log: &Path, soft: usize, hard: usize) -> Self {
+        let mut shell = Command::new("sh");
+        shell
+            .arg("-c")
+            .arg(format!(
+                "ulimit -Sn {soft} && ulimit -Hn {hard} && exec \"$0\" \"$@\""
+            ))
+            .arg(env!("CARGO_BIN_EXE_ssp"));
+        Self::spawn(shell, config, log, &[])
+    }
+
+    fn spawn(mut command: Command, config: &Path, log: &Path, env: &[(&str, &str)]) -> Self {
         command
             .args(["run", "-c"])
             .arg(config)
