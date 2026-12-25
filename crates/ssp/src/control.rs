@@ -69,7 +69,7 @@ enum Refusal {
 ///
 /// # Errors
 /// The path is taken by something else, or bind failed.
-pub(crate) fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+pub(crate) fn bind(path: &Path) -> io::Result<(SocketFile, std::os::unix::net::UnixListener)> {
     let context =
         |e: io::Error| io::Error::new(e.kind(), format!("control {}: {e}", path.display()));
     // Of two servers that find the same file left behind, the second would
@@ -82,29 +82,28 @@ pub(crate) fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> 
                 "exists and is not a socket",
             )));
         }
-        // Only a refused connection says that nobody serves it: connecting to
-        // a live datagram socket, or without permission, fails otherwise.
-        match std::os::unix::net::UnixStream::connect(path) {
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
-            Err(e) => return Err(context(e)),
-            Ok(_) => {
-                return Err(context(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    "another process serves it",
-                )));
-            }
+        if ssp_net::unix_served(path).map_err(context)? {
+            return Err(context(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another process serves it",
+            )));
         }
         std::fs::remove_file(path).map_err(context)?;
     }
-    ssp_net::unix_listener(path).map_err(context)
+    let listener = ssp_net::unix_listener(path).map_err(context)?;
+    let file = SocketFile {
+        path: path.to_owned(),
+        id: file_id(path).map_err(context)?,
+    };
+    Ok((file, listener))
 }
 
 /// Has the directory to itself among servers binding a control socket there,
 /// which takes them microseconds. Best effort: whoever may read the directory
 /// can lock it for good, and must not keep a server from starting.
 fn lock_directory_of(path: &Path) -> Option<File> {
-    let directory = path.parent().filter(|parent| *parent != Path::new(""));
-    let directory = File::open(directory.unwrap_or(Path::new("."))).ok()?;
+    // Through its `.`: opening a FIFO in its place would wait for a writer.
+    let directory = File::open(path.with_file_name(".")).ok()?;
     for _ in 0..LOCK_TRIES {
         match directory.try_lock() {
             Ok(()) => return Some(directory),
@@ -127,13 +126,20 @@ pub(crate) struct Control {
     reloads: RefCell<ReloadStatus>,
 }
 
-/// A serving control socket; its file is removed when this is dropped.
+/// A serving control socket.
 pub(crate) struct Socket {
-    path: PathBuf,
-    /// The file at `path` that is this socket's. No other file gets its number
-    /// while the socket is open.
-    file: Option<FileId>,
+    /// Before the listener, as [`SocketFile`] asks.
+    pub(crate) file: SocketFile,
     _accept: AbortOnDrop,
+}
+
+/// The file of a bound control socket, removed when this is dropped unless
+/// another has taken its place. To be dropped before the listener: no other
+/// file gets its number while the socket is open.
+#[derive(Debug)]
+pub(crate) struct SocketFile {
+    path: PathBuf,
+    id: FileId,
 }
 
 impl Control {
@@ -300,30 +306,36 @@ fn encode(value: &impl Serialize) -> Result<Value, Refusal> {
 /// Device and inode.
 type FileId = (u64, u64);
 
-fn file_at(path: &Path) -> Option<FileId> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
+fn file_id(path: &Path) -> io::Result<FileId> {
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 impl Socket {
-    /// Serves `listener`, just bound to `path`.
-    pub(crate) fn serve(control: &Rc<Control>, path: PathBuf, listener: UnixListener) -> Self {
+    /// Serves `listener`, which [`bind`] returned with `file`.
+    pub(crate) fn serve(control: &Rc<Control>, file: SocketFile, listener: UnixListener) -> Self {
         let accept = tokio::task::spawn_local(accept_loop(Rc::clone(control), listener));
         Self {
-            file: file_at(&path),
-            path,
+            file,
             _accept: AbortOnDrop(accept),
         }
     }
+}
 
-    /// Whether clients reach it at `path`: it was bound there, and its file
-    /// was neither removed nor replaced since.
+impl SocketFile {
+    /// Whether clients reach the socket at `path`, however that is spelled:
+    /// its file was neither removed nor replaced since it was bound.
     pub(crate) fn is_at(&self, path: &Path) -> bool {
-        self.path == path && self.file.is_some() && self.file == file_at(path)
+        file_id(path).is_ok_and(|id| id == self.id)
+    }
+
+    /// Goes by `path` from now on, where it [is](Self::is_at) too.
+    pub(crate) fn respell(&mut self, path: PathBuf) {
+        self.path = path;
     }
 }
 
-impl Drop for Socket {
+impl Drop for SocketFile {
     fn drop(&mut self) {
         if self.is_at(&self.path) {
             let _ = std::fs::remove_file(&self.path);
@@ -543,6 +555,33 @@ mod tests {
         let held = File::open(&*dir).unwrap();
         held.lock().unwrap();
         bind(&dir.join("control.sock")).unwrap();
+    }
+
+    #[test]
+    fn bind_does_not_wait_for_a_writer_where_the_directory_should_be() {
+        let dir = scratch("fifo");
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send(bind(&fifo.join("control.sock")).map(drop)));
+        let error = told.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::NotADirectory);
+    }
+
+    #[test]
+    fn a_dropped_socket_takes_only_its_own_file_along() {
+        let dir = scratch("own");
+        let path = dir.join("control.sock");
+        let bound = bind(&path).unwrap();
+        assert!(path.exists());
+        drop(bound);
+        assert!(!path.exists());
+        let bound = bind(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let _theirs = ssp_net::unix_listener(&path).unwrap();
+        drop(bound);
+        assert!(path.exists());
     }
 
     #[test]

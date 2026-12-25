@@ -298,10 +298,11 @@ fn warnings(checked: config::Checked) -> Vec<String> {
 /// Whether `ssp run` would fail over what stands where the control socket
 /// goes. Not what may be otherwise by then or for its user: a missing
 /// directory, one not open to this user, or a socket in use, that of the
-/// server about to be restarted.
+/// server about to be restarted. The service names its configuration in full,
+/// whatever this command was given.
 pub(crate) fn control_taken(config: &Config) -> Option<String> {
     let path = config.control.as_deref()?;
-    let len = path.as_os_str().len();
+    let len = std::path::absolute(path).map_or(0, |full| full.as_os_str().len());
     if len > MAX_SOCKET_PATH {
         return Some(format!(
             "control.socket: {len} bytes with its directory, over the {MAX_SOCKET_PATH} a socket path may have"

@@ -69,6 +69,13 @@ fn check_accepts_valid_files_and_rejects_invalid_ones() {
             "control.socket: {len} bytes with its directory, over the 107 a socket path may have"
         )])
     );
+    // However the file is named.
+    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["check", "-c", "config.toml"])
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert!(stdout(&out).contains("bytes with its directory"));
     fs::write(&file, text("control.sock")).unwrap();
     // The default path, from the environment.
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))

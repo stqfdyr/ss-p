@@ -118,6 +118,9 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
     );
     psk(report, &checked, path);
     clock(report);
+    if let Some(taken) = crate::config::control_taken(&checked.config) {
+        report.add("control socket", Status::Warn, taken);
+    }
     match &checked.config.control {
         None => report.add(
             "server",

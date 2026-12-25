@@ -148,6 +148,19 @@ fn probe_and_doctor_go_through_the_running_server() {
     let out = ssp(&["doctor", "-c", cfg, "--no-probe"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stdout(&out).contains("FAIL  server"), "{}", stdout(&out));
+    assert!(
+        !stdout(&out).contains("control socket "),
+        "{}",
+        stdout(&out)
+    );
+    // What keeps the server from starting is named.
+    fs::write(dir.join("control.sock"), "").unwrap();
+    let out = ssp(&["doctor", "-c", cfg, "--no-probe"]);
+    assert!(
+        stdout(&out).contains("warn  control socket   control.socket: something that is not"),
+        "{}",
+        stdout(&out)
+    );
 }
 
 #[test]

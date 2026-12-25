@@ -289,6 +289,24 @@ pub fn unix_listener(path: &Path) -> io::Result<UnixListener> {
     Ok(socket.into())
 }
 
+/// Whether a process serves the Unix stream socket at `path`, also one too
+/// far behind to accept: it is not waited for.
+///
+/// # Errors
+/// Something else is at `path`, or nothing, or this user may not connect.
+pub fn unix_served(path: &Path) -> io::Result<bool> {
+    let socket = Socket::new(Domain::UNIX, Type::STREAM.nonblocking(), None)?;
+    match socket.connect(&SockAddr::unix(path)?) {
+        Ok(()) => Ok(true),
+        // Its backlog is full.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
+        // Only this says that nobody does: connecting to a live datagram
+        // socket, or without permission, fails otherwise.
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Makes the next close send RST instead of FIN, whatever is left unread
 /// (SIP022 3.1.4, strategy 1).
 ///
@@ -324,6 +342,24 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(taken.kind(), io::ErrorKind::AddrInUse);
         assert!(connected.is_ok() && listener.accept().is_ok());
+    }
+
+    #[test]
+    fn a_unix_socket_is_served_until_its_listener_goes() {
+        let path = std::env::temp_dir().join(format!("ssp-net-served-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let missing = unix_served(&path);
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+        // A backlog of 0 still holds one, so the second finds it full.
+        listener.listen(0).unwrap();
+        let served = [unix_served(&path), unix_served(&path)];
+        drop(listener);
+        let left_behind = unix_served(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(served.map(Result::unwrap), [true, true]);
+        assert!(!left_behind.unwrap());
     }
 
     #[test]
