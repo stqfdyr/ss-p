@@ -176,7 +176,7 @@ impl Relay {
         let state = &self.state;
         let client_id = header.session_id;
         let window = self.window(header)?;
-        let server_id = random::number().map_err(|_| Reject::Limit)?;
+        let server_id = random::number().map_err(|_| Reject::Random)?;
         // Last, so an eviction is never wasted on a session that fails to open.
         self.make_room(live.config.limits.max_udp_sessions, arrival.now)?;
         self.closed.borrow_mut().remove(&client_id);

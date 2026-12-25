@@ -79,6 +79,8 @@ reasons! {
     Timeout => "timeout",
     /// A configured limit was reached.
     Limit => "limit",
+    /// The system gave no random bytes for the session.
+    Random => "random",
 }
 
 impl From<ProtocolError> for Reject {

@@ -974,7 +974,7 @@ fn run_serves_reloads_and_stops_on_sigterm() {
         .unwrap()
         .keys()
         .collect();
-    assert_eq!(reasons.len(), 10, "{status}");
+    assert_eq!(reasons.len(), 11, "{status}");
     assert!(!read(&log).contains("serving"), "info line at warn level");
 
     // A UDP session to list and close.
