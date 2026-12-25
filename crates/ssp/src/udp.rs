@@ -399,7 +399,7 @@ impl Session {
         }
         let mut memos = self.memo.borrow_mut();
         let new = Memo::new(target, routed);
-        let (memo, is_new) = remember(&mut memos, new, Instant::now());
+        let (memo, taken) = remember(&mut memos, new, Instant::now());
         let route = memo.route.filter(|_| routed.is_ok());
         access!(
             id = self.id,
@@ -412,7 +412,7 @@ impl Session {
         drop(memos);
         // What waited for a domain that keeps its address had failed to go
         // there, and later datagrams may have got through.
-        if is_new && let Some(route) = route {
+        if let Some(route) = taken {
             self.send_first(relay, route, payloads);
         }
     }
