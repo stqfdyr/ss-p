@@ -129,6 +129,16 @@ pub fn configure_tcp(stream: &impl AsFd, options: &TcpOptions) -> io::Result<()>
     Ok(())
 }
 
+/// Whether the host has a route to `addr`: connecting a UDP socket looks it
+/// up and sends nothing. True when it cannot tell, no socket being left.
+#[must_use]
+pub fn has_route(addr: SocketAddr) -> bool {
+    match Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP)) {
+        Ok(socket) => socket.connect(&addr.into()).is_ok(),
+        Err(_) => true,
+    }
+}
+
 /// Sends one datagram with a plain non-blocking `sendto`, bypassing the async
 /// runtime's readiness cache: a freshly registered socket is not yet marked
 /// writable, which would drop the first datagram of every session.
@@ -439,6 +449,19 @@ mod tests {
         assert!(reno.name[4..].iter().all(|&b| b == 0));
         let udp = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
         assert!(tcp_congestion(&udp).is_err());
+    }
+
+    #[test]
+    fn a_route_is_known_without_sending() {
+        let target = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert!(has_route(target.local_addr().unwrap()));
+        let nothing = target.recv(&mut [0; 1]).unwrap_err();
+        assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);
+        if udp_socket("[::]:0".parse().unwrap()).is_err() {
+            return; // No IPv6 on this host.
+        }
+        // Link-local without its interface: no host can send there.
+        assert!(!has_route("[fe80::1]:53".parse().unwrap()));
     }
 
     #[test]
