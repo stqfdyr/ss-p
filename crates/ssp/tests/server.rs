@@ -1020,15 +1020,22 @@ fn udp_names_that_keep_failing_leave_room_for_a_new_one() {
         let echo = udp_echo().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut ids = 0..;
-        let mut send_to = async |name: &str| {
-            let target = Address::Domain(name, echo.port());
-            let packet = client_packet_to(59, ids.next().unwrap(), &target, b"x");
+        let mut send_to = async |target: &Address<'_>| {
+            let packet = client_packet_to(59, ids.next().unwrap(), target, b"x");
             socket.send_to(&packet, server.udp).await.unwrap();
         };
-        let dead = ["dead1.test", "dead2.test", "dead3.test", "dead4.test"];
+        let name = |name| Address::Domain(name, echo.port());
+        // Every address the session can remember is taken: failures have their
+        // own places.
+        for host in 1..=8 {
+            let target = Address::Ip(SocketAddr::from(([127, 0, 0, host], echo.port())));
+            send_to(&target).await;
+        }
+        receive(&socket).await;
+        let mut dead = ["dead1.test", "dead2.test", "dead3.test", "dead4.test"].map(name);
         for round in 1..=2 {
             asked.borrow_mut().clear();
-            for name in dead {
+            for name in &dead {
                 send_to(name).await;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1036,9 +1043,11 @@ fn udp_names_that_keep_failing_leave_room_for_a_new_one() {
             if round == 1 {
                 // Past the lookups' end and what is remembered of it.
                 tokio::time::sleep(Duration::from_secs(30)).await;
+                // Any that were forgotten come first.
+                dead.reverse();
             }
         }
-        send_to("new.test").await;
+        send_to(&name("new.test")).await;
         let reply = receive_within(&socket, Duration::from_secs(1)).await;
         assert!(reply.is_some(), "new.test was dropped");
     });

@@ -44,8 +44,8 @@ use tokio::{
 use tracing::debug;
 
 use self::route::{
-    MEMO_TARGETS, Memo, Passed, Pending, Route, fits, has_failed, is_cached, recall, remember,
-    route_anew, route_domain, route_ip,
+    MEMO_TARGETS, Memo, Passed, Pending, Route, fits, is_cached, is_known, recall, remember,
+    route_domain, route_ip,
 };
 use crate::{
     conns::{Conn, Registration},
@@ -277,7 +277,8 @@ struct Session {
     outbound: RefCell<Option<Outbound>>,
     /// Destinations waiting on their route, at most `MAX_PENDING_ROUTES`.
     pending: RefCell<Vec<Rc<Pending>>>,
-    /// Latest routing outcomes, newest first, at most `MEMO_TARGETS`.
+    /// Latest routing outcomes, newest first: at most `MEMO_TARGETS` addresses
+    /// and as many failures.
     memo: RefCell<Vec<Memo>>,
     _counted: Counted,
     created: Instant,
@@ -673,16 +674,16 @@ fn forward(
     payload: &[u8],
     now: Instant,
 ) {
-    let known = recall(&session.memo.borrow(), target, now).map(|memo| memo.route);
-    if let Some(route) = known {
+    if let Some(known) = recall(&mut session.memo.borrow_mut(), target, now) {
+        let Some(route) = known.route else {
+            return;
+        };
         // A failure is logged; only a new destination's is counted.
-        if let Some(route) = route
-            && let Err(e) = session.send(relay, route, payload)
-            && Unreached::from(&e) == Unreached::NoRoute
-        {
-            route_anew(&mut session.memo.borrow_mut(), target, now);
+        let sent = session.send(relay, route, payload);
+        let lost = sent.is_err_and(|e| Unreached::from(&e) == Unreached::NoRoute);
+        if !known.is_given_up(lost, now) {
+            return;
         }
-        return;
     }
     match *target {
         Address::Ip(addr) => {
@@ -709,7 +710,7 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
     // Checked before the lookup starts: it runs in its own task, which
     // giving up the route would not cancel.
     let queued = &relay.queued;
-    let again = has_failed(&session.memo.borrow(), host, port);
+    let again = is_known(&session.memo.borrow(), host, port);
     let full = no_room(session, queued, payload.len(), again);
     let dropped = |reason| {
         debug!(
@@ -748,8 +749,8 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
     }
 }
 
-/// Why a destination may not wait for its route, if it may not. One that failed
-/// before leaves the last place free: names that keep failing would otherwise
+/// Why a destination may not wait for its route, if it may not. One looked up
+/// `again` leaves the last place free: names that keep failing would otherwise
 /// hold every place, one lookup after another, and keep new ones out.
 fn no_room(
     session: &Session,
