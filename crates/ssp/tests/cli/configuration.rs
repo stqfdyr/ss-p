@@ -44,6 +44,16 @@ fn check_accepts_valid_files_and_rejects_invalid_ones() {
         stdout(&ssp(&["config", "set", "log.level", "warn", "-c", path])),
         "warning: control.socket: Not a directory (os error 20)\nlog.level = \"warn\"\n"
     );
+    // Short enough as written, not with the directory it is in.
+    let name = "s".repeat(107);
+    let len = dir.join(&name).as_os_str().len();
+    fs::write(&file, text(&name)).unwrap();
+    assert_eq!(
+        json(&ssp(&["check", "-c", path, "--json"]))["warnings"],
+        serde_json::json!([format!(
+            "control.socket: {len} bytes with its directory, over the 107 a socket path may have"
+        )])
+    );
     fs::write(&file, text("control.sock")).unwrap();
     // The default path, from the environment.
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))

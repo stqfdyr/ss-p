@@ -10,7 +10,7 @@ use std::{
 use serde::Serialize;
 use ssp::{
     client,
-    config::{self, Config, ConfigError},
+    config::{self, Config, ConfigError, MAX_SOCKET_PATH},
     keys::{self, Change, Effective, KeyPath},
     proto::Request,
 };
@@ -299,7 +299,14 @@ fn warnings(checked: config::Checked) -> Vec<String> {
 /// goes. Not what may be otherwise by then: a missing directory, or a socket
 /// in use, that of the server about to be restarted.
 pub(crate) fn control_taken(config: &Config) -> Option<String> {
-    match std::fs::symlink_metadata(config.control.as_deref()?) {
+    let path = config.control.as_deref()?;
+    let len = path.as_os_str().len();
+    if len > MAX_SOCKET_PATH {
+        return Some(format!(
+            "control.socket: {len} bytes with its directory, over the {MAX_SOCKET_PATH} a socket path may have"
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
         Ok(found) if found.file_type().is_socket() => None,
         Ok(_) => Some("control.socket: something that is not a socket is there".to_owned()),
         Err(e) if e.kind() == ErrorKind::NotADirectory => Some(format!("control.socket: {e}")),
