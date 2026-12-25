@@ -16,6 +16,8 @@
 //! addresses, which a target with one address does not have. Second attempts
 //! keep their own pace: neither do they hold back an address from a late
 //! lookup, nor does a failure, which hurries the next address, hurry them.
+//! An address has failed once its first attempt has; a second one still open
+//! is not waited for.
 //! IP targets get a single attempt, `connect_one`.
 
 use std::{
@@ -31,7 +33,7 @@ use std::{
 
 use tokio::{
     net::TcpStream,
-    task::{JoinError, JoinSet},
+    task::JoinSet,
     time::{Instant, sleep_until, timeout},
 };
 
@@ -152,7 +154,10 @@ where
                 schedule.answered(OTHER, found);
             }
             Some(joined) = attempts.join_next() => {
-                match schedule.ended(joined) {
+                // Nothing cancels an attempt, so it panicked; a release build
+                // has aborted by now.
+                let ended = joined.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+                match schedule.ended(ended) {
                     Ok(stream) => return Ok(stream),
                     Err(e) => connect_error = Some(e),
                 }
@@ -209,8 +214,8 @@ struct Schedule {
     /// attempt of either kind. A failure, which hurries first attempts, does
     /// not hurry these.
     retry_at: Option<Instant>,
-    /// Attempts open.
-    open: usize,
+    /// Attempts open, without the second ones to addresses that have failed.
+    open: Vec<Attempt>,
 }
 
 #[derive(Clone, Copy)]
@@ -251,7 +256,7 @@ impl Schedule {
             sent_at: None,
             retries: VecDeque::new(),
             retry_at: None,
-            open: 0,
+            open: Vec::new(),
         }
     }
 
@@ -274,23 +279,20 @@ impl Schedule {
     }
 
     /// An attempt is over; its error if it failed.
-    fn ended<S>(&mut self, joined: Result<Ended<S>, JoinError>) -> io::Result<S> {
-        self.open -= 1;
+    fn ended<S>(&mut self, ended: Ended<S>) -> io::Result<S> {
+        let Attempt { addr, second } = ended.attempt;
         // The next first attempt does not wait out the fallback delay.
         self.next_at = None;
-        let Ended {
-            attempt,
-            sent,
-            result,
-        } = joined.map_err(io::Error::other)?;
-        if !sent {
+        if !ended.sent {
             self.sent_at = None;
         }
-        // An address whose first attempt failed is not asked twice.
-        if !attempt.second {
-            self.retries.retain(|&a| a != attempt.addr);
+        if second {
+            self.open.retain(|a| a.addr != addr || !a.second);
+        } else {
+            self.open.retain(|a| a.addr != addr);
+            self.retries.retain(|&a| a != addr);
         }
-        result
+        ended.result
     }
 
     fn next(&mut self, now: Instant) -> Step {
@@ -315,7 +317,7 @@ impl Schedule {
         {
             return self.start(addr, true, now);
         }
-        if self.open == 0 && self.looking == [false; 2] {
+        if self.open.is_empty() && self.looking == [false; 2] {
             return Step::GiveUp(self.lookup_error());
         }
         Step::Wait(self.retry_at.filter(|_| !self.retries.is_empty()))
@@ -333,10 +335,11 @@ impl Schedule {
     }
 
     fn start(&mut self, addr: SocketAddr, second: bool, now: Instant) -> Step {
-        self.open += 1;
+        let attempt = Attempt { addr, second };
+        self.open.push(attempt);
         self.sent_at = Some(now);
         self.retry_at = Some(now + self.fallback_delay);
-        Step::Start(Attempt { addr, second })
+        Step::Start(attempt)
     }
 
     fn lookup_error(&self) -> LookupError {
@@ -690,6 +693,57 @@ mod tests {
         // and hangs or, the route gone by then, sends nothing.
         assert_eq!(took(|_| 1000, 101), 115);
         assert_eq!(took(|before| if before == 0 { 1000 } else { 0 }, 101), 106);
+    }
+
+    #[test]
+    fn an_address_has_failed_once_its_first_attempt_has() {
+        // How long until the error when first attempts fail after `first` ms
+        // and second ones hang, by the addresses.
+        let took = |first: u64, addrs: Vec<IpAddr>| {
+            let (won, order, took) = timed(
+                100,
+                (0, Ok(addrs)),
+                (0, Err(LookupError::NotFound)),
+                move |_, before| if before == 0 { first } else { 5000 },
+                |_| false,
+            );
+            assert_eq!(won.unwrap_err().to_string(), "refused");
+            (order.len(), took.as_millis())
+        };
+        // Refused after its second attempt began, and just as it was due.
+        assert_eq!(took(150, vec![v6(1)]), (2, 150));
+        assert_eq!(took(100, vec![v6(1)]).1, 100);
+        // Black holes: over when the last first attempt is.
+        assert_eq!(took(1000, vec![v6(1), v6(2), v6(3)]), (6, 1200));
+    }
+
+    #[test]
+    fn a_failed_second_attempt_leaves_the_first_one_open() {
+        let now = Instant::now();
+        let mut schedule = Schedule::new(1, Duration::from_millis(100), false);
+        schedule.answered(PREFERRED, (Ok([v6(1)].into()), now));
+        let mut start = |at| match schedule.next(at) {
+            Step::Start(attempt) => attempt,
+            Step::Wait(_) | Step::GiveUp(_) => panic!("no attempt"),
+        };
+        let first = start(now);
+        let second = start(now + Duration::from_millis(100));
+        assert!(!first.second && second.second);
+        let mut fail = |attempt| {
+            let result = Err::<(), _>(io::ErrorKind::ConnectionRefused.into());
+            let ended = Ended {
+                attempt,
+                sent: true,
+                result,
+            };
+            assert!(schedule.ended(ended).is_err());
+            matches!(
+                schedule.next(now + Duration::from_millis(200)),
+                Step::GiveUp(_)
+            )
+        };
+        assert!(!fail(second));
+        assert!(fail(first));
     }
 
     #[test]
