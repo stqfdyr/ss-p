@@ -4,7 +4,7 @@ mod conn;
 mod relay;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     net::SocketAddr,
     rc::{Rc, Weak},
@@ -136,6 +136,8 @@ struct Pending {
     handshake: RefCell<BTreeMap<u64, AbortHandle>>,
     /// Those whose handshake failed.
     held: RefCell<BTreeMap<u64, AbortHandle>>,
+    /// Whether the server is stopping, and no longer holds any.
+    stopping: Cell<bool>,
 }
 
 /// Where an evicted connection was.
@@ -162,9 +164,11 @@ impl Pending {
         Some(stage)
     }
 
-    /// Aborts every held connection: they only wait out `reject_hold`.
-    /// Handshakes are left to finish, since they may be users.
+    /// Aborts every held connection, and has none held from now on: they only
+    /// wait out `reject_hold`. Handshakes are left to finish, since they may be
+    /// users.
     fn abort_held(&self) {
+        self.stopping.set(true);
         let held = std::mem::take(&mut *self.held.borrow_mut());
         for task in held.into_values() {
             task.abort();
@@ -179,11 +183,13 @@ struct PendingEntry<'a> {
 }
 
 impl PendingEntry<'_> {
-    fn held(&self) {
+    /// The handshake failed; whether to hold the connection.
+    fn held(&self) -> bool {
         let task = self.pending.handshake.borrow_mut().remove(&self.id);
         if let Some(task) = task {
             self.pending.held.borrow_mut().insert(self.id, task);
         }
+        !self.pending.stopping.get()
     }
 }
 
@@ -238,12 +244,14 @@ async fn serve(
         }
         Err(Failure::Closed) => {}
         Err(Failure::Reject(rejection)) => {
-            pending.held();
+            let hold_it = pending.held();
             state
                 .stats
                 .tcp_refused(Some(id), conn.peer, rejection, Some(received));
             drop(live);
-            hold(stream, conn.started + reject_hold).await;
+            if hold_it {
+                hold(stream, conn.started + reject_hold).await;
+            }
         }
     }
 }
@@ -337,12 +345,14 @@ mod tests {
             // 1 authenticates and leaves, 2 is held, 0 and 3 are in handshake.
             drop(entry(1));
             let (_e0, e2, e3) = (entry(0), entry(2), entry(3));
-            e2.held();
+            assert!(e2.held());
             assert_eq!(pending.evict(), Some(Stage::Held));
             assert_eq!(pending.evict(), Some(Stage::Handshake));
-            // At shutdown only held connections are aborted.
-            e3.held();
+            // At shutdown only held connections are aborted, and a handshake
+            // that fails later is not held.
+            assert!(e3.held());
             pending.abort_held();
+            assert!(!e3.held());
             assert_eq!(pending.evict(), None);
 
             let [first, second, third, fourth] = tasks;

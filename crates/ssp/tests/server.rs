@@ -710,17 +710,20 @@ fn shutdown_gives_open_relays_a_grace_period() {
 }
 
 /// Probes held after a failed handshake are dropped at shutdown rather
-/// than waited for.
+/// than waited for, and those that fail during it are not held.
 #[test]
 fn shutdown_does_not_wait_for_held_probes() {
     run_paused(async || {
         let server = start();
         let mut probe = TcpStream::connect(server.tcp).await.unwrap();
         probe.write_all(&[0; 100]).await.unwrap();
+        let mut late = TcpStream::connect(server.tcp).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let started = tokio::time::Instant::now();
         drop(server.stop);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        late.write_all(&[0; 100]).await.unwrap();
         server.served.await.unwrap();
         let took = started.elapsed();
         // The hold would last 2 s.

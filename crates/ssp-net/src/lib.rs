@@ -324,6 +324,21 @@ pub fn unix_served(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// How many bytes written to a TCP socket its peer has yet to acknowledge.
+///
+/// # Errors
+/// The ioctl failed.
+pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
+    let mut queued: libc::c_int = 0;
+    // SAFETY: the fd is open for the borrow, and TIOCOUTQ writes one c_int
+    // through the pointer, which outlives the call.
+    let rc = unsafe { libc::ioctl(stream.as_fd().as_raw_fd(), libc::TIOCOUTQ, &raw mut queued) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    usize::try_from(queued).map_err(io::Error::other)
+}
+
 /// Makes the next close send RST instead of FIN, whatever is left unread
 /// (SIP022 3.1.4, strategy 1).
 ///
@@ -377,6 +392,28 @@ mod tests {
         assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(served.map(Result::unwrap), [true, true]);
         assert!(!left_behind.unwrap());
+    }
+
+    #[test]
+    fn what_the_peer_has_not_acknowledged_is_counted() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        assert_eq!(unacknowledged(&stream).unwrap(), 0);
+        // Until both kernels' buffers are full.
+        stream.set_nonblocking(true).unwrap();
+        let mut block = vec![0; 65_536];
+        while stream.write(&block).is_ok() {}
+        let full = unacknowledged(&stream).unwrap();
+        assert!(full > 0);
+        peer.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unacknowledged(&stream).unwrap() > 0 && Instant::now() < deadline {
+            let _ = peer.read(&mut block);
+        }
+        assert_eq!(unacknowledged(&stream).unwrap(), 0);
     }
 
     #[test]

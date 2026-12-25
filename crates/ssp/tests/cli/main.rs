@@ -190,7 +190,18 @@ impl Server {
             "sending SIGTERM failed; the server's log:\n{}",
             self.read_log()
         );
-        let status = self.child.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the server still runs after SIGTERM; its log:\n{}",
+                self.read_log()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
         assert!(
             status.success(),
             "the server exited ({status}) on SIGTERM; its log:\n{}",

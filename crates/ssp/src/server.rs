@@ -23,6 +23,28 @@ use crate::{
 /// How long shutdown waits for open TCP connections to finish.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// Makes room for as many descriptors as `[limits]` allows: two per TCP
+/// connection, its client's and its destination's, and one per UDP session.
+/// Were they to run out first, unauthenticated connections would never be
+/// evicted and could lock users out.
+fn raise_open_files_limit(config: &Config) {
+    let limits = &config.limits;
+    let udp = if config.udp.enabled {
+        limits.max_udp_sessions
+    } else {
+        0
+    };
+    let needed = limits.max_connections.saturating_mul(2).saturating_add(udp);
+    match ssp_net::raise_open_files_limit() {
+        Ok(limit) if usize::try_from(limit).is_ok_and(|limit| limit < needed) => warn!(
+            limit,
+            needed, "the hard limit on open files is too low for the configured [limits]"
+        ),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "raising the limit on open files"),
+    }
+}
+
 /// Sockets bound for every configured address, before serving starts.
 #[derive(Debug)]
 pub struct Listeners {
@@ -97,9 +119,10 @@ impl Listeners {
     pub async fn serve(
         self,
         config: Config,
-        mut reloads: Reloads,
+        reloads: Reloads,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
+        raise_open_files_limit(&config);
         let resolver = Rc::new(Resolver::new(&config.dns, dns::servers(&config.dns)?));
         let live = Rc::new(Live::new(config, resolver));
         let state = Rc::new(State::new(Rc::clone(&live)));
@@ -138,22 +161,7 @@ impl Listeners {
         drop(live);
         notify::ready();
 
-        let mut shutdown = pin!(shutdown);
-        loop {
-            tokio::select! {
-                () = &mut shutdown => break,
-                Some(reply) = reloads.recv() => {
-                    notify::reloading();
-                    let result = running.reload().await;
-                    if let Err(e) = &result {
-                        error!(error = %e, "reload failed, keeping the running configuration");
-                    }
-                    running.control.reloaded(&result);
-                    notify::ready();
-                    let _ = reply.send(result);
-                }
-            }
-        }
+        running.apply_reloads(reloads, shutdown).await;
         notify::stopping();
         running.stop().await;
         Ok(())
@@ -199,6 +207,29 @@ impl Running {
 
     fn open_socket(&mut self, file: SocketFile, listener: UnixListener) {
         self.socket = Some(Socket::serve(&self.control, file, listener));
+    }
+
+    /// Reloads whenever asked to, until `shutdown` resolves.
+    async fn apply_reloads(&mut self, mut reloads: Reloads, shutdown: impl Future<Output = ()>) {
+        let mut shutdown = pin!(shutdown);
+        loop {
+            let reply = tokio::select! {
+                () = &mut shutdown => return,
+                Some(reply) = reloads.recv() => reply,
+            };
+            notify::reloading();
+            // Reading the file can hang, on a dead network mount for one.
+            let result = tokio::select! {
+                () = &mut shutdown => return,
+                result = self.reload() => result,
+            };
+            if let Err(e) = &result {
+                error!(error = %e, "reload failed, keeping the running configuration");
+            }
+            self.control.reloaded(&result);
+            notify::ready();
+            let _ = reply.send(result);
+        }
     }
 
     /// Loads the file the running configuration came from, off the runtime
@@ -310,6 +341,9 @@ impl Running {
         logging::apply(&config.log);
 
         let old = self.state.live();
+        if old.config.limits != config.limits || old.config.udp.enabled != config.udp.enabled {
+            raise_open_files_limit(&config);
+        }
         let resolver = if old.config.dns == config.dns && *old.resolver.servers() == *servers {
             Rc::clone(&old.resolver)
         } else {

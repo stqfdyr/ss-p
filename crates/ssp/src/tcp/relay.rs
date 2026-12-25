@@ -11,9 +11,9 @@ use ss2022::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpStream, tcp::WriteHalf},
     sync::Notify,
-    time::{Instant, sleep_until},
+    time::{Instant, sleep_until, timeout},
 };
 
 use super::conn::{End, Record, TcpConn};
@@ -42,6 +42,12 @@ const _: () = assert!(
 /// ready hold up every other connection for milliseconds. The check follows
 /// each write, so a direction moves under two slices between yields.
 const RELAY_SLICE: usize = MAX_CHUNK_PAYLOAD;
+
+/// How often a write that waits for room asks what the peer has acknowledged.
+/// The kernel reports room only once a third of the send buffer is free, and
+/// the buffer grows to megabytes: a slow reader takes minutes over that, and
+/// must not pass for an idle one.
+const PROGRESS_CHECK: Duration = Duration::from_secs(1);
 
 /// An authenticated request, besides its target.
 pub(super) struct Accepted {
@@ -122,7 +128,8 @@ pub(super) async fn relay(
 struct Flow<'a> {
     stats: &'a Stats,
     conn: &'a TcpConn,
-    /// When bytes last moved or a direction finished.
+    /// When bytes last moved, in the kernel's hands too while a write waits,
+    /// or a direction finished.
     activity: Cell<Instant>,
     half_closed: Notify,
 }
@@ -149,6 +156,28 @@ impl<'a> Flow<'a> {
         add(&self.stats.bytes_down, n);
         add(&self.conn.down, n);
         self.activity.set(Instant::now());
+    }
+
+    /// Writes all of `bytes`; what the peer takes meanwhile is activity.
+    async fn write(&self, to: &mut impl Outlet, mut bytes: &[u8]) -> io::Result<()> {
+        let mut waiting = None;
+        while !bytes.is_empty() {
+            if let Ok(written) = timeout(PROGRESS_CHECK, to.write(bytes)).await {
+                let written = written?;
+                if written == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                bytes = &bytes[written..];
+                waiting = None;
+            } else {
+                let before = std::mem::replace(&mut waiting, to.unacknowledged());
+                if before.is_none() || before == waiting {
+                    continue;
+                }
+            }
+            self.activity.set(Instant::now());
+        }
+        Ok(())
     }
 
     /// The end of one direction starts the half-close clock.
@@ -188,11 +217,23 @@ impl<'a> Flow<'a> {
     }
 }
 
+/// Where a relay direction writes.
+trait Outlet: AsyncWrite + Unpin {
+    /// Bytes written that the peer has yet to acknowledge, if that is known.
+    fn unacknowledged(&self) -> Option<usize>;
+}
+
+impl Outlet for WriteHalf<'_> {
+    fn unacknowledged(&self) -> Option<usize> {
+        ssp_net::unacknowledged(self.as_ref()).ok()
+    }
+}
+
 async fn pump_up(
     flow: &Flow<'_>,
     upload: Upload,
     from: &mut (impl AsyncRead + Unpin),
-    to: &mut (impl AsyncWrite + Unpin),
+    to: &mut impl Outlet,
 ) -> io::Result<()> {
     let Upload {
         mut ahead,
@@ -202,7 +243,7 @@ async fn pump_up(
     let mut slice = Slice::default();
     let first = &ahead.buf[initial_payload];
     if !first.is_empty() {
-        to.write_all(first).await?;
+        flow.write(to, first).await?;
         flow.up(first.len());
         slice.relayed(first.len()).await;
     }
@@ -220,7 +261,7 @@ async fn pump_up(
         match reader.open(&mut ahead.buf[chunk]).map_err(invalid)? {
             Chunk::Length(_) => {}
             Chunk::Payload(payload) => {
-                to.write_all(payload).await?;
+                flow.write(to, payload).await?;
                 flow.up(payload.len());
                 slice.relayed(payload.len()).await;
             }
@@ -233,7 +274,7 @@ async fn pump_down(
     sealer: &mut ResponseSealer,
     buf: &mut [u8],
     from: &mut (impl AsyncRead + Unpin),
-    to: &mut (impl AsyncWrite + Unpin),
+    to: &mut impl Outlet,
 ) -> io::Result<()> {
     let mut slice = Slice::default();
     loop {
@@ -248,7 +289,7 @@ async fn pump_down(
         }
         let frame = &mut buf[..prefix + n + TAG_LEN];
         sealer.seal(frame, unix_time()).map_err(invalid)?;
-        to.write_all(frame).await?;
+        flow.write(to, frame).await?;
         flow.down(n);
         slice.relayed(n).await;
     }
@@ -438,6 +479,7 @@ mod tests {
     /// the most bytes `conn` relayed between two turns of that task.
     fn largest_run(conn: &Rc<TcpConn>, pump: impl Future<Output = io::Result<()>>) -> u64 {
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
@@ -465,6 +507,83 @@ mod tests {
 
     fn test_conn() -> Rc<TcpConn> {
         Rc::new(TcpConn::new(1, SocketAddr::from(([127, 0, 0, 1], 1))))
+    }
+
+    impl Outlet for tokio::io::Sink {
+        fn unacknowledged(&self) -> Option<usize> {
+            None
+        }
+    }
+
+    /// A socket whose full buffer the peer empties at `rate` bytes a second,
+    /// and which has room again only once it is empty.
+    struct Full {
+        since: Instant,
+        queued: usize,
+        rate: usize,
+    }
+
+    impl AsyncWrite for Full {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            // Polled again by the progress check.
+            if self.unacknowledged() == Some(0) {
+                Poll::Ready(Ok(buf.len()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Outlet for Full {
+        fn unacknowledged(&self) -> Option<usize> {
+            let seconds = usize::try_from(self.since.elapsed().as_secs()).unwrap();
+            Some(self.queued.saturating_sub(self.rate * seconds))
+        }
+    }
+
+    #[test]
+    fn a_slow_reader_is_not_idle_and_a_stalled_one_is() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let tcp = TcpConfig {
+            idle_timeout: "3s".parse().unwrap(),
+            ..TcpConfig::default()
+        };
+        // Whether a write that has to wait 20 s got through, and when it ended.
+        let write = |rate| {
+            runtime.block_on(async {
+                let (conn, stats) = (test_conn(), Stats::default());
+                let flow = Flow::new(&stats, &conn);
+                let since = Instant::now();
+                let mut to = Full {
+                    since,
+                    queued: 20_000,
+                    rate,
+                };
+                let written = tokio::select! {
+                    result = flow.write(&mut to, b"x") => result.is_ok(),
+                    () = flow.idle(&tcp) => false,
+                };
+                (written, since.elapsed().as_secs())
+            })
+        };
+        assert_eq!(write(1_000), (true, 20));
+        assert_eq!(write(0), (false, 3));
     }
 
     const SLICE_BOUND: u64 = 2 * RELAY_SLICE as u64;

@@ -203,6 +203,36 @@ fn systemd_hears_ready_reloading_and_stopping_and_sighup_reloads() {
     assert_eq!(log.matches("configuration reloaded").count(), 2, "{log}");
 }
 
+/// Opening a FIFO nobody writes to waits, as a dead network mount does.
+#[test]
+fn a_reload_that_hangs_reading_its_file_does_not_delay_stopping() {
+    let dir = scratch("hanging-reload");
+    let file = dir.join("config.toml");
+    fs::write(&file, config(free_port(), "info", "")).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    fs::remove_file(&file).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hangup = ["-HUP", &server.id().to_string()];
+    assert!(
+        Command::new("kill")
+            .args(hangup)
+            .status()
+            .unwrap()
+            .success()
+    );
+    server.wait_until("the reload", || read(&log).contains("SIGHUP: reloading"));
+    server.terminate();
+    assert!(read(&log).contains("stopped"), "{}", read(&log));
+}
+
 /// Opens a UDP session with client session ID `session` to 127.0.0.1:9;
 /// the socket keeps its address.
 fn open_udp_session(port: u16, session: u64) -> UdpSocket {
@@ -405,7 +435,11 @@ fn run_raises_the_open_files_limit_and_says_when_it_stays_short() {
         fs::write(&file, config(free_port(), "warn", more)).unwrap();
         let (log, _) = log_file(&dir);
         let mut server = Server::start_with_open_files(&file, &log, 256, hard);
-        server.wait_until("the control socket", || dir.join("control.sock").exists());
+        // The control socket is there before the limit is raised.
+        let path = file.to_str().unwrap();
+        server.wait_until("an answer", || {
+            ssp(&["status", "-c", path]).status.success()
+        });
         let limits = read(Path::new(&format!("/proc/{}/limits", server.id())));
         let line = limits.lines().find(|l| l.starts_with("Max open files"));
         let soft = line.unwrap().split_whitespace().nth(3).unwrap();
@@ -416,6 +450,31 @@ fn run_raises_the_open_files_limit_and_says_when_it_stays_short() {
         assert_eq!(text.contains(&warning), hard < needed, "{text}");
         assert_eq!(text.contains("open files"), hard < needed, "{text}");
     }
+}
+
+#[test]
+fn a_reload_says_when_open_files_fall_short_of_what_it_changed() {
+    let dir = scratch("open-files-reload");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    let tcp_only = "[udp]\nenabled = false\n";
+    fs::write(&file, config(port, "warn", tcp_only)).unwrap();
+    let (log, _) = log_file(&dir);
+    let hard = 2 * 4096;
+    let mut server = Server::start_with_open_files(&file, &log, 256, hard);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let path = file.to_str().unwrap();
+    for (more, needed) in [
+        ("", hard + 4096),
+        ("[limits]\nmax_connections = 5000\n", 2 * 5000 + 4096),
+    ] {
+        fs::write(&file, config(port, "warn", more)).unwrap();
+        assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+        let text = read(&log);
+        let warning = format!("limit={hard} needed={needed}");
+        assert_eq!(text.matches(&warning).count(), 1, "{text}");
+    }
+    server.terminate();
 }
 
 #[test]
