@@ -375,10 +375,12 @@ enum ControlChange {
 
 #[cfg(test)]
 mod tests {
-    use std::{os::fd::OwnedFd, path::Path, sync::Mutex};
+    use std::{os::fd::OwnedFd, path::Path};
+
+    use tracing::Level;
 
     use super::*;
-    use crate::{reload, scratch::Scratch};
+    use crate::{captured::Captured, reload, scratch::Scratch};
 
     /// Writes a configuration with this `fast_open` to `file`.
     fn configure(file: &Path, fast_open: u32) {
@@ -395,15 +397,8 @@ mod tests {
     #[test]
     fn a_reload_sets_fast_open_on_open_listeners_when_it_changes() {
         let dir = Scratch::new("fast-open");
-        let log = dir.join("log");
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(Mutex::new(std::fs::File::create(&log).unwrap()))
-            .finish();
-        let _default = tracing::subscriber::set_default(subscriber);
-        let attempts = || {
-            let text = std::fs::read_to_string(&log).unwrap();
-            text.matches("fast_open unchanged").count()
-        };
+        let (log, _default) = Captured::start(Level::WARN);
+        let attempts = || log.lines("fast_open unchanged").len();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
