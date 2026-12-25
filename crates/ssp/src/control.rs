@@ -6,7 +6,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     io,
-    os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
+    os::unix::fs::{FileTypeExt as _, MetadataExt as _},
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -88,10 +88,7 @@ pub(crate) fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> 
         }
         std::fs::remove_file(path).map_err(context)?;
     }
-    let listener = std::os::unix::net::UnixListener::bind(path).map_err(context)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(context)?;
-    listener.set_nonblocking(true).map_err(context)?;
-    Ok(listener)
+    ssp_net::unix_listener(path).map_err(context)
 }
 
 /// What a running server tells and does over its control socket. Kept whether
@@ -406,6 +403,8 @@ fn parse(line: &[u8]) -> Result<Request, Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
     use crate::scratch::Scratch;
 

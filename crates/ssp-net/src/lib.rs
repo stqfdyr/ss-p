@@ -8,13 +8,18 @@
 )]
 
 use std::{
+    fs::{File, Permissions},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
-    os::fd::{AsFd, AsRawFd},
+    os::{
+        fd::{AsFd, AsRawFd, OwnedFd},
+        unix::{fs::PermissionsExt as _, net::UnixListener},
+    },
+    path::Path,
     time::Duration,
 };
 
-use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, TcpKeepalive, Type};
 
 /// Listen backlog; the kernel caps it at `net.core.somaxconn`.
 const BACKLOG: i32 = 1024;
@@ -268,6 +273,22 @@ pub fn tcp_congestion(stream: &impl AsFd) -> io::Result<Congestion> {
     Ok(Congestion(name))
 }
 
+/// Binds a Unix listener at `path`, whose file only its owner can open from
+/// the moment it is there: the kernel makes it with the socket's own mode,
+/// which the umask can only narrow.
+///
+/// # Errors
+/// The path is taken or too long, or its directory cannot be written.
+pub fn unix_listener(path: &Path) -> io::Result<UnixListener> {
+    let addr = SockAddr::unix(path)?;
+    let socket = Socket::new(Domain::UNIX, Type::STREAM.nonblocking(), None)?;
+    File::from(OwnedFd::from(socket.try_clone()?))
+        .set_permissions(Permissions::from_mode(0o600))?;
+    socket.bind(&addr)?;
+    socket.listen(BACKLOG)?;
+    Ok(socket.into())
+}
+
 /// Makes the next close send RST instead of FIN, whatever is left unread
 /// (SIP022 3.1.4, strategy 1).
 ///
@@ -290,6 +311,20 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn a_unix_listener_is_its_owners_alone() {
+        let path = std::env::temp_dir().join(format!("ssp-net-unix-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = unix_listener(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        let taken = unix_listener(&path).unwrap_err();
+        let connected = std::os::unix::net::UnixStream::connect(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(taken.kind(), io::ErrorKind::AddrInUse);
+        assert!(connected.is_ok() && listener.accept().is_ok());
+    }
 
     #[test]
     fn the_clock_state_is_readable() {
