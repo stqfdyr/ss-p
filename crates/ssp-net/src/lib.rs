@@ -204,6 +204,12 @@ pub fn raise_open_files_limit() -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `e` says that no descriptor was left, to the process or the system.
+#[must_use]
+pub fn out_of_files(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
+
 fn open_files_limits() -> io::Result<libc::rlimit> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,

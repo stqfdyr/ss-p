@@ -5,7 +5,7 @@ use std::{future::Future, io, net::SocketAddr, path::PathBuf, pin::pin, rc::Rc, 
 
 use tokio::{
     net::{TcpListener, UdpSocket, UnixListener},
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout},
 };
 use tracing::{error, info, warn};
 
@@ -14,7 +14,7 @@ use crate::{
     control::{self, Control, Socket, SocketFile},
     dns::{self, Resolver},
     logging, notify,
-    reload::{ReloadError, Reloads},
+    reload::{RELOAD_TIMEOUT, ReloadError, Reloads},
     state::{Live, State},
     task::AbortOnDrop,
     tcp, udp,
@@ -35,21 +35,27 @@ fn raise_open_files_limit() -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Warns where `limit` is less than `[limits]` takes: two descriptors per TCP
-/// connection, its client's and its destination's, one per UDP session, and
+/// How many descriptors `config` takes at its `[limits]`: two per TCP connection,
+/// its client's and its destination's, one per UDP session, the listeners', and
 /// the rest.
-fn check_open_files_limit(limit: usize, config: &Config) {
+fn files_needed(config: &Config) -> usize {
     let limits = &config.limits;
-    let udp = if config.udp.enabled {
-        limits.max_udp_sessions
+    let (sockets, sessions) = if config.udp.enabled {
+        (2, limits.max_udp_sessions)
     } else {
-        0
+        (1, 0)
     };
-    let needed = limits
+    let listeners = sockets * config.listen.len() + usize::from(config.control.is_some());
+    limits
         .max_connections
         .saturating_mul(2)
-        .saturating_add(udp)
-        .saturating_add(tcp::UNCOUNTED_FILES);
+        .saturating_add(sessions)
+        .saturating_add(listeners + tcp::UNCOUNTED_FILES)
+}
+
+/// Warns where `limit` is less than `config` takes.
+fn check_open_files_limit(limit: usize, config: &Config) {
+    let needed = files_needed(config);
     if limit < needed {
         warn!(
             limit,
@@ -152,15 +158,15 @@ impl Listeners {
         let limit = self.limit;
         check_open_files_limit(limit, &config);
         let own_files = own_files();
-        let open_files = limit.saturating_sub(own_files);
         let resolver = Rc::new(Resolver::new(&config.dns, dns::servers(&config.dns)?));
         let live = Rc::new(Live::new(config, resolver));
         let state = Rc::new(State::new(Rc::clone(&live)));
-        let tcp = Rc::new(tcp::Relay::new(Rc::clone(&state), open_files));
+        let tcp = Rc::new(tcp::Relay::new(Rc::clone(&state)));
+        let control = Control::new(Rc::clone(&state), Rc::clone(&tcp), reloads.reloader());
         let mut running = Running {
             tcp: Rc::clone(&tcp),
             udp: Rc::new(udp::Relay::new(Rc::clone(&state), tcp)),
-            control: Rc::new(Control::new(Rc::clone(&state), reloads.reloader())),
+            control: Rc::new(control),
             state: Rc::clone(&state),
             slots: Vec::new(),
             socket: None,
@@ -179,6 +185,7 @@ impl Listeners {
             running.open_socket(file, UnixListener::from_std(listener)?);
         }
         running.own_files = own_files.saturating_sub(running.listeners());
+        running.share_out_files();
         let _stats = AbortOnDrop(tokio::task::spawn_local(async move {
             state.stats.log_lines().await;
         }));
@@ -276,9 +283,32 @@ impl Running {
         }
     }
 
+    /// Reads the limit on open files again, which someone may have changed.
+    /// Whatever becomes of the reload, connections make way for a lower one:
+    /// without a descriptor the file cannot even be read.
+    async fn update_open_files_limit(&mut self) {
+        let limit = raise_open_files_limit();
+        if limit == self.limit {
+            return;
+        }
+        self.limit = limit;
+        check_open_files_limit(limit, &self.state.live().config);
+        self.share_out_files();
+        // Theirs are free once their tasks have run.
+        tokio::task::yield_now().await;
+    }
+
+    /// Leaves connections and UDP sessions the descriptors that the server does
+    /// not hold itself.
+    fn share_out_files(&self) {
+        let own = self.own_files + self.listeners();
+        self.tcp.open_files.set(self.limit.saturating_sub(own));
+        self.tcp.spare_files(0);
+    }
+
     /// Loads the file the running configuration came from, off the runtime
-    /// thread, and applies it. Everything that can fail happens before anything
-    /// changes: the file, DNS servers, binding new addresses and the control
+    /// thread, and applies it. Everything that can fail or hang happens before
+    /// anything changes: the file, DNS servers, binding new addresses and the control
     /// socket, and last `fast_open` on the open listeners, set back when one
     /// refuses it. Closing a listen address leaves its accepted TCP connections
     /// open; its UDP sessions end.
@@ -290,8 +320,12 @@ impl Running {
             .source
             .clone()
             .ok_or(ReloadError::NoFile)?;
-        let config = tokio::task::spawn_blocking(move || Config::load(&path)).await??;
-        let ready = self.prepare(config).await?;
+        self.update_open_files_limit().await;
+        let prepared = timeout(RELOAD_TIMEOUT, async {
+            let config = tokio::task::spawn_blocking(move || Config::load(&path)).await??;
+            Ok::<_, ReloadError>(self.prepare(config).await?)
+        });
+        let ready = prepared.await.map_err(|_| ReloadError::TimedOut)??;
         self.commit(ready);
         Ok(())
     }
@@ -384,15 +418,10 @@ impl Running {
         self.control.set_log_level(config.log.level);
         logging::apply(&config.log);
 
-        let limit = raise_open_files_limit();
         let old = self.state.live();
-        if limit != self.limit
-            || old.config.limits != config.limits
-            || old.config.udp.enabled != config.udp.enabled
-        {
-            check_open_files_limit(limit, &config);
+        if files_needed(&old.config) != files_needed(&config) {
+            check_open_files_limit(self.limit, &config);
         }
-        self.limit = limit;
         let resolver = if old.config.dns == config.dns && *old.resolver.servers() == *servers {
             Rc::clone(&old.resolver)
         } else {
@@ -427,8 +456,7 @@ impl Running {
                 }
             }
         }
-        let own_files = self.own_files + self.listeners();
-        self.tcp.open_files.set(limit.saturating_sub(own_files));
+        self.share_out_files();
         info!(
             listen = ?live.config.listen,
             udp = live.config.udp.enabled,
@@ -520,11 +548,12 @@ mod tests {
                 slot(bind_tcp("127.0.0.1:0".parse().unwrap(), 16).unwrap()),
                 slot(std::net::TcpListener::from(OwnedFd::from(unix))),
             ];
-            let tcp = Rc::new(tcp::Relay::new(Rc::clone(&state), usize::MAX));
+            let tcp = Rc::new(tcp::Relay::new(Rc::clone(&state)));
+            let control = Control::new(Rc::clone(&state), Rc::clone(&tcp), reloader);
             let mut running = Running {
                 tcp: Rc::clone(&tcp),
                 udp: Rc::new(udp::Relay::new(Rc::clone(&state), tcp)),
-                control: Rc::new(Control::new(Rc::clone(&state), reloader)),
+                control: Rc::new(control),
                 state,
                 slots,
                 socket: None,

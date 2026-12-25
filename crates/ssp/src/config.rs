@@ -289,11 +289,12 @@ pub struct TcpConfig {
     pub keepalive: Span,
     pub keepalive_interval: Span,
     pub keepalive_retries: u32,
-    /// 0 disables the idle timeout; keepalive still reaps dead peers.
+    /// 0 disables the idle timeout; keepalive still reaps dead peers. A peer that
+    /// reads so slowly that its system announces room less often than this, or
+    /// than `half_close_timeout`, passes for idle.
     pub idle_timeout: Span,
     /// Idle limit once one direction has closed; `idle_timeout` still applies
-    /// if it is shorter, or if this is 0. A peer that reads so slowly that its
-    /// system announces room less often than this passes for idle.
+    /// if it is shorter, or if this is 0.
     pub half_close_timeout: Span,
     /// TCP Fast Open queue on listeners; 0 disables.
     pub fast_open: u32,

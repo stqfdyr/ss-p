@@ -4,6 +4,7 @@
 use std::{
     cell::{Cell, RefCell},
     io,
+    net::SocketAddr,
     ops::Range,
     pin::Pin,
     rc::Rc,
@@ -24,13 +25,16 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-use super::conn::{End, Record, TcpConn};
+use super::{
+    Relay,
+    conn::{End, Record, TcpConn},
+};
 use crate::{
     config::TcpConfig,
     dial,
     dns::LookupError,
     outbound, random,
-    state::{Live, State},
+    state::Live,
     stats::{Stats, add},
     target::{Target, unmap},
     time::unix_time,
@@ -76,7 +80,7 @@ pub(super) struct Upload {
 /// Holds the configuration generation only until the relay starts, so a
 /// long connection does not keep a replaced one alive.
 pub(super) async fn relay(
-    state: &State,
+    shared: &Rc<Relay>,
     live: Rc<Live>,
     mut client: TcpStream,
     target: &Target,
@@ -87,8 +91,9 @@ pub(super) async fn relay(
         upload,
         request_salt,
     } = accepted;
+    let state = &shared.state;
     let dialing = Instant::now();
-    let connected = connect(state, &live, target).await;
+    let connected = connect(shared, &live, target).await;
     let took = dialing.elapsed();
     record.connect = Some(took);
     let mut remote = match connected {
@@ -199,12 +204,12 @@ impl<'a> Flow<'a> {
     }
 
     /// Resolves once `limit` has passed without activity, any change in what
-    /// is `queued` included; never without a limit.
+    /// is `queued` included; never without a limit. What stalls with nothing
+    /// queued before gets the limit from when that shows, at most twice as long.
     async fn expiry(&self, limit: Option<Duration>, queued: &impl Fn() -> [usize; 2]) {
         let Some(limit) = limit else {
             return std::future::pending().await;
         };
-        let check = PROGRESS_CHECK.min(limit / 2);
         let mut before = queued();
         loop {
             let now = Instant::now();
@@ -212,6 +217,13 @@ impl<'a> Flow<'a> {
             if now >= expires {
                 return;
             }
+            // With nothing queued only a write brings progress, and wakes it
+            // need not cost a connection that stays quiet.
+            let check = if before == [0; 2] {
+                limit
+            } else {
+                PROGRESS_CHECK.min(limit / 2)
+            };
             sleep_until(expires.min(now + check)).await;
             let after = queued();
             if after != before {
@@ -410,26 +422,79 @@ impl ReadAhead {
 }
 
 /// Connects to the target: an address as it is, a domain by Happy
-/// Eyeballs over the families `dns.strategy` allows.
-async fn connect(state: &State, live: &Live, target: &Target) -> io::Result<TcpStream> {
+/// Eyeballs over the families `dns.strategy` allows. Each attempt is bounded by
+/// `tcp.connect_timeout`.
+async fn connect(shared: &Rc<Relay>, live: &Live, target: &Target) -> io::Result<TcpStream> {
+    let limit = live.config.tcp.connect_timeout.get();
     match target {
         Target::Ip(addr) => {
             if live.config.outbound.block_private && outbound::is_forbidden(addr.ip()) {
                 return Err(LookupError::Forbidden.into());
             }
-            dial::connect_one(*addr, live.config.tcp.connect_timeout.get()).await
+            attempt(Rc::clone(shared), *addr, limit).await
         }
         Target::Domain(host, port) => {
-            let more_attempts = &state.stats.tcp_more_attempts;
-            dial::dial_name(&live.resolver, &live.config, host, *port, more_attempts).await
+            let open = Rc::default();
+            let connect = |addr| {
+                let counted = Attempt::new(&open, &shared.state.stats.tcp_more_attempts);
+                shared.spare_files(0);
+                let attempt = attempt(Rc::clone(shared), addr, limit);
+                async move {
+                    let connected = attempt.await;
+                    drop(counted);
+                    connected
+                }
+            };
+            dial::dial_name(&live.resolver, &live.config, host, *port, connect).await
+        }
+    }
+}
+
+/// Connects to `addr`, a second time where descriptors ran out and a connection
+/// that has not authenticated makes way.
+async fn attempt(shared: Rc<Relay>, addr: SocketAddr, limit: Duration) -> io::Result<TcpStream> {
+    match dial::connect_one(addr, limit).await {
+        Err(e) if ssp_net::out_of_files(&e) && shared.make_room() => {
+            // Its descriptor is free once its task has run.
+            tokio::task::yield_now().await;
+            dial::connect_one(addr, limit).await
+        }
+        connected => connected,
+    }
+}
+
+/// One of a connection's attempts to reach its destination, while it is open.
+struct Attempt {
+    /// The connection's.
+    open: Rc<Cell<usize>>,
+    /// Every connection's but one each.
+    more: Rc<Cell<usize>>,
+}
+
+impl Attempt {
+    fn new(open: &Rc<Cell<usize>>, more: &Rc<Cell<usize>>) -> Self {
+        if open.get() > 0 {
+            more.set(more.get() + 1);
+        }
+        open.set(open.get() + 1);
+        Self {
+            open: Rc::clone(open),
+            more: Rc::clone(more),
+        }
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.open.set(self.open.get() - 1);
+        if self.open.get() > 0 {
+            self.more.set(self.more.get() - 1);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-
     use ss2022::{
         Address, Method, Psk,
         client::RequestSealer,
@@ -552,6 +617,46 @@ mod tests {
 
     fn test_conn() -> Rc<TcpConn> {
         Rc::new(TcpConn::new(1, SocketAddr::from(([127, 0, 0, 1], 1))))
+    }
+
+    #[test]
+    fn attempts_beside_one_are_counted_whichever_ends_first() {
+        let (open, more) = (Rc::default(), Rc::default());
+        let other = Attempt::new(&Rc::default(), &more);
+        let [first, second, third] = [(); 3].map(|()| Attempt::new(&open, &more));
+        assert_eq!(more.get(), 2);
+        drop(first);
+        assert_eq!(more.get(), 1);
+        drop(third);
+        assert_eq!(more.get(), 0);
+        drop((second, other));
+        assert_eq!((open.get(), more.get()), (0, 0));
+    }
+
+    #[test]
+    fn a_quiet_connection_is_looked_at_only_when_it_may_expire() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let tcp = TcpConfig {
+            idle_timeout: "300s".parse().unwrap(),
+            ..TcpConfig::default()
+        };
+        let (conn, stats) = (test_conn(), Stats::default());
+        let looks = Cell::new(0);
+        runtime.block_on(async {
+            let started = Instant::now();
+            let flow = Flow::new(&stats, &conn);
+            flow.idle(&tcp, || {
+                looks.set(looks.get() + 1);
+                [0; 2]
+            })
+            .await;
+            assert_eq!(started.elapsed(), Duration::from_secs(300));
+        });
+        assert!(looks.get() <= 2, "{} times", looks.get());
     }
 
     #[test]

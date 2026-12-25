@@ -1905,6 +1905,36 @@ fn reload_keeps_the_dns_cache_unless_dns_changes() {
     });
 }
 
+/// The path is a FIFO that nobody writes to: reading it never ends.
+#[test]
+fn a_reload_that_hangs_gives_way_to_the_next() {
+    run_paused(async || {
+        let dns = NO_DNS.parse().unwrap();
+        let server = start_with(dns, OPEN);
+        let file = server.dir.join("config.toml");
+        std::fs::remove_file(&file).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        let hanging = tokio::task::spawn_local({
+            let reloader = server.reloader.clone();
+            async move { reloader.reload().await.map_err(|e| e.to_string()) }
+        });
+        // The clock does not run by itself while the file is being read.
+        for _ in 0..11 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let ended = hanging.await.unwrap().unwrap_err();
+        assert!(ended.contains("took longer than 10 s"), "{ended}");
+
+        // Lets the reader go, for which the runtime would wait at the end.
+        drop(std::fs::File::options().write(true).open(&file).unwrap());
+        std::fs::remove_file(&file).unwrap();
+        let config = config_with(&["127.0.0.1:0"], dns, OPEN);
+        server.reload(&config).await.unwrap();
+    });
+}
+
 #[test]
 fn reload_says_when_the_psk_changes() {
     let (written, _default) = Captured::start(Level::INFO);

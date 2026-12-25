@@ -479,7 +479,13 @@ impl Session {
         timeout: Duration,
     ) -> io::Result<Outbound> {
         let any = if relay.dual_stack { ANY_V6 } else { ANY_V4 };
-        let socket = Rc::new(UdpSocket::from_std(ssp_net::udp_socket(any)?)?);
+        let socket = ssp_net::udp_socket(any).inspect_err(|e| {
+            if ssp_net::out_of_files(e) {
+                // For the client's next datagram.
+                relay.tcp.make_room();
+            }
+        })?;
+        let socket = Rc::new(UdpSocket::from_std(socket)?);
         let counted = Counted::new(&relay.state.stats.udp_sockets);
         // As many for the next one.
         relay.tcp.spare_files(0);

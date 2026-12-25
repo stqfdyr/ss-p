@@ -35,9 +35,9 @@ use crate::{
     time::unix_time,
 };
 
-/// Descriptors beside those of connections and UDP sessions: DNS queries, those
-/// of a resolver just replaced by a reload too; listeners, control clients, the
-/// log, the runtime's own.
+/// Descriptors beside those of listeners, connections and UDP sessions: DNS
+/// queries, those of a resolver just replaced by a reload too; control clients,
+/// the log, the runtime's own.
 pub(crate) const UNCOUNTED_FILES: usize = 2 * dns::MAX_INFLIGHT + 64;
 
 /// Every listener's connections: the shared state, and those that have not
@@ -51,11 +51,11 @@ pub(crate) struct Relay {
 }
 
 impl Relay {
-    pub(crate) fn new(state: Rc<State>, open_files: usize) -> Self {
+    pub(crate) fn new(state: Rc<State>) -> Self {
         Self {
             state,
             pending: Pending::default(),
-            open_files: Cell::new(open_files),
+            open_files: Cell::new(usize::MAX),
         }
     }
 
@@ -81,6 +81,22 @@ impl Relay {
         let allowed = files_for_pending(self.files_left());
         let over = (self.pending.len() + coming).saturating_sub(allowed);
         (0..over).take_while(|_| self.evict()).count() > 0
+    }
+
+    /// For when descriptors ran out, whatever the count says: evicts as many
+    /// connections as that asks for, but at least one; whether there was any.
+    pub(crate) fn make_room(&self) -> bool {
+        self.spare_files(1) || self.evict()
+    }
+
+    /// Whether evicted connections still hold half of the descriptors kept for
+    /// others: they let go of theirs once their tasks have run.
+    fn is_short_until_evicted_leave(&self) -> bool {
+        let stats = &self.state.stats;
+        let staying = self.pending.len() + stats.tcp_relayed.get();
+        let leaving = stats.tcp_open.get().saturating_sub(staying);
+        let left = self.files_left();
+        leaving > 0 && 2 * leaving >= left - files_for_pending(left)
     }
 
     /// Whether a new connection may come in, others having been `evicted` for it
@@ -123,7 +139,7 @@ impl Relay {
                     pending: &relay.pending,
                     id: conn.id,
                 };
-                serve(&relay.state, live, &conn, stream, pending).await;
+                serve(&relay, live, &conn, stream, pending).await;
             }
         });
         self.pending.insert(conn.id, task.abort_handle());
@@ -137,8 +153,9 @@ pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
             Ok(accepted) => accepted,
             Err(e) => {
                 warn!(error = %e, "accept failed");
-                // Descriptors may have run out all the same.
-                relay.evict();
+                if ssp_net::out_of_files(&e) {
+                    relay.make_room();
+                }
                 // Back off instead of spinning.
                 sleep(Duration::from_millis(100)).await;
                 continue;
@@ -156,8 +173,7 @@ pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
             }
             relay.spawn(live, stream, peer);
         }
-        if evicted {
-            // The next accept may need theirs.
+        if relay.is_short_until_evicted_leave() {
             tokio::task::yield_now().await;
         }
     }
@@ -265,12 +281,13 @@ impl From<ss2022::ProtocolError> for Failure {
 }
 
 async fn serve(
-    state: &State,
+    shared: &Rc<Relay>,
     live: Rc<Live>,
     conn: &Rc<TcpConn>,
     mut stream: TcpStream,
     pending: PendingEntry<'_>,
 ) {
+    let state = &shared.state;
     let id = conn.id;
     let reject_hold = live.config.tcp.reject_hold.get();
     let mut received = 0;
@@ -291,7 +308,7 @@ async fn serve(
             let weak: Weak<TcpConn> = Rc::downgrade(conn);
             let _listed = state.conns.add(id, weak);
             let mut record = Record::new(conn);
-            record.end = relay(state, live, stream, target, accepted, &mut record)
+            record.end = relay(shared, live, stream, target, accepted, &mut record)
                 .await
                 .unwrap_or_else(End::Error);
         }
@@ -400,7 +417,8 @@ mod tests {
         let servers = dns::servers(&config.dns).unwrap();
         let resolver = Rc::new(dns::Resolver::new(&config.dns, servers));
         let state = Rc::new(State::new(Rc::new(Live::new(config, resolver))));
-        let relay = Rc::new(Relay::new(state, open_files));
+        let relay = Rc::new(Relay::new(state));
+        relay.open_files.set(open_files);
         let mut addrs = Vec::new();
         for _ in 0..listeners {
             let listener = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -420,7 +438,10 @@ mod tests {
 
     /// Waits until `relay` has accepted `n` connections in all.
     async fn accepted(relay: &Relay, n: u64) {
-        while relay.state.stats.tcp_accepted.get() < n {
+        let accepted = &relay.state.stats.tcp_accepted;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while accepted.get() < n {
+            assert!(Instant::now() < deadline, "{} of {n}", accepted.get());
             sleep(Duration::from_millis(1)).await;
         }
         // And until what that set off is over.

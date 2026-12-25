@@ -10,7 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ss2022::{
@@ -426,9 +426,10 @@ fn sessions_open_at_shutdown_are_recorded_as_stopped() {
 #[test]
 fn run_raises_the_open_files_limit_and_says_when_it_stays_short() {
     // What the default [limits] can take: two per TCP connection, one per
-    // UDP session; and the DNS queries of two resolvers and the rest.
-    let tcp = 2 * 4096 + 2 * 256 + 64;
-    let both = tcp + 4096;
+    // UDP session; the listeners and the control socket; and the DNS queries of
+    // two resolvers and the rest.
+    let tcp = 2 * 4096 + 2 + 2 * 256 + 64;
+    let both = tcp + 4096 + 1;
     let tcp_only = "[udp]\nenabled = false\n";
     for (needed, hard, more) in [
         (both, both, ""),
@@ -508,7 +509,30 @@ fn open_connection(port: u16, id: u8, target: &TcpListener) -> [TcpStream; 2] {
         .unwrap();
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.write_all(&request).unwrap();
-    [stream, target.accept().unwrap().0]
+    target.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let upstream = loop {
+        match target.accept() {
+            Ok((upstream, _)) => break upstream,
+            Err(e) => assert!(Instant::now() < deadline, "connection {id}: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    [stream, upstream]
+}
+
+/// Sets the limit on open files of a running server.
+fn limit_open_files(server: &Server, soft: usize, hard: usize) {
+    let status = Command::new("prlimit")
+        .arg(format!("--pid={}", server.id()))
+        .arg(format!("--nofile={soft}:{hard}"))
+        .status();
+    assert!(status.unwrap().success());
+}
+
+fn open_files(server: &Server) -> usize {
+    let files = fs::read_dir(format!("/proc/{}/fd", server.id()));
+    files.unwrap().count()
 }
 
 /// Peers without the key take every descriptor long before the connection
@@ -537,11 +561,7 @@ fn unauthenticated_connections_make_way_when_descriptors_run_out() {
             .map(|id| open_connection(port, id, &target))
             .collect();
         if let Some((added, limit)) = reload {
-            let status = Command::new("prlimit")
-                .arg(format!("--pid={}", server.id()))
-                .arg(format!("--nofile={limit}:{limit}"))
-                .status();
-            assert!(status.unwrap().success());
+            limit_open_files(&server, limit, limit);
             let first = format!("\"127.0.0.1:{port}\"");
             let more = (2..2 + added).map(|host| format!("\"127.0.0.{host}:{port}\""));
             let all: Vec<_> = std::iter::once(first.clone()).chain(more).collect();
@@ -621,6 +641,108 @@ fn run_binds_more_addresses_than_the_soft_limit_allows() {
     server.terminate();
 }
 
+/// As at startup, the limit goes up before the new addresses are bound.
+#[test]
+fn a_reload_binds_more_addresses_than_the_limit_so_far_allows() {
+    let dir = scratch("open-files-more-listeners");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    fs::write(&file, config(port, "warn", "")).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start_with_open_files(&file, &log, 64, 64);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    limit_open_files(&server, 64, 1024);
+    let addrs: Vec<_> = (1..=40)
+        .map(|host| format!("\"127.0.0.{host}:{port}\""))
+        .collect();
+    let text = config(port, "warn", "").replace(&addrs[0], &addrs.join(", "));
+    fs::write(&file, text).unwrap();
+    let out = ssp(&["reload", "-c", file.to_str().unwrap()]);
+    assert_eq!(stdout(&out), "reloaded\n", "{}", stderr(&out));
+    server.terminate();
+}
+
+/// Peers without the key that keep quiet, more than the limit allows once it is
+/// lower: all that are too many go at once, not one by one as users come.
+#[test]
+fn a_reload_that_finds_a_lower_limit_evicts_down_to_it() {
+    let dir = scratch("open-files-lowered");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    fs::write(&file, config(port, "warn", "")).unwrap();
+    let path = file.to_str().unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start_with_open_files(&file, &log, 1024, 1024);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let quiet: Vec<_> = (0..400)
+        .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    while open_files(&server) < 400 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    limit_open_files(&server, 128, 128);
+    assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+    assert!(open_files(&server) < 128, "{}", open_files(&server));
+    let dns = dns_responder().to_string();
+    let out = ssp(&["probe", "-c", path, "--target", &dns]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    drop(quiet);
+    server.terminate();
+}
+
+/// Descriptors run out though the count has room, the limit having been lowered
+/// behind the server's back.
+#[test]
+fn unauthenticated_connections_make_way_where_the_count_is_wrong() {
+    let dir = scratch("open-files-miscounted");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    fs::write(&file, config(port, "warn", "")).unwrap();
+    let path = file.to_str().unwrap();
+    let (log, _) = log_file(&dir);
+    let dns = dns_responder().to_string();
+    let probe = |protocol| {
+        let probe = [
+            "probe",
+            "-c",
+            path,
+            "--timeout",
+            "2",
+            "--target",
+            &dns,
+            protocol,
+        ];
+        ssp(&probe).status.success()
+    };
+    // What is left for a user: of the two it takes over TCP, one or none; over
+    // UDP none, so that its first datagram is lost.
+    for (left, tries) in [
+        (1, [("--tcp", true)].as_slice()),
+        (0, &[("--udp", false), ("--udp", true)]),
+    ] {
+        let mut server = Server::start_with_open_files(&file, &log, 1024, 1024);
+        server.wait_until("the control socket", || dir.join("control.sock").exists());
+        let before = open_files(&server);
+        let quiet: Vec<_> = (0..20)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        while open_files(&server) < before + 20 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        limit_open_files(&server, before + 20 + left, before + 20 + left);
+        for &(protocol, works) in tries {
+            assert_eq!(
+                probe(protocol),
+                works,
+                "{protocol}, {left} left: {}",
+                server.read_log()
+            );
+        }
+        drop(quiet);
+        server.terminate();
+    }
+}
+
 /// Peers without the key that keep quiet leave UDP sessions their descriptors,
 /// though none of them comes in while those open.
 #[test]
@@ -656,16 +778,16 @@ fn a_reload_says_when_open_files_fall_short_of_what_it_changed() {
     let tcp_only = "[udp]\nenabled = false\n";
     fs::write(&file, config(port, "warn", tcp_only)).unwrap();
     let (log, _) = log_file(&dir);
-    let others = 2 * 256 + 64;
+    let others = 2 + 2 * 256 + 64;
     let hard = 2 * 4096 + others;
     let mut server = Server::start_with_open_files(&file, &log, 256, hard);
     server.wait_until("the control socket", || dir.join("control.sock").exists());
     let path = file.to_str().unwrap();
     for (more, needed) in [
-        ("", hard + 4096),
+        ("", hard + 4096 + 1),
         (
             "[limits]\nmax_connections = 5000\n",
-            2 * 5000 + 4096 + others,
+            2 * 5000 + 4096 + 1 + others,
         ),
     ] {
         fs::write(&file, config(port, "warn", more)).unwrap();
@@ -675,11 +797,7 @@ fn a_reload_says_when_open_files_fall_short_of_what_it_changed() {
         assert_eq!(text.matches(&warning).count(), 1, "{text}");
     }
     // The same configuration, but a lower limit.
-    let status = Command::new("prlimit")
-        .arg(format!("--pid={}", server.id()))
-        .arg("--nofile=256:256")
-        .status();
-    assert!(status.unwrap().success());
+    limit_open_files(&server, 256, 256);
     for _ in 0..2 {
         assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
         let text = read(&log);
