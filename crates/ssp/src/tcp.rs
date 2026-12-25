@@ -28,16 +28,17 @@ use self::{
     relay::{Accepted, ReadAhead, Upload, relay},
 };
 use crate::{
+    dns,
     state::{Live, State},
     stats::{Counted, Reject, Rejection, add},
     target::{Target, unmap},
     time::unix_time,
 };
 
-/// Descriptors kept for what is not counted: listeners, control clients, DNS
-/// queries, attempts to reach a destination at several addresses. Half the
-/// limit where that is less.
-const UNCOUNTED_FILES: usize = 128;
+/// Descriptors beside those of connections and UDP sessions: DNS queries, those
+/// of a resolver just replaced by a reload too; listeners, control clients, the
+/// log, the runtime's own.
+pub(crate) const UNCOUNTED_FILES: usize = 2 * dns::MAX_INFLIGHT + 64;
 
 /// Every listener's connections: the shared state, and those that have not
 /// authenticated, evictable at the connection limit or where descriptors run
@@ -45,17 +46,16 @@ const UNCOUNTED_FILES: usize = 128;
 pub(crate) struct Relay {
     state: Rc<State>,
     pending: Pending,
-    /// Descriptors for connections and UDP sessions.
-    files: usize,
+    /// The limit on descriptors.
+    open_files: usize,
 }
 
 impl Relay {
-    /// `open_files` is the limit on descriptors.
     pub(crate) fn new(state: Rc<State>, open_files: usize) -> Self {
         Self {
             state,
             pending: Pending::default(),
-            files: open_files - UNCOUNTED_FILES.min(open_files / 2),
+            open_files,
         }
     }
 
@@ -64,14 +64,16 @@ impl Relay {
         self.pending.abort_held();
     }
 
-    /// Evicts as many connections as it takes for one more to leave
-    /// [`UNCOUNTED_FILES`] alone; whether there was any.
+    /// Evicts as many connections as it takes for one more to leave enough
+    /// descriptors to the rest; whether there was any.
     fn spare_files(&self) -> bool {
         let stats = &self.state.stats;
+        let pending = self.pending.len();
         // Two each once they have authenticated: the client's and the
         // destination's. An evicted one counts as such until its task has run.
-        let tcp = (2 * stats.tcp_open.get()).saturating_sub(self.pending.len());
-        let over = (tcp + stats.udp_sessions.get() + 1).saturating_sub(self.files);
+        let authenticated = 2 * stats.tcp_open.get().saturating_sub(pending);
+        let used = authenticated + stats.udp_sockets.get();
+        let over = (pending + 1).saturating_sub(files_for_pending(self.open_files, used));
         (0..over).take_while(|_| self.evict()).count() > 0
     }
 
@@ -151,6 +153,15 @@ pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
         }
         relay.spawn(live, stream, peer);
     }
+}
+
+/// How many descriptors connections that have not authenticated may hold, `used`
+/// being those of the others and of UDP sessions: all but [`UNCOUNTED_FILES`]
+/// of what is left, or half of it where that is little. A new user still gets
+/// through a handshake then.
+fn files_for_pending(open_files: usize, used: usize) -> usize {
+    let left = open_files.saturating_sub(used);
+    left - UNCOUNTED_FILES.min(left / 2)
 }
 
 /// Connections that have not authenticated, by ID and so by arrival. Evicting
@@ -360,6 +371,22 @@ async fn handshake(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn some_descriptors_are_always_left_for_a_handshake() {
+        // Those of users are never too many for the next one to get in.
+        for (open_files, used, pending) in [
+            (65_536, 0, 65_536 - UNCOUNTED_FILES),
+            (65_536, 60_000, 5536 - UNCOUNTED_FILES),
+            (1024, 0, 512),
+            (1024, 1000, 12),
+            (48, 0, 24),
+            (48, 60, 0),
+            (usize::MAX, 0, usize::MAX - UNCOUNTED_FILES),
+        ] {
+            assert_eq!(files_for_pending(open_files, used), pending);
+        }
+    }
 
     #[test]
     fn pending_evicts_held_before_handshakes_oldest_first() {

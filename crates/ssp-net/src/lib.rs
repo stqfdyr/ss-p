@@ -179,10 +179,11 @@ pub fn send_to_now(socket: &impl AsFd, buf: &[u8], addr: SocketAddr) -> io::Resu
     SockRef::from(socket).send_to(buf, &addr.into())
 }
 
-/// Raises the soft limit on open files to the hard one and returns it.
+/// Raises the soft limit on open files to the hard one, if allowed to, and
+/// returns the one in force.
 ///
 /// # Errors
-/// Reading or setting the limit failed.
+/// Reading the limit failed.
 pub fn raise_open_files_limit() -> io::Result<u64> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -192,12 +193,11 @@ pub fn raise_open_files_limit() -> io::Result<u64> {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    let soft = limit.rlim_cur;
     limit.rlim_cur = limit.rlim_max;
     // SAFETY: `limit` is a valid rlimit, which the kernel only reads.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(limit.rlim_cur)
+    let raised = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } == 0;
+    Ok(if raised { limit.rlim_max } else { soft })
 }
 
 /// `CLOCK_MONOTONIC` in microseconds, the clock of systemd's `MONOTONIC_USEC=`.

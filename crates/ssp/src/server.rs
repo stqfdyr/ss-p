@@ -23,14 +23,9 @@ use crate::{
 /// How long shutdown waits for open TCP connections to finish.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Descriptors beside those of connections, sessions and DNS queries:
-/// listeners, control clients, the log, the runtime's own.
-const OTHER_FILES: usize = 64;
-
 /// Makes room for as many descriptors as `[limits]` allows: two per TCP
 /// connection, its client's and its destination's, and one per UDP session;
-/// and for DNS queries, those of a resolver just replaced by a reload too,
-/// and the rest. Returns the limit.
+/// and for the rest. Returns the limit.
 fn raise_open_files_limit(config: &Config) -> usize {
     let limits = &config.limits;
     let udp = if config.udp.enabled {
@@ -42,20 +37,20 @@ fn raise_open_files_limit(config: &Config) -> usize {
         .max_connections
         .saturating_mul(2)
         .saturating_add(udp)
-        .saturating_add(2 * dns::MAX_INFLIGHT + OTHER_FILES);
+        .saturating_add(tcp::UNCOUNTED_FILES);
     match ssp_net::raise_open_files_limit() {
         Ok(limit) => {
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
             if limit < needed {
                 warn!(
                     limit,
-                    needed, "the hard limit on open files is too low for the configured [limits]"
+                    needed, "the limit on open files is too low for the configured [limits]"
                 );
             }
             limit
         }
         Err(e) => {
-            warn!(error = %e, "raising the limit on open files");
+            warn!(error = %e, "reading the limit on open files");
             usize::MAX
         }
     }

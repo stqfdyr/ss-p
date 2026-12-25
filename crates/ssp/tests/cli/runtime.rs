@@ -506,6 +506,38 @@ fn unauthenticated_connections_make_way_when_descriptors_run_out() {
     server.terminate();
 }
 
+/// A session outlives its outbound socket by a minute or so: what counts
+/// against the limit is the socket.
+#[test]
+fn sessions_without_a_socket_leave_room_for_connections() {
+    let dir = scratch("open-files-sessions");
+    let file = dir.join("config.toml");
+    let text = config(free_port(), "warn", "[udp]\ntimeout = \"1s\"\n");
+    fs::write(&file, text).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start_with_open_files(&file, &log, 128, 128);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let dns = dns_responder().to_string();
+    let path = file.to_str().unwrap();
+    let probe = |protocol: &str| {
+        let out = ssp(&["probe", "-c", path, "--target", &dns, protocol]);
+        assert!(out.status.success(), "{}", stdout(&out));
+    };
+    let files = format!("/proc/{}/fd", server.id());
+    for _ in 0..2 {
+        for _ in 0..70 {
+            probe("--udp");
+        }
+        server.wait_until("the outbound sockets to close", || {
+            fs::read_dir(&files).unwrap().count() < 20
+        });
+    }
+    let status = json(&ssp(&["status", "-c", path, "--json"]));
+    assert_eq!(status["udp"]["sessions"], 140, "{status}");
+    probe("--tcp");
+    server.terminate();
+}
+
 #[test]
 fn a_reload_says_when_open_files_fall_short_of_what_it_changed() {
     let dir = scratch("open-files-reload");

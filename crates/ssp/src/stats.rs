@@ -307,7 +307,7 @@ impl<R: Reason> Counter<R> {
     }
 }
 
-/// Counts one open TCP connection or UDP session until dropped.
+/// Counts one of what is open until dropped.
 #[derive(Debug)]
 pub(crate) struct Counted(Rc<Cell<usize>>);
 
@@ -337,6 +337,8 @@ pub(crate) struct Stats {
     pub(crate) tcp_connect: Counter<ConnectTime>,
     /// Across all listeners; each session holds a [`Counted`].
     pub(crate) udp_sessions: Rc<Cell<usize>>,
+    /// Their outbound sockets, which close long before a session is forgotten.
+    pub(crate) udp_sockets: Rc<Cell<usize>>,
     /// Sessions opened since start.
     pub(crate) udp_opened: Cell<u64>,
     pub(crate) udp_rejected: Counter<Reject>,

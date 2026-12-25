@@ -488,6 +488,7 @@ impl Session {
             last_active,
             timeout,
             _replies: AbortOnDrop(replies),
+            _counted: Counted::new(&relay.state.stats.udp_sockets),
         })
     }
 
@@ -553,6 +554,7 @@ struct Outbound {
     /// The longest timeout of the destinations sent to since the socket opened.
     timeout: Duration,
     _replies: AbortOnDrop,
+    _counted: Counted,
 }
 
 /// Whether an outbound socket has been idle past its timeout.
