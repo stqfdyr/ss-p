@@ -19,6 +19,7 @@ use crate::{
 
 /// A TCP connection being relayed.
 pub(super) struct TcpConn {
+    pub(super) id: u64,
     pub(super) peer: SocketAddr,
     /// Read once on authentication: ssp never changes it (see
     /// [`ssp_net::tcp_congestion`] for who else can).
@@ -33,8 +34,9 @@ pub(super) struct TcpConn {
 }
 
 impl TcpConn {
-    pub(super) fn new(peer: SocketAddr) -> Self {
+    pub(super) fn new(id: u64, peer: SocketAddr) -> Self {
         Self {
+            id,
             peer,
             congestion: OnceCell::new(),
             started: Instant::now(),
@@ -91,13 +93,23 @@ impl Conn for TcpConn {
 /// connection goes and logged once when it drops, however it ends, an
 /// abort (`ssp conns close`, the server stopping) included.
 pub(super) struct Record<'a> {
-    pub(super) id: u64,
     pub(super) conn: &'a TcpConn,
     /// The destination's address, once connected.
     pub(super) remote: Option<SocketAddr>,
     /// From the dial's start to connected or given up, lookup included.
     pub(super) connect: Option<Duration>,
     pub(super) end: End,
+}
+
+impl<'a> Record<'a> {
+    pub(super) const fn new(conn: &'a TcpConn) -> Self {
+        Self {
+            conn,
+            remote: None,
+            connect: None,
+            end: End::Aborted,
+        }
+    }
 }
 
 /// How a relayed connection ended.
@@ -140,7 +152,7 @@ impl Drop for Record<'_> {
     fn drop(&mut self) {
         let conn = self.conn;
         access!(
-            id = self.id,
+            id = conn.id,
             peer = %unmap(conn.peer),
             target = conn.target().map(display),
             remote = self.remote.map(display),

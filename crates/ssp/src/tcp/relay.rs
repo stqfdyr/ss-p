@@ -37,12 +37,10 @@ const _: () = assert!(
 );
 
 /// Bytes one relay direction moves before it yields: one full chunk. The
-/// check follows each write, so a direction moves under two slices between
-/// yields; both directions share a task, so a connection busy both ways holds
-/// the thread for under four. The runtime is single-threaded, and tokio's per-task
-/// budget (128 ready operations, some 4 MiB of relaying) would otherwise let a
-/// download whose sockets stay ready hold up every other connection, adding
-/// milliseconds to tens of milliseconds to their requests under load.
+/// runtime is single-threaded, and tokio's per-task budget (128 ready
+/// operations, some 4 MiB of relaying) would let a download whose sockets stay
+/// ready hold up every other connection for milliseconds. The check follows
+/// each write, so a direction moves under two slices between yields.
 const RELAY_SLICE: usize = MAX_CHUNK_PAYLOAD;
 
 /// An authenticated request, besides its target.
@@ -280,7 +278,7 @@ fn invalid(e: ss2022::ProtocolError) -> io::Error {
 pub(super) struct ReadAhead {
     pub(super) buf: Box<[u8]>,
     start: usize,
-    pub(super) end: usize,
+    end: usize,
 }
 
 impl ReadAhead {
@@ -292,6 +290,10 @@ impl ReadAhead {
         }
     }
 
+    pub(super) const fn buffered(&self) -> usize {
+        self.end - self.start
+    }
+
     /// Buffers at least `n` bytes. `Ok(false)` means EOF with nothing buffered;
     /// EOF with a partial chunk buffered is an error.
     pub(super) async fn fill(
@@ -299,7 +301,7 @@ impl ReadAhead {
         from: &mut (impl AsyncRead + Unpin),
         n: usize,
     ) -> io::Result<bool> {
-        if self.end - self.start >= n {
+        if self.buffered() >= n {
             return Ok(true);
         }
         if self.start + n > self.buf.len() {
@@ -307,10 +309,10 @@ impl ReadAhead {
             self.end -= self.start;
             self.start = 0;
         }
-        while self.end - self.start < n {
+        while self.buffered() < n {
             let read = from.read(&mut self.buf[self.end..]).await?;
             if read == 0 {
-                return if self.end == self.start {
+                return if self.buffered() == 0 {
                     Ok(false)
                 } else {
                     Err(io::ErrorKind::UnexpectedEof.into())
@@ -462,7 +464,7 @@ mod tests {
     }
 
     fn test_conn() -> Rc<TcpConn> {
-        Rc::new(TcpConn::new(SocketAddr::from(([127, 0, 0, 1], 1))))
+        Rc::new(TcpConn::new(1, SocketAddr::from(([127, 0, 0, 1], 1))))
     }
 
     const SLICE_BOUND: u64 = 2 * RELAY_SLICE as u64;

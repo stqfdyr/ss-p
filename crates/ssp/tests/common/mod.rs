@@ -38,3 +38,11 @@ fn v6_free(port: u16) -> bool {
     let addr = SocketAddr::from(([0u16; 8], port));
     free(ssp_net::tcp_listener(addr, 0)) && free(ssp_net::udp_listener(addr))
 }
+
+/// The wall clock in Unix seconds, as message timestamps count.
+pub(crate) fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}

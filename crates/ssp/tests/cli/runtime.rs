@@ -14,8 +14,10 @@ use ss2022::{
 };
 
 use crate::{
-    PSK, Server, common::free_port, config, fails, json, log_file, misused, read, read_log,
-    scratch, ssp, stderr, stdout, try_notification,
+    PSK, Server,
+    common::{free_port, now},
+    config, fails, json, log_file, misused, read, read_log, scratch, ssp, stderr, stdout,
+    try_notification,
 };
 
 /// A control socket that closes the IDs of one request. Then it goes away,
@@ -217,10 +219,7 @@ fn open_udp_session(port: u16, session: u64) -> UdpSocket {
         &Address::Ip(target),
         0,
         b"x",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
+        now(),
     );
     client.send_to(&packet, ("127.0.0.1", port)).unwrap();
     client

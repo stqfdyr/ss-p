@@ -4,14 +4,15 @@ mod conn;
 mod relay;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::BTreeMap,
+    net::SocketAddr,
     rc::{Rc, Weak},
     time::Duration,
 };
 
 use ss2022::{
-    TAG_LEN,
+    Method, TAG_LEN,
     tcp::{RequestHead, request_fixed_len},
 };
 use tokio::{
@@ -52,10 +53,50 @@ impl Relay {
     pub(crate) fn stop(&self) {
         self.pending.abort_held();
     }
+
+    /// Whether a new connection may come in. At the connection limit one that
+    /// has not authenticated makes way for it.
+    fn admit(&self, live: &Live, peer: SocketAddr) -> bool {
+        let stats = &self.state.stats;
+        if stats.tcp_open.get() < live.config.limits.max_connections {
+            return true;
+        }
+        match self.pending.evict() {
+            Some(Stage::Handshake) => stats.tcp_rejected.add(Reject::Limit),
+            // Already counted under the reason it was rejected for.
+            Some(Stage::Held) => {}
+            None => {
+                stats.tcp_refused(None, peer, Reject::Limit.into(), None);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Serves an admitted connection in a task of its own.
+    fn spawn(self: &Rc<Self>, live: Rc<Live>, stream: TcpStream, peer: SocketAddr) {
+        // Counted here, not in the task: a backlog drained in one go would
+        // otherwise see none of its own connections.
+        let open = Counted::new(&self.state.stats.tcp_open);
+        let conn = Rc::new(TcpConn::new(self.state.next_id(), peer));
+        let task = tokio::task::spawn_local({
+            let relay = Rc::clone(self);
+            let conn = Rc::clone(&conn);
+            async move {
+                let _open = open;
+                let pending = PendingEntry {
+                    pending: &relay.pending,
+                    id: conn.id,
+                };
+                serve(&relay.state, live, &conn, stream, pending).await;
+            }
+        });
+        self.pending.insert(conn.id, task.abort_handle());
+        let _ = conn.task.set(task.abort_handle());
+    }
 }
 
 pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
-    let Relay { state, pending } = &*relay;
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -66,65 +107,34 @@ pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
                 continue;
             }
         };
-        let live = state.live();
-        let stats = &state.stats;
-        add(&stats.tcp_accepted, 1);
+        add(&relay.state.stats.tcp_accepted, 1);
         // Until it authenticates, however the connection ends it ends with RST
         // (SIP022 3.1.4, strategy 1); `serve` clears this after the handshake.
         let _ = ssp_net::set_linger_zero(&stream);
-        if stats.tcp_open.get() >= live.config.limits.max_connections {
-            match pending.evict() {
-                Some(Stage::Handshake) => stats.tcp_rejected.add(Reject::Limit),
-                // Already counted under the reason it was rejected for.
-                Some(Stage::Held) => {}
-                None => {
-                    stats.tcp_refused(None, peer, Reject::Limit.into(), None);
-                    continue;
-                }
-            }
+        let live = relay.state.live();
+        if !relay.admit(&live, peer) {
+            continue;
         }
         if let Err(e) = ssp_net::configure_tcp(&stream, &live.tcp_options) {
             debug!(error = %e, "socket options on accepted connection");
         }
-        // Counted here, not in the task: a backlog drained in one go would
-        // otherwise see none of its own connections.
-        let open = Counted::new(&stats.tcp_open);
-        let key = pending.reserve();
-        let conn = Rc::new(TcpConn::new(peer));
-        let task = tokio::task::spawn_local({
-            let relay = Rc::clone(&relay);
-            let conn = Rc::clone(&conn);
-            async move {
-                let _open = open;
-                let pending = PendingEntry {
-                    pending: &relay.pending,
-                    key,
-                };
-                serve(&relay.state, live, &conn, stream, pending).await;
-            }
-        });
-        pending.insert(key, task.abort_handle());
-        let _ = conn.task.set(task.abort_handle());
+        relay.spawn(live, stream, peer);
     }
 }
 
-/// Connections that have not authenticated: in handshake, or held after a
-/// failed one. At the connection limit one is evicted to admit a new
-/// connection, so peers without the key cannot lock users out by holding
-/// every slot: they would have to refill all of them within the time an
-/// honest handshake takes. Held connections go first, since they can never
-/// authenticate; then the oldest handshake. Authenticated connections are
-/// never evicted.
+/// Connections that have not authenticated, by ID and so by arrival. Evicting
+/// them at the connection limit keeps peers without the key from locking users
+/// out: they would have to refill every slot within the time an honest
+/// handshake takes. Held connections go first, since they can never
+/// authenticate.
 ///
 /// An evicted task keeps its socket and its place in `tcp_open` until the
 /// runtime next polls it, so one batch of accepts can briefly overshoot the
 /// limit by the number it evicted.
 #[derive(Default)]
 struct Pending {
-    next: Cell<u64>,
-    /// By arrival.
     handshake: RefCell<BTreeMap<u64, AbortHandle>>,
-    /// By arrival.
+    /// Those whose handshake failed.
     held: RefCell<BTreeMap<u64, AbortHandle>>,
 }
 
@@ -136,14 +146,8 @@ enum Stage {
 }
 
 impl Pending {
-    fn reserve(&self) -> u64 {
-        let key = self.next.get();
-        self.next.set(key + 1);
-        key
-    }
-
-    fn insert(&self, key: u64, task: AbortHandle) {
-        self.handshake.borrow_mut().insert(key, task);
+    fn insert(&self, id: u64, task: AbortHandle) {
+        self.handshake.borrow_mut().insert(id, task);
     }
 
     /// Aborts the oldest held connection, else the oldest handshake; `None`
@@ -171,22 +175,22 @@ impl Pending {
 /// A connection's place in [`Pending`], given up when it authenticates or ends.
 struct PendingEntry<'a> {
     pending: &'a Pending,
-    key: u64,
+    id: u64,
 }
 
 impl PendingEntry<'_> {
     fn held(&self) {
-        let task = self.pending.handshake.borrow_mut().remove(&self.key);
+        let task = self.pending.handshake.borrow_mut().remove(&self.id);
         if let Some(task) = task {
-            self.pending.held.borrow_mut().insert(self.key, task);
+            self.pending.held.borrow_mut().insert(self.id, task);
         }
     }
 }
 
 impl Drop for PendingEntry<'_> {
     fn drop(&mut self) {
-        self.pending.handshake.borrow_mut().remove(&self.key);
-        self.pending.held.borrow_mut().remove(&self.key);
+        self.pending.handshake.borrow_mut().remove(&self.id);
+        self.pending.held.borrow_mut().remove(&self.id);
     }
 }
 
@@ -209,7 +213,7 @@ async fn serve(
     mut stream: TcpStream,
     pending: PendingEntry<'_>,
 ) {
-    let id = state.next_id();
+    let id = conn.id;
     let reject_hold = live.config.tcp.reject_hold.get();
     let mut received = 0;
     match handshake(state, &live, &mut stream, &mut received).await {
@@ -227,13 +231,7 @@ async fn serve(
             }
             let weak: Weak<TcpConn> = Rc::downgrade(conn);
             let _listed = state.conns.add(id, weak);
-            let mut record = Record {
-                id,
-                conn,
-                remote: None,
-                connect: None,
-                end: End::Aborted,
-            };
+            let mut record = Record::new(conn);
             record.end = relay(state, live, stream, target, accepted, &mut record)
                 .await
                 .unwrap_or_else(End::Error);
@@ -252,8 +250,7 @@ async fn serve(
 
 /// SIP022 3.1.4: whatever failed and however many bytes arrived, behave the
 /// same: read and discard until the peer closes or the deadline passes, then
-/// close with RST.
-/// The connection still has the zero linger `accept_loop` set.
+/// close with RST, by the zero linger `accept_loop` set.
 async fn hold(mut stream: TcpStream, until: Instant) {
     let mut sink = [0u8; 1024];
     let _ = timeout_at(until, async {
@@ -275,7 +272,7 @@ async fn handshake(
 ) -> Result<(Target, Accepted), Failure> {
     let deadline = Instant::now() + live.config.tcp.handshake_timeout.get();
     let psk = &live.config.psk;
-    let mut fixed = [0u8; 64];
+    let mut fixed = [0u8; request_fixed_len(Method::Aes256Gcm)];
     let fixed = &mut fixed[..request_fixed_len(psk.method())];
     // SIP022 3.1.4: exactly one read for the salt and fixed header.
     let n = match timeout_at(deadline, stream.read(fixed)).await {
@@ -284,17 +281,18 @@ async fn handshake(
         Ok(Ok(n)) => n,
     };
     *received = n;
-    let head = RequestHead::open(psk, &mut fixed[..n], unix_time())?;
+    let now = unix_time();
+    let head = RequestHead::open(psk, &mut fixed[..n], now)?;
     state
         .salts
         .borrow_mut()
-        .check_and_insert(head.salt(), unix_time())?;
+        .check_and_insert(head.salt(), now)?;
     let request_salt = *head.salt();
 
     let mut ahead = ReadAhead::new();
     let need = head.variable_chunk_len();
     let filled = timeout_at(deadline, ahead.fill(stream, need)).await;
-    *received = n + ahead.end;
+    *received = n + ahead.buffered();
     match filled {
         Err(_) => return Err(Failure::Reject(Reject::Timeout.into())),
         Ok(Err(_) | Ok(false)) => return Err(Failure::Reject(Reject::Malformed.into())),
@@ -327,18 +325,14 @@ mod tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
             let pending = Pending::default();
-            let mut keys = Vec::new();
-            let mut tasks = Vec::new();
-            for _ in 0..4 {
-                let key = pending.reserve();
+            let tasks = [0, 1, 2, 3].map(|id| {
                 let task = tokio::task::spawn_local(std::future::pending::<()>());
-                pending.insert(key, task.abort_handle());
-                keys.push(key);
-                tasks.push(task);
-            }
-            let entry = |i: usize| PendingEntry {
+                pending.insert(id, task.abort_handle());
+                task
+            });
+            let entry = |id| PendingEntry {
                 pending: &pending,
-                key: keys[i],
+                id,
             };
             // 1 authenticates and leaves, 2 is held, 0 and 3 are in handshake.
             drop(entry(1));
@@ -351,7 +345,7 @@ mod tests {
             pending.abort_held();
             assert_eq!(pending.evict(), None);
 
-            let [first, second, third, fourth] = <[_; 4]>::try_from(tasks).unwrap();
+            let [first, second, third, fourth] = tasks;
             assert!(third.await.unwrap_err().is_cancelled());
             assert!(first.await.unwrap_err().is_cancelled());
             assert!(fourth.await.unwrap_err().is_cancelled());
