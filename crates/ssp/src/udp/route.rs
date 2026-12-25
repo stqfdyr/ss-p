@@ -241,8 +241,8 @@ pub(super) struct Pending {
     pub(super) queue: RefCell<Queue>,
     /// The server-wide count of queued bytes.
     budget: Rc<Cell<usize>>,
-    /// This queue's bytes in `budget`: none until the route has to wait.
-    charged: Cell<usize>,
+    /// Whether `budget` counts this queue: not until the route has to wait.
+    held: Cell<bool>,
 }
 
 pub(super) struct Queue {
@@ -262,7 +262,7 @@ impl Pending {
                 bytes: first.len(),
             }),
             budget,
-            charged: Cell::new(0),
+            held: Cell::new(false),
         }
     }
 
@@ -271,7 +271,7 @@ impl Pending {
     pub(super) fn hold(&self) {
         let bytes = self.queue.borrow().bytes;
         self.budget.set(self.budget.get() + bytes);
-        self.charged.set(bytes);
+        self.held.set(true);
     }
 
     /// Holds a later datagram; beyond the limits it is dropped.
@@ -285,7 +285,6 @@ impl Pending {
             return;
         }
         self.budget.set(self.budget.get() + payload.len());
-        self.charged.set(self.charged.get() + payload.len());
         queue.bytes += payload.len();
         queue.packets.push(payload.into());
     }
@@ -293,7 +292,10 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.budget.set(self.budget.get() - self.charged.get());
+        if self.held.get() {
+            let bytes = self.queue.get_mut().bytes;
+            self.budget.set(self.budget.get() - bytes);
+        }
     }
 }
 
