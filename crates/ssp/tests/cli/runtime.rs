@@ -4,6 +4,7 @@ use std::{
     fs,
     io::{ErrorKind, Read as _, Write as _},
     net::{TcpListener, TcpStream, UdpSocket},
+    os::unix::fs::FileExt as _,
     path::Path,
     process::Command,
     sync::{
@@ -13,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::Engine as _;
 use ss2022::{
     Address, Method, Psk, Salt,
     client::{RequestSealer, seal_client_packet},
@@ -977,6 +979,69 @@ fn a_reload_says_when_open_files_fall_short_of_what_it_changed() {
         let text = read(&log);
         assert_eq!(text.matches("limit=256 needed=").count(), 1, "{text}");
     }
+    server.terminate();
+}
+
+/// How often `needle` is in the memory process `pid` can write to.
+fn copies_in_memory(pid: u32, needle: &[u8]) -> usize {
+    let memory = fs::File::open(format!("/proc/{pid}/mem")).unwrap();
+    let mut found = 0;
+    for map in read(Path::new(&format!("/proc/{pid}/maps"))).lines() {
+        let mut fields = map.split_whitespace();
+        let (range, permissions) = (fields.next().unwrap(), fields.next().unwrap());
+        if !permissions.starts_with("rw") {
+            continue;
+        }
+        let (start, end) = range.split_once('-').unwrap();
+        let [start, end] = [start, end].map(|at| u64::from_str_radix(at, 16).unwrap());
+        let mut bytes = vec![0; usize::try_from(end - start).unwrap()];
+        // The kernel's own mappings cannot be read.
+        if memory.read_exact_at(&mut bytes, start).is_ok() {
+            found += bytes.windows(needle.len()).filter(|w| *w == needle).count();
+        }
+    }
+    found
+}
+
+/// A PSK is changed because the old one may be known: what is left of it in
+/// memory would open the traffic recorded before.
+#[test]
+fn a_replaced_psk_does_not_stay_in_memory() {
+    let psks = [
+        *b"\xf1\xe2\xd3\xc4\xb5\xa6\x97\x88yjK<-\x1e\x0f\x0a",
+        *b"\x0b\xad\xca\xfe\x124Vx\x90\xab\xcd\xefU\xaaw\xee",
+    ];
+    let texts = psks.map(|psk| base64::engine::general_purpose::STANDARD.encode(psk));
+    let dir = scratch("replaced-psk");
+    let file = dir.join("config.toml");
+    let path = file.to_str().unwrap();
+    let port = free_port();
+    let with = |psk: &str| config(port, "warn", "").replace(PSK, psk);
+    fs::write(&file, with(&texts[0])).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let use_it = || {
+        // It holds the key, whether or not there is an answer.
+        ssp(&["probe", "-c", path, "--timeout", "100ms"]);
+        assert!(
+            ssp(&["config", "show", "--live", "-c", path])
+                .status
+                .success()
+        );
+    };
+    use_it();
+    let held = |at: usize| {
+        let raw = copies_in_memory(server.id(), &psks[at]);
+        (raw, copies_in_memory(server.id(), texts[at].as_bytes()))
+    };
+    // The configuration in force holds both forms.
+    let (raw, text) = held(0);
+    assert!(raw > 0 && text > 0, "{raw} {text}");
+    fs::write(&file, with(&texts[1])).unwrap();
+    assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+    use_it();
+    assert_eq!(held(0), (0, 0));
     server.terminate();
 }
 

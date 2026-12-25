@@ -3,7 +3,6 @@
 mod span;
 
 use std::{
-    borrow::Cow,
     fmt,
     io::{self, Read as _},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -15,6 +14,7 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use ss2022::{Method, Psk, PskError};
 use ssp_dns::{CacheConfig, Family};
+use zeroize::Zeroizing;
 
 use crate::mask;
 
@@ -541,7 +541,7 @@ struct RawConfig {
     #[serde(deserialize_with = "socket_addresses")]
     listen: Vec<SocketAddr>,
     method: String,
-    psk: Option<String>,
+    psk: Option<Zeroizing<String>>,
     psk_file: Option<String>,
     #[serde(default)]
     tcp: TcpConfig,
@@ -644,8 +644,8 @@ pub(crate) fn defaults() -> Result<toml::Table, toml::ser::Error> {
 }
 
 /// Configuration text. `Debug` gives only its length: an inline PSK is
-/// part of it.
-pub struct Text(Box<str>);
+/// part of it. Wiped on drop for the same reason.
+pub struct Text(Zeroizing<String>);
 
 impl Text {
     #[must_use]
@@ -666,7 +666,7 @@ impl Config {
     /// # Errors
     /// The file or the PSK file cannot be read, or the content is invalid.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = read(path)?;
+        let text = Zeroizing::new(read(path)?);
         let mut config = Self::parse(&text, base_of(path))?;
         config.source = Some(path.to_owned());
         Ok(config)
@@ -753,11 +753,12 @@ impl RawConfig {
     /// The key, from the text or from the file it names.
     fn psk(&self, base: &Path) -> Result<Psk, ConfigError> {
         let method = self.method()?;
+        let read;
         let encoded = match (&self.psk, &self.psk_file) {
-            (Some(psk), None) => Cow::from(psk),
+            (Some(psk), None) => psk,
             (None, Some(file)) => {
                 let path = base.join(file);
-                let read = read_psk_file(&path).map_err(|source| match source.kind() {
+                read = read_psk_file(&path).map_err(|source| match source.kind() {
                     // A PSK is no file's name.
                     io::ErrorKind::NotFound
                     | io::ErrorKind::NotADirectory
@@ -771,7 +772,7 @@ impl RawConfig {
                         source,
                     },
                 })?;
-                Cow::from(read)
+                &read
             }
             _ => return Err(invalid("set exactly one of psk and psk_file")),
         };
@@ -803,7 +804,7 @@ impl RawConfig {
             outbound: self.outbound,
             control: self.control.socket.map(|s| base.join(s)),
             source: None,
-            text: Text(text.into()),
+            text: Text(text.to_owned().into()),
         })
     }
 }
@@ -892,14 +893,15 @@ const MAX_PSK_FILE: usize = 4096;
 /// # Errors
 /// The file cannot be read, is not a regular file, is longer than 4 KiB, or
 /// is not valid UTF-8.
-pub fn read_psk_file(path: &Path) -> io::Result<String> {
+pub fn read_psk_file(path: &Path) -> io::Result<Zeroizing<String>> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
-    let mut bytes = Vec::new();
+    // Large enough from the start: growing it would leave parts behind.
+    let mut bytes = Vec::with_capacity(MAX_PSK_FILE + 1);
     std::fs::File::open(path)?
         .take(MAX_PSK_FILE as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -910,7 +912,9 @@ pub fn read_psk_file(path: &Path) -> io::Result<String> {
         ));
     }
     // The whole error would hold the bytes.
-    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))
+    String::from_utf8(bytes)
+        .map(Zeroizing::new)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))
 }
 
 /// Reads the text of a configuration file.

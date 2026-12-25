@@ -19,10 +19,9 @@ const GENERATION_SECS: u64 = 60;
 /// replay passes the timestamp check only within 60 seconds of the original's
 /// arrival, so a clock that never steps back lets no replay through. A
 /// backward step only delays rotation. A forward jump followed by a step back
-/// can make a dropped salt's request acceptable again; no bounded pool avoids
-/// that without refusing service after the step. A monotonic clock would be
-/// worse: any backward step would release salts whose requests are still
-/// acceptable.
+/// can make a dropped salt's request acceptable again. A monotonic clock alone
+/// would be worse: any backward step would release salts whose requests are
+/// still acceptable.
 #[derive(Debug)]
 pub struct SaltPool {
     current: HashSet<Salt>,

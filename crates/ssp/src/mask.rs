@@ -7,6 +7,7 @@ use std::{
 
 use base64::Engine as _;
 use ss2022::{Method, Psk};
+use zeroize::Zeroizing;
 
 /// A PSK as it is shown: the first 32 bits of the SHA-256 of its text,
 /// enough to tell two keys apart and nothing more.
@@ -25,7 +26,9 @@ pub fn psk(psk: &str) -> String {
 /// `key` as [`psk`] shows its text.
 #[must_use]
 pub fn key(key: &Psk) -> String {
-    psk(&base64::engine::general_purpose::STANDARD.encode(key.as_bytes()))
+    psk(&Zeroizing::new(
+        base64::engine::general_purpose::STANDARD.encode(key.as_bytes()),
+    ))
 }
 
 /// The least characters of a key worth hiding; the shortest key has 22 before

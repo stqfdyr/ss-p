@@ -1,5 +1,7 @@
 //! Thin wrappers over ring's AES-GCM and the `aes` block cipher.
 
+use std::sync::LazyLock;
+
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use zeroize::Zeroizing;
@@ -8,17 +10,16 @@ use crate::{Method, ProtocolError, Psk, TAG_LEN};
 
 const SESSION_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
 
+/// Ready for the key material: taking in the context costs as much as that.
+static SUBKEY_HASHER: LazyLock<blake3::Hasher> =
+    LazyLock::new(|| blake3::Hasher::new_derive_key(SESSION_SUBKEY_CONTEXT));
+
 /// `blake3::derive_key(context, psk || salt)`, truncated to the key length
 /// (SIP022 2.2). For UDP the salt is the 8-byte session ID.
 fn derive_subkey(psk: &Psk, salt: &[u8]) -> Zeroizing<[u8; 32]> {
-    let key = psk.as_bytes();
-    let mut material = Zeroizing::new([0u8; 64]);
-    material[..key.len()].copy_from_slice(key);
-    material[key.len()..key.len() + salt.len()].copy_from_slice(salt);
-    Zeroizing::new(blake3::derive_key(
-        SESSION_SUBKEY_CONTEXT,
-        &material[..key.len() + salt.len()],
-    ))
+    let mut hasher = SUBKEY_HASHER.clone();
+    hasher.update(psk.as_bytes()).update(salt);
+    Zeroizing::new(hasher.finalize().into())
 }
 
 fn aead_key(method: Method, key: &[u8]) -> LessSafeKey {
