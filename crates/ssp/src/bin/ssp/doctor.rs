@@ -17,7 +17,7 @@ use ssp::{
 };
 
 use crate::{
-    out::{Failure, Kind, Out},
+    out::{Failure, Out},
     probe,
 };
 
@@ -85,7 +85,7 @@ pub(crate) fn doctor(out: Out, path: &Path, probe: bool) -> Result<(), Failure> 
         )
     })?;
     if failed {
-        Err(Failure::reported(Kind::Failed))
+        Err(Failure::reported())
     } else {
         Ok(())
     }

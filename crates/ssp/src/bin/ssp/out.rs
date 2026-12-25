@@ -8,7 +8,7 @@ use ssp::{client, keys, logging};
 
 /// How a command failed; each kind has its exit status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
+enum Kind {
     /// The command ran and failed.
     Failed,
     /// The command line is wrong.
@@ -63,12 +63,20 @@ impl Failure {
         Self::new(Kind::Usage, message.into())
     }
 
-    /// The result, already printed, says what failed.
-    pub(crate) fn reported(kind: Kind) -> Self {
+    /// The command failed, and its result, already printed, says how.
+    pub(crate) fn reported() -> Self {
         Self {
-            kind,
+            kind: Kind::Failed,
             message: None,
             detail: Map::new(),
+        }
+    }
+
+    /// The same failure, its message already printed with the result.
+    pub(crate) fn printed(self) -> Self {
+        Self {
+            message: None,
+            ..self
         }
     }
 
