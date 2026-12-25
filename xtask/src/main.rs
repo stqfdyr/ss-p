@@ -32,8 +32,9 @@ cargo xtask <command>
                      rest take libFuzzer's hash names; the merge is staged in
                      fuzz/merging, on the same file system); needs cargo-fuzz and the
                      toolchain in FUZZ_TOOLCHAIN (default nightly)
-  interop DIR        run the interop example against ssserver and sslocal in DIR,
-                     including sslocal against the ssp binary
+  interop DIR [SSP]  run the interop example against ssserver and sslocal in DIR,
+                     including sslocal against the ssp binary SSP (default: one
+                     built here)
   help               this text
 ";
 
@@ -53,7 +54,7 @@ fn main() -> ExitCode {
     let result = match cmd {
         "ci" => ci(rest),
         "fuzz" => FuzzArgs::parse(rest).and_then(|args| fuzz(&args)),
-        "interop" => interop(rest.first().map(String::as_str)),
+        "interop" => interop(rest),
         "" | "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())
@@ -434,13 +435,21 @@ fn host_triple(toolchain: &str) -> Result<String, String> {
         .ok_or_else(|| "rustc -vV printed no host".to_owned())
 }
 
-fn interop(dir: Option<&str>) -> Result<(), String> {
-    let dir = dir.ok_or("interop: DIR holding ssserver and sslocal is required")?;
+fn interop(args: &[String]) -> Result<(), String> {
+    let (dir, given) = match args {
+        [dir] => (dir, None),
+        [dir, ssp] => (dir, Some(PathBuf::from(ssp))),
+        _ => return Err("interop: DIR holding ssserver and sslocal, then optionally SSP".into()),
+    };
     let profile = ["--profile", INTEROP_PROFILE, "--locked"];
-    run(Command::new("cargo")
-        .args(["build", "-p", "ssp"])
-        .args(profile))?;
-    let ssp = target_dir(None)?.join(INTEROP_PROFILE).join("ssp");
+    let ssp = if let Some(ssp) = given {
+        ssp
+    } else {
+        run(Command::new("cargo")
+            .args(["build", "-p", "ssp"])
+            .args(profile))?;
+        target_dir(None)?.join(INTEROP_PROFILE).join("ssp")
+    };
     run(Command::new("cargo")
         .args(["run", "-p", "ss2022", "--example", "interop"])
         .args(profile)

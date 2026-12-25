@@ -115,16 +115,17 @@ jobs:
           bin="target/x86_64-unknown-linux-musl/${PROFILE}/ssp"
           file "$bin" | tee /dev/stderr | grep -q 'static'
           "$bin" version | tee /dev/stderr | grep -qF "($SSP_COMMIT)"
-      - if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ssp-x86_64-unknown-linux-musl
-          path: target/x86_64-unknown-linux-musl/release/ssp
+          path: target/x86_64-unknown-linux-musl/${{ env.PROFILE }}/ssp
           retention-days: 14
           if-no-files-found: error
 
+  # Against the binary the build above made: on pushes, the one that ships.
   interop:
     name: Interop (shadowsocks-rust)
+    needs: musl
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -150,7 +151,13 @@ jobs:
           echo "${SS_RUST_SHA256}  ${RUNNER_TEMP}/${name}" | sha256sum -c -
           tar -xJf "${RUNNER_TEMP}/${name}" -C "$dir" ssserver sslocal
           echo "SS_RUST_DIR=$dir" >> "$GITHUB_ENV"
-      - run: cargo xtask interop "$SS_RUST_DIR"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ssp-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/ssp
+      - run: |
+          chmod +x "$RUNNER_TEMP/ssp/ssp"
+          cargo xtask interop "$SS_RUST_DIR" "$RUNNER_TEMP/ssp/ssp"
 
   # Not on pull requests: the sanitizer build dominates CI time. Lint builds
   # the fuzz workspace, so a broken target still fails the pull request.
