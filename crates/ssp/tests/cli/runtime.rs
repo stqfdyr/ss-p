@@ -441,7 +441,7 @@ fn run_raises_the_open_files_limit_and_says_when_it_stays_short() {
         fs::write(&file, config(free_port(), "warn", more)).unwrap();
         let (log, _) = log_file(&dir);
         let mut server = Server::start_with_open_files(&file, &log, 256, hard);
-        // The control socket is there before the limit is raised.
+        // The control socket is there before the limit is checked.
         let path = file.to_str().unwrap();
         server.wait_until("an answer", || {
             ssp(&["status", "-c", path]).status.success()
@@ -601,6 +601,53 @@ fn sessions_without_a_socket_leave_room_for_connections() {
     server.terminate();
 }
 
+/// Listeners alone can take more descriptors than the soft limit.
+#[test]
+fn run_binds_more_addresses_than_the_soft_limit_allows() {
+    let dir = scratch("open-files-listeners");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    let addrs: Vec<_> = (1..=40)
+        .map(|host| format!("\"127.0.0.{host}:{port}\""))
+        .collect();
+    let text = config(port, "warn", "").replace(&addrs[0], &addrs.join(", "));
+    fs::write(&file, text).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start_with_open_files(&file, &log, 64, 1024);
+    let path = file.to_str().unwrap();
+    server.wait_until("an answer", || {
+        ssp(&["status", "-c", path]).status.success()
+    });
+    server.terminate();
+}
+
+/// Peers without the key that keep quiet leave UDP sessions their descriptors,
+/// though none of them comes in while those open.
+#[test]
+fn unauthenticated_connections_make_way_for_udp_sessions() {
+    let dir = scratch("open-files-udp");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    fs::write(&file, config(port, "warn", "")).unwrap();
+    let path = file.to_str().unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start_with_open_files(&file, &log, 128, 128);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let quiet: Vec<_> = (0..60)
+        .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    let dns = dns_responder().to_string();
+    let failed: Vec<_> = (0..90)
+        .filter(|_| {
+            let out = ssp(&["probe", "-c", path, "--target", &dns, "--udp"]);
+            !out.status.success()
+        })
+        .collect();
+    assert_eq!(failed, Vec::<i32>::new(), "{}", server.read_log());
+    drop(quiet);
+    server.terminate();
+}
+
 #[test]
 fn a_reload_says_when_open_files_fall_short_of_what_it_changed() {
     let dir = scratch("open-files-reload");
@@ -626,6 +673,17 @@ fn a_reload_says_when_open_files_fall_short_of_what_it_changed() {
         let text = read(&log);
         let warning = format!("limit={hard} needed={needed}");
         assert_eq!(text.matches(&warning).count(), 1, "{text}");
+    }
+    // The same configuration, but a lower limit.
+    let status = Command::new("prlimit")
+        .arg(format!("--pid={}", server.id()))
+        .arg("--nofile=256:256")
+        .status();
+    assert!(status.unwrap().success());
+    for _ in 0..2 {
+        assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+        let text = read(&log);
+        assert_eq!(text.matches("limit=256 needed=").count(), 1, "{text}");
     }
     server.terminate();
 }

@@ -329,6 +329,10 @@ pub(crate) struct Stats {
     /// Each connection holds a [`Counted`] for its whole life, handshake and
     /// hold included.
     pub(crate) tcp_open: Rc<Cell<usize>>,
+    /// Those that have authenticated.
+    pub(crate) tcp_relayed: Rc<Cell<usize>>,
+    /// Attempts to connect to their destinations, besides one for each.
+    pub(crate) tcp_more_attempts: Rc<Cell<usize>>,
     pub(crate) tcp_accepted: Cell<u64>,
     pub(crate) tcp_rejected: Counter<Reject>,
     /// One per connection whose dial failed.

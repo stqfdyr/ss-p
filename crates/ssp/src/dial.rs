@@ -17,7 +17,8 @@
 //! IP targets get a single attempt, `connect_one`.
 
 use std::{
-    collections::VecDeque, future::Future, io, net::SocketAddr, pin::pin, rc::Rc, time::Duration,
+    cell::Cell, collections::VecDeque, future::Future, io, net::SocketAddr, pin::pin, rc::Rc,
+    time::Duration,
 };
 
 use tokio::{
@@ -30,6 +31,7 @@ use crate::{
     config::Config,
     dns::{Addrs, LookupError, Resolver},
     outbound::is_forbidden,
+    stats::Counted,
 };
 
 /// RFC 8305 Resolution Delay: wait this long for the preferred family once
@@ -37,17 +39,27 @@ use crate::{
 const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 
 /// Connects to `name:port`. Each attempt is bounded by `tcp.connect_timeout`;
-/// lookups by the resolver's own timeout.
+/// lookups by the resolver's own timeout. `more_attempts` counts those made
+/// while another is open.
 pub(crate) async fn dial_name(
     resolver: &Rc<Resolver>,
     config: &Config,
     name: &str,
     port: u16,
+    more_attempts: &Rc<Cell<usize>>,
 ) -> io::Result<TcpStream> {
     let (preferred, other) = config.dns.strategy.families();
     let block_private = config.outbound.block_private;
     let connect_timeout = config.tcp.connect_timeout.get();
-    let connect = move |addr| connect_one(addr, connect_timeout);
+    let open = Rc::default();
+    let connect = move |addr| {
+        let counted = count_attempt(&open, more_attempts);
+        async move {
+            let connected = connect_one(addr, connect_timeout).await;
+            drop(counted);
+            connected
+        }
+    };
     let lookup = |family| async move {
         resolver
             .lookup(name, family)
@@ -62,6 +74,13 @@ pub(crate) async fn dial_name(
         connect,
     )
     .await
+}
+
+/// Counts an attempt in `open` until dropped, and in `more` too if another is
+/// open.
+fn count_attempt(open: &Rc<Cell<usize>>, more: &Rc<Cell<usize>>) -> (Counted, Option<Counted>) {
+    let beside = (open.get() > 0).then(|| Counted::new(more));
+    (Counted::new(open), beside)
 }
 
 /// Drops forbidden addresses when the guard is on; an empty result is an error.
@@ -379,6 +398,21 @@ mod tests {
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&rt, f)
+    }
+
+    #[test]
+    fn attempts_beside_an_open_one_are_counted() {
+        let (open, more) = (Rc::default(), Rc::default());
+        let first = count_attempt(&open, &more);
+        assert_eq!(more.get(), 0);
+        let second = count_attempt(&open, &more);
+        let third = count_attempt(&open, &more);
+        assert_eq!(more.get(), 2);
+        drop((second, third));
+        assert_eq!(more.get(), 0);
+        drop(first);
+        let _alone = count_attempt(&open, &more);
+        assert_eq!((open.get(), more.get()), (1, 0));
     }
 
     #[test]

@@ -55,7 +55,8 @@ const RELAY_SLICE: usize = MAX_CHUNK_PAYLOAD;
 /// How often the idle clock asks what the peers have acknowledged. The send
 /// buffer grows to megabytes, and the kernel reports room only once a third of
 /// it is free: a slow reader takes minutes over that, or over what is left once
-/// all is written, and must not pass for an idle one.
+/// all is written, and must not pass for an idle one. One so slow that its own
+/// kernel announces no room for as long as the limit still does.
 const PROGRESS_CHECK: Duration = Duration::from_secs(1);
 
 /// An authenticated request, besides its target.
@@ -87,7 +88,7 @@ pub(super) async fn relay(
         request_salt,
     } = accepted;
     let dialing = Instant::now();
-    let connected = connect(&live, target).await;
+    let connected = connect(state, &live, target).await;
     let took = dialing.elapsed();
     record.connect = Some(took);
     let mut remote = match connected {
@@ -139,8 +140,8 @@ pub(super) async fn relay(
 struct Flow<'a> {
     stats: &'a Stats,
     conn: &'a TcpConn,
-    /// When bytes last moved, in the kernel's hands too, or a direction
-    /// finished.
+    /// When bytes last came from the client or moved on, in the kernel's hands
+    /// too, or a direction finished.
     activity: Cell<Instant>,
     half_closed: Notify,
 }
@@ -153,6 +154,11 @@ impl<'a> Flow<'a> {
             activity: Cell::new(Instant::now()),
             half_closed: Notify::new(),
         }
+    }
+
+    /// Part of a chunk came from the client: one can take longer than the limit.
+    fn received(&self) {
+        self.activity.set(Instant::now());
     }
 
     /// `n` bytes went to the destination.
@@ -270,7 +276,7 @@ async fn pump_up(
     }
     loop {
         let need = reader.needed();
-        if !ahead.fill(from, need).await? {
+        if !ahead.fill(from, need, || flow.received()).await? {
             if !reader.at_boundary() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
@@ -358,12 +364,14 @@ impl ReadAhead {
         self.end - self.start
     }
 
-    /// Buffers at least `n` bytes. `Ok(false)` means EOF with nothing buffered;
-    /// EOF with a partial chunk buffered is an error.
+    /// Buffers at least `n` bytes, calling `progress` whenever some arrive.
+    /// `Ok(false)` means EOF with nothing buffered; EOF with a partial chunk
+    /// buffered is an error.
     pub(super) async fn fill(
         &mut self,
         from: &mut (impl AsyncRead + Unpin),
         n: usize,
+        progress: impl Fn(),
     ) -> io::Result<bool> {
         if self.buffered() >= n {
             return Ok(true);
@@ -383,6 +391,7 @@ impl ReadAhead {
                 };
             }
             self.end += read;
+            progress();
         }
         Ok(true)
     }
@@ -402,7 +411,7 @@ impl ReadAhead {
 
 /// Connects to the target: an address as it is, a domain by Happy
 /// Eyeballs over the families `dns.strategy` allows.
-async fn connect(live: &Live, target: &Target) -> io::Result<TcpStream> {
+async fn connect(state: &State, live: &Live, target: &Target) -> io::Result<TcpStream> {
     match target {
         Target::Ip(addr) => {
             if live.config.outbound.block_private && outbound::is_forbidden(addr.ip()) {
@@ -411,7 +420,8 @@ async fn connect(live: &Live, target: &Target) -> io::Result<TcpStream> {
             dial::connect_one(*addr, live.config.tcp.connect_timeout.get()).await
         }
         Target::Domain(host, port) => {
-            dial::dial_name(&live.resolver, &live.config, host, *port).await
+            let more_attempts = &state.stats.tcp_more_attempts;
+            dial::dial_name(&live.resolver, &live.config, host, *port, more_attempts).await
         }
     }
 }
@@ -473,12 +483,15 @@ mod tests {
                 let mut ahead = ReadAhead::new();
                 let mut offset = 0;
                 for n in sizes {
-                    assert!(ahead.fill(&mut from, n).await.unwrap(), "step {step}");
+                    assert!(
+                        ahead.fill(&mut from, n, || ()).await.unwrap(),
+                        "step {step}"
+                    );
                     let range = ahead.take(n);
                     assert_eq!(&ahead.buf[range], &data[offset..offset + n], "step {step}");
                     offset += n;
                 }
-                assert!(!ahead.fill(&mut from, 1).await.unwrap());
+                assert!(!ahead.fill(&mut from, 1, || ()).await.unwrap());
             });
         }
         // A stream that ends inside a chunk is an error, not a clean end.
@@ -489,7 +502,7 @@ mod tests {
                 step: 4,
             };
             let mut ahead = ReadAhead::new();
-            let end = ahead.fill(&mut from, 18).await.unwrap_err();
+            let end = ahead.fill(&mut from, 18, || ()).await.unwrap_err();
             assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
         });
     }

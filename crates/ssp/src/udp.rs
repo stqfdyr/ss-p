@@ -57,6 +57,7 @@ use crate::{
     stats::{Counted, Reject, Rejection, add},
     target::{Target, for_socket, unmap},
     task::AbortOnDrop,
+    tcp,
     time::unix_time,
 };
 
@@ -99,6 +100,8 @@ const ANY_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
 /// The sessions of every listener and what their tasks share.
 pub(crate) struct Relay {
     state: Rc<State>,
+    /// Its unauthenticated connections leave outbound sockets some descriptors.
+    tcp: Rc<tcp::Relay>,
     sessions: RefCell<HashMap<u64, Rc<Session>>>,
     /// Replay windows of sessions ended early (`ssp conns close`, a listener
     /// closing), kept until `SESSION_KEEP` after their last packet: a
@@ -122,9 +125,10 @@ struct Closed {
 }
 
 impl Relay {
-    pub(crate) fn new(state: Rc<State>) -> Self {
+    pub(crate) fn new(state: Rc<State>, tcp: Rc<tcp::Relay>) -> Self {
         Self {
             state,
+            tcp,
             sessions: RefCell::default(),
             closed: RefCell::default(),
             full_until: Cell::new(None),
@@ -476,6 +480,9 @@ impl Session {
     ) -> io::Result<Outbound> {
         let any = if relay.dual_stack { ANY_V6 } else { ANY_V4 };
         let socket = Rc::new(UdpSocket::from_std(ssp_net::udp_socket(any)?)?);
+        let counted = Counted::new(&relay.state.stats.udp_sockets);
+        // As many for the next one.
+        relay.tcp.spare_files(0);
         let last_active = Rc::new(Cell::new(Instant::now()));
         let replies = tokio::task::spawn_local(replies(
             Rc::downgrade(relay),
@@ -488,7 +495,7 @@ impl Session {
             last_active,
             timeout,
             _replies: AbortOnDrop(replies),
-            _counted: Counted::new(&relay.state.stats.udp_sockets),
+            _counted: counted,
         })
     }
 

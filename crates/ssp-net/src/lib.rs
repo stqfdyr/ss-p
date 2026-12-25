@@ -179,12 +179,32 @@ pub fn send_to_now(socket: &impl AsFd, buf: &[u8], addr: SocketAddr) -> io::Resu
     SockRef::from(socket).send_to(buf, &addr.into())
 }
 
-/// Raises the soft limit on open files to the hard one, if allowed to, and
-/// returns the one in force.
+/// The soft limit on open files, the one in force.
 ///
 /// # Errors
 /// Reading the limit failed.
-pub fn raise_open_files_limit() -> io::Result<u64> {
+pub fn open_files_limit() -> io::Result<u64> {
+    Ok(open_files_limits()?.rlim_cur)
+}
+
+/// Raises the soft limit on open files to the hard one.
+///
+/// # Errors
+/// Reading the limit failed, or raising it is not allowed.
+pub fn raise_open_files_limit() -> io::Result<()> {
+    let mut limit = open_files_limits()?;
+    if limit.rlim_cur == limit.rlim_max {
+        return Ok(());
+    }
+    limit.rlim_cur = limit.rlim_max;
+    // SAFETY: `limit` is a valid rlimit, which the kernel only reads.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_files_limits() -> io::Result<libc::rlimit> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -193,11 +213,7 @@ pub fn raise_open_files_limit() -> io::Result<u64> {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let soft = limit.rlim_cur;
-    limit.rlim_cur = limit.rlim_max;
-    // SAFETY: `limit` is a valid rlimit, which the kernel only reads.
-    let raised = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } == 0;
-    Ok(if raised { limit.rlim_max } else { soft })
+    Ok(limit)
 }
 
 /// `CLOCK_MONOTONIC` in microseconds, the clock of systemd's `MONOTONIC_USEC=`.
@@ -631,9 +647,11 @@ mod tests {
             let mut value = || values.next().unwrap().parse::<u64>().unwrap();
             (value(), value())
         };
-        let (_, hard) = limits();
-        assert_eq!(raise_open_files_limit().unwrap(), hard);
+        let (soft, hard) = limits();
+        assert_eq!(open_files_limit().unwrap(), soft);
+        raise_open_files_limit().unwrap();
         assert_eq!(limits(), (hard, hard));
+        assert_eq!(open_files_limit().unwrap(), hard);
     }
 
     #[test]

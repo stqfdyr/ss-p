@@ -26,13 +26,13 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// Makes room for as many descriptors as the system allows, and returns the
 /// limit.
 fn raise_open_files_limit() -> usize {
-    match ssp_net::raise_open_files_limit() {
-        Ok(limit) => usize::try_from(limit).unwrap_or(usize::MAX),
-        Err(e) => {
-            warn!(error = %e, "reading the limit on open files");
-            usize::MAX
-        }
+    if let Err(e) = ssp_net::raise_open_files_limit() {
+        warn!(error = %e, "raising the limit on open files");
     }
+    let limit = ssp_net::open_files_limit().ok();
+    limit
+        .and_then(|limit| usize::try_from(limit).ok())
+        .unwrap_or(usize::MAX)
 }
 
 /// Warns where `limit` is less than `[limits]` takes: two descriptors per TCP
@@ -69,6 +69,8 @@ fn own_files() -> usize {
 pub struct Listeners {
     bound: Vec<Bound>,
     control: Option<(SocketFile, std::os::unix::net::UnixListener)>,
+    /// The limit on open files.
+    limit: usize,
 }
 
 #[derive(Debug)]
@@ -89,11 +91,13 @@ fn bind_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
 }
 
 impl Listeners {
-    /// Binds TCP, and UDP when enabled, on every listen address.
+    /// Binds TCP, and UDP when enabled, on every listen address, after raising
+    /// the limit on open files: there may be more of them than it allows.
     ///
     /// # Errors
     /// Any bind failed.
     pub fn bind(config: &Config) -> io::Result<Self> {
+        let limit = raise_open_files_limit();
         let bound = config
             .listen
             .iter()
@@ -106,7 +110,11 @@ impl Listeners {
             })
             .collect::<io::Result<_>>()?;
         let control = config.control.as_deref().map(control::bind).transpose()?;
-        Ok(Self { bound, control })
+        Ok(Self {
+            bound,
+            control,
+            limit,
+        })
     }
 
     /// Bound TCP addresses, with ports resolved.
@@ -141,20 +149,22 @@ impl Listeners {
         reloads: Reloads,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        let limit = raise_open_files_limit();
+        let limit = self.limit;
         check_open_files_limit(limit, &config);
         let own_files = own_files();
         let open_files = limit.saturating_sub(own_files);
         let resolver = Rc::new(Resolver::new(&config.dns, dns::servers(&config.dns)?));
         let live = Rc::new(Live::new(config, resolver));
         let state = Rc::new(State::new(Rc::clone(&live)));
+        let tcp = Rc::new(tcp::Relay::new(Rc::clone(&state), open_files));
         let mut running = Running {
-            tcp: Rc::new(tcp::Relay::new(Rc::clone(&state), open_files)),
-            udp: Rc::new(udp::Relay::new(Rc::clone(&state))),
+            tcp: Rc::clone(&tcp),
+            udp: Rc::new(udp::Relay::new(Rc::clone(&state), tcp)),
             control: Rc::new(Control::new(Rc::clone(&state), reloads.reloader())),
             state: Rc::clone(&state),
             slots: Vec::new(),
             socket: None,
+            limit,
             own_files: 0,
         };
         for bound in self.bound {
@@ -208,6 +218,8 @@ struct Running {
     control: Rc<Control>,
     slots: Vec<Slot>,
     socket: Option<Socket>,
+    /// The limit on open files, as last read.
+    limit: usize,
     /// Descriptors the server holds besides its listeners.
     own_files: usize,
 }
@@ -374,9 +386,13 @@ impl Running {
 
         let limit = raise_open_files_limit();
         let old = self.state.live();
-        if old.config.limits != config.limits || old.config.udp.enabled != config.udp.enabled {
+        if limit != self.limit
+            || old.config.limits != config.limits
+            || old.config.udp.enabled != config.udp.enabled
+        {
             check_open_files_limit(limit, &config);
         }
+        self.limit = limit;
         let resolver = if old.config.dns == config.dns && *old.resolver.servers() == *servers {
             Rc::clone(&old.resolver)
         } else {
@@ -504,13 +520,15 @@ mod tests {
                 slot(bind_tcp("127.0.0.1:0".parse().unwrap(), 16).unwrap()),
                 slot(std::net::TcpListener::from(OwnedFd::from(unix))),
             ];
+            let tcp = Rc::new(tcp::Relay::new(Rc::clone(&state), usize::MAX));
             let mut running = Running {
-                tcp: Rc::new(tcp::Relay::new(Rc::clone(&state), usize::MAX)),
-                udp: Rc::new(udp::Relay::new(Rc::clone(&state))),
+                tcp: Rc::clone(&tcp),
+                udp: Rc::new(udp::Relay::new(Rc::clone(&state), tcp)),
                 control: Rc::new(Control::new(Rc::clone(&state), reloader)),
                 state,
                 slots,
                 socket: None,
+                limit: usize::MAX,
                 own_files: 0,
             };
             // The same as before: nothing to set.

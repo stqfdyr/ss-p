@@ -64,31 +64,37 @@ impl Relay {
         self.pending.abort_held();
     }
 
-    /// Evicts as many connections as it takes for one more to leave enough
-    /// descriptors to the rest; whether there was any.
-    fn spare_files(&self) -> bool {
+    /// Descriptors left to connections that have not authenticated and to those
+    /// yet to come.
+    fn files_left(&self) -> usize {
         let stats = &self.state.stats;
-        let pending = self.pending.len();
-        // Two each once they have authenticated: the client's and the
-        // destination's. An evicted one counts as such until its task has run.
-        let authenticated = 2 * stats.tcp_open.get().saturating_sub(pending);
-        let used = authenticated + stats.udp_sockets.get();
-        let over = (pending + 1).saturating_sub(files_for_pending(self.open_files.get(), used));
+        // Two for each that has: the client's and the destination's.
+        let tcp = 2 * stats.tcp_relayed.get() + stats.tcp_more_attempts.get();
+        let used = tcp + stats.udp_sockets.get();
+        self.open_files.get().saturating_sub(used)
+    }
+
+    /// Evicts as many connections as it takes for `coming` more to leave enough
+    /// descriptors to the rest; whether there was any. Theirs are free once
+    /// their tasks have run.
+    pub(crate) fn spare_files(&self, coming: usize) -> bool {
+        let allowed = files_for_pending(self.files_left());
+        let over = (self.pending.len() + coming).saturating_sub(allowed);
         (0..over).take_while(|_| self.evict()).count() > 0
     }
 
-    /// Whether a new connection may come in. At the connection limit one that
-    /// has not authenticated makes way for it.
-    fn admit(&self, live: &Live, peer: SocketAddr) -> bool {
+    /// Whether a new connection may come in, others having been `evicted` for it
+    /// or not. At the connection limit one that has not authenticated makes way
+    /// for it.
+    fn admit(&self, live: &Live, peer: SocketAddr, evicted: bool) -> bool {
         let stats = &self.state.stats;
-        if stats.tcp_open.get() < live.config.limits.max_connections {
-            return true;
-        }
-        let evicted = self.evict();
-        if !evicted {
+        let below_limit = stats.tcp_open.get() < live.config.limits.max_connections;
+        // Its own descriptor, and its destination's.
+        let admitted = self.files_left() >= 2 && (below_limit || evicted || self.evict());
+        if !admitted {
             stats.tcp_refused(None, peer, Reject::Limit.into(), None);
         }
-        evicted
+        admitted
     }
 
     /// Ends a connection that has not authenticated, if there is one.
@@ -127,14 +133,12 @@ impl Relay {
 
 pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
     loop {
-        if relay.spare_files() {
-            // They let go of theirs once their tasks have run.
-            tokio::task::yield_now().await;
-        }
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
                 warn!(error = %e, "accept failed");
+                // Descriptors may have run out all the same.
+                relay.evict();
                 // Back off instead of spinning.
                 sleep(Duration::from_millis(100)).await;
                 continue;
@@ -145,22 +149,24 @@ pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
         // (SIP022 3.1.4, strategy 1); `serve` clears this after the handshake.
         let _ = ssp_net::set_linger_zero(&stream);
         let live = relay.state.live();
-        if !relay.admit(&live, peer) {
-            continue;
+        let evicted = relay.spare_files(1);
+        if relay.admit(&live, peer, evicted) {
+            if let Err(e) = ssp_net::configure_tcp(&stream, &live.tcp_options) {
+                debug!(error = %e, "socket options on accepted connection");
+            }
+            relay.spawn(live, stream, peer);
         }
-        if let Err(e) = ssp_net::configure_tcp(&stream, &live.tcp_options) {
-            debug!(error = %e, "socket options on accepted connection");
+        if evicted {
+            // The next accept may need theirs.
+            tokio::task::yield_now().await;
         }
-        relay.spawn(live, stream, peer);
     }
 }
 
-/// How many descriptors connections that have not authenticated may hold, `used`
-/// being those of the others and of UDP sessions: all but [`UNCOUNTED_FILES`]
-/// of what is left, or half of it where that is little. A new user still gets
-/// through a handshake then.
-fn files_for_pending(open_files: usize, used: usize) -> usize {
-    let left = open_files.saturating_sub(used);
+/// How many of the descriptors `left` connections that have not authenticated may
+/// hold: all but [`UNCOUNTED_FILES`], or half where that is little. A new user
+/// still gets through then.
+fn files_for_pending(left: usize) -> usize {
     left - UNCOUNTED_FILES.min(left / 2)
 }
 
@@ -271,6 +277,7 @@ async fn serve(
     match handshake(state, &live, &mut stream, &mut received).await {
         Ok((target, accepted)) => {
             drop(pending);
+            let _relayed = Counted::new(&state.stats.tcp_relayed);
             let target = conn.set_target(target);
             if let Err(e) = ssp_net::clear_linger(&stream) {
                 debug!(id, error = %e, "tcp linger");
@@ -345,7 +352,7 @@ async fn handshake(
 
     let mut ahead = ReadAhead::new();
     let need = head.variable_chunk_len();
-    let filled = timeout_at(deadline, ahead.fill(stream, need)).await;
+    let filled = timeout_at(deadline, ahead.fill(stream, need, || ())).await;
     *received = n + ahead.buffered();
     match filled {
         Err(_) => return Err(Failure::Reject(Reject::Timeout.into())),
@@ -370,21 +377,129 @@ async fn handshake(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use base64::Engine as _;
+    use ss2022::{Address, Psk, Salt, client::RequestSealer};
+    use tokio::{io::AsyncWriteExt as _, time::timeout};
+
     use super::*;
+    use crate::config::Config;
+
+    const PSK: [u8; 16] = [7; 16];
+
+    /// A server on as many listeners, with `open_files` descriptors for its
+    /// connections.
+    async fn serve_on(listeners: usize, open_files: usize) -> (Rc<Relay>, Vec<SocketAddr>) {
+        let key = base64::engine::general_purpose::STANDARD.encode(PSK);
+        let text = format!(
+            "listen = [\"127.0.0.1:0\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk = \"{key}\"\n\
+             [dns]\nservers = [\"127.0.0.1:9\"]\n[outbound]\nblock_private = false\n"
+        );
+        let config = Config::parse(&text, Path::new(".")).unwrap();
+        let servers = dns::servers(&config.dns).unwrap();
+        let resolver = Rc::new(dns::Resolver::new(&config.dns, servers));
+        let state = Rc::new(State::new(Rc::new(Live::new(config, resolver))));
+        let relay = Rc::new(Relay::new(state, open_files));
+        let mut addrs = Vec::new();
+        for _ in 0..listeners {
+            let listener = Rc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            addrs.push(listener.local_addr().unwrap());
+            tokio::task::spawn_local(accept_loop(Rc::clone(&relay), listener));
+        }
+        (relay, addrs)
+    }
+
+    fn run(test: impl AsyncFnOnce()) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, test());
+    }
+
+    /// Waits until `relay` has accepted `n` connections in all.
+    async fn accepted(relay: &Relay, n: u64) {
+        while relay.state.stats.tcp_accepted.get() < n {
+            sleep(Duration::from_millis(1)).await;
+        }
+        // And until what that set off is over.
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    /// A user takes two descriptors, and gets in as long as they are there.
+    #[test]
+    fn the_last_user_there_is_room_for_gets_in_and_the_next_is_refused() {
+        run(async || {
+            let (relay, addrs) = serve_on(1, 2).await;
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut request = Vec::new();
+            RequestSealer::new(
+                &Psk::new(Method::Aes128Gcm, &PSK).unwrap(),
+                Salt::new(&[1; 16]),
+            )
+            .seal_head(
+                &Address::Ip(target.local_addr().unwrap()),
+                0,
+                b"x",
+                unix_time(),
+                &mut request,
+            )
+            .unwrap();
+            let mut user = TcpStream::connect(addrs[0]).await.unwrap();
+            accepted(&relay, 1).await;
+            user.write_all(&request).await.unwrap();
+            let served = timeout(Duration::from_secs(5), target.accept()).await;
+            let _upstream = served.expect("the user was let in").unwrap();
+
+            let stats = &relay.state.stats;
+            assert_eq!(stats.tcp_rejected.totals().get("limit"), 0);
+            let mut next = TcpStream::connect(addrs[0]).await.unwrap();
+            let end = timeout(Duration::from_secs(5), next.read(&mut [0; 1])).await;
+            assert!(end.expect("the next one was refused").is_err());
+            assert_eq!(stats.tcp_rejected.totals().get("limit"), 1);
+            assert_eq!(stats.tcp_open.get(), 1);
+        });
+    }
+
+    /// Those just evicted no longer hold descriptors the next listener must
+    /// make up for.
+    #[test]
+    fn listeners_do_not_evict_twice_for_one_shortage() {
+        run(async || {
+            let (relay, addrs) = serve_on(4, usize::MAX).await;
+            let mut quiet = Vec::new();
+            for _ in 0..40 {
+                quiet.push(TcpStream::connect(addrs[0]).await.unwrap());
+            }
+            accepted(&relay, 40).await;
+            // Half of these are for connections that have not authenticated.
+            relay.open_files.set(60);
+            // All at once, before any of them is accepted.
+            let more = addrs.iter().map(|&addr| {
+                let stream = std::net::TcpStream::connect(addr).unwrap();
+                stream.set_nonblocking(true).unwrap();
+                TcpStream::from_std(stream).unwrap()
+            });
+            quiet.extend(more.collect::<Vec<_>>());
+            accepted(&relay, 44).await;
+            assert_eq!(relay.pending.len(), 30);
+            assert_eq!(relay.state.stats.tcp_rejected.totals().get("limit"), 14);
+        });
+    }
 
     #[test]
     fn some_descriptors_are_always_left_for_a_handshake() {
-        // Those of users are never too many for the next one to get in.
-        for (open_files, used, pending) in [
-            (65_536, 0, 65_536 - UNCOUNTED_FILES),
-            (65_536, 60_000, 5536 - UNCOUNTED_FILES),
-            (1024, 0, 512),
-            (1024, 1000, 12),
-            (48, 0, 24),
-            (48, 60, 0),
-            (usize::MAX, 0, usize::MAX - UNCOUNTED_FILES),
+        for (left, pending) in [
+            (65_536, 65_536 - UNCOUNTED_FILES),
+            (2 * UNCOUNTED_FILES, UNCOUNTED_FILES),
+            (1024, 512),
+            (3, 2),
+            (2, 1),
+            (0, 0),
+            (usize::MAX, usize::MAX - UNCOUNTED_FILES),
         ] {
-            assert_eq!(files_for_pending(open_files, used), pending);
+            assert_eq!(files_for_pending(left), pending);
         }
     }
 

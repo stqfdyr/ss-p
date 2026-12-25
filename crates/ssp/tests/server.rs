@@ -511,6 +511,36 @@ fn a_client_that_is_still_receiving_is_not_idle() {
     });
 }
 
+/// A chunk that takes longer than the limit to arrive, while both directions
+/// are open and once the target has finished its own.
+#[test]
+fn a_client_that_is_still_sending_a_chunk_is_not_idle() {
+    run(async || {
+        for (salt, limit, target_finishes) in [
+            (51, "idle_timeout = \"1s\"\n", false),
+            (52, "half_close_timeout = \"1s\"\n", true),
+        ] {
+            let server = start_tcp(limit);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = listener.local_addr().unwrap();
+            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+            let wire = request(target, salt, b"x", &[&vec![5; 60_000]]);
+            let (start, rest) = wire.split_at(wire.len() - 50_000);
+            stream.write_all(start).await.unwrap();
+            let (mut accepted, _) = listener.accept().await.unwrap();
+            if target_finishes {
+                accepted.shutdown().await.unwrap();
+            }
+            for part in rest.chunks(10_000) {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                stream.write_all(part).await.unwrap();
+            }
+            let mut received = vec![0u8; 1 + 60_000];
+            accepted.read_exact(&mut received).await.expect(limit);
+        }
+    });
+}
+
 /// A socket that takes little before its owner reads.
 fn slow_socket() -> tokio::net::TcpSocket {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
