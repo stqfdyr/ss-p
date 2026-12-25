@@ -24,7 +24,7 @@ use tracing::{debug, warn};
 
 use self::{
     conn::{End, Record, TcpConn},
-    relay::{Accepted, ReadAhead, relay},
+    relay::{Accepted, ReadAhead, Upload, relay},
 };
 use crate::{
     state::{Live, State},
@@ -291,24 +291,26 @@ async fn handshake(
         .check_and_insert(head.salt(), unix_time())?;
     let request_salt = *head.salt();
 
-    let mut upstream = ReadAhead::new();
+    let mut ahead = ReadAhead::new();
     let need = head.variable_chunk_len();
-    let filled = timeout_at(deadline, upstream.fill(stream, need)).await;
-    *received = n + upstream.end;
+    let filled = timeout_at(deadline, ahead.fill(stream, need)).await;
+    *received = n + ahead.end;
     match filled {
         Err(_) => return Err(Failure::Reject(Reject::Timeout.into())),
         Ok(Err(_) | Ok(false)) => return Err(Failure::Reject(Reject::Malformed.into())),
         Ok(Ok(true)) => {}
     }
-    let chunk = upstream.take(need);
+    let chunk = ahead.take(need);
     let plain_end = chunk.end - TAG_LEN;
-    let (request, reader) = head.open_variable(&mut upstream.buf[chunk])?;
+    let (request, reader) = head.open_variable(&mut ahead.buf[chunk])?;
     let target = Target::from(&request.target);
     let initial_payload = plain_end - request.initial_payload.len()..plain_end;
     let accepted = Accepted {
-        upstream,
-        initial_payload,
-        reader,
+        upload: Upload {
+            ahead,
+            initial_payload,
+            reader,
+        },
         request_salt,
     };
     Ok((target, accepted))

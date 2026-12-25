@@ -139,6 +139,27 @@ pub fn send_to_now(socket: &impl AsFd, buf: &[u8], addr: SocketAddr) -> io::Resu
     SockRef::from(socket).send_to(buf, &addr.into())
 }
 
+/// Raises the soft limit on open files to the hard one and returns it.
+///
+/// # Errors
+/// Reading or setting the limit failed.
+pub fn raise_open_files_limit() -> io::Result<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid rlimit, which the kernel overwrites.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    limit.rlim_cur = limit.rlim_max;
+    // SAFETY: `limit` is a valid rlimit, which the kernel only reads.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(limit.rlim_cur)
+}
+
 /// `CLOCK_MONOTONIC` in microseconds, the clock of systemd's `MONOTONIC_USEC=`.
 #[must_use]
 pub fn monotonic_usec() -> u64 {
@@ -434,6 +455,20 @@ mod tests {
         let mut buf = [0u8; 16];
         let (n, _) = receiver.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"datagram");
+    }
+
+    #[test]
+    fn the_open_files_limit_rises_to_the_hard_one() {
+        let limits = || {
+            let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
+            let line = limits.lines().find(|l| l.starts_with("Max open files"));
+            let mut values = line.unwrap().split_whitespace().skip(3);
+            let mut value = || values.next().unwrap().parse::<u64>().unwrap();
+            (value(), value())
+        };
+        let (_, hard) = limits();
+        assert_eq!(raise_open_files_limit().unwrap(), hard);
+        assert_eq!(limits(), (hard, hard));
     }
 
     #[test]

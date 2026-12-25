@@ -389,6 +389,37 @@ fn sessions_open_at_shutdown_are_recorded_as_stopped() {
 }
 
 #[test]
+fn run_raises_the_open_files_limit_and_says_when_it_stays_short() {
+    // What the default [limits] can take: two per TCP connection, one per
+    // UDP session.
+    let tcp = 2 * 4096;
+    let both = tcp + 4096;
+    let tcp_only = "[udp]\nenabled = false\n";
+    for (needed, hard, more) in [
+        (both, both, ""),
+        (both, both - 1, ""),
+        (tcp, tcp, tcp_only),
+        (tcp, tcp - 1, tcp_only),
+    ] {
+        let dir = scratch(&format!("open-files-{hard}"));
+        let file = dir.join("config.toml");
+        fs::write(&file, config(free_port(), "warn", more)).unwrap();
+        let (log, _) = log_file(&dir);
+        let mut server = Server::start_with_open_files(&file, &log, 256, hard);
+        server.wait_until("the control socket", || dir.join("control.sock").exists());
+        let limits = read(Path::new(&format!("/proc/{}/limits", server.id())));
+        let line = limits.lines().find(|l| l.starts_with("Max open files"));
+        let soft = line.unwrap().split_whitespace().nth(3).unwrap();
+        assert_eq!(soft, hard.to_string());
+        server.terminate();
+        let text = read(&log);
+        let warning = format!("limit={hard} needed={needed}");
+        assert_eq!(text.contains(&warning), hard < needed, "{text}");
+        assert_eq!(text.contains("open files"), hard < needed, "{text}");
+    }
+}
+
+#[test]
 fn run_serves_reloads_and_stops_on_sigterm() {
     let dir = scratch("run");
     let port = free_port();
