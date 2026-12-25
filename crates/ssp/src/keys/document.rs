@@ -145,9 +145,12 @@ fn remove_first(table: &mut Table, name: &str) -> bool {
 
 /// Of a table written in parts, the table and its first part: one written key
 /// by key has its keys, and a section those within it, which may stand
-/// anywhere in the file.
+/// anywhere in the file. An array of sections has those of its first.
 fn first_part<'a>(table: &'a mut Table, name: &str) -> Option<(&'a mut Table, String)> {
-    let parts = table.get_mut(name)?.as_table_mut()?;
+    let parts = match table.get_mut(name)? {
+        Item::ArrayOfTables(sections) => sections.get_mut(0)?,
+        item => item.as_table_mut()?,
+    };
     let dotted = parts.is_dotted();
     let apart = |item: &Item| match item {
         Item::Table(inner) => dotted || !inner.is_dotted(),
@@ -783,6 +786,12 @@ mod tests {
                 "[tcp.old]\nx = 1\n\n# about tcp\n\n[tcp]\na = 1\n\n# notes\n\n[tcp.new]\ny = 1\n\n[udp]\nb = 2\n",
                 "tcp",
                 "\n# about tcp\n\n# notes\n\n[udp]\nb = 2\n",
+            ),
+            // An array of sections, one within its first.
+            (
+                "k = 1\n\n# one\n\n[[a]]\nb = 1\n\n# two\n\n[a.c]\nd = 1\n\n# three\n\n[[a]]\nb = 2\n",
+                "a",
+                "k = 1\n\n# one\n\n# two\n\n# three\n",
             ),
             // A blank line alone goes.
             ("a = 1\n\nb = 2\nc = 3\n", "b", "a = 1\nc = 3\n"),
