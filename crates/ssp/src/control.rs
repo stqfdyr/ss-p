@@ -250,15 +250,15 @@ impl Control {
 
     /// A lookup through the resolver in force, for each family asked.
     async fn dns_lookup(&self, name: String, family: Option<IpFamily>) -> DnsAnswer {
-        let resolver = Rc::clone(&self.state.live().resolver);
+        let live = self.state.live();
         let families = match family {
             Some(f) => vec![f],
             None => vec![IpFamily::Ipv4, IpFamily::Ipv6],
         };
         let mut answers = Vec::new();
         for family in families {
-            let cache = resolver.cached(&name, family.into());
-            let (addrs, error) = match resolver.lookup(&name, family.into()).await {
+            let cache = live.resolver.cached(&name, family.into());
+            let (addrs, error) = match self.tcp.lookup(&live, &name, family.into()).await {
                 Ok(addrs) => (addrs.to_vec(), None),
                 Err(e) => (Vec::new(), Some(io::Error::from(e).to_string())),
             };
@@ -355,7 +355,7 @@ async fn accept_loop(control: Rc<Control>, listener: UnixListener) {
             }
             Err(e) => {
                 warn!(error = %e, "control accept failed");
-                if ssp_net::out_of_files(&e) {
+                if ssp_net::out_of_sockets(&e) {
                     control.tcp.make_room();
                 }
                 sleep(Duration::from_millis(100)).await;

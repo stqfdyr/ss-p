@@ -148,6 +148,8 @@ struct Flow<'a> {
     /// When bytes last came from the client or moved on, in the kernel's hands
     /// too, or a direction finished.
     activity: Cell<Instant>,
+    /// Told of each write, which the kernel may take a while to deliver.
+    wrote: Notify,
     half_closed: Notify,
 }
 
@@ -157,6 +159,7 @@ impl<'a> Flow<'a> {
             stats,
             conn,
             activity: Cell::new(Instant::now()),
+            wrote: Notify::new(),
             half_closed: Notify::new(),
         }
     }
@@ -170,14 +173,19 @@ impl<'a> Flow<'a> {
     fn up(&self, n: usize) {
         add(&self.stats.bytes_up, n);
         add(&self.conn.up, n);
-        self.activity.set(Instant::now());
+        self.written();
     }
 
     /// `n` bytes went to the client.
     fn down(&self, n: usize) {
         add(&self.stats.bytes_down, n);
         add(&self.conn.down, n);
+        self.written();
+    }
+
+    fn written(&self) {
         self.activity.set(Instant::now());
+        self.wrote.notify_one();
     }
 
     /// The end of one direction starts the half-close clock.
@@ -204,8 +212,8 @@ impl<'a> Flow<'a> {
     }
 
     /// Resolves once `limit` has passed without activity, any change in what
-    /// is `queued` included; never without a limit. What stalls with nothing
-    /// queued before gets the limit from when that shows, at most twice as long.
+    /// is `queued` included; never without a limit. A write that never ends, with
+    /// nothing queued before it, gets at most twice as long.
     async fn expiry(&self, limit: Option<Duration>, queued: &impl Fn() -> [usize; 2]) {
         let Some(limit) = limit else {
             return std::future::pending().await;
@@ -217,14 +225,14 @@ impl<'a> Flow<'a> {
             if now >= expires {
                 return;
             }
-            // With nothing queued only a write brings progress, and wakes it
-            // need not cost a connection that stays quiet.
-            let check = if before == [0; 2] {
-                limit
-            } else {
-                PROGRESS_CHECK.min(limit / 2)
-            };
-            sleep_until(expires.min(now + check)).await;
+            // With nothing queued there is nothing to look at until a write, so
+            // a quiet connection costs nothing.
+            let quiet = before == [0; 2];
+            let next = if quiet { limit } else { PROGRESS_CHECK };
+            tokio::select! {
+                () = sleep_until(expires.min(now + next)) => {}
+                () = self.wrote.notified(), if quiet => {}
+            }
             let after = queued();
             if after != before {
                 self.activity.set(Instant::now());
@@ -445,16 +453,21 @@ async fn connect(shared: &Rc<Relay>, live: &Live, target: &Target) -> io::Result
                     connected
                 }
             };
-            dial::dial_name(&live.resolver, &live.config, host, *port, connect).await
+            let lookup = async |family| shared.lookup(live, host, family).await;
+            dial::dial_name(&live.config, lookup, *port, connect).await
         }
     }
 }
 
 /// Connects to `addr`, a second time where descriptors ran out and a connection
 /// that has not authenticated makes way.
-async fn attempt(shared: Rc<Relay>, addr: SocketAddr, limit: Duration) -> io::Result<TcpStream> {
+pub(super) async fn attempt(
+    shared: Rc<Relay>,
+    addr: SocketAddr,
+    limit: Duration,
+) -> io::Result<TcpStream> {
     match dial::connect_one(addr, limit).await {
-        Err(e) if ssp_net::out_of_files(&e) && shared.make_room() => {
+        Err(e) if ssp_net::out_of_sockets(&e) && shared.make_room() => {
             // Its descriptor is free once its task has run.
             tokio::task::yield_now().await;
             dial::connect_one(addr, limit).await
@@ -657,6 +670,39 @@ mod tests {
             assert_eq!(started.elapsed(), Duration::from_secs(300));
         });
         assert!(looks.get() <= 2, "{} times", looks.get());
+    }
+
+    /// What was written while the clock slept drains before it would look again.
+    #[test]
+    fn the_limit_runs_from_when_the_last_byte_was_taken() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let tcp = TcpConfig {
+            idle_timeout: "60s".parse().unwrap(),
+            ..TcpConfig::default()
+        };
+        let (conn, stats) = (test_conn(), Stats::default());
+        runtime.block_on(async {
+            let started = Instant::now();
+            let flow = Flow::new(&stats, &conn);
+            // Written after 10 s, taken steadily until 58 s.
+            let queued = || match started.elapsed().as_secs() {
+                0..10 => [0; 2],
+                after => [58_usize.saturating_sub(usize::try_from(after).unwrap()), 0],
+            };
+            tokio::select! {
+                () = flow.idle(&tcp, queued) => {}
+                () = async {
+                    sleep_until(started + Duration::from_secs(10)).await;
+                    flow.down(48);
+                    std::future::pending::<()>().await;
+                } => {}
+            }
+            assert_eq!(started.elapsed().as_secs(), 118);
+        });
     }
 
     #[test]

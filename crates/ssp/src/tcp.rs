@@ -15,6 +15,7 @@ use ss2022::{
     Method, TAG_LEN,
     tcp::{RequestHead, request_fixed_len},
 };
+use ssp_dns::Family;
 use tokio::{
     io::AsyncReadExt as _,
     net::{TcpListener, TcpStream},
@@ -28,7 +29,7 @@ use self::{
     relay::{Accepted, ReadAhead, Upload, relay},
 };
 use crate::{
-    dns,
+    dns::{self, Addrs, LookupError},
     state::{Live, State},
     stats::{Counted, Reject, Rejection, add},
     target::{Target, unmap},
@@ -89,13 +90,36 @@ impl Relay {
         self.spare_files(1) || self.evict()
     }
 
-    /// Whether evicted connections still hold half of the descriptors kept for
-    /// others: they let go of theirs once their tasks have run.
-    fn is_short_until_evicted_leave(&self) -> bool {
+    /// Looks `name` up, a second time where descriptors ran out and a connection
+    /// that has not authenticated makes way.
+    pub(crate) async fn lookup(
+        &self,
+        live: &Live,
+        name: &str,
+        family: Family,
+    ) -> Result<Addrs, LookupError> {
+        match live.resolver.lookup(name, family).await {
+            Err(LookupError::NoSocket) if self.make_room() => {
+                // Its descriptor is free once its task has run.
+                tokio::task::yield_now().await;
+                live.resolver.lookup(name, family).await
+            }
+            result => result,
+        }
+    }
+
+    /// Evicted connections that still hold their descriptors: until their tasks
+    /// have run.
+    pub(crate) fn leaving(&self) -> usize {
         let stats = &self.state.stats;
         let staying = self.pending.len() + stats.tcp_relayed.get();
-        let leaving = stats.tcp_open.get().saturating_sub(staying);
+        stats.tcp_open.get().saturating_sub(staying)
+    }
+
+    /// Whether those evicted hold half of the descriptors kept for others.
+    fn is_short_until_evicted_leave(&self) -> bool {
         let left = self.files_left();
+        let leaving = self.leaving();
         leaving > 0 && 2 * leaving >= left - files_for_pending(left)
     }
 
@@ -153,7 +177,7 @@ pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
             Ok(accepted) => accepted,
             Err(e) => {
                 warn!(error = %e, "accept failed");
-                if ssp_net::out_of_files(&e) {
+                if ssp_net::out_of_sockets(&e) {
                     relay.make_room();
                 }
                 // Back off instead of spinning.
@@ -506,6 +530,65 @@ mod tests {
             accepted(&relay, 44).await;
             assert_eq!(relay.pending.len(), 30);
             assert_eq!(relay.state.stats.tcp_rejected.totals().get("limit"), 14);
+        });
+    }
+
+    #[test]
+    fn descriptors_are_counted_and_made_room_for() {
+        run(async || {
+            let (relay, addrs) = serve_on(1, 40).await;
+            let stats = &relay.state.stats;
+            let several = |count: &Rc<Cell<usize>>, n: usize| {
+                (0..n).map(|_| Counted::new(count)).collect::<Vec<_>>()
+            };
+            let mut users = several(&stats.tcp_open, 5);
+            users.extend(several(&stats.tcp_relayed, 5));
+            users.extend(several(&stats.tcp_more_attempts, 3));
+            users.extend(several(&stats.udp_sockets, 7));
+            assert_eq!(relay.files_left(), 20);
+
+            // Those kept for others are 10, of which evicted ones may hold 4.
+            assert!(!relay.is_short_until_evicted_leave());
+            let leaving = several(&stats.tcp_open, 4);
+            assert!(!relay.is_short_until_evicted_leave());
+            let one_more = several(&stats.tcp_open, 1);
+            assert_eq!(relay.leaving(), 5);
+            assert!(relay.is_short_until_evicted_leave());
+            drop((leaving, one_more));
+            // Even with none to spare, waiting for nobody is no use.
+            relay.open_files.set(0);
+            assert!(!relay.is_short_until_evicted_leave());
+            relay.open_files.set(40);
+
+            let mut quiet = Vec::new();
+            for _ in 0..3 {
+                quiet.push(TcpStream::connect(addrs[0]).await.unwrap());
+            }
+            accepted(&relay, 3).await;
+            // The count has room, so only one goes; and with none left, none.
+            assert!(!relay.spare_files(1));
+            for left in [2, 1, 0] {
+                assert!(relay.make_room());
+                assert_eq!(relay.pending.len(), left);
+            }
+            assert!(!relay.make_room());
+        });
+    }
+
+    /// Only for want of a descriptor does anyone make way for an attempt.
+    #[test]
+    fn a_refused_connection_evicts_nobody() {
+        run(async || {
+            let (relay, addrs) = serve_on(1, 40).await;
+            let _quiet = TcpStream::connect(addrs[0]).await.unwrap();
+            accepted(&relay, 1).await;
+            let closed = {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                listener.local_addr().unwrap()
+            };
+            let attempt = relay::attempt(Rc::clone(&relay), closed, Duration::from_secs(5));
+            assert!(attempt.await.is_err());
+            assert_eq!(relay.pending.len(), 1);
         });
     }
 

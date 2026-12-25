@@ -125,7 +125,10 @@ impl From<LookupError> for Unreached {
     fn from(e: LookupError) -> Self {
         match e {
             LookupError::NotFound => Self::NoAddress,
-            LookupError::Timeout | LookupError::Failed | LookupError::Busy => Self::Dns,
+            LookupError::Timeout
+            | LookupError::Failed
+            | LookupError::NoSocket
+            | LookupError::Busy => Self::Dns,
             LookupError::Forbidden => Self::Private,
         }
     }
@@ -527,6 +530,7 @@ mod tests {
             (LookupError::NotFound, Unreached::NoAddress),
             (LookupError::Timeout, Unreached::Dns),
             (LookupError::Failed, Unreached::Dns),
+            (LookupError::NoSocket, Unreached::Dns),
             (LookupError::Busy, Unreached::Dns),
             (LookupError::Forbidden, Unreached::Private),
         ];

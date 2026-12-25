@@ -1,10 +1,13 @@
 //! The top-level task: binding and serving the listeners, reloading, and
 //! shutting down.
 
-use std::{future::Future, io, net::SocketAddr, path::PathBuf, pin::pin, rc::Rc, time::Duration};
+use std::{
+    future::Future, io, net::SocketAddr, path::PathBuf, pin::pin, rc::Rc, sync::Arc, time::Duration,
+};
 
 use tokio::{
     net::{TcpListener, UdpSocket, UnixListener},
+    task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
 use tracing::{error, info, warn};
@@ -14,7 +17,7 @@ use crate::{
     control::{self, Control, Socket, SocketFile},
     dns::{self, Resolver},
     logging, notify,
-    reload::{RELOAD_TIMEOUT, ReloadError, Reloads},
+    reload::{MAX_HANGING, RELOAD_TIMEOUT, ReloadError, Reloads},
     state::{Live, State},
     task::AbortOnDrop,
     tcp, udp,
@@ -51,17 +54,6 @@ fn files_needed(config: &Config) -> usize {
         .saturating_mul(2)
         .saturating_add(sessions)
         .saturating_add(listeners + tcp::UNCOUNTED_FILES)
-}
-
-/// Warns where `limit` is less than `config` takes.
-fn check_open_files_limit(limit: usize, config: &Config) {
-    let needed = files_needed(config);
-    if limit < needed {
-        warn!(
-            limit,
-            needed, "the limit on open files is too low for the configured [limits]"
-        );
-    }
 }
 
 /// Descriptors open now, by the server itself if none came in yet.
@@ -155,8 +147,6 @@ impl Listeners {
         reloads: Reloads,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        let limit = self.limit;
-        check_open_files_limit(limit, &config);
         let own_files = own_files();
         let resolver = Rc::new(Resolver::new(&config.dns, dns::servers(&config.dns)?));
         let live = Rc::new(Live::new(config, resolver));
@@ -170,7 +160,9 @@ impl Listeners {
             state: Rc::clone(&state),
             slots: Vec::new(),
             socket: None,
-            limit,
+            limit: self.limit,
+            checked: None,
+            hanging: Arc::default(),
             own_files: 0,
         };
         for bound in self.bound {
@@ -186,6 +178,7 @@ impl Listeners {
         }
         running.own_files = own_files.saturating_sub(running.listeners());
         running.share_out_files();
+        running.check_open_files_limit();
         let _stats = AbortOnDrop(tokio::task::spawn_local(async move {
             state.stats.log_lines().await;
         }));
@@ -227,6 +220,11 @@ struct Running {
     socket: Option<Socket>,
     /// The limit on open files, as last read.
     limit: usize,
+    /// The limit, and what the configuration took, when last compared.
+    checked: Option<(usize, usize)>,
+    /// Held by each thread that reads or binds a file for a reload, one given
+    /// up on included.
+    hanging: Arc<()>,
     /// Descriptors the server holds besides its listeners.
     own_files: usize,
 }
@@ -277,9 +275,23 @@ impl Running {
             if let Err(e) = &result {
                 error!(error = %e, "reload failed, keeping the running configuration");
             }
+            self.check_open_files_limit();
             self.control.reloaded(&result);
             notify::ready();
             let _ = reply.send(result);
+        }
+    }
+
+    /// Warns where the limit on open files is less than the configuration takes,
+    /// once until either changes.
+    fn check_open_files_limit(&mut self) {
+        let (limit, needed) = (self.limit, files_needed(&self.state.live().config));
+        let known = self.checked.replace((limit, needed)) == Some((limit, needed));
+        if limit < needed && !known {
+            warn!(
+                limit,
+                needed, "the limit on open files is too low for the configured [limits]"
+            );
         }
     }
 
@@ -292,10 +304,11 @@ impl Running {
             return;
         }
         self.limit = limit;
-        check_open_files_limit(limit, &self.state.live().config);
         self.share_out_files();
-        // Theirs are free once their tasks have run.
-        tokio::task::yield_now().await;
+        // Each turn ends one at least; more may be evicted meanwhile.
+        for _ in 0..self.tcp.leaving() {
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Leaves connections and UDP sessions the descriptors that the server does
@@ -320,14 +333,30 @@ impl Running {
             .source
             .clone()
             .ok_or(ReloadError::NoFile)?;
+        if Arc::strong_count(&self.hanging) > MAX_HANGING {
+            return Err(ReloadError::Hanging);
+        }
         self.update_open_files_limit().await;
         let prepared = timeout(RELOAD_TIMEOUT, async {
-            let config = tokio::task::spawn_blocking(move || Config::load(&path)).await??;
+            let config = self.off_thread(move || Config::load(&path)).await??;
             Ok::<_, ReloadError>(self.prepare(config).await?)
         });
         let ready = prepared.await.map_err(|_| ReloadError::TimedOut)??;
         self.commit(ready);
         Ok(())
+    }
+
+    /// Runs `f`, which may hang, off the runtime thread.
+    fn off_thread<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> JoinHandle<T> {
+        let hanging = Arc::clone(&self.hanging);
+        tokio::task::spawn_blocking(move || {
+            let result = f();
+            drop(hanging);
+            result
+        })
     }
 
     async fn prepare(&self, config: Config) -> io::Result<Prepared> {
@@ -353,8 +382,7 @@ impl Running {
             Some(path) => {
                 let path = path.clone();
                 // Off the runtime thread too: it may wait for a lock.
-                let bind = move || control::bind(&path);
-                let (file, listener) = tokio::task::spawn_blocking(bind).await??;
+                let (file, listener) = self.off_thread(move || control::bind(&path)).await??;
                 ControlChange::Open(file, UnixListener::from_std(listener)?)
             }
         };
@@ -419,9 +447,6 @@ impl Running {
         logging::apply(&config.log);
 
         let old = self.state.live();
-        if files_needed(&old.config) != files_needed(&config) {
-            check_open_files_limit(self.limit, &config);
-        }
         let resolver = if old.config.dns == config.dns && *old.resolver.servers() == *servers {
             Rc::clone(&old.resolver)
         } else {
@@ -558,6 +583,8 @@ mod tests {
                 slots,
                 socket: None,
                 limit: usize::MAX,
+                checked: None,
+                hanging: Arc::default(),
                 own_files: 0,
             };
             // The same as before: nothing to set.

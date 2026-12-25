@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::{
     config::Strategy,
-    dns::LookupError,
+    dns::{Addrs, LookupError},
     outbound,
     state::Live,
     stats::Unreached,
@@ -86,13 +86,13 @@ pub(super) fn route_ip(live: &Live, addr: SocketAddr, dual_stack: bool) -> Resul
     Ok(Route::new(live, addr))
 }
 
-/// The route to a domain's first usable address, family by family in the
+/// The route to the first usable address `lookup` finds, family by family in the
 /// order `dns.strategy` gives. Hosts often have IPv6 without a route to the
 /// internet, and nothing but the route tells: UDP has no connection attempt
 /// that fails.
 pub(super) async fn route_domain(
     live: &Live,
-    host: &str,
+    lookup: impl AsyncFn(Family) -> Result<Addrs, LookupError>,
     port: u16,
     dual_stack: bool,
 ) -> Result<Route, Passed> {
@@ -102,7 +102,7 @@ pub(super) async fn route_domain(
         return Err(passed);
     };
     for family in [Some(first), second].into_iter().flatten() {
-        match live.resolver.lookup(host, family).await {
+        match lookup(family).await {
             Ok(addrs) => {
                 for &ip in addrs.iter() {
                     let addr = SocketAddr::new(ip, port);
@@ -485,7 +485,12 @@ mod tests {
             tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap()
-                .block_on(route_domain(live, host, 9, true))
+                .block_on(route_domain(
+                    live,
+                    async |family| live.resolver.lookup(host, family).await,
+                    9,
+                    true,
+                ))
                 .map(|route| route.addr.to_string())
                 .map_err(|passed| (passed.why(), passed.transient()))
         };

@@ -50,6 +50,9 @@ pub(crate) enum LookupError {
     /// Every server failed (SERVFAIL, REFUSED, unreachable, malformed).
     #[error("dns failed")]
     Failed,
+    /// There was no socket to ask with.
+    #[error("no socket left for dns")]
+    NoSocket,
     /// Too many lookups in flight.
     #[error("too many dns lookups")]
     Busy,
@@ -62,7 +65,10 @@ impl LookupError {
     /// Whether the answer is only unknown for now, so that asking again may
     /// find the name.
     pub(crate) const fn is_transient(self) -> bool {
-        matches!(self, Self::Timeout | Self::Failed | Self::Busy)
+        matches!(
+            self,
+            Self::Timeout | Self::Failed | Self::NoSocket | Self::Busy
+        )
     }
 
     /// Of the errors of a name's two families, the one to report: a refused
@@ -72,7 +78,7 @@ impl LookupError {
     pub(crate) fn more_telling(self, other: Self) -> Self {
         let rank = |e| match e {
             Self::NotFound => 0,
-            Self::Timeout | Self::Failed | Self::Busy => 1,
+            Self::Timeout | Self::Failed | Self::NoSocket | Self::Busy => 1,
             Self::Forbidden => 2,
         };
         if rank(other) > rank(self) {
@@ -88,7 +94,7 @@ impl From<LookupError> for io::Error {
         let kind = match e {
             LookupError::NotFound => io::ErrorKind::NotFound,
             LookupError::Timeout => io::ErrorKind::TimedOut,
-            LookupError::Failed => io::ErrorKind::Other,
+            LookupError::Failed | LookupError::NoSocket => io::ErrorKind::Other,
             LookupError::Busy => io::ErrorKind::ResourceBusy,
             LookupError::Forbidden => io::ErrorKind::PermissionDenied,
         };
@@ -238,7 +244,7 @@ impl Resolver {
             family,
         };
         let deadline = Instant::now() + self.timeout;
-        let mut timed_out = false;
+        let (mut timed_out, mut no_socket) = (false, false);
         for &server in self
             .servers
             .iter()
@@ -252,11 +258,16 @@ impl Resolver {
             let attempt = deadline.min(now + ATTEMPT_TIMEOUT);
             match timeout_at(attempt, query.ask(server)).await {
                 Ok(Ok(answer)) => return Ok(answer),
-                Ok(Err(e)) => debug!(%server, error = %e, "dns attempt"),
+                Ok(Err(e)) => {
+                    no_socket |= ssp_net::out_of_sockets(&e);
+                    debug!(%server, error = %e, "dns attempt");
+                }
                 Err(_) => timed_out = true,
             }
         }
-        Err(if timed_out {
+        Err(if no_socket {
+            LookupError::NoSocket
+        } else if timed_out {
             LookupError::Timeout
         } else {
             LookupError::Failed

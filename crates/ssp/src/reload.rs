@@ -13,6 +13,9 @@ use crate::config::ConfigError;
 /// for good, and would keep every later reload waiting.
 pub(crate) const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How many reloads may hang with a thread each, before others are refused.
+pub(crate) const MAX_HANGING: usize = 4;
+
 /// Why a reload changed nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum ReloadError {
@@ -29,6 +32,8 @@ pub enum ReloadError {
     Prepare(#[from] io::Error),
     #[error("took longer than {} s: is the configuration file on a disk that does not answer?", RELOAD_TIMEOUT.as_secs())]
     TimedOut,
+    #[error("{MAX_HANGING} earlier ones still wait for a disk that does not answer")]
+    Hanging,
     #[error("server is not running")]
     Stopped,
 }

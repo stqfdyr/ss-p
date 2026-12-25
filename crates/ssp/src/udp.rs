@@ -480,7 +480,7 @@ impl Session {
     ) -> io::Result<Outbound> {
         let any = if relay.dual_stack { ANY_V6 } else { ANY_V4 };
         let socket = ssp_net::udp_socket(any).inspect_err(|e| {
-            if ssp_net::out_of_files(e) {
+            if ssp_net::out_of_sockets(e) {
                 // For the client's next datagram.
                 relay.tcp.make_room();
             }
@@ -789,7 +789,9 @@ fn no_room(
 /// ended meanwhile is gone and sends nothing more.
 async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) {
     let (host, port) = (&pending.host, pending.port);
-    let routed = route_domain(&relay.state.live(), host, port, relay.dual_stack).await;
+    let live = relay.state.live();
+    let lookup = async |family| relay.tcp.lookup(&live, host, family).await;
+    let routed = route_domain(&live, lookup, port, relay.dual_stack).await;
     let Some(session) = session.upgrade() else {
         return;
     };

@@ -204,10 +204,15 @@ pub fn raise_open_files_limit() -> io::Result<()> {
     Ok(())
 }
 
-/// Whether `e` says that no descriptor was left, to the process or the system.
+/// Whether `e` says that there was no descriptor left, to the process or the
+/// system, or no memory for a socket: closing others helps.
 #[must_use]
-pub fn out_of_files(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+pub fn out_of_sockets(e: &io::Error) -> bool {
+    let code = e.raw_os_error();
+    matches!(
+        code,
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
 }
 
 fn open_files_limits() -> io::Result<libc::rlimit> {

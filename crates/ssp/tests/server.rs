@@ -1915,23 +1915,33 @@ fn a_reload_that_hangs_gives_way_to_the_next() {
         std::fs::remove_file(&file).unwrap();
         let made = std::process::Command::new("mkfifo").arg(&file).status();
         assert!(made.unwrap().success());
-        let hanging = tokio::task::spawn_local({
-            let reloader = server.reloader.clone();
-            async move { reloader.reload().await.map_err(|e| e.to_string()) }
-        });
-        // The clock does not run by itself while the file is being read.
-        for _ in 0..11 {
-            tokio::task::yield_now().await;
-            tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            let hanging = tokio::task::spawn_local({
+                let reloader = server.reloader.clone();
+                async move { reloader.reload().await.map_err(|e| e.to_string()) }
+            });
+            // The clock does not run by itself while the file is being read.
+            for _ in 0..11 {
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            let ended = hanging.await.unwrap().unwrap_err();
+            assert!(ended.contains("took longer than 10 s"), "{ended}");
         }
-        let ended = hanging.await.unwrap().unwrap_err();
-        assert!(ended.contains("took longer than 10 s"), "{ended}");
+        // Each has a thread of its own, so there is an end to it.
+        let refused = server.reloader.reload().await.unwrap_err().to_string();
+        assert!(refused.contains("4 earlier ones still wait"), "{refused}");
 
-        // Lets the reader go, for which the runtime would wait at the end.
-        drop(std::fs::File::options().write(true).open(&file).unwrap());
+        // Lets the readers go, for which the runtime would wait at the end, those
+        // that have yet to open the file too.
+        let writer = std::fs::File::options().write(true).open(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
+        drop(writer);
         let config = config_with(&["127.0.0.1:0"], dns, OPEN);
-        server.reload(&config).await.unwrap();
+        while let Err(e) = server.reload(&config).await {
+            assert!(e.contains("earlier ones"), "{e}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     });
 }
 
