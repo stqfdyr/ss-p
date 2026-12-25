@@ -1601,6 +1601,7 @@ async fn status_after_failed_lookup(control_socket: &Path) -> Status {
 /// binary.
 #[test]
 fn udp_records_say_why_a_session_ended() {
+    // Access records are at debug here: only the binary turns them on.
     let (written, _default) = Captured::start(Level::DEBUG);
     run_paused(async || {
         let echo = udp_echo().await;

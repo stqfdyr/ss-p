@@ -7,7 +7,8 @@ use std::{
 
 use tracing::{
     Dispatch, Level,
-    subscriber::{DefaultGuard, NoSubscriber, set_default},
+    level_filters::LevelFilter,
+    subscriber::{DefaultGuard, set_default},
 };
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -22,8 +23,12 @@ impl Captured {
         // tracing caches for the whole process whether an event is wanted.
         // While one subscriber is all there is, it asks the thread that gets
         // to the event first, maybe another test's, which wants none; with a
-        // second one it asks every subscriber.
-        static SECOND: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(NoSubscriber::new()));
+        // second one it asks every subscriber. This one keeps the level at off,
+        // so that no event gets as far as asking while it is the only one.
+        static SECOND: LazyLock<Dispatch> = LazyLock::new(|| {
+            let off = tracing_subscriber::fmt().with_max_level(LevelFilter::OFF);
+            Dispatch::new(off.finish())
+        });
         LazyLock::force(&SECOND);
         let captured = Self::default();
         let subscriber = tracing_subscriber::fmt()
