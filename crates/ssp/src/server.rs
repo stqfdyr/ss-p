@@ -11,7 +11,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     config::{self, Config},
-    control::{self, Control, Socket},
+    control::{self, Control, Socket, SocketFile},
     dns::{self, Resolver},
     logging, notify,
     reload::{ReloadError, Reloads},
@@ -27,7 +27,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct Listeners {
     bound: Vec<Bound>,
-    control: Option<(PathBuf, std::os::unix::net::UnixListener)>,
+    control: Option<(SocketFile, std::os::unix::net::UnixListener)>,
 }
 
 #[derive(Debug)]
@@ -64,11 +64,7 @@ impl Listeners {
                 })
             })
             .collect::<io::Result<_>>()?;
-        let control = config
-            .control
-            .as_ref()
-            .map(|path| control::bind(path).map(|l| (path.clone(), l)))
-            .transpose()?;
+        let control = config.control.as_deref().map(control::bind).transpose()?;
         Ok(Self { bound, control })
     }
 
@@ -123,8 +119,8 @@ impl Listeners {
                 running.open_udp(bound.addr, Rc::new(udp));
             }
         }
-        if let Some((path, listener)) = self.control {
-            running.open_socket(path, UnixListener::from_std(listener)?);
+        if let Some((file, listener)) = self.control {
+            running.open_socket(file, UnixListener::from_std(listener)?);
         }
         let _stats = AbortOnDrop(tokio::task::spawn_local(async move {
             state.stats.log_lines().await;
@@ -201,15 +197,16 @@ impl Running {
         }
     }
 
-    fn open_socket(&mut self, path: PathBuf, listener: UnixListener) {
-        self.socket = Some(Socket::serve(&self.control, path, listener));
+    fn open_socket(&mut self, file: SocketFile, listener: UnixListener) {
+        self.socket = Some(Socket::serve(&self.control, file, listener));
     }
 
     /// Loads the file the running configuration came from, off the runtime
-    /// thread, and applies it. Everything that can fail (the file, DNS
-    /// servers, binding new addresses and the control socket) happens before
-    /// anything changes. Closing a listen address leaves its accepted TCP
-    /// connections open; its UDP sessions end.
+    /// thread, and applies it. Everything that can fail happens before anything
+    /// changes: the file, DNS servers, binding new addresses and the control
+    /// socket, and last `fast_open` on the open listeners, set back when one
+    /// refuses it. Closing a listen address leaves its accepted TCP connections
+    /// open; its UDP sessions end.
     async fn reload(&mut self) -> Result<(), ReloadError> {
         let path = self
             .state
@@ -219,12 +216,12 @@ impl Running {
             .clone()
             .ok_or(ReloadError::NoFile)?;
         let config = tokio::task::spawn_blocking(move || Config::load(&path)).await??;
-        let ready = self.prepare(config)?;
+        let ready = self.prepare(config).await?;
         self.commit(ready);
         Ok(())
     }
 
-    fn prepare(&self, config: Config) -> io::Result<Prepared> {
+    async fn prepare(&self, config: Config) -> io::Result<Prepared> {
         let servers = dns::servers(&config.dns)?;
         let mut tcp = Vec::new();
         let mut udp = Vec::new();
@@ -239,15 +236,21 @@ impl Running {
                 udp.push((addr, Rc::new(UdpSocket::from_std(bind_udp(addr)?)?)));
             }
         }
-        let current = self.socket.as_ref().map(Socket::path);
         let control = match &config.control {
             None => ControlChange::Close,
-            Some(path) if Some(path.as_path()) == current => ControlChange::Keep,
+            Some(path) if self.socket.as_ref().is_some_and(|s| s.file.is_at(path)) => {
+                ControlChange::Keep(path.clone())
+            }
             Some(path) => {
-                let listener = control::bind(path)?;
-                ControlChange::Open(path.clone(), UnixListener::from_std(listener)?)
+                let path = path.clone();
+                // Off the runtime thread too: it may wait for a lock.
+                let bind = move || control::bind(&path);
+                let (file, listener) = tokio::task::spawn_blocking(bind).await??;
+                ControlChange::Open(file, UnixListener::from_std(listener)?)
             }
         };
+        // Last: it changes what is in use, and nothing after it can fail.
+        self.set_fast_open(&config)?;
         Ok(Prepared {
             config,
             servers,
@@ -255,6 +258,22 @@ impl Running {
             udp,
             control,
         })
+    }
+
+    /// Sets the Fast Open queue of the open listeners that stay open: of all of
+    /// them, or on an error of none.
+    fn set_fast_open(&self, config: &Config) -> io::Result<()> {
+        let (old, new) = (self.state.live().config.tcp.fast_open, config.tcp.fast_open);
+        if new == old {
+            return Ok(());
+        }
+        let staying = self
+            .slots
+            .iter()
+            .filter(|s| config.listen.contains(&s.addr));
+        let (addrs, listeners): (Vec<_>, Vec<_>) = staying.map(|s| (s.addr, &*s.tcp)).unzip();
+        ssp_net::change_fast_open(&listeners, old, new)
+            .map_err(|(at, e)| io::Error::new(e.kind(), format!("fast_open on {}: {e}", addrs[at])))
     }
 
     /// Refuses a new address that clashes with one this reload closes, which
@@ -296,13 +315,6 @@ impl Running {
         } else {
             Rc::new(Resolver::new(&config.dns, servers))
         };
-        if old.config.tcp.fast_open != config.tcp.fast_open {
-            for slot in &self.slots {
-                if let Err(e) = ssp_net::set_fast_open(&*slot.tcp, config.tcp.fast_open) {
-                    warn!(listen = %slot.addr, error = %e, "fast_open unchanged on this listener");
-                }
-            }
-        }
         if old.config.psk.as_bytes() != config.psk.as_bytes() {
             info!("psk changed: clients still on the old key are refused");
         }
@@ -324,9 +336,13 @@ impl Running {
             self.open_udp(addr, socket);
         }
         match control {
-            ControlChange::Open(path, listener) => self.open_socket(path, listener),
+            ControlChange::Open(file, listener) => self.open_socket(file, listener),
             ControlChange::Close => self.socket = None,
-            ControlChange::Keep => {}
+            ControlChange::Keep(path) => {
+                if let Some(socket) = &mut self.socket {
+                    socket.file.respell(path);
+                }
+            }
         }
         info!(
             listen = ?live.config.listen,
@@ -368,19 +384,17 @@ struct Prepared {
 }
 
 enum ControlChange {
-    Keep,
+    Keep(PathBuf),
     Close,
-    Open(PathBuf, UnixListener),
+    Open(SocketFile, UnixListener),
 }
 
 #[cfg(test)]
 mod tests {
     use std::{os::fd::OwnedFd, path::Path};
 
-    use tracing::Level;
-
     use super::*;
-    use crate::{captured::Captured, reload, scratch::Scratch};
+    use crate::{reload, scratch::Scratch};
 
     /// Writes a configuration with this `fast_open` to `file`.
     fn configure(file: &Path, fast_open: u32) {
@@ -392,13 +406,10 @@ mod tests {
         std::fs::write(file, text).unwrap();
     }
 
-    /// The kernel's queue length cannot be read here, so the listener is a
-    /// Unix socket, which refuses the option: each attempt logs a warning.
+    /// The second listener is a Unix socket, which refuses the option.
     #[test]
-    fn a_reload_sets_fast_open_on_open_listeners_when_it_changes() {
+    fn a_reload_that_cannot_set_fast_open_changes_nothing() {
         let dir = Scratch::new("fast-open");
-        let (log, _default) = Captured::start(Level::WARN);
-        let attempts = || log.lines("fast_open unchanged").len();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -414,25 +425,35 @@ mod tests {
             let (reloader, _reloads) = reload::reloader();
             let unix = std::os::unix::net::UnixListener::bind(dir.join("listener")).unwrap();
             unix.set_nonblocking(true).unwrap();
-            let listener = std::net::TcpListener::from(OwnedFd::from(unix));
+            let slot = |listener| Slot {
+                addr,
+                tcp: Rc::new(TcpListener::from_std(listener).unwrap()),
+                _accept: AbortOnDrop(tokio::task::spawn_local(async {})),
+                udp: None,
+            };
+            let slots = vec![
+                slot(bind_tcp("127.0.0.1:0".parse().unwrap(), 16).unwrap()),
+                slot(std::net::TcpListener::from(OwnedFd::from(unix))),
+            ];
             let mut running = Running {
                 tcp: Rc::new(tcp::Relay::new(Rc::clone(&state))),
                 udp: Rc::new(udp::Relay::new(Rc::clone(&state))),
                 control: Rc::new(Control::new(Rc::clone(&state), reloader)),
                 state,
-                slots: vec![Slot {
-                    addr,
-                    tcp: Rc::new(TcpListener::from_std(listener).unwrap()),
-                    _accept: AbortOnDrop(tokio::task::spawn_local(async {})),
-                    udp: None,
-                }],
+                slots,
                 socket: None,
             };
+            // The same as before: nothing to set.
             running.reload().await.unwrap();
-            assert_eq!(attempts(), 0);
             configure(&file, 8);
-            running.reload().await.unwrap();
-            assert_eq!(attempts(), 1);
+            // Nor is the new control socket left behind.
+            let control = "[control]\nsocket = \"control.sock\"\n";
+            let text = std::fs::read_to_string(&file).unwrap() + control;
+            std::fs::write(&file, text).unwrap();
+            let e = running.reload().await.unwrap_err();
+            assert!(e.to_string().contains("fast_open on 127.0.0.1:8388"), "{e}");
+            assert_eq!(running.state.live().config.tcp.fast_open, 16);
+            assert!(!dir.join("control.sock").exists());
         });
     }
 }

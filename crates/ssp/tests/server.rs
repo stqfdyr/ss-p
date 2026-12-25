@@ -2072,6 +2072,48 @@ fn control_socket_reports_status_and_reloads_from_disk() {
     });
 }
 
+#[test]
+fn a_control_socket_whose_file_is_gone_is_bound_again_by_a_reload() {
+    run(async || {
+        let text = config_with(&["127.0.0.1:0"], NO_DNS.parse().unwrap(), CONTROL);
+        let server = start_config(&text);
+        let socket = server.dir.join("control.sock");
+        std::fs::remove_file(&socket).unwrap();
+        server.reloader.reload().await.unwrap();
+        control::<Status>(&socket, Request::Status).await.unwrap();
+        // One that another process serves by now is left alone.
+        std::fs::remove_file(&socket).unwrap();
+        let _other = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let error = server.reloader.reload().await.unwrap_err();
+        assert!(error.to_string().contains("another process"), "{error}");
+        drop(server.stop);
+        server.served.await.unwrap();
+        assert!(socket.exists());
+    });
+}
+
+/// It is this server's own, not another's, and goes by the new path from then
+/// on.
+#[test]
+fn a_reload_keeps_the_control_socket_under_another_path_to_it() {
+    run(async || {
+        let without = config_with(&["127.0.0.1:0"], NO_DNS.parse().unwrap(), "");
+        let text = config_with(&["127.0.0.1:0"], NO_DNS.parse().unwrap(), CONTROL);
+        let server = start_config(&without);
+        let alias = server.dir.join("alias");
+        std::os::unix::fs::symlink(&*server.dir, &alias).unwrap();
+        let by_alias = text.replace("control.sock", "alias/control.sock");
+        server.reload(&by_alias).await.unwrap();
+        server.reload(&text).await.unwrap();
+        let socket = server.dir.join("control.sock");
+        control::<Status>(&socket, Request::Status).await.unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        drop(server.stop);
+        server.served.await.unwrap();
+        assert!(!socket.exists());
+    });
+}
+
 /// The system's TCP congestion control; loopback has no route `congctl`.
 fn default_congestion() -> String {
     std::fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control")

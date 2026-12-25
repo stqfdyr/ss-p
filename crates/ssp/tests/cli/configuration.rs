@@ -21,8 +21,84 @@ fn check_accepts_valid_files_and_rejects_invalid_ones() {
     assert_eq!(stdout(&ssp(&["check", "-c", path])), "ok\n");
     assert_eq!(
         json(&ssp(&["check", "-c", path, "--json"])),
-        serde_json::json!({})
+        serde_json::json!({"warnings": []})
     );
+    // What is where the control socket goes: a socket, a file, and a file
+    // for its directory.
+    let socket = dir.join("control.sock");
+    let text = |name: &str| config(8388, "info", "").replace("control.sock", name);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert_eq!(stdout(&ssp(&["check", "-c", path])), "ok\n");
+    drop(listener);
+    fs::write(&file, text("config.toml")).unwrap();
+    assert_eq!(
+        stdout(&ssp(&["check", "-c", path])),
+        "warning: control.socket: something that is not a socket is there\nok\n"
+    );
+    fs::write(&file, text("config.toml/sock")).unwrap();
+    assert_eq!(
+        json(&ssp(&["check", "-c", path, "--json"]))["warnings"],
+        serde_json::json!(["control.socket: Not a directory (os error 20)"])
+    );
+    assert_eq!(
+        stdout(&ssp(&["config", "set", "log.level", "warn", "-c", path])),
+        "warning: control.socket: Not a directory (os error 20)\nlog.level = \"warn\"\n"
+    );
+    // A directory that never resolves, and one that is not there yet.
+    std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+    for (socket, warnings) in [
+        (
+            "loop/sock",
+            serde_json::json!(["control.socket: Too many levels of symbolic links (os error 40)"]),
+        ),
+        ("missing/sock", serde_json::json!([])),
+    ] {
+        fs::write(&file, text(socket)).unwrap();
+        assert_eq!(
+            json(&ssp(&["check", "-c", path, "--json"]))["warnings"],
+            warnings
+        );
+    }
+    // Short enough as written, not with the directory it is in.
+    let name = "s".repeat(107);
+    let len = dir.join(&name).as_os_str().len();
+    fs::write(&file, text(&name)).unwrap();
+    assert_eq!(
+        json(&ssp(&["check", "-c", path, "--json"]))["warnings"],
+        serde_json::json!([format!(
+            "control.socket: {len} bytes with its directory, over the 107 a socket path may have"
+        )])
+    );
+    // However the file is named.
+    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["check", "-c", "config.toml"])
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert!(stdout(&out).contains("a socket path may have, if the configuration is named by its"));
+    // Counted as it is bound, `.` included.
+    let name = "s".repeat(106 - dir.as_os_str().len());
+    for (name, warned) in [(name.clone(), false), (format!("./{name}"), true)] {
+        fs::write(&file, text(&name)).unwrap();
+        let out = stdout(&ssp(&["check", "-c", path]));
+        assert_eq!(out.contains("109 bytes"), warned, "{out}");
+        assert_eq!(out == "ok\n", !warned, "{out}");
+    }
+    // journald reads a line's priority from its prefix.
+    let (journal, stream) = log_file(&dir);
+    let status = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["check", "-c", path])
+        .env("JOURNAL_STREAM", stream)
+        .stdout(fs::File::create(&journal).unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let logged = read(&journal);
+    assert!(
+        logged.starts_with("<4>warning: control.socket: 109 bytes"),
+        "{logged}"
+    );
+    fs::write(&file, text("control.sock")).unwrap();
     // The default path, from the environment.
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
         .arg("check")

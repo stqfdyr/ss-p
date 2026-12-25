@@ -19,8 +19,8 @@ pub enum ReloadError {
     /// The task reading the file ended early.
     #[error(transparent)]
     Read(#[from] JoinError),
-    /// No DNS server is known, or an address or the control socket could
-    /// not be bound.
+    /// No DNS server is known, an address or the control socket could not be
+    /// bound, or an open listener refused the new `fast_open`.
     #[error(transparent)]
     Prepare(#[from] io::Error),
     #[error("server is not running")]
@@ -67,8 +67,8 @@ impl Reloader {
     /// sessions carry on.
     ///
     /// # Errors
-    /// The file is invalid, a new listen address could not be bound, no DNS
-    /// server is known, or the server is not running.
+    /// The file is invalid, the server could not switch to it
+    /// ([`ReloadError::Prepare`]), or the server is not running.
     pub async fn reload(&self) -> Result<(), ReloadError> {
         let (tx, rx) = oneshot::channel();
         self.0.send(tx).map_err(|_| ReloadError::Stopped)?;

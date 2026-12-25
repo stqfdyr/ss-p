@@ -8,13 +8,18 @@
 )]
 
 use std::{
+    fs::{File, Permissions},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
-    os::fd::{AsFd, AsRawFd},
+    os::{
+        fd::{AsFd, AsRawFd, OwnedFd},
+        unix::{fs::PermissionsExt as _, net::UnixListener},
+    },
+    path::Path,
     time::Duration,
 };
 
-use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, TcpKeepalive, Type};
 
 /// Listen backlog; the kernel caps it at `net.core.somaxconn`.
 const BACKLOG: i32 = 1024;
@@ -59,12 +64,29 @@ pub fn tcp_listener(addr: SocketAddr, fast_open: u32) -> io::Result<TcpListener>
     Ok(socket.into())
 }
 
-/// Sets the TCP Fast Open queue of a listener; Linux accepts this before
-/// `listen` and on a listening socket alike. 0 turns TFO off for new SYNs.
+/// Changes the TCP Fast Open queue of open listeners from `old` to `new`: of
+/// all of them, or on an error of none. 0 turns TFO off for new SYNs.
 ///
 /// # Errors
-/// The setsockopt call failed.
-pub fn set_fast_open(socket: &impl AsFd, queue: u32) -> io::Result<()> {
+/// Which listener refused it, and why.
+pub fn change_fast_open(
+    listeners: &[impl AsFd],
+    old: u32,
+    new: u32,
+) -> Result<(), (usize, io::Error)> {
+    for (at, listener) in listeners.iter().enumerate() {
+        if let Err(e) = set_fast_open(listener, new) {
+            for changed in &listeners[..at] {
+                let _ = set_fast_open(changed, old);
+            }
+            return Err((at, e));
+        }
+    }
+    Ok(())
+}
+
+/// Linux accepts this before `listen` and on a listening socket alike.
+fn set_fast_open(socket: &impl AsFd, queue: u32) -> io::Result<()> {
     let value = libc::c_int::try_from(queue).unwrap_or(libc::c_int::MAX);
     // SAFETY: the fd is borrowed open for the duration of the call; the option
     // value is a c_int on the stack and the length passed matches its size.
@@ -268,6 +290,40 @@ pub fn tcp_congestion(stream: &impl AsFd) -> io::Result<Congestion> {
     Ok(Congestion(name))
 }
 
+/// Binds a Unix listener at `path`, whose file only its owner can open from
+/// the moment it is there: the kernel makes it with the socket's own mode,
+/// which the umask can only narrow.
+///
+/// # Errors
+/// The path is taken or too long, or its directory cannot be written.
+pub fn unix_listener(path: &Path) -> io::Result<UnixListener> {
+    let addr = SockAddr::unix(path)?;
+    let socket = Socket::new(Domain::UNIX, Type::STREAM.nonblocking(), None)?;
+    File::from(OwnedFd::from(socket.try_clone()?))
+        .set_permissions(Permissions::from_mode(0o600))?;
+    socket.bind(&addr)?;
+    socket.listen(BACKLOG)?;
+    Ok(socket.into())
+}
+
+/// Whether a process serves the Unix stream socket at `path`, also one too
+/// far behind to accept: it is not waited for.
+///
+/// # Errors
+/// Something else is at `path`, or nothing, or this user may not connect.
+pub fn unix_served(path: &Path) -> io::Result<bool> {
+    let socket = Socket::new(Domain::UNIX, Type::STREAM.nonblocking(), None)?;
+    match socket.connect(&SockAddr::unix(path)?) {
+        Ok(()) => Ok(true),
+        // Its backlog is full.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
+        // Only this says that nobody does: connecting to a live datagram
+        // socket, or without permission, fails otherwise.
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Makes the next close send RST instead of FIN, whatever is left unread
 /// (SIP022 3.1.4, strategy 1).
 ///
@@ -290,6 +346,38 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn a_unix_listener_is_its_owners_alone() {
+        let path = std::env::temp_dir().join(format!("ssp-net-unix-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = unix_listener(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        let taken = unix_listener(&path).unwrap_err();
+        let connected = std::os::unix::net::UnixStream::connect(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(taken.kind(), io::ErrorKind::AddrInUse);
+        assert!(connected.is_ok() && listener.accept().is_ok());
+    }
+
+    #[test]
+    fn a_unix_socket_is_served_until_its_listener_goes() {
+        let path = std::env::temp_dir().join(format!("ssp-net-served-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let missing = unix_served(&path);
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+        // A backlog of 0 still holds one, so the second finds it full.
+        listener.listen(0).unwrap();
+        let served = [unix_served(&path), unix_served(&path)];
+        drop(listener);
+        let left_behind = unix_served(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(served.map(Result::unwrap), [true, true]);
+        assert!(!left_behind.unwrap());
+    }
 
     #[test]
     fn the_clock_state_is_readable() {
@@ -357,6 +445,21 @@ mod tests {
         // Outbound sockets stay dual-stack.
         let out = udp_socket("[::]:0".parse().unwrap()).unwrap();
         assert!(!SockRef::from(&out).only_v6().unwrap());
+    }
+
+    /// The last one, a Unix socket, refuses the option.
+    #[test]
+    fn a_refused_fast_open_is_set_back_on_the_others() {
+        let tcp = || OwnedFd::from(tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap());
+        let unix = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        let mut listeners = vec![tcp(), tcp(), unix.into()];
+        let (at, _) = change_fast_open(&listeners, 16, 8).unwrap_err();
+        assert_eq!(at, 2);
+        listeners.pop();
+        let queues = |of: &[OwnedFd]| of.iter().map(fast_open_queue).collect::<Vec<_>>();
+        assert_eq!(queues(&listeners), [16, 16]);
+        change_fast_open(&listeners, 16, 8).unwrap();
+        assert_eq!(queues(&listeners), [8, 8]);
     }
 
     #[test]

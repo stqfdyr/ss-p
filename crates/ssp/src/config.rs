@@ -534,7 +534,7 @@ struct RawControl {
 }
 
 /// Longest path of a Unix socket on Linux: `sun_path` less its final NUL.
-const MAX_SOCKET_PATH: usize = 107;
+pub const MAX_SOCKET_PATH: usize = 107;
 
 impl RawControl {
     /// Judges the path as written: how long a relative one ends up depends on

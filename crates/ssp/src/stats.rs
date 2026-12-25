@@ -634,9 +634,9 @@ mod tests {
         for _ in 0..REJECT_LINES + 2 {
             stats.udp_refused(peer, Reject::Auth.into(), 1);
         }
-        let text = written.text();
-        assert_eq!(text.lines().count(), REJECT_LINES as usize + 2, "{text}");
-        assert!(!text.contains("unlogged"), "{text}");
+        let lines = written.lines("udp rejected");
+        assert_eq!(lines.len(), REJECT_LINES as usize + 2, "{lines:?}");
+        assert!(!written.text().contains("unlogged"), "{lines:?}");
     }
 
     #[test]

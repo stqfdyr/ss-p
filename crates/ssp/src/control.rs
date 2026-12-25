@@ -5,8 +5,9 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
+    fs::{File, TryLockError},
     io,
-    os::unix::fs::{FileTypeExt as _, PermissionsExt as _},
+    os::unix::fs::{FileTypeExt as _, MetadataExt as _},
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -36,8 +37,12 @@ use crate::{
     time::unix_time,
 };
 
-/// Bytes read and dropped after an overlong request.
+/// Bytes read and dropped after the reply.
 const MAX_DISCARD: usize = 64 * 1024;
+
+/// How often, and how long apart, a lock another holds is tried for.
+const LOCK_TRIES: u32 = 20;
+const LOCK_RETRY: Duration = Duration::from_millis(5);
 
 /// Why a request got no answer; the client shows it.
 #[derive(Debug, thiserror::Error)]
@@ -64,9 +69,12 @@ enum Refusal {
 ///
 /// # Errors
 /// The path is taken by something else, or bind failed.
-pub(crate) fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+pub(crate) fn bind(path: &Path) -> io::Result<(SocketFile, std::os::unix::net::UnixListener)> {
     let context =
         |e: io::Error| io::Error::new(e.kind(), format!("control {}: {e}", path.display()));
+    // Of two servers that find the same file left behind, the second would
+    // remove what the first has bound by then.
+    let _lock = lock_directory_of(path);
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_socket() {
             return Err(context(io::Error::new(
@@ -74,24 +82,36 @@ pub(crate) fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> 
                 "exists and is not a socket",
             )));
         }
-        // Only a refused connection says that nobody serves it: connecting to
-        // a live datagram socket, or without permission, fails otherwise.
-        match std::os::unix::net::UnixStream::connect(path) {
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
-            Err(e) => return Err(context(e)),
-            Ok(_) => {
-                return Err(context(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    "another process serves it",
-                )));
-            }
+        if ssp_net::unix_served(path).map_err(context)? {
+            return Err(context(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another process serves it",
+            )));
         }
         std::fs::remove_file(path).map_err(context)?;
     }
-    let listener = std::os::unix::net::UnixListener::bind(path).map_err(context)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(context)?;
-    listener.set_nonblocking(true).map_err(context)?;
-    Ok(listener)
+    let listener = ssp_net::unix_listener(path).map_err(context)?;
+    let file = SocketFile {
+        path: path.to_owned(),
+        id: file_id(path).map_err(context)?,
+    };
+    Ok((file, listener))
+}
+
+/// Has the directory to itself among servers binding a control socket there,
+/// which takes them microseconds. Best effort: whoever may read the directory
+/// can lock it for good, and must not keep a server from starting.
+fn lock_directory_of(path: &Path) -> Option<File> {
+    // Through its `.`: opening a FIFO in its place would wait for a writer.
+    let directory = File::open(path.with_file_name(".")).ok()?;
+    for _ in 0..LOCK_TRIES {
+        match directory.try_lock() {
+            Ok(()) => return Some(directory),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY),
+            Err(TryLockError::Error(_)) => break,
+        }
+    }
+    None
 }
 
 /// What a running server tells and does over its control socket. Kept whether
@@ -106,10 +126,20 @@ pub(crate) struct Control {
     reloads: RefCell<ReloadStatus>,
 }
 
-/// A serving control socket; its file is removed when this is dropped.
+/// A serving control socket.
 pub(crate) struct Socket {
-    path: PathBuf,
+    /// Before the listener, as [`SocketFile`] asks.
+    pub(crate) file: SocketFile,
     _accept: AbortOnDrop,
+}
+
+/// The file of a bound control socket, removed when this is dropped unless
+/// another has taken its place. To be dropped before the listener: no other
+/// file gets its number while the socket is open.
+#[derive(Debug)]
+pub(crate) struct SocketFile {
+    path: PathBuf,
+    id: FileId,
 }
 
 impl Control {
@@ -273,23 +303,43 @@ fn encode(value: &impl Serialize) -> Result<Value, Refusal> {
     serde_json::to_value(value).map_err(Refusal::Encode)
 }
 
+/// Device and inode.
+type FileId = (u64, u64);
+
+fn file_id(path: &Path) -> io::Result<FileId> {
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
 impl Socket {
-    pub(crate) fn serve(control: &Rc<Control>, path: PathBuf, listener: UnixListener) -> Self {
+    /// Serves `listener`, which [`bind`] returned with `file`.
+    pub(crate) fn serve(control: &Rc<Control>, file: SocketFile, listener: UnixListener) -> Self {
         let accept = tokio::task::spawn_local(accept_loop(Rc::clone(control), listener));
         Self {
-            path,
+            file,
             _accept: AbortOnDrop(accept),
         }
     }
+}
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+impl SocketFile {
+    /// Whether clients reach the socket at `path`, however that is spelled:
+    /// its file was neither removed nor replaced since it was bound.
+    pub(crate) fn is_at(&self, path: &Path) -> bool {
+        file_id(path).is_ok_and(|id| id == self.id)
+    }
+
+    /// Goes by `path` from now on, where it [is](Self::is_at) too.
+    pub(crate) fn respell(&mut self, path: PathBuf) {
+        self.path = path;
     }
 }
 
-impl Drop for Socket {
+impl Drop for SocketFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.is_at(&self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -308,7 +358,7 @@ async fn accept_loop(control: Rc<Control>, listener: UnixListener) {
 }
 
 async fn handle(control: Rc<Control>, mut stream: UnixStream) {
-    let mut buf = [0u8; MAX_REQUEST];
+    let mut buf = [0u8; MAX_REQUEST + 1];
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let Some(read) = read_request(&mut stream, &mut buf, deadline).await else {
         return;
@@ -324,26 +374,35 @@ async fn handle(control: Rc<Control>, mut stream: UnixStream) {
     let _ = send(&mut stream, format!("{reply}\n").as_bytes()).await;
 }
 
-/// Writes the reply and closes the connection. A client that stops
-/// reading has [`REQUEST_TIMEOUT`] to take it, so it cannot hold the task.
+/// Writes the reply, then reads and drops what else the client sends: closing
+/// with unread input makes its read fail with ECONNRESET, maybe before it has
+/// seen the reply. It cannot hold the task: it has [`REQUEST_TIMEOUT`] and
+/// `MAX_DISCARD` bytes.
 async fn send(stream: &mut UnixStream, reply: &[u8]) -> io::Result<()> {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     timeout_at(deadline, async {
         stream.write_all(reply).await?;
-        stream.shutdown().await
+        stream.shutdown().await?;
+        let mut rest = [0u8; 1024];
+        let mut discarded = 0;
+        while discarded < MAX_DISCARD {
+            match stream.read(&mut rest).await? {
+                0 => break,
+                n => discarded += n,
+            }
+        }
+        Ok(())
     })
     .await
     .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
 /// Reads one request, up to a newline or EOF, into `buf` by `deadline` and
-/// returns its length; `None` when the client went quiet or failed. The
-/// rest of a request too long for `buf` is read and dropped, up to
-/// `MAX_DISCARD` bytes and within the deadline: closing with unread input
-/// makes the client's read fail with ECONNRESET before it sees the reply.
+/// returns its length; `None` when the client went quiet or failed. One that
+/// fills `buf` is too long.
 async fn read_request(
     stream: &mut UnixStream,
-    buf: &mut [u8; MAX_REQUEST],
+    buf: &mut [u8; MAX_REQUEST + 1],
     deadline: Instant,
 ) -> Option<Result<usize, Refusal>> {
     let mut len = 0;
@@ -357,19 +416,15 @@ async fn read_request(
         }
         // The request ends at its newline; anything after it is ignored.
         if let Some(i) = buf[len..len + n].iter().position(|&b| b == b'\n') {
-            return Some(Ok(len + i));
+            let end = len + i;
+            // The newline counts.
+            return Some(if end < MAX_REQUEST {
+                Ok(end)
+            } else {
+                Err(Refusal::TooLong)
+            });
         }
         len += n;
-    }
-    let mut rest = [0u8; 1024];
-    let mut discarded = 0;
-    while discarded < MAX_DISCARD {
-        match timeout_at(deadline, stream.read(&mut rest)).await {
-            // The request filled `buf` exactly and ended at EOF.
-            Ok(Ok(0)) if discarded == 0 => return Some(Ok(len)),
-            Ok(Ok(n)) if n > 0 && !rest[..n].contains(&b'\n') => discarded += n,
-            _ => break,
-        }
     }
     Some(Err(Refusal::TooLong))
 }
@@ -389,6 +444,8 @@ fn parse(line: &[u8]) -> Result<Request, Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
     use crate::scratch::Scratch;
 
@@ -410,34 +467,121 @@ mod tests {
     async fn a_quiet_client_is_dropped_at_the_deadline() {
         let (mut ours, _theirs) = UnixStream::pair().unwrap();
         let started = Instant::now();
-        let mut buf = [0; MAX_REQUEST];
+        let mut buf = [0; MAX_REQUEST + 1];
         let read = read_request(&mut ours, &mut buf, started + REQUEST_TIMEOUT).await;
         assert!(read.is_none());
         assert_eq!(started.elapsed(), REQUEST_TIMEOUT);
     }
 
-    /// Whether the client goes quiet past the limit or never stops, it is
-    /// told that its request was too long.
+    #[tokio::test]
+    async fn a_request_may_be_as_long_as_the_limit_and_no_longer() {
+        for (line, fits) in [
+            ("x".repeat(MAX_REQUEST), true),
+            ("x".repeat(MAX_REQUEST - 1) + "\n", true),
+            ("x".repeat(MAX_REQUEST + 1), false),
+            ("x".repeat(MAX_REQUEST) + "\n", false),
+        ] {
+            let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+            theirs.write_all(line.as_bytes()).await.unwrap();
+            theirs.shutdown().await.unwrap();
+            let mut buf = [0; MAX_REQUEST + 1];
+            let deadline = Instant::now() + REQUEST_TIMEOUT;
+            match read_request(&mut ours, &mut buf, deadline).await.unwrap() {
+                Ok(len) => assert_eq!((len, fits), (line.trim_end().len(), true)),
+                Err(e) => assert!(!fits && matches!(e, Refusal::TooLong), "{e}"),
+            }
+        }
+    }
+
+    /// What it sends past its request does not cost the client the reply.
+    #[tokio::test]
+    async fn a_client_that_sends_more_gets_the_reply_and_a_clean_end() {
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(&[b'x'; 5000]).await.unwrap();
+        let client = async move {
+            let mut reply = Vec::new();
+            theirs.read_to_end(&mut reply).await.map(|_| reply)
+        };
+        let server = async move { send(&mut ours, b"reply\n").await };
+        let (sent, reply) = tokio::join!(server, client);
+        sent.unwrap();
+        assert_eq!(reply.unwrap(), b"reply\n");
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn an_overlong_request_is_dropped_up_to_a_deadline_and_a_limit() {
+    async fn what_follows_a_request_is_dropped_up_to_a_deadline_and_a_limit() {
         for (endless, waits) in [(false, REQUEST_TIMEOUT), (true, Duration::ZERO)] {
             let (mut ours, mut theirs) = UnixStream::pair().unwrap();
             let client = AbortOnDrop(tokio::spawn(async move {
-                theirs.write_all(&[b'x'; MAX_REQUEST + 1]).await.unwrap();
-                if endless {
-                    loop {
-                        theirs.write_all(&[b'x'; 1024]).await.unwrap();
-                    }
-                }
+                while endless && theirs.write_all(&[b'x'; 1024]).await.is_ok() {}
                 std::future::pending::<()>().await;
             }));
             let started = Instant::now();
-            let mut buf = [0; MAX_REQUEST];
-            let read = read_request(&mut ours, &mut buf, started + REQUEST_TIMEOUT).await;
-            assert!(matches!(read, Some(Err(Refusal::TooLong))));
+            assert_eq!(send(&mut ours, b"reply\n").await.is_ok(), endless);
             assert_eq!(started.elapsed(), waits);
             drop(client);
         }
+    }
+
+    /// Of servers that start at once over a socket left behind, one gets it.
+    #[test]
+    fn one_server_takes_over_a_socket_left_behind() {
+        let dir = scratch("race");
+        let path = dir.join("control.sock");
+        for round in 0..50 {
+            let _ = std::fs::remove_file(&path);
+            drop(ssp_net::unix_listener(&path).unwrap());
+            let together = std::sync::Barrier::new(4);
+            let bound: Vec<_> = std::thread::scope(|scope| {
+                let servers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            together.wait();
+                            bind(&path)
+                        })
+                    })
+                    .collect();
+                servers.into_iter().map(|s| s.join().unwrap()).collect()
+            });
+            let served = bound.iter().filter(|b| b.is_ok()).count();
+            assert_eq!(served, 1, "round {round}: {bound:?}");
+        }
+    }
+
+    /// Any user who may read the directory can hold a lock on it.
+    #[test]
+    fn a_lock_held_by_another_does_not_keep_a_server_from_starting() {
+        let dir = scratch("locked");
+        let held = File::open(&*dir).unwrap();
+        held.lock().unwrap();
+        bind(&dir.join("control.sock")).unwrap();
+    }
+
+    #[test]
+    fn bind_does_not_wait_for_a_writer_where_the_directory_should_be() {
+        let dir = scratch("fifo");
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send(bind(&fifo.join("control.sock")).map(drop)));
+        let error = told.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::NotADirectory);
+    }
+
+    #[test]
+    fn a_dropped_socket_takes_only_its_own_file_along() {
+        let dir = scratch("own");
+        let path = dir.join("control.sock");
+        let bound = bind(&path).unwrap();
+        assert!(path.exists());
+        drop(bound);
+        assert!(!path.exists());
+        let bound = bind(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let _theirs = ssp_net::unix_listener(&path).unwrap();
+        drop(bound);
+        assert!(path.exists());
     }
 
     #[test]
