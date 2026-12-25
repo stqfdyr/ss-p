@@ -1008,41 +1008,52 @@ fn copies_in_memory(pid: u32, needle: &[u8]) -> usize {
 #[test]
 fn a_replaced_psk_does_not_stay_in_memory() {
     let psks = [
-        *b"\xf1\xe2\xd3\xc4\xb5\xa6\x97\x88yjK<-\x1e\x0f\x0a",
-        *b"\x0b\xad\xca\xfe\x124Vx\x90\xab\xcd\xefU\xaaw\xee",
+        *b"\xf1\xe2\xd3\xc4\xb5\xa6\x97\x88yjK<-\x1e\x0f\x0aU\xf3\x8d@\x99\x0c\xe1n5\xb7{\xd2(\x86O\x1a",
+        *b"\x0b\xad\xca\xfe\x124Vx\x90\xab\xcd\xefU\xaaw\xee\x81\x1d\xf4c/\xda2\x9eP\xc6\x17k\xe8:\x95\x04",
     ];
-    let texts = psks.map(|psk| base64::engine::general_purpose::STANDARD.encode(psk));
-    let dir = scratch("replaced-psk");
-    let file = dir.join("config.toml");
-    let path = file.to_str().unwrap();
-    let port = free_port();
-    let with = |psk: &str| config(port, "warn", "").replace(PSK, psk);
-    fs::write(&file, with(&texts[0])).unwrap();
-    let (log, _) = log_file(&dir);
-    let mut server = Server::start(&file, &log, None);
-    server.wait_until("the control socket", || dir.join("control.sock").exists());
-    let use_it = || {
-        // It holds the key, whether or not there is an answer.
-        ssp(&["probe", "-c", path, "--timeout", "100ms"]);
+    let dns = dns_responder().to_string();
+    for method in Method::ALL {
+        let psks = psks.each_ref().map(|psk| &psk[..method.key_len()]);
+        let texts = psks.map(|psk| base64::engine::general_purpose::STANDARD.encode(psk));
+        let dir = scratch(&format!("replaced-psk-{}", method.key_len()));
+        let file = dir.join("config.toml");
+        let path = file.to_str().unwrap();
+        let port = free_port();
+        let with = |psk: &str| {
+            let text = config(port, "warn", "").replace(PSK, psk);
+            text.replace(Method::Aes128Gcm.name(), method.name())
+        };
+        fs::write(&file, with(&texts[0])).unwrap();
+        let (log, _) = log_file(&dir);
+        let mut server = Server::start(&file, &log, None);
+        server.wait_until("the control socket", || dir.join("control.sock").exists());
+        // Not over UDP: without optimization, deciphering a header leaves round
+        // keys on the stack.
+        let probe = || {
+            let out = ssp(&["probe", "-c", path, "--target", &dns, "--tcp"]);
+            assert!(out.status.success(), "{}", stdout(&out));
+        };
+        probe();
+        let held = |at: usize| {
+            let raw = copies_in_memory(server.id(), psks[at]);
+            (raw, copies_in_memory(server.id(), texts[at].as_bytes()))
+        };
+        // The configuration in force holds both forms.
+        let (raw, text) = held(0);
+        assert!(raw > 0 && text > 0, "{raw} {text}");
+        fs::write(&file, with(&texts[1])).unwrap();
+        assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+        // At once: what runs next may use the stack where copies were left.
+        assert_eq!(held(0), (0, 0), "{method}");
+        probe();
         assert!(
             ssp(&["config", "show", "--live", "-c", path])
                 .status
                 .success()
         );
-    };
-    use_it();
-    let held = |at: usize| {
-        let raw = copies_in_memory(server.id(), &psks[at]);
-        (raw, copies_in_memory(server.id(), texts[at].as_bytes()))
-    };
-    // The configuration in force holds both forms.
-    let (raw, text) = held(0);
-    assert!(raw > 0 && text > 0, "{raw} {text}");
-    fs::write(&file, with(&texts[1])).unwrap();
-    assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
-    use_it();
-    assert_eq!(held(0), (0, 0));
-    server.terminate();
+        assert_eq!(held(0), (0, 0), "{method}");
+        server.terminate();
+    }
 }
 
 #[test]

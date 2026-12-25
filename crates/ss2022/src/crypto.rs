@@ -17,9 +17,28 @@ static SUBKEY_HASHER: LazyLock<blake3::Hasher> =
 /// `blake3::derive_key(context, psk || salt)`, truncated to the key length
 /// (SIP022 2.2). For UDP the salt is the 8-byte session ID.
 fn derive_subkey(psk: &Psk, salt: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut hasher = SUBKEY_HASHER.clone();
-    hasher.update(psk.as_bytes()).update(salt);
-    Zeroizing::new(hasher.finalize().into())
+    leaving_no_copies(|| {
+        let mut hasher = SUBKEY_HASHER.clone();
+        hasher.update(psk.as_bytes()).update(salt);
+        Zeroizing::new(hasher.finalize().into())
+    })
+}
+
+/// Runs `f`, then overwrites the stack it used: neither BLAKE3 nor the AES
+/// key schedule wipes its copies of the PSK there.
+fn leaving_no_copies<T>(f: impl FnOnce() -> T) -> T {
+    // Not inlined, both have their frames in the same place.
+    #[inline(never)]
+    fn apart<T>(f: impl FnOnce() -> T) -> T {
+        f()
+    }
+    #[inline(never)]
+    fn overwrite() {
+        std::hint::black_box(&mut [0u8; 8 * 1024]);
+    }
+    let result = apart(f);
+    overwrite();
+    result
 }
 
 fn aead_key(method: Method, key: &[u8]) -> LessSafeKey {
@@ -102,24 +121,27 @@ impl std::fmt::Debug for StreamCipher {
 }
 
 /// AES block cipher keyed with the PSK, for the 16-byte UDP separate header
-/// (SIP022 3.2.1). Key schedule is computed once.
+/// (SIP022 3.2.1). Key schedule is computed once. Boxed, as in [`Psk`]: the
+/// first round key is the PSK.
 pub(crate) enum HeaderCipher {
-    Aes128(aes::Aes128),
-    Aes256(aes::Aes256),
+    Aes128(Box<aes::Aes128>),
+    Aes256(Box<aes::Aes256>),
 }
 
 impl HeaderCipher {
     pub(crate) fn new(psk: &Psk) -> Self {
         let key = psk.as_bytes();
         // Psk guarantees the key length of its method.
-        match psk.method() {
+        leaving_no_copies(|| match psk.method() {
             Method::Aes128Gcm => {
-                Self::Aes128(aes::Aes128::new_from_slice(key).expect("16-byte key"))
+                let cipher = aes::Aes128::new_from_slice(key).expect("16-byte key");
+                Self::Aes128(Box::new(cipher))
             }
             Method::Aes256Gcm => {
-                Self::Aes256(aes::Aes256::new_from_slice(key).expect("32-byte key"))
+                let cipher = aes::Aes256::new_from_slice(key).expect("32-byte key");
+                Self::Aes256(Box::new(cipher))
             }
-        }
+        })
     }
 
     pub(crate) fn encrypt(&self, block: &mut [u8; 16]) {
