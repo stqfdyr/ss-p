@@ -44,7 +44,9 @@ pub(crate) fn replace_file(target: &Path, read: Option<Stamp>, contents: &[u8]) 
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&temporary)?;
+        .open(&temporary)
+        // One left by an edit that was killed stays in the way until deleted.
+        .map_err(|e| io::Error::new(e.kind(), format!("creating {}: {e}", temporary.display())))?;
     let result = fill(&file, &old, contents).and_then(|()| {
         // As late as can be: an edit from here to the rename is lost.
         if Stamp::of(target) != read {
@@ -151,6 +153,20 @@ mod tests {
         assert_eq!(ssp_net::acl(&file).unwrap(), None);
         let mode = file.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o604);
+    }
+
+    #[test]
+    fn a_leftover_in_the_way_is_named() {
+        let dir = Scratch::new("leftover");
+        let path = dir.join("file");
+        fs::write(&path, "one").unwrap();
+        // As an edit killed under the same process ID leaves it.
+        let leftover = dir.join(format!("file.ssp-new.{}", std::process::id()));
+        fs::write(&leftover, "two").unwrap();
+        let e = replace_file(&path, Stamp::of(&path), b"three").unwrap_err();
+        assert!(e.to_string().contains(leftover.to_str().unwrap()), "{e}");
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+        assert_eq!(fs::read(&leftover).unwrap(), b"two");
     }
 
     #[test]
