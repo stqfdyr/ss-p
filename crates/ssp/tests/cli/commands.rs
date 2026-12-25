@@ -247,6 +247,16 @@ fn share_prints_a_sip002_link() {
     .unwrap();
     let listened = stdout(&ssp(&["share", "-c", cfg, "--host", "vpn.example"]));
     assert!(listened.contains("@vpn.example:8389"), "{listened}");
+    // For an address, the first of its family.
+    for (host, at) in [
+        ("203.0.113.5", "@203.0.113.5:8390"),
+        ("::ffff:203.0.113.5", ":8390"),
+        ("2001:db8::1", "@[2001:db8::1]:8389"),
+    ] {
+        let out = ssp(&["share", "-c", cfg, "--host", host]);
+        assert_eq!(stderr(&out), "");
+        assert!(stdout(&out).lines().next().unwrap().ends_with(at), "{host}");
+    }
     fs::write(&file, config(0, "info", "")).unwrap();
     misused(
         &["share", "-c", cfg, "--host", "vpn.example"],
@@ -314,4 +324,11 @@ fn share_prints_a_sip002_link() {
         format!("ss://{AES_128}:MDEyMzQ1Njc4OWFiY2RlZg%3D%3D@[2001:db8::1]:443#a%20b")
     );
     assert_eq!(shared["revealed"], true);
+    // The one listener is IPv4.
+    let warning = "every listen address is IPv4: clients reach 2001:db8::1 only if something forwards IPv6 to it";
+    assert_eq!(shared["warning"], warning);
+    let args = ["share", "-c", cfg, "--host", "2001:db8::1", "--reveal"];
+    let warned = ssp(&args);
+    assert_eq!(stderr(&warned), format!("warning: {warning}\n"));
+    assert_eq!(stdout(&warned).lines().count(), 1);
 }

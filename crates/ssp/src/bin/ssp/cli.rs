@@ -144,7 +144,8 @@ pub(crate) struct ShareArgs {
     /// Address clients connect to: an IP address or a DNS name
     #[arg(long)]
     pub(crate) host: String,
-    /// Port clients connect to; default: the first listen address's port
+    /// Port clients connect to; default: that of the first listen address, of
+    /// the family of an IP address host
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub(crate) port: Option<u16>,
     /// Name clients show for the server

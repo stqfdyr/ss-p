@@ -1,6 +1,10 @@
 //! `ssp share`: the SIP002 link clients import.
 
-use std::fmt::Write as _;
+use std::{
+    fmt::Write as _,
+    io::Write as _,
+    net::{IpAddr, SocketAddr},
+};
 
 use base64::Engine as _;
 use serde::Serialize;
@@ -24,15 +28,13 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         tag: Option<String>,
         /// The link holds the real PSK.
         revealed: bool,
+        warning: Option<String>,
     }
     let config = crate::config::load(&options.config.config)?;
     // The address clients use is not knowable from here (NAT, DNS names,
     // several listeners), so it is always given.
-    let host = options.host;
-    let listen = *config
-        .listen
-        .first()
-        .ok_or_else(|| Failure::failed("no listen address"))?;
+    let (host, in_url) = url_host(&options.host).map_err(Failure::usage)?;
+    let (listen, warning) = listener_for(&host, &config.listen)?;
     let port = options.port.unwrap_or(listen.port());
     if port == 0 {
         return Err(Failure::usage(format!(
@@ -46,7 +48,6 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
     } else {
         mask::psk(&psk)
     };
-    let (host, in_url) = url_host(&host).map_err(Failure::usage)?;
     let mut url = format!("ss://{}:{secret}@{in_url}:{port}", percent_encode(method));
     if let Some(tag) = &options.tag {
         url.push('#');
@@ -59,7 +60,12 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         port,
         tag: options.tag,
         revealed: options.reveal,
+        warning,
     };
+    // Not on stdout: what reads the link there takes all of it.
+    if let Some(warning) = shared.warning.as_ref().filter(|_| !out.json) {
+        let _ = writeln!(std::io::stderr(), "warning: {warning}");
+    }
     out.emit(&shared, |s, text| {
         writeln!(text, "{}", s.url)?;
         if !s.revealed {
@@ -70,6 +76,34 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         }
         Ok(())
     })
+}
+
+/// The listen address a client of `host` reaches: the first, for an IP
+/// address the first of its family; and what to say when there is none.
+fn listener_for(
+    host: &str,
+    listen: &[SocketAddr],
+) -> Result<(SocketAddr, Option<String>), Failure> {
+    let first = *listen
+        .first()
+        .ok_or_else(|| Failure::failed("no listen address"))?;
+    let Ok(ip) = host.parse::<IpAddr>() else {
+        return Ok((first, None));
+    };
+    // An IPv6 listener takes no IPv4 connections.
+    let is_ipv4 = ip.to_canonical().is_ipv4();
+    if let Some(&reached) = listen.iter().find(|l| l.is_ipv4() == is_ipv4) {
+        return Ok((reached, None));
+    }
+    let (asked, there) = if is_ipv4 {
+        ("IPv4", "IPv6")
+    } else {
+        ("IPv6", "IPv4")
+    };
+    let warning = format!(
+        "every listen address is {there}: clients reach {host} only if something forwards {asked} to it"
+    );
+    Ok((first, Some(warning)))
 }
 
 /// `text` as given, brackets dropped, and as the URL's host: an IP
