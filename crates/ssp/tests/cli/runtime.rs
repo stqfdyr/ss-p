@@ -521,7 +521,12 @@ fn unauthenticated_connections_make_way_when_descriptors_run_out() {
     let dns = dns_responder().to_string();
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
     // Over TCP and UDP: descriptors are left for the destinations of both.
-    for (limit, users, protocol) in [(48, 0, None), (64, 22, Some("--tcp"))] {
+    // A reload that adds addresses leaves fewer.
+    for (limit, users, protocol, added) in [
+        (48, 0, None, 0),
+        (64, 22, Some("--tcp"), 0),
+        (128, 42, Some("--tcp"), 10),
+    ] {
         let port = free_port();
         fs::write(&file, config(port, "warn", "")).unwrap();
         let (log, _) = log_file(&dir);
@@ -530,6 +535,14 @@ fn unauthenticated_connections_make_way_when_descriptors_run_out() {
         let users: Vec<_> = (0..users)
             .map(|id| open_connection(port, id, &target))
             .collect();
+        if added > 0 {
+            let first = format!("\"127.0.0.1:{port}\"");
+            let more = (2..2 + added).map(|host| format!("\"127.0.0.{host}:{port}\""));
+            let all: Vec<_> = std::iter::once(first.clone()).chain(more).collect();
+            let text = config(port, "warn", "").replace(&first, &all.join(", "));
+            fs::write(&file, text).unwrap();
+            assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+        }
         let peers = Peers::start(port, 60);
         let failed: Vec<_> = (0..10)
             .map(|_| {

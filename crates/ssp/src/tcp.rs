@@ -46,8 +46,8 @@ pub(crate) const UNCOUNTED_FILES: usize = 2 * dns::MAX_INFLIGHT + 64;
 pub(crate) struct Relay {
     state: Rc<State>,
     pending: Pending,
-    /// The limit on descriptors.
-    open_files: usize,
+    /// Descriptors there are for connections and UDP sessions.
+    pub(crate) open_files: Cell<usize>,
 }
 
 impl Relay {
@@ -55,7 +55,7 @@ impl Relay {
         Self {
             state,
             pending: Pending::default(),
-            open_files,
+            open_files: Cell::new(open_files),
         }
     }
 
@@ -73,7 +73,7 @@ impl Relay {
         // destination's. An evicted one counts as such until its task has run.
         let authenticated = 2 * stats.tcp_open.get().saturating_sub(pending);
         let used = authenticated + stats.udp_sockets.get();
-        let over = (pending + 1).saturating_sub(files_for_pending(self.open_files, used));
+        let over = (pending + 1).saturating_sub(files_for_pending(self.open_files.get(), used));
         (0..over).take_while(|_| self.evict()).count() > 0
     }
 

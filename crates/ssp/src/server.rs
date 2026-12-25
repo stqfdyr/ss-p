@@ -149,6 +149,7 @@ impl Listeners {
             state: Rc::clone(&state),
             slots: Vec::new(),
             socket: None,
+            open_files: 0,
         };
         for bound in self.bound {
             let tcp = Rc::new(TcpListener::from_std(bound.tcp)?);
@@ -161,6 +162,7 @@ impl Listeners {
         if let Some((file, listener)) = self.control {
             running.open_socket(file, UnixListener::from_std(listener)?);
         }
+        running.open_files = open_files.saturating_add(running.listeners());
         let _stats = AbortOnDrop(tokio::task::spawn_local(async move {
             state.stats.log_lines().await;
         }));
@@ -200,9 +202,17 @@ struct Running {
     control: Rc<Control>,
     slots: Vec<Slot>,
     socket: Option<Socket>,
+    /// Descriptors there are for the listeners, connections and sessions.
+    open_files: usize,
 }
 
 impl Running {
+    /// How many sockets are listening, the control socket included.
+    fn listeners(&self) -> usize {
+        let of_slots = self.slots.iter().map(|s| 1 + usize::from(s.udp.is_some()));
+        of_slots.sum::<usize>() + usize::from(self.socket.is_some())
+    }
+
     fn open(&mut self, addr: SocketAddr, tcp: Rc<TcpListener>) {
         let accept =
             tokio::task::spawn_local(tcp::accept_loop(Rc::clone(&self.tcp), Rc::clone(&tcp)));
@@ -394,6 +404,8 @@ impl Running {
                 }
             }
         }
+        let open_files = self.open_files.saturating_sub(self.listeners());
+        self.tcp.open_files.set(open_files);
         info!(
             listen = ?live.config.listen,
             udp = live.config.udp.enabled,
@@ -492,6 +504,7 @@ mod tests {
                 state,
                 slots,
                 socket: None,
+                open_files: usize::MAX,
             };
             // The same as before: nothing to set.
             running.reload().await.unwrap();
