@@ -28,8 +28,8 @@ use crate::{config::DnsConfig, proto::CacheState, random};
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 
-/// Distinct names being queried at once; lookups beyond this fail fast
-/// instead of piling up tasks and sockets.
+/// Queries in flight at once, one for each name and family; lookups beyond
+/// this fail fast instead of piling up tasks and sockets.
 const MAX_INFLIGHT: usize = 256;
 /// How often a lookup goes round the servers before it gives up.
 const ROUNDS: usize = 3;
@@ -107,14 +107,6 @@ pub(crate) struct Resolver {
     inflight: RefCell<HashMap<Key, watch::Receiver<Shared>>>,
 }
 
-impl std::fmt::Debug for Resolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Resolver")
-            .field("servers", &self.servers)
-            .finish_non_exhaustive()
-    }
-}
-
 impl Resolver {
     pub(crate) fn new(config: &DnsConfig, servers: Vec<SocketAddr>) -> Self {
         Self {
@@ -135,11 +127,7 @@ impl Resolver {
         let Some(name) = normalize(name, &mut buf) else {
             return CacheState::Miss;
         };
-        match self
-            .cache
-            .borrow()
-            .lookup(name, family, std::time::Instant::now())
-        {
+        match self.look_in_cache(name, family) {
             Lookup::Fresh(_) => CacheState::Fresh,
             Lookup::Stale(_) => CacheState::Stale,
             Lookup::Miss => CacheState::Miss,
@@ -150,10 +138,11 @@ impl Resolver {
     /// expired ones not yet evicted included. Queries in flight still store
     /// theirs.
     pub(crate) fn flush(&self) -> usize {
-        let mut cache = self.cache.borrow_mut();
-        let entries = cache.len();
-        cache.clear();
-        entries
+        self.cache.borrow_mut().clear()
+    }
+
+    fn look_in_cache(&self, name: &str, family: Family) -> Lookup {
+        self.cache.borrow().lookup(name, family, now())
     }
 
     /// Addresses of `name` in `family`; never empty on success.
@@ -164,32 +153,26 @@ impl Resolver {
     ) -> Result<Addrs, LookupError> {
         let mut buf = [0u8; 255];
         let name = normalize(name, &mut buf).ok_or(LookupError::NotFound)?;
-        if let Some(ip) = literal(name, family) {
-            return Ok(ip);
+        if let Ok(ip) = name.parse() {
+            return literal(ip, family);
         }
-        if name.parse::<IpAddr>().is_ok() {
-            return Err(LookupError::NotFound);
+        match self.look_in_cache(name, family) {
+            Lookup::Fresh(addrs) => found(addrs),
+            Lookup::Stale(addrs) => {
+                // The refresh is for later lookups: this one has its answer
+                // even when none can start.
+                let _ = self.start(name, family);
+                Ok(addrs)
+            }
+            Lookup::Miss => {
+                let mut query = self.start(name, family)?;
+                let result = query.wait_for(Option::is_some).await;
+                result
+                    .ok()
+                    .and_then(|shared| shared.clone())
+                    .unwrap_or(Err(LookupError::Failed))
+            }
         }
-        let stale = match self
-            .cache
-            .borrow()
-            .lookup(name, family, std::time::Instant::now())
-        {
-            Lookup::Fresh(e) if e.addrs.is_empty() => return Err(LookupError::NotFound),
-            Lookup::Fresh(e) => return Ok(e.addrs),
-            Lookup::Stale(e) => Some(e.addrs),
-            Lookup::Miss => None,
-        };
-        let rx = self.start(name, family);
-        if let Some(addrs) = stale {
-            return Ok(addrs);
-        }
-        let mut rx = rx?;
-        let result = rx
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| LookupError::Failed)?;
-        (*result).clone().unwrap_or(Err(LookupError::Failed))
     }
 
     /// Joins the query for `name` in flight, or starts one in its own task
@@ -211,28 +194,19 @@ impl Resolver {
         inflight.insert(key.clone(), rx.clone());
         let this = Rc::clone(self);
         tokio::task::spawn_local(async move {
-            let result = this.query(&key.0, key.1).await;
-            let shared = match result {
+            let (name, family) = (&*key.0, key.1);
+            let result = match this.query(name, family).await {
                 Ok(answer) => {
-                    let entry = this.cache.borrow_mut().insert(
-                        &key.0,
-                        key.1,
-                        &answer,
-                        std::time::Instant::now(),
-                    );
-                    if entry.addrs.is_empty() {
-                        Err(LookupError::NotFound)
-                    } else {
-                        Ok(entry.addrs)
-                    }
+                    let mut cache = this.cache.borrow_mut();
+                    found(cache.insert(name, family, &answer, now()))
                 }
                 Err(e) => {
-                    debug!(name = %key.0, error = %e, "dns lookup failed");
+                    debug!(name, error = %e, "dns lookup failed");
                     Err(e)
                 }
             };
             this.inflight.borrow_mut().remove(&key);
-            let _ = tx.send(Some(shared));
+            let _ = tx.send(Some(result));
         });
         Ok(rx)
     }
@@ -366,6 +340,11 @@ impl Query<'_> {
     }
 }
 
+/// The time for the cache, by the runtime's clock, which tests can pause.
+fn now() -> std::time::Instant {
+    Instant::now().into_std()
+}
+
 /// Lowercase without a trailing dot; `None` if too long.
 fn normalize<'a>(name: &str, buf: &'a mut [u8; 255]) -> Option<&'a str> {
     let name = name.strip_suffix('.').unwrap_or(name);
@@ -375,14 +354,22 @@ fn normalize<'a>(name: &str, buf: &'a mut [u8; 255]) -> Option<&'a str> {
     std::str::from_utf8(out).ok()
 }
 
-/// A domain field holding an IP literal of the family (clients do send these).
-fn literal(name: &str, family: Family) -> Option<Addrs> {
-    let ip: IpAddr = name.parse().ok()?;
-    let ip = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
-    };
-    (ip.is_ipv4() == (family == Family::V4)).then(|| Arc::from([ip]))
+fn found(addrs: Addrs) -> Result<Addrs, LookupError> {
+    if addrs.is_empty() {
+        Err(LookupError::NotFound)
+    } else {
+        Ok(addrs)
+    }
+}
+
+/// The answer for an address sent in place of a name, as some clients do.
+fn literal(ip: IpAddr, family: Family) -> Result<Addrs, LookupError> {
+    let ip = ip.to_canonical();
+    if ip.is_ipv4() == (family == Family::V4) {
+        Ok(Arc::from([ip]))
+    } else {
+        Err(LookupError::NotFound)
+    }
 }
 
 #[cfg(test)]
@@ -400,9 +387,11 @@ mod tests {
         assert_eq!(Failed.more_telling(Timeout), Failed);
     }
 
-    /// How the fake server answers every query.
+    /// How the fake server answers queries.
     #[derive(Clone, Copy)]
     enum Mode {
+        /// The first so many with 192.0.2.7, the others not at all.
+        First(u32),
         /// SERVFAIL.
         Fail,
         /// NOERROR without records.
@@ -448,11 +437,16 @@ mod tests {
             let mut buf = [0u8; 512];
             while let Ok((n, from)) = udp.recv_from(&mut buf).await {
                 count.set(count.get() + 1);
+                if matches!(mode, Mode::First(n) if count.get() > n) {
+                    continue;
+                }
                 let mut out = match mode {
                     Mode::Fail => reply(&buf[..n], 0x8182, false),
                     Mode::NoData => reply(&buf[..n], 0x8180, false),
                     Mode::Truncated => reply(&buf[..n], 0x8380, false),
-                    Mode::Padded(_) | Mode::Stray => reply(&buf[..n], 0x8180, true),
+                    Mode::First(_) | Mode::Padded(_) | Mode::Stray => {
+                        reply(&buf[..n], 0x8180, true)
+                    }
                 };
                 if let Mode::Stray = mode {
                     let mut stray = out.clone();
@@ -483,13 +477,17 @@ mod tests {
         (addr, udp_count, tcp_count)
     }
 
+    /// Runs on a paused clock, which skips ahead whenever all is waiting.
     fn run(test: impl AsyncFnOnce()) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            .start_paused(true)
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, test());
     }
+
+    const HIT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
 
     fn resolver(servers: &[SocketAddr]) -> Rc<Resolver> {
         Rc::new(Resolver::new(&DnsConfig::default(), servers.to_vec()))
@@ -503,7 +501,7 @@ mod tests {
                 .lookup("Big.Test.", Family::V4)
                 .await
                 .unwrap();
-            assert_eq!(*addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!(*addrs, [HIT]);
             assert_eq!((udp.get(), tcp.get()), (1, 1));
         });
     }
@@ -514,7 +512,7 @@ mod tests {
             run(async || {
                 let (addr, udp, tcp) = server(Mode::Padded(len)).await;
                 let addrs = resolver(&[addr]).lookup("big.test", Family::V4).await;
-                assert_eq!(*addrs.unwrap(), ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+                assert_eq!(*addrs.unwrap(), [HIT]);
                 assert_eq!((udp.get(), tcp.get()), (1, tcp_queries), "{len}");
             });
         }
@@ -525,7 +523,7 @@ mod tests {
         run(async || {
             let (addr, udp, tcp) = server(Mode::Stray).await;
             let addrs = resolver(&[addr]).lookup("a.test", Family::V4).await;
-            assert_eq!(*addrs.unwrap(), ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+            assert_eq!(*addrs.unwrap(), [HIT]);
             assert_eq!((udp.get(), tcp.get()), (1, 0));
         });
     }
@@ -538,6 +536,100 @@ mod tests {
             let result = resolver(&[a, b]).lookup("x.test", Family::V4).await;
             assert_eq!(result, Err(LookupError::Failed));
             assert_eq!((a_count.get(), b_count.get()), (3, 3));
+        });
+    }
+
+    #[test]
+    fn a_silent_server_is_left_after_two_seconds() {
+        run(async || {
+            let (silent, silent_count, _) = server(Mode::First(0)).await;
+            let (good, _, _) = server(Mode::First(1)).await;
+            let started = Instant::now();
+            let resolver = resolver(&[silent, good]);
+            let addrs = resolver.lookup("a.test", Family::V4).await.unwrap();
+            assert_eq!(*addrs, [HIT]);
+            assert_eq!(started.elapsed().as_secs(), 2);
+            // The good server is silent too now: 2 s each, and what is left
+            // of the 5 s for another round.
+            let started = Instant::now();
+            let result = resolver.lookup("b.test", Family::V4).await;
+            assert_eq!(result, Err(LookupError::Timeout));
+            assert_eq!(started.elapsed().as_secs(), 5);
+            assert_eq!(silent_count.get(), 3);
+        });
+    }
+
+    #[test]
+    fn lookups_of_one_name_share_a_query() {
+        run(async || {
+            let (addr, count, _) = server(Mode::First(u32::MAX)).await;
+            let resolver = resolver(&[addr]);
+            // A caller that gives up leaves the query to the others.
+            let gone = tokio::time::timeout(Duration::ZERO, resolver.lookup("a.test", Family::V4));
+            assert!(gone.await.is_err());
+            let (a, b) = tokio::join!(
+                resolver.lookup("a.test", Family::V4),
+                resolver.lookup("A.Test.", Family::V4),
+            );
+            assert_eq!((&*a.unwrap(), &*b.unwrap()), (&[HIT][..], &[HIT][..]));
+            assert_eq!(count.get(), 1);
+        });
+    }
+
+    #[test]
+    fn an_expired_answer_serves_while_it_is_refreshed() {
+        run(async || {
+            let (addr, count, _) = server(Mode::First(1)).await;
+            let resolver = resolver(&[addr]);
+            resolver.lookup("a.test", Family::V4).await.unwrap();
+            // Past the TTL of 60 s.
+            tokio::time::advance(Duration::from_secs(61)).await;
+            assert_eq!(resolver.cached("a.test", Family::V4), CacheState::Stale);
+            let asked = Instant::now();
+            let addrs = resolver.lookup("a.test", Family::V4).await.unwrap();
+            assert_eq!(*addrs, [HIT]);
+            assert_eq!(asked.elapsed(), Duration::ZERO);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(count.get(), 2);
+            // A refresh that fails leaves the answer be until its window ends.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(resolver.lookup("a.test", Family::V4).await.is_ok());
+            tokio::time::advance(Duration::from_hours(1)).await;
+            let result = resolver.lookup("a.test", Family::V4).await;
+            assert_eq!(result, Err(LookupError::Timeout));
+        });
+    }
+
+    #[test]
+    fn queries_in_flight_are_bounded() {
+        run(async || {
+            let (addr, _, _) = server(Mode::First(1)).await;
+            let resolver = resolver(&[addr]);
+            resolver.lookup("old.test", Family::V4).await.unwrap();
+            tokio::time::advance(Duration::from_secs(61)).await;
+            for i in 0..MAX_INFLIGHT {
+                assert!(resolver.start(&format!("n{i}.test"), Family::V4).is_ok());
+            }
+            let result = resolver.lookup("more.test", Family::V4).await;
+            assert_eq!(result, Err(LookupError::Busy));
+            // Neither joining a query nor a stale answer takes a slot.
+            assert!(resolver.start("n0.test", Family::V4).is_ok());
+            assert!(resolver.lookup("old.test", Family::V4).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn a_flush_forgets_every_answer() {
+        run(async || {
+            let (addr, count, _) = server(Mode::First(u32::MAX)).await;
+            let resolver = resolver(&[addr]);
+            for name in ["a.test", "b.test"] {
+                resolver.lookup(name, Family::V4).await.unwrap();
+            }
+            assert_eq!(resolver.flush(), 2);
+            assert_eq!(resolver.cached("a.test", Family::V4), CacheState::Miss);
+            resolver.lookup("a.test", Family::V4).await.unwrap();
+            assert_eq!(count.get(), 3);
         });
     }
 
@@ -556,20 +648,22 @@ mod tests {
 
     #[test]
     fn literals_answer_only_their_family() {
-        let v4: IpAddr = "192.0.2.1".parse().unwrap();
-        assert_eq!(literal("192.0.2.1", Family::V4).as_deref(), Some(&[v4][..]));
-        assert_eq!(
-            literal("::ffff:192.0.2.1", Family::V4).as_deref(),
-            Some(&[v4][..])
-        );
-        assert_eq!(literal("192.0.2.1", Family::V6), None);
-        assert_eq!(literal("::ffff:192.0.2.1", Family::V6), None);
-        let v6: IpAddr = "2001:db8::1".parse().unwrap();
-        assert_eq!(
-            literal("2001:db8::1", Family::V6).as_deref(),
-            Some(&[v6][..])
-        );
-        assert_eq!(literal("2001:db8::1", Family::V4), None);
-        assert_eq!(literal("a.test", Family::V4), None);
+        run(async || {
+            // No server to ask: a query would fail, not find nothing.
+            let resolver = resolver(&[]);
+            for (name, ip, family, other) in [
+                ("192.0.2.1", "192.0.2.1", Family::V4, Family::V6),
+                ("192.0.2.1.", "192.0.2.1", Family::V4, Family::V6),
+                ("::ffff:192.0.2.1", "192.0.2.1", Family::V4, Family::V6),
+                ("2001:DB8::1", "2001:db8::1", Family::V6, Family::V4),
+            ] {
+                let addrs = resolver.lookup(name, family).await.unwrap();
+                assert_eq!(*addrs, [ip.parse::<IpAddr>().unwrap()], "{name}");
+                let none = resolver.lookup(name, other).await;
+                assert_eq!(none, Err(LookupError::NotFound), "{name}");
+            }
+            let queried = resolver.lookup("a.test", Family::V4).await;
+            assert_eq!(queried, Err(LookupError::Failed));
+        });
     }
 }

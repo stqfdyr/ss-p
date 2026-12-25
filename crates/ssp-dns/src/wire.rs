@@ -26,12 +26,12 @@ const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const TYPE_AAAA: u16 = 28;
 const TYPE_OPT: u16 = 41;
+const NOERROR: u16 = 0;
+const NXDOMAIN: u16 = 3;
 const MAX_CNAME_HOPS: usize = 16;
 /// Pointers followed in one name: one before each label it has room for.
 const MAX_POINTERS: usize = MAX_WIRE_NAME / 2;
 const FLAG_TC: u16 = 0x0200;
-/// RFC 2181 section 8: a TTL with the top bit set counts as zero.
-const MAX_TTL: u32 = (1 << 31) - 1;
 
 /// Address family of a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,6 +93,7 @@ pub fn encode_query(
     if name.is_empty() || name.len() > MAX_TEXT_NAME {
         return None;
     }
+    // Recursion desired; one question and one additional record.
     out[..HEADER_LEN].copy_from_slice(&[0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1]);
     out[..2].copy_from_slice(&id.to_be_bytes());
     let mut at = HEADER_LEN;
@@ -149,22 +150,17 @@ pub fn parse_response(
     let (addrs, ttl) = r.answers(an, name, family)?;
     let (negative, delegated) = r.authority(ns)?;
     let extended = r.extended_rcode(ar)?;
-    let rcode = (u16::from(extended) << 4) | (flags & 0x000F);
-    if rcode != 0 && rcode != 3 {
-        return Err(ResponseError::Rcode(rcode));
+    match u16::from(extended) << 4 | flags & 0x000F {
+        NOERROR if !addrs.is_empty() => Ok(Answer::Addresses { addrs, ttl }),
+        NOERROR if delegated && negative.is_none() => Err(ResponseError::Referral),
+        NOERROR | NXDOMAIN => Ok(Answer::Negative { ttl: negative }),
+        rcode => Err(ResponseError::Rcode(rcode)),
     }
-    if !addrs.is_empty() && rcode == 0 {
-        return Ok(Answer::Addresses { addrs, ttl });
-    }
-    if rcode == 0 && delegated && negative.is_none() {
-        return Err(ResponseError::Referral);
-    }
-    Ok(Answer::Negative { ttl: negative })
 }
 
-const fn ttl_of(raw: [u8; 4]) -> u32 {
-    let ttl = u32::from_be_bytes(raw);
-    if ttl > MAX_TTL { 0 } else { ttl }
+/// A TTL with the top bit set counts as zero (RFC 2181 section 8).
+fn ttl_of(raw: [u8; 4]) -> u32 {
+    i32::from_be_bytes(raw).try_into().unwrap_or(0)
 }
 
 /// A decompressed name in dotted form, lowercased.
@@ -198,6 +194,21 @@ struct Held {
     ttl: u32,
 }
 
+/// What follows a record's owner name, up to its RDATA.
+struct RecordHeader {
+    rtype: u16,
+    class: u16,
+    /// As sent: an OPT record keeps other things there.
+    ttl: [u8; 4],
+    rdata_len: usize,
+}
+
+impl RecordHeader {
+    fn is(&self, rtype: u16) -> bool {
+        self.rtype == rtype && self.class == CLASS_IN
+    }
+}
+
 struct Reader<'a> {
     msg: &'a [u8],
     at: usize,
@@ -222,18 +233,16 @@ impl<'a> Reader<'a> {
         Ok(u16::from_be_bytes([b[0], b[1]]))
     }
 
-    /// Type, class, TTL as sent and RDATA length. Every caller consumes
-    /// exactly the RDATA length or fails, so a length past the message fails
-    /// there.
-    fn record_header(&mut self) -> Result<(u16, u16, [u8; 4], usize), ResponseError> {
+    /// Every caller goes on to read exactly the RDATA length or fails, so one
+    /// past the end of the message fails there.
+    fn record_header(&mut self) -> Result<RecordHeader, ResponseError> {
         let b = self.take(10)?;
-        let rdata = usize::from(u16::from_be_bytes([b[8], b[9]]));
-        Ok((
-            u16::from_be_bytes([b[0], b[1]]),
-            u16::from_be_bytes([b[2], b[3]]),
-            [b[4], b[5], b[6], b[7]],
-            rdata,
-        ))
+        Ok(RecordHeader {
+            rtype: u16::from_be_bytes([b[0], b[1]]),
+            class: u16::from_be_bytes([b[2], b[3]]),
+            ttl: [b[4], b[5], b[6], b[7]],
+            rdata_len: usize::from(u16::from_be_bytes([b[8], b[9]])),
+        })
     }
 
     /// Reads the question, which must be the one asked, and returns its name.
@@ -288,15 +297,15 @@ impl<'a> Reader<'a> {
         let mut owner = NameBuf::new();
         for _ in 0..count {
             self.name(&mut owner)?;
-            let (rtype, rclass, ttl, rdata) = self.record_header()?;
-            let ours = rclass == CLASS_IN && owner.eq(name);
-            if ours && rtype == family.qtype() {
-                let ip = self.address(rdata, family)?;
+            let header = self.record_header()?;
+            let ours = owner.eq(name);
+            if ours && header.is(family.qtype()) {
+                let ip = self.address(header.rdata_len, family)?;
                 if held.addrs.len() < MAX_ADDRS && !held.addrs.contains(&ip) {
                     held.addrs.push(ip);
                 }
-            } else if ours && rtype == TYPE_CNAME && held.alias.is_none() {
-                let end = self.at + rdata;
+            } else if ours && header.is(TYPE_CNAME) && held.alias.is_none() {
+                let end = self.at + header.rdata_len;
                 let mut alias = NameBuf::new();
                 self.name(&mut alias)?;
                 if self.at != end {
@@ -304,16 +313,16 @@ impl<'a> Reader<'a> {
                 }
                 held.alias = Some(alias);
             } else {
-                self.skip(rdata)?;
+                self.skip(header.rdata_len)?;
                 continue;
             }
-            held.ttl = held.ttl.min(ttl_of(ttl));
+            held.ttl = held.ttl.min(ttl_of(header.ttl));
         }
         Ok(held)
     }
 
-    fn address(&mut self, rdata: usize, family: Family) -> Result<IpAddr, ResponseError> {
-        let data = self.take(rdata)?;
+    fn address(&mut self, rdata_len: usize, family: Family) -> Result<IpAddr, ResponseError> {
+        let data = self.take(rdata_len)?;
         match family {
             Family::V4 => <[u8; 4]>::try_from(data).map(IpAddr::from),
             Family::V6 => <[u8; 16]>::try_from(data).map(IpAddr::from),
@@ -330,23 +339,30 @@ impl<'a> Reader<'a> {
         let mut delegated = false;
         for _ in 0..count {
             self.skip_name()?;
-            let (rtype, rclass, rttl, rdata) = self.record_header()?;
-            if rtype != TYPE_SOA || rclass != CLASS_IN || negative.is_some() {
-                delegated |= rtype == TYPE_NS && rclass == CLASS_IN;
-                self.skip(rdata)?;
-                continue;
+            let header = self.record_header()?;
+            if header.is(TYPE_SOA) && negative.is_none() {
+                let minimum = self.soa_minimum(header.rdata_len)?;
+                negative = Some(ttl_of(header.ttl).min(minimum));
+            } else {
+                delegated |= header.is(TYPE_NS);
+                self.skip(header.rdata_len)?;
             }
-            let end = self.at + rdata;
-            self.skip_name()?;
-            self.skip_name()?;
-            let fixed = self.take(20)?;
-            if self.at != end {
-                return Err(ResponseError::Malformed);
-            }
-            let minimum = ttl_of([fixed[16], fixed[17], fixed[18], fixed[19]]);
-            negative = Some(ttl_of(rttl).min(minimum));
         }
         Ok((negative, delegated))
+    }
+
+    /// Reads the RDATA of an SOA record for its MINIMUM: two names, then five
+    /// 32-bit fields of which it is the last (RFC 1035 3.3.13).
+    fn soa_minimum(&mut self, rdata_len: usize) -> Result<u32, ResponseError> {
+        let end = self.at + rdata_len;
+        self.skip_name()?;
+        self.skip_name()?;
+        self.skip(16)?;
+        let b = self.take(4)?;
+        if self.at != end {
+            return Err(ResponseError::Malformed);
+        }
+        Ok(ttl_of([b[0], b[1], b[2], b[3]]))
     }
 
     /// Reads the additional section for the upper eight bits of the RCODE,
@@ -357,13 +373,14 @@ impl<'a> Reader<'a> {
         let mut extended = None;
         for _ in 0..count {
             let root = self.skip_name()?;
-            let (rtype, _, rttl, rdata) = self.record_header()?;
-            self.skip(rdata)?;
-            if rtype == TYPE_OPT {
+            let header = self.record_header()?;
+            self.skip(header.rdata_len)?;
+            // Its class is a payload size, not IN.
+            if header.rtype == TYPE_OPT {
                 if extended.is_some() || !root {
                     return Err(ResponseError::Malformed);
                 }
-                extended = Some(rttl[0]);
+                extended = Some(header.ttl[0]);
             }
         }
         Ok(extended.unwrap_or(0))
@@ -451,7 +468,7 @@ mod tests {
 
     /// Builds a response to `encode_query(id, name, family)` with the given
     /// flags and raw answer/authority sections.
-    pub(crate) fn response(
+    fn response(
         id: u16,
         name: &str,
         family: Family,
@@ -473,7 +490,7 @@ mod tests {
         msg
     }
 
-    pub(crate) fn rr(owner: &[u8], rtype: u16, ttl: u32, rdata: &[u8]) -> Vec<u8> {
+    fn rr(owner: &[u8], rtype: u16, ttl: u32, rdata: &[u8]) -> Vec<u8> {
         let mut out = owner.to_vec();
         out.extend_from_slice(&rtype.to_be_bytes());
         out.extend_from_slice(&CLASS_IN.to_be_bytes());
@@ -867,12 +884,16 @@ mod tests {
                 ttl: 0
             })
         );
-        let a = rr(QNAME, TYPE_A, MAX_TTL, &[192, 0, 2, 1]);
+        let longest = 0x7FFF_FFFF;
+        let a = rr(QNAME, TYPE_A, longest, &[192, 0, 2, 1]);
         let msg = response(1, "a.test", Family::V4, 0x8180, &[&a], &[]);
-        assert!(matches!(
+        assert_eq!(
             parse_response(&msg, 1, "a.test", Family::V4),
-            Ok(Answer::Addresses { ttl: MAX_TTL, .. })
-        ));
+            Ok(Answer::Addresses {
+                addrs: vec!["192.0.2.1".parse().unwrap()],
+                ttl: longest
+            })
+        );
         let mut soa = wire("ns.test");
         soa.extend_from_slice(&wire("admin.test"));
         soa.extend_from_slice(&[0; 16]);

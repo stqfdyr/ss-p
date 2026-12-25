@@ -18,28 +18,30 @@ pub fn nameservers(text: &str) -> Nameservers<'_> {
             break;
         }
         let mut words = line.split_ascii_whitespace();
-        if words.next() != Some("nameserver") {
+        let (Some("nameserver"), Some(value)) = (words.next(), words.next()) else {
             continue;
-        }
-        let Some(value) = words.next() else { continue };
-        let ip = match value.parse::<IpAddr>() {
-            Ok(IpAddr::V6(v6)) if v6.is_unicast_link_local() => None,
-            Ok(ip) => Some(ip.to_canonical()),
-            Err(_) => match value.split_once('%') {
-                Some((ip, _)) if ip.parse::<Ipv6Addr>().is_ok() => None,
-                _ => continue,
-            },
         };
-        let Some(ip) = ip else {
+        if is_out_of_reach(value) {
             out.skipped.push(value);
-            continue;
-        };
-        slots += 1;
-        if !out.servers.contains(&ip) {
-            out.servers.push(ip);
+        } else if let Ok(ip) = value.parse::<IpAddr>() {
+            slots += 1;
+            let ip = ip.to_canonical();
+            if !out.servers.contains(&ip) {
+                out.servers.push(ip);
+            }
         }
     }
     out
+}
+
+/// Whether this is an IPv6 address with a scope, or a link-local one without.
+fn is_out_of_reach(value: &str) -> bool {
+    let (ip, scoped) = match value.split_once('%') {
+        Some((ip, _)) => (ip, true),
+        None => (value, false),
+    };
+    ip.parse::<Ipv6Addr>()
+        .is_ok_and(|ip| scoped || ip.is_unicast_link_local())
 }
 
 /// What [`nameservers`] found.
@@ -88,11 +90,14 @@ mod tests {
     }
 
     #[test]
-    fn link_local_servers_are_skipped_and_named() {
-        let text = "nameserver fe80::1\nnameserver fe80::2%eth0\nnameserver 192.0.2.9%eth0\nnameserver 169.254.0.1\nnameserver fe80::3\n";
+    fn servers_out_of_reach_are_skipped_and_named() {
+        let text = "nameserver fe80::1\nnameserver fe80::2%eth0\nnameserver 192.0.2.9%eth0\nnameserver 169.254.0.1\nnameserver 2001:db8::3%eth0\n";
         let found = nameservers(text);
         assert_eq!(found.servers, ["169.254.0.1".parse::<IpAddr>().unwrap()]);
-        assert_eq!(found.skipped, ["fe80::1", "fe80::2%eth0", "fe80::3"]);
+        assert_eq!(
+            found.skipped,
+            ["fe80::1", "fe80::2%eth0", "2001:db8::3%eth0"]
+        );
     }
 
     #[test]

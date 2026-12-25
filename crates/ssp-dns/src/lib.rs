@@ -8,7 +8,7 @@ mod cache;
 mod resolv_conf;
 mod wire;
 
-pub use cache::{Cache, CacheConfig, Entry, Lookup};
+pub use cache::{Cache, CacheConfig, Lookup};
 pub use resolv_conf::{Nameservers, nameservers};
 pub use wire::{
     Answer, Family, MAX_ADDRS, MAX_QUERY_LEN, ResponseError, encode_query, parse_response,
