@@ -17,7 +17,7 @@ use ss2022::{
 
 use crate::{
     PSK, Server,
-    common::{Scratch, free_port},
+    common::{Scratch, free_port, now},
     config, dns_responder, fails, json, log_file, misused, read, scratch, ssp, stderr, stdout,
 };
 
@@ -147,6 +147,54 @@ fn access_records_tell_what_became_of_each_destination() {
 }
 
 #[test]
+fn access_records_say_why_a_relay_failed() {
+    let dir = scratch("access-failed");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    let text = config(port, "info", "").replace(
+        "[log]\nlevel = \"info\"\n",
+        "[log]\nlevel = \"info\"\nformat = \"json\"\naccess = true\n",
+    );
+    fs::write(&file, text).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+
+    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
+    let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open = listening.local_addr().unwrap();
+    let closed = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    for (salt, target) in [(1, closed), (2, open)] {
+        let mut wire = Vec::new();
+        RequestSealer::new(&psk, Salt::new(&[salt; 16]))
+            .seal_head(&Address::Ip(target), 0, b"x", now(), &mut wire)
+            .unwrap();
+        // Ends inside the length chunk after the header.
+        wire.push(0);
+        TcpStream::connect(("127.0.0.1", port))
+            .unwrap()
+            .write_all(&wire)
+            .unwrap();
+    }
+    server.wait_until("both records", || records(&log, "tcp closed").len() == 2);
+    let all = records(&log, "tcp closed");
+    let of = |target: SocketAddr| {
+        let target = target.to_string();
+        all.iter().find(|r| r["target"] == target).unwrap()
+    };
+    let refused = of(closed);
+    assert_eq!(refused["end"], "dial", "{refused}");
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains("refused"), "{refused}");
+    assert!(refused.get("remote").is_none(), "{refused}");
+    assert_eq!(refused["up"], 0, "{refused}");
+    let cut = of(open);
+    assert_eq!(cut["end"], "error", "{cut}");
+    assert_eq!(cut["error"], "unexpected end of file", "{cut}");
+    assert_eq!(cut["up"], 1, "{cut}");
+}
+
+#[test]
 fn a_log_without_records_says_how_to_get_them() {
     let dir = scratch("log-none");
     let (log, _) = log_file(&dir);
@@ -203,15 +251,17 @@ fn rejections_are_logged_with_their_client() {
     let method = Method::Aes128Gcm;
     let psk = Psk::from_base64(method, PSK).unwrap();
     let target = Address::Ip("192.0.2.1:80".parse().unwrap());
-    let stale = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        - 120;
-    let mut head = Vec::new();
-    RequestSealer::new(&psk, Salt::new(&[7; 16]))
-        .seal_head(&target, 0, b"x", stale, &mut head)
-        .unwrap();
+    let stale = now() - 120;
+    let request = |salt, time| {
+        let mut head = Vec::new();
+        RequestSealer::new(&psk, Salt::new(&[salt; 16]))
+            .seal_head(&target, 0, b"x", time, &mut head)
+            .unwrap();
+        head
+    };
+    let head = request(7, stale);
+    let mut tampered = request(8, now());
+    *tampered.last_mut().unwrap() ^= 1;
     let packet = seal_client_packet(
         &HeaderKey::new(&psk),
         &SessionKey::new(&psk, 9),
@@ -225,7 +275,7 @@ fn rejections_are_logged_with_their_client() {
         stale,
     );
     let server_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    for bytes in [&head[..], &[0x5a][..]] {
+    for bytes in [&head[..], &[0x5a][..], &tampered[..]] {
         TcpStream::connect(server_addr)
             .unwrap()
             .write_all(bytes)
@@ -236,7 +286,7 @@ fn rejections_are_logged_with_their_client() {
         .send_to(&packet, server_addr)
         .unwrap();
     server.wait_until("the rejection lines", || {
-        records(&log, "tcp rejected").len() == 2 && records(&log, "udp rejected").len() == 1
+        records(&log, "tcp rejected").len() == 3 && records(&log, "udp rejected").len() == 1
     });
 
     let tcp = records(&log, "tcp rejected");
@@ -249,6 +299,9 @@ fn rejections_are_logged_with_their_client() {
     let garbage = by_reason("malformed");
     assert_eq!(garbage["bytes"], 1, "{garbage}");
     assert!(garbage.get("skew_s").is_none(), "{garbage}");
+    // Both reads count: the fixed header passed, the variable one did not.
+    let variable = by_reason("auth");
+    assert_eq!(variable["bytes"], tampered.len(), "{variable}");
     let udp = &records(&log, "udp rejected")[0];
     assert_eq!(udp["reason"], "timestamp", "{udp}");
     assert_eq!(udp["bytes"], packet.len(), "{udp}");
@@ -270,10 +323,10 @@ fn rejections_are_logged_with_their_client() {
         log.to_str().unwrap(),
         "--json",
     ]));
-    assert_eq!(report["lines"], 3, "{report}");
+    assert_eq!(report["lines"], 4, "{report}");
     assert_eq!(report["unlogged"], 0, "{report}");
     let rows = report["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 3, "{report}");
+    assert_eq!(rows.len(), 4, "{report}");
     assert!(
         rows.iter()
             .all(|r| r["client"] == "127.0.0.1" && r["count"] == 1)

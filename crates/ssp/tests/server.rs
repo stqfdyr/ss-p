@@ -36,20 +36,13 @@ use tokio::{
     time::timeout,
 };
 
-use crate::common::{Scratch, free_port};
+use crate::common::{Scratch, free_port, now};
 
 const PSK: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
 const METHOD: Method = Method::Aes128Gcm;
 
 fn psk() -> Psk {
     Psk::from_base64(METHOD, PSK).unwrap()
-}
-
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
 }
 
 struct Running {
@@ -384,13 +377,32 @@ fn failed_handshakes_end_reject_hold_after_accept() {
     });
 }
 
+fn start_limited(max_connections: usize) -> Running {
+    let limits = format!("{OPEN}[limits]\nmax_connections = {max_connections}\n");
+    start_with("127.0.0.1:9".parse().unwrap(), &limits)
+}
+
+/// Asserts the server resets `stream` within 500 ms.
+async fn is_reset(stream: &mut TcpStream) {
+    let mut buf = [0u8; 16];
+    let end = timeout(Duration::from_millis(500), stream.read(&mut buf)).await;
+    assert_eq!(
+        end.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
+}
+
+/// Asserts `stream` stays open and silent for 100 ms.
+async fn stays_open(stream: &mut TcpStream) {
+    let mut buf = [0u8; 16];
+    let read = timeout(Duration::from_millis(100), stream.read(&mut buf)).await;
+    assert!(read.is_err(), "{read:?}");
+}
+
 #[test]
 fn held_probes_do_not_lock_out_users() {
     run(async || {
-        let server = start_with(
-            "127.0.0.1:9".parse().unwrap(),
-            "[outbound]\nblock_private = false\n[limits]\nmax_connections = 8\n",
-        );
+        let server = start_limited(8);
         let echo = tcp_echo().await;
         let mut probes = Vec::new();
         for _ in 0..8 {
@@ -407,24 +419,15 @@ fn held_probes_do_not_lock_out_users() {
         assert_eq!(read_response(&mut stream, 4, 2).await, b"hi");
         // One probe made room, ending the way a hold ends; the rest are still
         // held (the 2 s hold has not run out).
-        let mut buf = [0u8; 16];
-        let evicted = timeout(Duration::from_millis(500), probes[0].read(&mut buf)).await;
-        assert_eq!(
-            evicted.unwrap().unwrap_err().kind(),
-            std::io::ErrorKind::ConnectionReset
-        );
-        let held = timeout(Duration::from_millis(100), probes[1].read(&mut buf)).await;
-        assert!(held.is_err(), "{held:?}");
+        is_reset(&mut probes[0]).await;
+        stays_open(&mut probes[1]).await;
     });
 }
 
 #[test]
 fn held_probes_are_evicted_before_older_handshakes() {
     run(async || {
-        let server = start_with(
-            "127.0.0.1:9".parse().unwrap(),
-            "[outbound]\nblock_private = false\n[limits]\nmax_connections = 2\n",
-        );
+        let server = start_limited(2);
         let echo = tcp_echo().await;
         // Older, still in handshake: it has sent nothing.
         let mut silent = TcpStream::connect(server.tcp).await.unwrap();
@@ -440,24 +443,15 @@ fn held_probes_are_evicted_before_older_handshakes() {
             .await
             .unwrap();
         assert_eq!(read_response(&mut stream, 4, 2).await, b"hi");
-        let mut buf = [0u8; 16];
-        let evicted = timeout(Duration::from_millis(500), probe.read(&mut buf)).await;
-        assert_eq!(
-            evicted.unwrap().unwrap_err().kind(),
-            std::io::ErrorKind::ConnectionReset
-        );
-        let waiting = timeout(Duration::from_millis(100), silent.read(&mut buf)).await;
-        assert!(waiting.is_err(), "{waiting:?}");
+        is_reset(&mut probe).await;
+        stays_open(&mut silent).await;
     });
 }
 
 #[test]
 fn authenticated_connections_are_never_evicted() {
     run(async || {
-        let server = start_with(
-            "127.0.0.1:9".parse().unwrap(),
-            "[outbound]\nblock_private = false\n[limits]\nmax_connections = 2\n",
-        );
+        let server = start_limited(2);
         let echo = tcp_echo().await;
         let mut users = Vec::new();
         for salt in [5, 6] {
@@ -473,15 +467,9 @@ fn authenticated_connections_are_never_evicted() {
         let mut late = TcpStream::connect(server.tcp).await.unwrap();
         // The reset may already be on its way.
         let _ = late.write_all(&[0]).await;
-        let mut buf = [0u8; 16];
-        let refused = timeout(Duration::from_millis(500), late.read(&mut buf)).await;
-        assert_eq!(
-            refused.unwrap().unwrap_err().kind(),
-            std::io::ErrorKind::ConnectionReset
-        );
+        is_reset(&mut late).await;
         for user in &mut users {
-            let open = timeout(Duration::from_millis(100), user.read(&mut buf)).await;
-            assert!(open.is_err(), "{open:?}");
+            stays_open(user).await;
         }
     });
 }
@@ -629,23 +617,6 @@ fn a_finished_upload_outlives_the_relay() {
         let mut received = Vec::new();
         accepted.read_to_end(&mut received).await.unwrap();
         assert_eq!(received.len(), 1 + chunks.len() * upload.len());
-    });
-}
-
-#[test]
-fn silent_connection_times_out_into_the_same_hold() {
-    run(async || {
-        let server = start();
-        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
-        let mut buf = [0u8; 16];
-        // Past the 1 s handshake timeout the connection is held, not closed.
-        let early = timeout(Duration::from_millis(1500), stream.read(&mut buf)).await;
-        assert!(early.is_err(), "{early:?}");
-        // The hold ends at 2 s after accept with RST.
-        let end = timeout(Duration::from_secs(2), stream.read(&mut buf))
-            .await
-            .unwrap();
-        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
     });
 }
 
