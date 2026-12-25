@@ -9,14 +9,12 @@
 //!
 //! Once every address in hand has had a first attempt, each one still waiting
 //! gets a second, oldest first, each `fallback_delay` after the attempt
-//! before it. They keep their own pace: they do not hold back an address from
-//! a late lookup, and a failure, which hurries the next address, does not
-//! hurry them, and an address from a late lookup may start right after one.
-//! A lost SYN is resent by the kernel only after its 1 s initial
-//! RTO (RFC 6298); the second attempt sends a fresh one after
-//! `fallback_delay`. Beyond RFC 8305, which only moves on to other
-//! addresses, so a target with one address otherwise waits out the full RTO.
-//! IP targets skip `race` for a single `connect_one`: no second attempt.
+//! before it. The kernel resends a lost SYN only after 1 s (RFC 6298); a
+//! second attempt sends a fresh one sooner. RFC 8305 only moves on to other
+//! addresses, which a target with one address does not have. Second attempts
+//! keep their own pace: neither do they hold back an address from a late
+//! lookup, nor does a failure, which hurries the next address, hurry them.
+//! IP targets get a single attempt, `connect_one`.
 
 use std::{
     collections::VecDeque, future::Future, io, net::SocketAddr, pin::pin, rc::Rc, time::Duration,
@@ -90,7 +88,7 @@ pub(crate) async fn connect_one(addr: SocketAddr, limit: Duration) -> io::Result
 }
 
 /// Runs the attempts [`Schedule`] calls for, generic over lookups and connects.
-pub(crate) async fn race<L1, L2, C, F, S>(
+async fn race<L1, L2, C, F, S>(
     preferred: L1,
     other: Option<L2>,
     port: u16,
@@ -272,8 +270,7 @@ impl Schedule {
         if self.open == 0 && self.looking == [false; 2] {
             return Step::GiveUp(self.lookup_error());
         }
-        let waiting = self.open > 0 && !self.retries.is_empty();
-        Step::Wait(self.retry_at.filter(|_| waiting))
+        Step::Wait(self.retry_at.filter(|_| !self.retries.is_empty()))
     }
 
     /// The next address without an attempt, the families taking turns.

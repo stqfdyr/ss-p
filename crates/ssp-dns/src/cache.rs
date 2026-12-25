@@ -3,6 +3,7 @@
 //! caller refreshes it.
 
 use std::{
+    cmp::Ordering,
     collections::HashMap,
     net::IpAddr,
     sync::Arc,
@@ -38,26 +39,36 @@ impl Default for CacheConfig {
     }
 }
 
-/// A cached answer; no addresses means a negative answer.
-#[derive(Debug, Clone)]
-pub struct Entry {
-    pub addrs: Arc<[IpAddr]>,
-    pub expires: Instant,
-}
-
-#[derive(Debug, Clone)]
+/// What the cache holds; no addresses is a negative answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
-    Fresh(Entry),
-    /// Expired but inside the stale window: use it and refresh.
-    Stale(Entry),
+    Fresh(Arc<[IpAddr]>),
+    /// Expired but inside the stale window: use it and refresh. Never
+    /// negative.
+    Stale(Arc<[IpAddr]>),
     Miss,
 }
 
 #[derive(Debug)]
+struct Entry {
+    addrs: Arc<[IpAddr]>,
+    expires: Instant,
+}
+
+impl Entry {
+    /// Whether a lookup may still return it, fresh or stale.
+    fn is_usable(&self, now: Instant, stale: Duration) -> bool {
+        now < self.expires || (!self.addrs.is_empty() && now < self.expires + stale)
+    }
+}
+
+type Entries = HashMap<Box<str>, Entry>;
+
+#[derive(Debug)]
 pub struct Cache {
     config: CacheConfig,
-    v4: HashMap<Box<str>, Entry>,
-    v6: HashMap<Box<str>, Entry>,
+    v4: Entries,
+    v6: Entries,
 }
 
 impl Cache {
@@ -65,83 +76,70 @@ impl Cache {
     pub fn new(config: CacheConfig) -> Self {
         Self {
             config,
-            v4: HashMap::new(),
-            v6: HashMap::new(),
+            v4: Entries::new(),
+            v6: Entries::new(),
         }
     }
 
     /// `name` must already be lowercase without a trailing dot.
     #[must_use]
     pub fn lookup(&self, name: &str, family: Family, now: Instant) -> Lookup {
-        let Some(entry) = self.map(family).get(name) else {
-            return Lookup::Miss;
+        let entries = match family {
+            Family::V4 => &self.v4,
+            Family::V6 => &self.v6,
         };
-        if now < entry.expires {
-            Lookup::Fresh(entry.clone())
-        } else if !entry.addrs.is_empty() && now < entry.expires + self.config.stale {
-            Lookup::Stale(entry.clone())
-        } else {
-            Lookup::Miss
+        match entries.get(name) {
+            Some(e) if now < e.expires => Lookup::Fresh(Arc::clone(&e.addrs)),
+            Some(e) if e.is_usable(now, self.config.stale) => Lookup::Stale(Arc::clone(&e.addrs)),
+            _ => Lookup::Miss,
         }
     }
 
-    /// Stores `answer` and returns the entry as cached.
-    pub fn insert(&mut self, name: &str, family: Family, answer: &Answer, now: Instant) -> Entry {
+    /// Stores `answer` and returns its addresses, none for a negative one.
+    pub fn insert(
+        &mut self,
+        name: &str,
+        family: Family,
+        answer: &Answer,
+        now: Instant,
+    ) -> Arc<[IpAddr]> {
         let c = self.config;
+        let seconds = |ttl: u32| Duration::from_secs(u64::from(ttl));
         let (addrs, ttl): (Arc<[IpAddr]>, Duration) = match answer {
             Answer::Addresses { addrs, ttl } => (
                 addrs.as_slice().into(),
-                Duration::from_secs(u64::from(*ttl)).clamp(c.min_ttl, c.max_ttl.max(c.min_ttl)),
+                seconds(*ttl).max(c.min_ttl).min(c.max_ttl),
             ),
             Answer::Negative { ttl } => (
                 Arc::from([]),
-                ttl.map_or(c.negative_ttl, |t| Duration::from_secs(u64::from(t)))
-                    .clamp(c.min_ttl.min(c.negative_ttl), c.negative_ttl),
+                ttl.map_or(c.negative_ttl, seconds)
+                    .max(c.min_ttl)
+                    .min(c.negative_ttl),
             ),
         };
-        let entry = Entry {
-            addrs,
-            expires: now + ttl,
-        };
-        let stale = c.stale;
-        let capacity = c.capacity.max(1);
-        let map = self.map_mut(family);
-        if map.len() >= capacity && !map.contains_key(name) {
-            evict(map, now, stale, capacity);
-        }
-        map.insert(name.into(), entry.clone());
-        entry
-    }
-
-    /// Cached names, both families together.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.v4.len() + self.v6.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Forgets every answer.
-    pub fn clear(&mut self) {
-        self.v4.clear();
-        self.v6.clear();
-    }
-
-    fn map(&self, family: Family) -> &HashMap<Box<str>, Entry> {
-        match family {
-            Family::V4 => &self.v4,
-            Family::V6 => &self.v6,
-        }
-    }
-
-    fn map_mut(&mut self, family: Family) -> &mut HashMap<Box<str>, Entry> {
-        match family {
+        let entries = match family {
             Family::V4 => &mut self.v4,
             Family::V6 => &mut self.v6,
+        };
+        let capacity = c.capacity.max(1);
+        if entries.len() >= capacity && !entries.contains_key(name) {
+            evict(entries, now, c.stale, capacity);
         }
+        let entry = Entry {
+            addrs: Arc::clone(&addrs),
+            expires: now + ttl,
+        };
+        entries.insert(name.into(), entry);
+        addrs
+    }
+
+    /// Forgets every answer; returns how many there were, unusable ones not
+    /// yet evicted included.
+    pub fn clear(&mut self) -> usize {
+        let answers = self.v4.len() + self.v6.len();
+        self.v4.clear();
+        self.v6.clear();
+        answers
     }
 }
 
@@ -149,26 +147,24 @@ impl Cache {
 /// than `keep` (an eighth below capacity, at least one below), the entries
 /// closest to expiry down to `keep`. So it runs at most once per capacity / 8
 /// inserts, and the linear selection amortizes.
-fn evict(map: &mut HashMap<Box<str>, Entry>, now: Instant, stale: Duration, capacity: usize) {
+fn evict(entries: &mut Entries, now: Instant, stale: Duration, capacity: usize) {
     let keep = capacity - (capacity / 8).max(1);
-    map.retain(|_, e| now < e.expires || (!e.addrs.is_empty() && now < e.expires + stale));
-    let Some(drop) = map.len().checked_sub(keep).filter(|&n| n > 0) else {
+    entries.retain(|_, e| e.is_usable(now, stale));
+    let Some(drop) = entries.len().checked_sub(keep).filter(|&n| n > 0) else {
         return;
     };
-    let mut expiries: Vec<Instant> = map.values().map(|e| e.expires).collect();
+    let mut expiries: Vec<Instant> = entries.values().map(|e| e.expires).collect();
     let (_, &mut threshold, _) = expiries.select_nth_unstable(drop - 1);
     // All entries expiring before the threshold go, and as many expiring at
     // it as make up the count.
     let mut ties = drop - expiries.iter().filter(|&&t| t < threshold).count();
-    map.retain(|_, e| {
-        if e.expires < threshold {
-            return false;
-        }
-        if e.expires == threshold && ties > 0 {
+    entries.retain(|_, e| match e.expires.cmp(&threshold) {
+        Ordering::Less => false,
+        Ordering::Equal if ties > 0 => {
             ties -= 1;
-            return false;
+            false
         }
-        true
+        _ => true,
     });
 }
 
@@ -183,57 +179,70 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ttl_bounds_and_stale_window() {
-        let mut cache = Cache::new(CacheConfig::default());
-        let t0 = Instant::now();
-        let e = cache.insert("a.test", Family::V4, &addrs(0), t0);
-        assert_eq!(e.expires, t0 + Duration::from_secs(10));
-        let e = cache.insert("b.test", Family::V4, &addrs(86_400), t0);
-        assert_eq!(e.expires, t0 + Duration::from_hours(1));
-        assert!(matches!(
-            cache.lookup("a.test", Family::V4, t0),
-            Lookup::Fresh(_)
-        ));
-        assert!(matches!(
-            cache.lookup("a.test", Family::V6, t0),
-            Lookup::Miss
-        ));
-        let later = t0 + Duration::from_secs(11);
-        assert!(matches!(
-            cache.lookup("a.test", Family::V4, later),
-            Lookup::Stale(_)
-        ));
-        let much_later = t0 + Duration::from_secs(10) + Duration::from_hours(1);
-        assert!(matches!(
-            cache.lookup("a.test", Family::V4, much_later),
-            Lookup::Miss
-        ));
+    fn negative(ttl: Option<u32>) -> Answer {
+        Answer::Negative { ttl }
+    }
+
+    fn len(cache: &Cache) -> usize {
+        cache.v4.len() + cache.v6.len()
     }
 
     #[test]
-    fn negative_entries_are_bounded_and_never_stale() {
-        let mut cache = Cache::new(CacheConfig::default());
-        let t0 = Instant::now();
-        let e = cache.insert(
-            "n.test",
-            Family::V4,
-            &Answer::Negative { ttl: Some(86_400) },
-            t0,
-        );
-        assert_eq!(e.expires, t0 + Duration::from_secs(30));
-        let e = cache.insert("m.test", Family::V4, &Answer::Negative { ttl: Some(1) }, t0);
-        assert_eq!(e.expires, t0 + Duration::from_secs(10));
-        let e = cache.insert("o.test", Family::V4, &Answer::Negative { ttl: None }, t0);
-        assert!(e.addrs.is_empty());
-        let Lookup::Fresh(hit) = cache.lookup("o.test", Family::V4, t0) else {
-            panic!("negative entry should hit");
+    fn ttls_are_bounded() {
+        let default = CacheConfig::default();
+        let floor_above_negative = CacheConfig {
+            min_ttl: Duration::from_mins(1),
+            ..default
         };
-        assert!(hit.addrs.is_empty());
-        assert!(matches!(
-            cache.lookup("o.test", Family::V4, t0 + Duration::from_secs(31)),
-            Lookup::Miss
-        ));
+        for (config, answer, secs) in [
+            (default, addrs(0), 10),
+            (default, addrs(60), 60),
+            (default, addrs(86_400), 3600),
+            (default, negative(Some(1)), 10),
+            (default, negative(Some(20)), 20),
+            (default, negative(Some(86_400)), 30),
+            (default, negative(None), 30),
+            (floor_above_negative, negative(Some(1)), 30),
+        ] {
+            let mut cache = Cache::new(config);
+            let t0 = Instant::now();
+            cache.insert("a.test", Family::V4, &answer, t0);
+            let lifetime = cache.v4["a.test"].expires - t0;
+            assert_eq!(lifetime, Duration::from_secs(secs), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn only_positive_answers_are_served_stale() {
+        let mut cache = Cache::new(exact());
+        let t0 = Instant::now();
+        let hit = cache.insert("a.test", Family::V4, &addrs(10), t0);
+        assert_eq!(hit[..], ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        let none = cache.insert("n.test", Family::V4, &negative(Some(10)), t0);
+        assert!(none.is_empty());
+        let at = |name, ms| cache.lookup(name, Family::V4, t0 + Duration::from_millis(ms));
+        // Expiry and the end of the 5 s stale window are exclusive.
+        assert_eq!(at("a.test", 9_999), Lookup::Fresh(hit.clone()));
+        assert_eq!(at("a.test", 10_000), Lookup::Stale(hit.clone()));
+        assert_eq!(at("a.test", 14_999), Lookup::Stale(hit));
+        assert_eq!(at("a.test", 15_000), Lookup::Miss);
+        assert_eq!(at("n.test", 9_999), Lookup::Fresh(none));
+        assert_eq!(at("n.test", 10_000), Lookup::Miss);
+        assert_eq!(cache.lookup("a.test", Family::V6, t0), Lookup::Miss);
+    }
+
+    #[test]
+    fn clearing_forgets_both_families() {
+        let mut cache = Cache::new(exact());
+        let t0 = Instant::now();
+        cache.insert("a.test", Family::V4, &addrs(10), t0);
+        cache.insert("b.test", Family::V4, &addrs(10), t0);
+        cache.insert("a.test", Family::V6, &negative(None), t0);
+        assert_eq!(cache.clear(), 3);
+        for family in [Family::V4, Family::V6] {
+            assert_eq!(cache.lookup("a.test", family, t0), Lookup::Miss);
+        }
+        assert_eq!(cache.clear(), 0);
     }
 
     #[test]
@@ -245,7 +254,7 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..1000u32 {
             cache.insert(&format!("h{i}.test"), Family::V4, &addrs(i), t0);
-            assert!(cache.len() <= 64);
+            assert!(len(&cache) <= 64);
         }
         // The longest-lived entries survive.
         assert!(matches!(
@@ -269,30 +278,6 @@ mod tests {
     }
 
     #[test]
-    fn expiry_is_exclusive() {
-        let mut cache = Cache::new(exact());
-        let t0 = Instant::now();
-        cache.insert("a.test", Family::V4, &addrs(10), t0);
-        let at = t0 + Duration::from_secs(10);
-        assert!(matches!(
-            cache.lookup(
-                "a.test",
-                Family::V4,
-                t0 + Duration::from_nanos(9_999_999_999)
-            ),
-            Lookup::Fresh(_)
-        ));
-        assert!(matches!(
-            cache.lookup("a.test", Family::V4, at),
-            Lookup::Stale(_)
-        ));
-        assert!(matches!(
-            cache.lookup("a.test", Family::V4, at + Duration::from_secs(5)),
-            Lookup::Miss
-        ));
-    }
-
-    #[test]
     fn eviction_keeps_the_longest_lived() {
         let mut cache = Cache::new(exact());
         let t0 = Instant::now();
@@ -301,10 +286,10 @@ mod tests {
         }
         // Replacing a cached name never evicts.
         cache.insert("h16", Family::V4, &addrs(100), t0);
-        assert_eq!(cache.len(), 16);
+        assert_eq!(len(&cache), 16);
         // A new name trims to 14 (16 less an eighth), then is added.
         cache.insert("new", Family::V4, &addrs(50), t0);
-        assert_eq!(cache.len(), 15);
+        assert_eq!(len(&cache), 15);
         for i in 1..=2 {
             assert!(!present(&cache, &format!("h{i}"), t0), "h{i}");
         }
@@ -313,7 +298,7 @@ mod tests {
         }
         // The other family has its own budget.
         cache.insert("new", Family::V6, &addrs(50), t0);
-        assert_eq!(cache.len(), 16);
+        assert_eq!(len(&cache), 16);
     }
 
     #[test]
@@ -321,8 +306,7 @@ mod tests {
         let mut cache = Cache::new(exact());
         let t0 = Instant::now();
         for i in 0..4 {
-            let negative = Answer::Negative { ttl: Some(1) };
-            cache.insert(&format!("neg{i}"), Family::V4, &negative, t0);
+            cache.insert(&format!("neg{i}"), Family::V4, &negative(Some(1)), t0);
             cache.insert(&format!("gone{i}"), Family::V4, &addrs(1), t0);
             cache.insert(&format!("stale{i}"), Family::V4, &addrs(2), t0);
             cache.insert(&format!("fresh{i}"), Family::V4, &addrs(100), t0);
@@ -331,7 +315,7 @@ mod tests {
         // "stale" inside it.
         let now = t0 + Duration::from_secs(6);
         cache.insert("new", Family::V4, &addrs(100), now);
-        assert_eq!(cache.len(), 9);
+        assert_eq!(len(&cache), 9);
         for i in 0..4 {
             assert!(present(&cache, &format!("stale{i}"), now));
             assert!(present(&cache, &format!("fresh{i}"), now));
@@ -346,7 +330,7 @@ mod tests {
             cache.insert(&format!("h{i}"), Family::V4, &addrs(60), t0);
         }
         cache.insert("new", Family::V4, &addrs(60), t0);
-        assert_eq!(cache.len(), 15);
+        assert_eq!(len(&cache), 15);
         // Capacities under 8 still make room for one.
         let mut small = Cache::new(CacheConfig {
             capacity: 3,
@@ -354,7 +338,7 @@ mod tests {
         });
         for i in 0..10 {
             small.insert(&format!("h{i}"), Family::V4, &addrs(60), t0);
-            assert!(small.len() <= 3);
+            assert!(len(&small) <= 3);
         }
         assert!(present(&small, "h9", t0));
     }
@@ -363,16 +347,15 @@ mod tests {
     fn eviction_boundaries() {
         let t0 = Instant::now();
         let now = t0 + Duration::from_secs(10);
-        let negative = |ttl| Answer::Negative { ttl: Some(ttl) };
         // Unexpired negatives are usable; one expiring right now is not.
         let mut cache = Cache::new(exact());
         for i in 0..8 {
-            cache.insert(&format!("neg{i}"), Family::V4, &negative(30), t0);
+            cache.insert(&format!("neg{i}"), Family::V4, &negative(Some(30)), t0);
             cache.insert(&format!("gone{i}"), Family::V4, &addrs(1), t0);
         }
-        cache.insert("gone0", Family::V4, &negative(10), t0);
+        cache.insert("gone0", Family::V4, &negative(Some(10)), t0);
         cache.insert("new", Family::V4, &addrs(100), now);
-        assert_eq!(cache.len(), 9);
+        assert_eq!(len(&cache), 9);
         assert!(!present(&cache, "gone0", t0));
         // Exactly `keep` usable entries left: nothing more goes.
         let mut cache = Cache::new(exact());
@@ -382,7 +365,7 @@ mod tests {
         cache.insert("gone0", Family::V4, &addrs(1), t0);
         cache.insert("gone1", Family::V4, &addrs(1), t0);
         cache.insert("new", Family::V4, &addrs(100), now);
-        assert_eq!(cache.len(), 15);
+        assert_eq!(len(&cache), 15);
         // One entry before a tie: it goes, and one of the tie.
         let mut cache = Cache::new(exact());
         cache.insert("soon", Family::V4, &addrs(1), t0);
@@ -390,7 +373,7 @@ mod tests {
             cache.insert(&format!("h{i}"), Family::V4, &addrs(60), t0);
         }
         cache.insert("new", Family::V4, &addrs(60), t0);
-        assert_eq!(cache.len(), 15);
+        assert_eq!(len(&cache), 15);
         assert!(!present(&cache, "soon", t0));
     }
 }
