@@ -2,28 +2,31 @@
 //! passed `NOTIFY_SOCKET`.
 
 use std::{
+    ffi::OsStr,
     io,
-    os::{linux::net::SocketAddrExt as _, unix::net::UnixDatagram},
+    os::{
+        linux::net::SocketAddrExt as _,
+        unix::net::{SocketAddr, UnixDatagram},
+    },
 };
 
 use tracing::debug;
 
 fn send(state: &str) {
-    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+    let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
         return;
     };
-    let sent = (|| -> io::Result<usize> {
-        let socket = UnixDatagram::unbound()?;
-        match path.as_encoded_bytes().strip_prefix(b"@") {
-            Some(name) => {
-                let addr = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
-                socket.send_to_addr(state.as_bytes(), &addr)
-            }
-            None => socket.send_to(state.as_bytes(), &path),
-        }
-    })();
-    if let Err(e) = sent {
+    if let Err(e) = send_to(&socket, state) {
         debug!(error = %e, "sd_notify");
+    }
+}
+
+/// `socket` is a path, or an abstract name after `@`.
+fn send_to(socket: &OsStr, state: &str) -> io::Result<usize> {
+    let sender = UnixDatagram::unbound()?;
+    match socket.as_encoded_bytes().strip_prefix(b"@") {
+        Some(name) => sender.send_to_addr(state.as_bytes(), &SocketAddr::from_abstract_name(name)?),
+        None => sender.send_to(state.as_bytes(), socket),
     }
 }
 

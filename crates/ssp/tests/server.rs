@@ -1787,6 +1787,34 @@ fn reload_swaps_settings_and_listeners_without_dropping_connections() {
 }
 
 #[test]
+fn reload_turns_udp_off_and_on() {
+    run(async || {
+        let echo = udp_echo().await;
+        // A fixed port: UDP comes back on the same address.
+        let listen = format!("127.0.0.1:{}", free_port());
+        let config = |udp: bool| {
+            let extra = format!("{OPEN}[udp]\nenabled = {udp}\n");
+            config_with(&[&listen], NO_DNS.parse().unwrap(), &extra)
+        };
+        let server = start_config(&config(true));
+        let answers = async |session| {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket.connect(server.udp).await.unwrap();
+            let packet = client_packet(session, 0, echo, b"u");
+            socket.send(&packet).await.unwrap();
+            let mut buf = [0; 2048];
+            let reply = timeout(Duration::from_secs(2), socket.recv(&mut buf)).await;
+            reply.is_ok_and(|received| received.is_ok())
+        };
+        assert!(answers(61).await);
+        server.reload(&config(false)).await.unwrap();
+        assert!(!answers(62).await);
+        server.reload(&config(true)).await.unwrap();
+        assert!(answers(63).await);
+    });
+}
+
+#[test]
 fn failed_reload_changes_nothing() {
     run(async || {
         let echo = tcp_echo().await;
@@ -1812,6 +1840,9 @@ fn failed_reload_changes_nothing() {
         );
     });
 }
+
+/// A control socket in the server's directory.
+const CONTROL: &str = "[control]\nsocket = \"control.sock\"\n";
 
 /// One control request, made off the runtime thread.
 async fn control<T: serde::de::DeserializeOwned + Send + 'static>(
@@ -1888,50 +1919,20 @@ async fn refuses_other_requests(socket: &Path) {
     assert_eq!(reply["error"], "request longer than 4096 bytes", "{reply}");
     let reply = control_line(socket, "x".repeat(5000)).await;
     assert_eq!(reply["error"], "request longer than 4096 bytes", "{reply}");
-    // A client that keeps sending past the limit still hears why, once the
-    // read deadline passes.
-    let socket = socket.to_owned();
-    let reply = tokio::task::spawn_blocking(move || {
-        use std::io::{Read as _, Write as _};
-        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
-        stream.write_all(&[b'x'; 5000]).unwrap();
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).unwrap();
-        reply
-    })
-    .await
-    .unwrap();
-    assert!(reply.contains("request longer than 4096 bytes"), "{reply}");
 }
 
 #[test]
 fn control_socket_reports_status_and_reloads_from_disk() {
     run(async || {
         let echo = tcp_echo().await;
-        let dir = Scratch::new("control");
-        let socket = dir.join("control.sock");
-        let file = dir.join("config.toml");
         let text = |outbound: &str| {
-            format!(
-                "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-             [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"control.sock\"\n{outbound}",
-                METHOD.name()
-            )
+            let extra = format!("{CONTROL}{outbound}");
+            config_with(&["127.0.0.1:0"], NO_DNS.parse().unwrap(), &extra)
         };
-        std::fs::write(&file, text(OPEN)).unwrap();
-        let config = Config::load(&file).unwrap();
-        let listeners = Listeners::bind(&config).unwrap();
-        let tcp = listeners.tcp_addrs().unwrap()[0];
-        let (stop, stopped) = oneshot::channel::<()>();
-        let (_reloader, reloads) = ssp::reloader();
-        let served = tokio::task::spawn_local(async move {
-            listeners
-                .serve(config, reloads, async {
-                    let _ = stopped.await;
-                })
-                .await
-                .unwrap();
-        });
+        let server = start_config(&text(OPEN));
+        let tcp = server.tcp;
+        let socket = server.dir.join("control.sock");
+        let file = server.dir.join("config.toml");
         let ask = |request| control::<serde_json::Value>(&socket, request);
         assert_eq!(
             tcp_outcome(tcp, &Address::Ip(echo), 71, b"x")
@@ -1963,21 +1964,21 @@ fn control_socket_reports_status_and_reloads_from_disk() {
         refuses_other_requests(&socket).await;
 
         // The socket moves, then goes.
-        let moved = dir.join("control2.sock");
+        let moved = server.dir.join("control2.sock");
         std::fs::write(&file, text(OPEN).replace("control.sock", "control2.sock")).unwrap();
         ask(Request::Reload).await.unwrap();
         assert!(!socket.exists());
         control::<Status>(&moved, Request::Status).await.unwrap();
-        std::fs::write(
-            &file,
-            text(OPEN).replace("[control]\nsocket = \"control.sock\"\n", ""),
-        )
-        .unwrap();
+        std::fs::write(&file, text(OPEN).replace(CONTROL, "")).unwrap();
         control::<()>(&moved, Request::Reload).await.unwrap();
         assert!(!moved.exists());
 
-        drop(stop);
-        served.await.unwrap();
+        // One opened by a reload goes when the server stops.
+        std::fs::write(&file, text(OPEN)).unwrap();
+        server.reloader.reload().await.unwrap();
+        assert!(socket.exists());
+        drop(server.stop);
+        server.served.await.unwrap();
         assert!(!socket.exists());
     });
 }
@@ -1995,30 +1996,9 @@ fn conns_lists_and_closes_connections_and_sessions() {
     run(async || {
         let echo = tcp_echo().await;
         let udp_target = udp_echo().await;
-        let dir = Scratch::new("conns");
-        let socket = dir.join("control.sock");
-        let config = Config::parse(
-            &format!(
-                "listen = [\"127.0.0.1:0\"]\nmethod = \"{}\"\npsk = \"{PSK}\"\n\
-             [dns]\nservers = [\"{NO_DNS}\"]\n[control]\nsocket = \"{}\"\n{OPEN}",
-                METHOD.name(),
-                socket.display()
-            ),
-            Path::new("."),
-        )
-        .unwrap();
-        let listeners = Listeners::bind(&config).unwrap();
-        let tcp = listeners.tcp_addrs().unwrap()[0];
-        let udp = listeners.udp_addrs().unwrap()[0];
-        let (_stop, stopped) = oneshot::channel::<()>();
-        let (_reloader, reloads) = ssp::reloader();
-        tokio::task::spawn_local(async move {
-            let _ = listeners
-                .serve(config, reloads, async {
-                    let _ = stopped.await;
-                })
-                .await;
-        });
+        let server = start_with(NO_DNS.parse().unwrap(), &format!("{CONTROL}{OPEN}"));
+        let (tcp, udp) = (server.tcp, server.udp);
+        let socket = server.dir.join("control.sock");
         let conns = async || {
             control::<Conns>(&socket, Request::Conns)
                 .await

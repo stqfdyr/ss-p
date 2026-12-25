@@ -126,9 +126,7 @@ pub(crate) fn conns(out: Out, args: &ControlArgs, filter: &ConnFilter) -> Result
 fn keeps(filter: &ConnFilter, c: &ConnInfo) -> bool {
     (!filter.tcp || c.transport == Transport::Tcp)
         && (!filter.udp || c.transport == Transport::Udp)
-        && filter
-            .peer
-            .is_none_or(|ip| c.peer.ip().to_canonical() == ip.to_canonical())
+        && filter.peer.is_none_or(|ip| is_from(c, ip))
         && filter
             .target
             .as_deref()
@@ -138,6 +136,11 @@ fn keeps(filter: &ConnFilter, c: &ConnInfo) -> bool {
                 .as_deref()
                 .is_some_and(|cc| cc.eq_ignore_ascii_case(name))
         })
+}
+
+/// Whether `ip` is the client's address, IPv4-mapped or not.
+fn is_from(c: &ConnInfo, ip: IpAddr) -> bool {
+    c.peer.ip().to_canonical() == ip.to_canonical()
 }
 
 /// One line of `ssp conns`.
@@ -168,39 +171,52 @@ fn conn_line(c: &ConnInfo, text: &mut String) -> fmt::Result {
 pub(crate) fn close(
     out: Out,
     args: &ControlArgs,
-    mut ids: Vec<u64>,
+    ids: Vec<u64>,
     peer: Option<IpAddr>,
 ) -> Result<(), Failure> {
-    if let Some(ip) = peer {
-        let Conns { conns } = ask(args, &Request::Conns)?;
-        ids = conns
-            .iter()
-            .filter(|c| c.peer.ip().to_canonical() == ip.to_canonical())
-            .map(|c| c.id)
-            .collect();
-        if ids.is_empty() {
-            return Err(Failure::failed(format!("no connection from {ip}")));
-        }
-    }
-    let mut seen = HashSet::new();
-    ids.retain(|id| seen.insert(*id));
-    let closed = close_batches(&socket(args)?, &ids)?;
-    // By peer, one that ended meanwhile is no failure; all of them is.
-    if let Some(ip) = peer
-        && closed.closed.is_empty()
-    {
-        return Err(Failure::failed(format!("no connection from {ip}")).with(detail(&closed)));
-    }
-    if !closed.unknown.is_empty() && peer.is_none() {
-        let mut message = format!("no connection {}", list(&closed.unknown));
-        if !closed.closed.is_empty() {
-            let _ = write!(message, "; closed {}", list(&closed.closed));
-        }
-        return Err(Failure::failed(message).with(detail(&closed)));
-    }
+    let socket = socket(args)?;
+    let closed = match peer {
+        Some(ip) => close_from(&socket, ip),
+        None => close_ids(&socket, ids),
+    }?;
     out.emit(&closed, |c, text| {
         writeln!(text, "closed {}", list(&c.closed))
     })
+}
+
+/// Closes every connection from `ip`. One that ended meanwhile is no
+/// failure; all of them is.
+fn close_from(socket: &Path, ip: IpAddr) -> Result<Closed, Failure> {
+    let none = || Failure::failed(format!("no connection from {ip}"));
+    let Conns { conns } = client::request(socket, &Request::Conns)?;
+    let ids: Vec<u64> = conns
+        .iter()
+        .filter(|c| is_from(c, ip))
+        .map(|c| c.id)
+        .collect();
+    if ids.is_empty() {
+        return Err(none());
+    }
+    let closed = close_batches(socket, &ids)?;
+    if closed.closed.is_empty() {
+        return Err(none().with(detail(&closed)));
+    }
+    Ok(closed)
+}
+
+/// Closes these connections; one that is not there is a failure.
+fn close_ids(socket: &Path, mut ids: Vec<u64>) -> Result<Closed, Failure> {
+    let mut seen = HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    let closed = close_batches(socket, &ids)?;
+    if closed.unknown.is_empty() {
+        return Ok(closed);
+    }
+    let mut message = format!("no connection {}", list(&closed.unknown));
+    if !closed.closed.is_empty() {
+        let _ = write!(message, "; closed {}", list(&closed.closed));
+    }
+    Err(Failure::failed(message).with(detail(&closed)))
 }
 
 fn list(ids: &[u64]) -> String {
@@ -234,8 +250,7 @@ fn close_batches(socket: &Path, ids: &[u64]) -> Result<Closed, Failure> {
                 } else {
                     (&[][..], left)
                 };
-                let first = left.len() == ids.len();
-                return Err(cut_short(e, first, &closed, unconfirmed, pending));
+                return Err(cut_short(e, &closed, unconfirmed, pending));
             }
         }
         left = rest;
@@ -245,14 +260,10 @@ fn close_batches(socket: &Path, ids: &[u64]) -> Result<Closed, Failure> {
 
 /// The failure of a batch: what is known to be done, what may be, and what
 /// is not.
-fn cut_short(
-    e: client::Error,
-    first: bool,
-    closed: &Closed,
-    unconfirmed: &[u64],
-    pending: &[u64],
-) -> Failure {
+fn cut_short(e: client::Error, closed: &Closed, unconfirmed: &[u64], pending: &[u64]) -> Failure {
     let mut done = String::new();
+    // A finished batch leaves each of its IDs in one list or the other.
+    let first = closed.closed.is_empty() && closed.unknown.is_empty();
     if !first {
         let _ = write!(done, "; earlier batches closed {}", list(&closed.closed));
         if !closed.unknown.is_empty() {
