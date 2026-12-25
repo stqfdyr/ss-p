@@ -900,7 +900,8 @@ fn udp_drops_oversized_replies_whole() {
 }
 
 /// A DNS server answering every A query with 127.0.0.1, and anything else
-/// with NODATA, after `delay`; keeps the questions it gets.
+/// with NODATA, after `delay`, but nothing for names that start with "dead";
+/// keeps the questions it gets.
 async fn slow_dns(delay: Duration) -> (SocketAddr, Rc<RefCell<Vec<Vec<u8>>>>) {
     let socket = Rc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = socket.local_addr().unwrap();
@@ -915,6 +916,9 @@ async fn slow_dns(delay: Duration) -> (SocketAddr, Rc<RefCell<Vec<Vec<u8>>>>) {
                 u16::from_be_bytes([question[question.len() - 4], question[question.len() - 3]]);
             let hit = qtype == 1;
             questions.borrow_mut().push(question.clone());
+            if question[1..].starts_with(b"dead") {
+                continue;
+            }
             let mut reply = buf[..2].to_vec();
             reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(hit), 0, 0, 0, 0]);
             reply.extend_from_slice(&question);
@@ -974,17 +978,25 @@ fn udp_holds_up_to_four_waiting_destinations() {
             let packet = client_packet_to(57, id, target, b"x");
             socket.send_to(&packet, server.udp).await.unwrap();
         };
+        // Looked up for another session.
+        let known = Address::Domain("known.test", echo.port());
+        let packet = client_packet_to(58, 0, &known, b"x");
+        socket.send_to(&packet, server.udp).await.unwrap();
+        receive(&socket).await;
         let names = ["a.test", "b.test", "c.test", "d.test"];
         for (id, name) in (1..).zip(names) {
             send_to(id, &Address::Domain(name, echo.port())).await;
         }
-        // Four wait on their lookups; a destination decided on the spot
-        // still goes out, at once, and a fifth that would wait is dropped.
+        // Four wait on their lookups; destinations decided on the spot
+        // still go out, at once, and a fifth that would wait is dropped.
         send_to(5, &Address::Ip(echo)).await;
-        send_to(6, &Address::Domain("e.test", echo.port())).await;
+        send_to(6, &known).await;
+        send_to(7, &Address::Domain("e.test", echo.port())).await;
         let started = tokio::time::Instant::now();
-        let (mut reply, _) = receive(&socket).await;
-        assert_eq!(open_reply(&mut reply).0, Address::Ip(echo));
+        for _ in 0..2 {
+            let (mut reply, _) = receive(&socket).await;
+            assert_eq!(open_reply(&mut reply).0, Address::Ip(echo));
+        }
         assert!(started.elapsed() < Duration::from_millis(800));
         let mut answered = 0;
         let wait = Duration::from_secs(3);
@@ -995,6 +1007,66 @@ fn udp_holds_up_to_four_waiting_destinations() {
         // The dropped one was never looked up, so it held no resolver slot.
         let e_test = b"\x01e\x04test";
         assert!(!asked.borrow().iter().any(|q| q.starts_with(e_test)));
+    });
+}
+
+#[test]
+fn udp_routes_a_domain_in_use_once() {
+    let (written, _default) = Captured::start(Level::DEBUG);
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::ZERO).await;
+        let server = start_with(dns, OPEN);
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = Address::Domain("echo.test", echo.port());
+        for id in 0..3 {
+            let packet = client_packet_to(60, id, &target, b"x");
+            assert!(answered(&socket, server.udp, &packet).await);
+        }
+        assert_eq!(written.lines("udp routed").len(), 1);
+    });
+}
+
+/// Names that keep failing are looked up again and again; a new one still
+/// finds a place to wait.
+#[test]
+fn udp_names_that_keep_failing_leave_room_for_a_new_one() {
+    run_paused(async || {
+        let (dns, asked) = slow_dns(Duration::from_millis(100)).await;
+        let server = start_with(dns, OPEN);
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut ids = 0..;
+        let mut send_to = async |target: &Address<'_>| {
+            let packet = client_packet_to(59, ids.next().unwrap(), target, b"x");
+            socket.send_to(&packet, server.udp).await.unwrap();
+        };
+        let name = |name| Address::Domain(name, echo.port());
+        // Every address the session can remember is taken: failures have their
+        // own places.
+        for host in 1..=8 {
+            let target = Address::Ip(SocketAddr::from(([127, 0, 0, host], echo.port())));
+            send_to(&target).await;
+        }
+        receive(&socket).await;
+        let mut dead = ["dead1.test", "dead2.test", "dead3.test", "dead4.test"].map(name);
+        for round in 1..=2 {
+            asked.borrow_mut().clear();
+            for name in &dead {
+                send_to(name).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!asked.borrow().is_empty(), "round {round}");
+            if round == 1 {
+                // Past the lookups' end and what is remembered of it.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                // Any that were forgotten come first.
+                dead.reverse();
+            }
+        }
+        send_to(&name("new.test")).await;
+        let reply = receive_within(&socket, Duration::from_secs(1)).await;
+        assert!(reply.is_some(), "new.test was dropped");
     });
 }
 
@@ -1154,6 +1226,35 @@ fn udp_passes_over_an_address_without_a_route() {
         // The preferred family's address cannot be sent to; the other's can.
         let (mut reply, _) = receive(&socket).await;
         assert_eq!(open_reply(&mut reply), (Address::Ip(echo), &b"x"[..]));
+    });
+}
+
+/// Anyone can send to an outbound port, as fast as they like.
+#[test]
+fn udp_replies_in_a_row_let_other_tasks_run() {
+    const REPLIES: usize = 150;
+    run(async || {
+        let server = start();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let packet = client_packet(76, 0, target.local_addr().unwrap(), b"x");
+        client.send_to(&packet, server.udp).await.unwrap();
+        let (_, outbound) = receive(&target).await;
+        for _ in 0..REPLIES {
+            target.try_send_to(b"y", outbound).unwrap();
+        }
+        let (mut relayed, mut most) = (0, 0);
+        while relayed < REPLIES {
+            let readable = tokio::time::timeout(Duration::from_secs(5), client.readable());
+            readable.await.expect("a reply was lost").unwrap();
+            let mut waiting = 0;
+            while client.try_recv(&mut [0; 128]).is_ok() {
+                waiting += 1;
+            }
+            relayed += waiting;
+            most = most.max(waiting);
+        }
+        assert!(most < REPLIES / 2, "{most} relayed without a break");
     });
 }
 

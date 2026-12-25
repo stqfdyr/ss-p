@@ -134,6 +134,20 @@ impl Resolver {
         }
     }
 
+    /// Whether the cache holds addresses of `name` in `family`, or that it has
+    /// none; `None` when a lookup would have to ask.
+    pub(crate) fn held(&self, name: &str, family: Family) -> Option<bool> {
+        let mut buf = [0u8; 255];
+        let name = normalize(name, &mut buf)?;
+        if let Ok(ip) = name.parse() {
+            return Some(literal(ip, family).is_ok());
+        }
+        match self.look_in_cache(name, family) {
+            Lookup::Fresh(addrs) | Lookup::Stale(addrs) => Some(!addrs.is_empty()),
+            Lookup::Miss => None,
+        }
+    }
+
     /// Forgets every cached answer; returns how many entries there were,
     /// expired ones not yet evicted included. Queries in flight still store
     /// theirs.

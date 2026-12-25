@@ -3,6 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    io,
     net::SocketAddr,
     rc::Rc,
     time::Duration,
@@ -26,16 +27,17 @@ use crate::{
 const MAX_QUEUED_PACKETS: usize = 8;
 /// Bytes of the datagrams held for one destination, beyond the first.
 const MAX_QUEUED_BYTES: usize = 16 * 1024;
-/// Routing outcomes one session remembers. A session alternating between a
-/// few destinations (DNS to two resolvers, a peer-to-peer socket's peers)
-/// would otherwise route every packet anew, a cache lookup for a domain;
-/// a longer list makes each miss scan further.
+/// Outcomes one session remembers of each kind: addresses and failures, of IP
+/// destinations and of domains. A session alternating between a few
+/// destinations (DNS to two resolvers, a peer-to-peer socket's peers) would
+/// otherwise route every packet anew, a cache lookup for a domain; a longer
+/// list makes each miss scan further.
 pub(super) const MEMO_TARGETS: usize = 8;
-/// How long a failure that may pass is remembered. Forgotten at once, every
-/// datagram to a name that keeps failing would query every server again, or
-/// take back its place among `MAX_PENDING_ROUTES` as soon as it left it;
-/// remembered for long, the name would stay unreachable after DNS or the
-/// network has recovered.
+/// How long a failure that may pass is remembered, and a domain's address may
+/// go without a route. Forgotten at once, every datagram to a name that keeps
+/// failing would query every server again, or take back its place among
+/// `MAX_PENDING_ROUTES` as soon as it left it; remembered for long, the name
+/// would stay unreachable after DNS or the network has recovered.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// Datagram bytes held across all sessions for routes that wait, first
 /// packets included. Beyond it such destinations and later datagrams are
@@ -119,6 +121,18 @@ pub(super) async fn route_domain(
     Err(passed)
 }
 
+/// Whether `route_domain` would find an address for `host` in the cache.
+pub(super) fn is_cached(live: &Live, host: &str, dual_stack: bool) -> bool {
+    let Some((first, second)) = udp_families(live.config.dns.strategy, dual_stack) else {
+        return false;
+    };
+    let held = |family| live.resolver.held(host, family);
+    match held(first) {
+        Some(found) => found || second.is_some_and(|family| held(family) == Some(true)),
+        None => false,
+    }
+}
+
 /// Families to try for a UDP domain destination, in order. A socket that is
 /// not dual-stack can only reach IPv4.
 fn udp_families(strategy: Strategy, dual_stack: bool) -> Option<(Family, Option<Family>)> {
@@ -197,8 +211,13 @@ pub(super) struct Memo {
     pub(super) target: Target,
     /// `None`: unreachable; packets are dropped.
     pub(super) route: Option<Route>,
-    /// When it stops holding; `None`: not while the session remembers it.
+    /// When to route a domain anew: a failure stops holding then, and an
+    /// address is given up if it still has no route. `None`: not while the
+    /// session remembers it.
     until: Option<Instant>,
+    /// Whether the last lookup found nothing to send to; `route` may still
+    /// hold the address found before.
+    failed: bool,
 }
 
 impl Memo {
@@ -208,22 +227,87 @@ impl Memo {
             target,
             route: routed.as_ref().ok().copied(),
             until: retry.then(|| Instant::now() + RETRY_AFTER),
+            failed: routed.is_err(),
+        }
+    }
+
+    /// Whether to look a domain up again after sending to its address came to
+    /// `sent`: another of its addresses may have a route. This one gets
+    /// `RETRY_AFTER` to have its own back, since to the peer another address is
+    /// another flow. Nothing sent in between counts for neither: a client that
+    /// sends rarely would never move on.
+    pub(super) fn is_given_up(&mut self, sent: io::Result<()>, now: Instant) -> bool {
+        let (Target::Domain(..), Some(route)) = (&self.target, self.route) else {
+            return false;
+        };
+        match sent {
+            Err(e) if e.kind() != io::ErrorKind::WouldBlock => {
+                lost_route(&e, route.addr) && *self.until.get_or_insert(now + RETRY_AFTER) <= now
+            }
+            _ => {
+                self.until = None;
+                self.failed = false;
+                false
+            }
         }
     }
 }
 
-/// The remembered outcome for `target`, if one still holds.
-pub(super) fn recall<'a>(memo: &'a [Memo], target: &Address<'_>, now: Instant) -> Option<&'a Memo> {
-    memo.iter()
-        .find(|m| is_for(&m.target, target) && m.until.is_none_or(|until| now < until))
+/// Whether sending to `addr` failed for want of a route. Some errors say so;
+/// others may come of it too (IPv6 turned off, a `prohibit` route).
+fn lost_route(e: &io::Error, addr: SocketAddr) -> bool {
+    match Unreached::from(e) {
+        Unreached::NoRoute => true,
+        _ => !ssp_net::has_route(addr),
+    }
 }
 
-/// Puts `new` first in place of an older outcome for its target, forgetting
-/// the oldest past `MEMO_TARGETS`.
-pub(super) fn remember(memo: &mut Vec<Memo>, new: Memo) {
-    memo.retain(|m| m.target != new.target);
-    memo.truncate(MEMO_TARGETS - 1);
+/// The remembered outcome for `target`: an address, or a failure that still
+/// holds.
+pub(super) fn recall<'a>(
+    memo: &'a mut [Memo],
+    target: &Address<'_>,
+    now: Instant,
+) -> Option<&'a mut Memo> {
+    memo.iter_mut()
+        .find(|m| is_for(&m.target, target))
+        .filter(|m| m.route.is_some() || m.until.is_none_or(|until| now < until))
+}
+
+/// Whether `host` was looked up before, the last time in vain.
+pub(super) fn has_failed(memo: &[Memo], host: &str, port: u16) -> bool {
+    let target = Address::Domain(host, port);
+    memo.iter().any(|m| m.failed && is_for(&m.target, &target))
+}
+
+/// Puts `new` first in place of an older outcome for its target; returns the
+/// outcome that stands, and its address if that is new. An address stays unless
+/// it is given up by `now`, and even then if `new` is a failure: its route may
+/// yet come back. Past `MEMO_TARGETS` of its kind the oldest is forgotten, so
+/// failures do not push out addresses in use, nor refused IP destinations the
+/// names that keep failing.
+pub(super) fn remember(memo: &mut Vec<Memo>, new: Memo, now: Instant) -> (&Memo, Option<Route>) {
+    if let Some(at) = memo.iter().position(|m| m.target == new.target) {
+        let old = &mut memo[at];
+        let given_up = old.until.is_some_and(|until| until <= now);
+        if old.route.is_some() && (new.failed || !given_up) {
+            if given_up {
+                old.until = new.until;
+                old.failed = true;
+            }
+            return (&memo[at], None);
+        }
+        memo.remove(at);
+    }
+    let kind = |m: &Memo| (m.route.is_some(), matches!(m.target, Target::Domain(..)));
+    let alike = |m: &Memo| kind(m) == kind(&new);
+    if memo.iter().filter(|m| alike(m)).count() == MEMO_TARGETS
+        && let Some(oldest) = memo.iter().rposition(alike)
+    {
+        memo.remove(oldest);
+    }
     memo.insert(0, new);
+    (&memo[0], memo[0].route)
 }
 
 fn is_for(target: &Target, address: &Address<'_>) -> bool {
@@ -519,43 +603,180 @@ mod tests {
                 timeout: Duration::from_secs(60),
             })
         };
-        let outcome = |port, route| Memo {
-            target: ip(port),
+        let of = |target, route: Option<Route>| Memo {
+            target,
             route,
             until: None,
+            failed: route.is_none(),
         };
+        let outcome = |port, route| of(ip(port), route);
         let now = Instant::now();
         let mut memo = Vec::new();
-        let ports = 1..=u16::try_from(MEMO_TARGETS).unwrap() + 1;
+        let most = u16::try_from(MEMO_TARGETS).unwrap();
+        let ports = 1..=most + 1;
         for port in ports.clone() {
-            remember(&mut memo, outcome(port, route(port)));
+            remember(&mut memo, outcome(port, route(port)), now);
         }
         assert_eq!(memo.len(), MEMO_TARGETS);
         // The oldest is forgotten; the rest answer with their own route.
-        assert!(recall(&memo, &addr(1), now).is_none());
+        assert!(recall(&mut memo, &addr(1), now).is_none());
         for port in ports.skip(1) {
-            let got = recall(&memo, &addr(port), now).unwrap().route.unwrap();
+            let got = recall(&mut memo, &addr(port), now).unwrap().route.unwrap();
             assert_eq!(got.addr.port(), port);
         }
-        // Again: moves to the front, without a duplicate, and may change.
-        remember(&mut memo, outcome(5, None));
-        assert_eq!(memo.len(), MEMO_TARGETS);
-        assert_eq!(memo[0].target, ip(5));
-        assert_eq!(recall(&memo, &addr(5), now).unwrap().route, None);
-        assert_eq!(memo.iter().filter(|m| m.target == ip(5)).count(), 1);
+        // Failures and addresses do not push out each other.
+        for port in 100..=100 + most {
+            remember(&mut memo, outcome(port, None), now);
+        }
+        assert_eq!(memo.len(), 2 * MEMO_TARGETS);
+        assert!(recall(&mut memo, &addr(100), now).is_none());
+        assert!(recall(&mut memo, &addr(2), now).is_some());
+        remember(&mut memo, outcome(20, route(20)), now);
+        assert_eq!(memo.len(), 2 * MEMO_TARGETS);
+        assert!(recall(&mut memo, &addr(2), now).is_none());
+        assert_eq!(recall(&mut memo, &addr(101), now).unwrap().route, None);
+        // Nor do those of domains and of IP destinations.
+        let name = |port| Target::Domain("example.com".into(), port);
+        for (port, route) in [(1, route(1)), (2, None)] {
+            let (memo, taken) = remember(&mut memo, of(name(port), route), now);
+            assert_eq!((&memo.target, taken), (&name(port), route));
+        }
+        assert_eq!(memo.len(), 2 * MEMO_TARGETS + 2);
+        // A failure that has an address by now makes way for it.
+        remember(&mut memo, outcome(101, route(101)), now);
+        assert_eq!(
+            recall(&mut memo, &addr(101), now).unwrap().route,
+            route(101)
+        );
+        assert_eq!(memo.iter().filter(|m| m.target == ip(101)).count(), 1);
     }
 
     #[test]
     fn an_outcome_with_an_end_holds_until_then() {
         let until = Instant::now() + RETRY_AFTER;
-        let memo = [Memo {
+        let mut memo = [Memo {
             target: Target::Domain("example.com".into(), 53),
             route: None,
             until: Some(until),
+            failed: true,
         }];
         let name = Address::Domain("example.com", 53);
-        assert!(recall(&memo, &name, until - Duration::from_millis(1)).is_some());
-        assert!(recall(&memo, &name, until).is_none());
+        assert!(recall(&mut memo, &name, until - Duration::from_millis(1)).is_some());
+        assert!(recall(&mut memo, &name, until).is_none());
+        // It is still known to have failed.
+        assert!(has_failed(&memo, "example.com", 53));
+        assert!(!has_failed(&memo, "example.com", 54));
+    }
+
+    fn lost() -> io::Result<()> {
+        Err(io::ErrorKind::NetworkUnreachable.into())
+    }
+
+    fn to(addr: &str) -> Route {
+        Route {
+            addr: addr.parse().unwrap(),
+            timeout: RETRY_AFTER,
+        }
+    }
+
+    #[test]
+    fn a_domain_whose_address_stays_without_a_route_is_given_up() {
+        let now = Instant::now();
+        let later = now + RETRY_AFTER;
+        let outcome = |target| Memo {
+            target,
+            route: Some(to("192.0.2.1:53")),
+            until: None,
+            failed: false,
+        };
+        let mut memo = outcome(Target::Domain("example.com".into(), 53));
+        assert!(!memo.is_given_up(lost(), now));
+        assert!(!memo.is_given_up(lost(), now + RETRY_AFTER / 2));
+        assert!(memo.is_given_up(lost(), later));
+        // The route came back in between, if only for one datagram.
+        assert!(!memo.is_given_up(Ok(()), later));
+        assert!(!memo.is_given_up(lost(), later));
+        let later = later + RETRY_AFTER;
+        assert!(memo.is_given_up(lost(), later));
+        // No socket to send from says nothing of the route; a full send buffer
+        // comes after finding one.
+        memo.route = Some(to("127.0.0.1:53"));
+        assert!(!memo.is_given_up(Err(io::Error::from_raw_os_error(24)), later));
+        assert!(memo.is_given_up(lost(), later));
+        assert!(!memo.is_given_up(Err(io::ErrorKind::WouldBlock.into()), later));
+        assert!(!memo.is_given_up(lost(), later));
+        // An address is all there is.
+        let mut ip = outcome(Target::Ip("192.0.2.1:53".parse().unwrap()));
+        assert!(!ip.is_given_up(lost(), now));
+        assert!(!ip.is_given_up(lost(), later));
+    }
+
+    #[test]
+    fn an_error_that_says_little_has_the_route_checked() {
+        let lost = |addr: &str| {
+            use io::ErrorKind::{AddrNotAvailable, NetworkUnreachable};
+            [NetworkUnreachable, AddrNotAvailable]
+                .map(|kind| lost_route(&kind.into(), addr.parse().unwrap()))
+        };
+        assert_eq!(lost("127.0.0.1:9"), [true, false]);
+        // Without IPv6 there is no asking about its routes.
+        if host_is_dual_stack() {
+            assert_eq!(lost("[fe80::1]:9"), [true, true]);
+        }
+    }
+
+    #[test]
+    fn a_domain_keeps_its_address_unless_another_is_found_in_time() {
+        let now = Instant::now();
+        let (later, last) = (now + RETRY_AFTER, now + 2 * RETRY_AFTER);
+        let (first, other) = (Some(to("192.0.2.1:53")), Some(to("192.0.2.2:53")));
+        let outcome = |route: Option<Route>, until| Memo {
+            target: Target::Domain("example.com".into(), 53),
+            route,
+            until,
+            failed: route.is_none(),
+        };
+        let name = Address::Domain("example.com", 53);
+        let given_up = || {
+            let mut memo = vec![outcome(first, None)];
+            assert!(!memo[0].is_given_up(lost(), now));
+            assert!(memo[0].is_given_up(lost(), later));
+            assert!(!has_failed(&memo, "example.com", 53));
+            memo
+        };
+
+        // Another address takes over.
+        let mut memo = given_up();
+        let (new, taken) = remember(&mut memo, outcome(other, None), later);
+        assert_eq!((new.route, taken), (other, other));
+        assert_eq!(memo.len(), 1);
+
+        // Nothing was found: the address stays, up for another lookup once the
+        // failure would be, as a name that fails until it works again.
+        let mut memo = given_up();
+        let (kept, taken) = remember(&mut memo, outcome(None, Some(last)), later);
+        assert_eq!((kept.route, taken), (first, None));
+        assert!(has_failed(&memo, "example.com", 53));
+        let kept = recall(&mut memo, &name, later).unwrap();
+        assert!(!kept.is_given_up(lost(), later));
+        assert!(kept.is_given_up(lost(), last));
+        assert!(!kept.is_given_up(Ok(()), last));
+        assert!(!has_failed(&memo, "example.com", 53));
+
+        // It worked again before the lookup ended, whatever that found, and
+        // even if it has failed since.
+        for found in [outcome(other, None), outcome(None, Some(last))] {
+            let mut memo = given_up();
+            assert!(!memo[0].is_given_up(Ok(()), later));
+            let (kept, taken) = remember(&mut memo, found, later);
+            assert_eq!((kept.route, kept.until, taken), (first, None, None));
+            assert!(!kept.failed);
+        }
+        let mut memo = given_up();
+        assert!(!memo[0].is_given_up(Ok(()), later));
+        assert!(!memo[0].is_given_up(lost(), later));
+        let (kept, _) = remember(&mut memo, outcome(other, None), later);
+        assert_eq!(kept.route, first);
     }
 
     #[test]
