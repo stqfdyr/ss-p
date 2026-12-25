@@ -186,11 +186,7 @@ impl<'de> Deserialize<'de> for DnsServer {
             .or_else(|_| s.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
             .ok()
             .filter(|addr| addr.port() != 0)
-            // Without an interface a link-local address cannot be reached.
-            .filter(|addr| {
-                !matches!(addr, SocketAddr::V6(v6)
-                    if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
-            })
+            .filter(|addr| !lacks_interface(addr))
             // A mapped address is its IPv4 address, dialed over an IPv4
             // socket; any other address keeps its scope.
             .map(|addr| match addr.ip().to_canonical() {
@@ -204,6 +200,13 @@ impl<'de> Deserialize<'de> for DnsServer {
                 ))
             })
     }
+}
+
+/// Whether `addr` is link-local without an interface index: it can be neither
+/// reached nor bound.
+fn lacks_interface(addr: &SocketAddr) -> bool {
+    matches!(addr, SocketAddr::V6(v6)
+        if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
 }
 
 /// Address families for domain destinations, and their order.
@@ -492,6 +495,30 @@ struct RawControl {
     socket: Option<String>,
 }
 
+/// Longest path of a Unix socket on Linux: `sun_path` less its final NUL.
+const MAX_SOCKET_PATH: usize = 107;
+
+impl RawControl {
+    /// Judges the path as written: how long a relative one ends up depends on
+    /// how the configuration file was named.
+    fn check(&self) -> Result<(), ConfigError> {
+        let Some(socket) = &self.socket else {
+            return Ok(());
+        };
+        if socket.is_empty() {
+            return Err(invalid(
+                "control.socket is empty; leave it out to have no control socket",
+            ));
+        }
+        if socket.len() > MAX_SOCKET_PATH {
+            return Err(invalid(format!(
+                "control.socket must be at most {MAX_SOCKET_PATH} bytes long"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Only the control section, for clients: they need not read the PSK.
 #[derive(Deserialize)]
 struct ControlOnly {
@@ -653,6 +680,7 @@ impl RawConfig {
         self.udp.check()?;
         self.limits.check(self.udp.enabled)?;
         self.dns.check()?;
+        self.control.check()?;
         Ok(Config {
             listen: self.listen,
             psk,
@@ -687,6 +715,11 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), ConfigError> {
             return Err(invalid(format!(
                 "listen: {addr} is IPv4-mapped; write {}",
                 SocketAddr::new(v4.into(), addr.port())
+            )));
+        }
+        if lacks_interface(addr) {
+            return Err(invalid(format!(
+                "listen: {addr} is link-local; add its interface index, as in [fe80::1%2]:8388"
             )));
         }
         for earlier in &listen[..i] {
@@ -1036,6 +1069,18 @@ mod tests {
         );
     }
 
+    /// The server may run from there, given a shorter name for the file.
+    #[test]
+    fn a_short_control_socket_is_fine_in_a_deep_directory() {
+        let text = format!(
+            "listen = [\"[::]:1\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk = \"{PSK16}\"\n\
+             [control]\nsocket = \"c.sock\"\n"
+        );
+        let deep = PathBuf::from(format!("/{}", "x".repeat(107)));
+        let config = Config::parse(&text, &deep).unwrap();
+        assert_eq!(config.control, Some(deep.join("c.sock")));
+    }
+
     #[test]
     fn strategies_are_set_by_name() {
         for (name, strategy) in [
@@ -1106,6 +1151,11 @@ mod tests {
             ("[dns]\nservers = [\"1.1.1.1:0\"]\n", "other than 0"),
             ("[dns]\nservers = [\"fe80::1\"]\n", "interface index"),
             ("[dns]\nservers = [\"[fe80::1]:53\"]\n", "interface index"),
+            ("[control]\nsocket = \"\"\n", "control.socket is empty"),
+            (
+                &format!("[control]\nsocket = \"/{}\"\n", "x".repeat(107)),
+                "control.socket must be at most 107 bytes",
+            ),
         ] {
             rejected(extra, message);
         }
@@ -1117,6 +1167,7 @@ mod tests {
             "[dns]\nmin_ttl = \"1m\"\nmax_ttl = \"1m\"\ntimeout = \"20s\"\n",
             "[udp]\nenabled = false\ntimeout = \"0\"\n[limits]\nmax_udp_sessions = 0\n",
             "[dns]\nservers = [\"[fe80::1%2]:53\", \"169.254.0.1\"]\n",
+            &format!("[control]\nsocket = \"/{}\"\n", "x".repeat(106)),
         ] {
             with(extra).unwrap();
         }
@@ -1142,6 +1193,11 @@ mod tests {
                 "{mapped}"
             );
         }
+        assert!(
+            listen(&["[fe80::1]:1"])
+                .unwrap_err()
+                .contains("interface index")
+        );
         for clash in [
             ["[::]:1", "[::1]:1"],
             ["[::1]:1", "[::]:1"],
@@ -1159,6 +1215,7 @@ mod tests {
             ["0.0.0.0:1", "[::1]:1"],
             ["127.0.0.1:1", "[::1]:1"],
             ["[::]:0", "[::1]:0"],
+            ["[fe80::1%2]:1", "169.254.0.1:1"],
         ] {
             listen(&fine).unwrap();
         }
