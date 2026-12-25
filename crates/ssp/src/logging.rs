@@ -72,7 +72,7 @@ pub fn init(config: &LogConfig) {
     let lines = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .event_format(Line {
-            journal: is_journal(std::io::stderr()),
+            journal: is_journal(),
         });
     tracing_subscriber::registry()
         .with(level)
@@ -106,18 +106,17 @@ pub(crate) fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Whether `stream` (stdout or stderr) is the stream systemd connected to the
-/// journal. `JOURNAL_STREAM` names that stream's device and inode; it is
-/// inherited by children whose output may go elsewhere, so the two are
-/// compared.
-fn is_journal(stream: impl AsFd) -> bool {
+/// Whether stderr is the stream systemd connected to the journal.
+/// `JOURNAL_STREAM` names that stream's device and inode; it is inherited by
+/// children whose output may go elsewhere, so the two are compared.
+fn is_journal() -> bool {
     let Some(named) = std::env::var_os("JOURNAL_STREAM") else {
         return false;
     };
     let Some((dev, ino)) = named.to_str().and_then(|s| s.split_once(':')) else {
         return false;
     };
-    let Ok(fd) = stream.as_fd().try_clone_to_owned() else {
+    let Ok(fd) = std::io::stderr().as_fd().try_clone_to_owned() else {
         return false;
     };
     let Ok(metadata) = std::fs::File::from(fd).metadata() else {
@@ -126,12 +125,12 @@ fn is_journal(stream: impl AsFd) -> bool {
     dev.parse() == Ok(metadata.dev()) && ino.parse() == Ok(metadata.ino())
 }
 
-/// What to put in front of each line written to `stream` at `level`: the
+/// What to put in front of each line of an error written to stderr: the
 /// priority prefix when it is the journal, else nothing.
 #[must_use]
-pub fn line_prefix(stream: impl AsFd, level: Level) -> &'static str {
-    if is_journal(stream) {
-        priority_prefix(level)
+pub fn error_prefix() -> &'static str {
+    if is_journal() {
+        priority_prefix(Level::ERROR)
     } else {
         ""
     }

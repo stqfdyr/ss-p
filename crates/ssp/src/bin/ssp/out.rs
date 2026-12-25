@@ -5,7 +5,6 @@ use std::{fmt, io::Write as _, process::ExitCode};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use ssp::{client, keys, logging};
-use tracing::Level;
 
 /// How a command failed; each kind has its exit status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,7 +150,7 @@ pub(crate) fn print(text: &str) {
         if e.kind() == std::io::ErrorKind::BrokenPipe {
             std::process::exit(BROKEN_PIPE);
         }
-        let prefix = logging::line_prefix(std::io::stderr(), Level::ERROR);
+        let prefix = logging::error_prefix();
         let _ = writeln!(
             std::io::stderr().lock(),
             "{prefix}ssp: writing the result: {e}"
@@ -203,7 +202,7 @@ impl Out {
             error.insert("message".to_owned(), message.trim_end().into());
             print(&format!("{}\n", serde_json::json!({ "error": error })));
         } else {
-            let prefix = logging::line_prefix(std::io::stderr(), Level::ERROR);
+            let prefix = logging::error_prefix();
             // clap's messages say what they are.
             let text = match kind {
                 Kind::Usage => message.trim_end().to_owned(),

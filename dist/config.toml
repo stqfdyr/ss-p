@@ -26,4 +26,6 @@ access = false
 # such IPv4 addresses are refused. If this host runs a fake-IP DNS (often
 # 198.18.0.0/15), point [dns] servers at a real resolver it does not
 # intercept rather than turning this off.
+# This host's own public addresses are not refused: bind services meant only
+# for this host to loopback, not to every address.
 block_private = true
