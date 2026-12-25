@@ -111,7 +111,7 @@ impl<'a> Holder<'a> {
     }
 
     /// Whether the table had the key. It is gone, or if that is a table
-    /// written key by key, the first of these is.
+    /// written in parts, the first of these is.
     fn remove(self, name: &str) -> bool {
         match self {
             Self::Section(table) => remove_first(table, name),
@@ -131,15 +131,31 @@ impl<'a> Holder<'a> {
 
 /// [`Holder::remove`] for a section.
 fn remove_first(table: &mut Table, name: &str) -> bool {
-    let first = match table.get(name) {
-        Some(Item::Table(dotted)) if dotted.is_dotted() => dotted.iter().next(),
-        _ => return table.remove(name).is_some(),
+    if let Some((parts, first)) = first_part(table, name) {
+        return remove_first(parts, &first);
+    }
+    match table.get_mut(name) {
+        Some(Item::ArrayOfTables(sections)) if sections.len() > 1 => {
+            sections.remove(0);
+            true
+        }
+        _ => table.remove(name).is_some(),
+    }
+}
+
+/// Of a table written in parts, the table and its first part: one written key
+/// by key has its keys, and a section those within it, which may stand
+/// anywhere in the file.
+fn first_part<'a>(table: &'a mut Table, name: &str) -> Option<(&'a mut Table, String)> {
+    let parts = table.get_mut(name)?.as_table_mut()?;
+    let dotted = parts.is_dotted();
+    let apart = |item: &Item| match item {
+        Item::Table(inner) => dotted || !inner.is_dotted(),
+        Item::ArrayOfTables(_) => true,
+        _ => dotted,
     };
-    let first = first.map(|(first, _)| first.to_owned());
-    let dotted = table.get_mut(name).and_then(Item::as_table_mut);
-    dotted
-        .zip(first)
-        .is_some_and(|(dotted, first)| remove_first(dotted, &first))
+    let first = parts.iter().find(|(_, item)| apart(item))?.0.to_owned();
+    Some((parts, first))
 }
 
 // An inline table over several lines (TOML 1.1) keeps its layout, in which its
@@ -399,13 +415,12 @@ fn mark_set_apart(table: &mut Table, name: &str) -> Option<String> {
         decor.set_prefix(format!("{apart}{MARK}"));
         (!apart.is_empty()).then_some(apart)
     };
+    if let Some((parts, first)) = first_part(table, name) {
+        return mark_set_apart(parts, &first);
+    }
     match table.get_mut(name)? {
-        // Written key by key, so above the first one.
-        Item::Table(dotted) if dotted.is_dotted() => {
-            let first = dotted.iter().next()?.0.to_owned();
-            mark_set_apart(dotted, &first)
-        }
         Item::Table(section) => mark(section.decor_mut()),
+        Item::ArrayOfTables(sections) => mark(sections.get_mut(0)?.decor_mut()),
         _ => mark(table.key_mut(name)?.leaf_decor_mut()),
     }
 }
@@ -762,6 +777,12 @@ mod tests {
                 "w = 1\ntcp.a = 1\n\n# notes\n\ntcp.b = 2\n\n# more\n\n# about c\ntcp.c = 3\nx = 1\n",
                 "tcp",
                 "w = 1\n\n# notes\n\n# more\n\nx = 1\n",
+            ),
+            // A section within one, before it and after it.
+            (
+                "[tcp.old]\nx = 1\n\n# about tcp\n\n[tcp]\na = 1\n\n# notes\n\n[tcp.new]\ny = 1\n\n[udp]\nb = 2\n",
+                "tcp",
+                "\n# about tcp\n\n# notes\n\n[udp]\nb = 2\n",
             ),
             // A blank line alone goes.
             ("a = 1\n\nb = 2\nc = 3\n", "b", "a = 1\nc = 3\n"),
