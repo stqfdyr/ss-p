@@ -412,6 +412,9 @@ mod tests {
         assert_eq!(passed.why(), Unreachable::NoRoute);
         passed.lookup = Some(LookupError::Timeout);
         assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Timeout));
+        assert!(!passed.lacked_socket());
+        passed.lookup = Some(LookupError::NoSocket);
+        assert!(passed.lacked_socket());
         passed.forbidden = true;
         assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Forbidden));
         let forbidden = Passed {

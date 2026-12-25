@@ -666,6 +666,16 @@ mod tests {
     }
 
     #[test]
+    fn errors_that_closing_others_helps_are_told_from_the_rest() {
+        let of = |code| out_of_sockets(&io::Error::from_raw_os_error(code));
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(of(code), "{code}");
+        }
+        assert!(!of(libc::ECONNABORTED));
+        assert!(!out_of_sockets(&io::ErrorKind::TimedOut.into()));
+    }
+
+    #[test]
     fn monotonic_usec_keeps_pace_with_instant() {
         // Over a second, so a broken seconds term shows as well as the
         // nanoseconds. `Instant` reads the same clock: bracketing each read

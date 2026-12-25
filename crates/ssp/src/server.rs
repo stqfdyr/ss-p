@@ -549,6 +549,21 @@ mod tests {
         std::fs::write(file, text).unwrap();
     }
 
+    #[test]
+    fn descriptors_are_needed_for_listeners_connections_and_sessions() {
+        let needed = |udp: bool| {
+            let text = format!(
+                "listen = [\"127.0.0.1:1\", \"127.0.0.1:2\", \"127.0.0.1:3\"]\n\
+                 method = \"2022-blake3-aes-128-gcm\"\npsk = \"MDEyMzQ1Njc4OWFiY2RlZg==\"\n\
+                 [control]\nsocket = \"/run/ssp.sock\"\n[udp]\nenabled = {udp}\n\
+                 [limits]\nmax_connections = 10\nmax_udp_sessions = 100\n"
+            );
+            files_needed(&Config::parse(&text, Path::new("/")).unwrap()) - tcp::UNCOUNTED_FILES
+        };
+        assert_eq!(needed(false), 20 + 3 + 1);
+        assert_eq!(needed(true), 20 + 100 + 6 + 1);
+    }
+
     /// The second listener is a Unix socket, which refuses the option.
     #[test]
     fn a_reload_that_cannot_set_fast_open_changes_nothing() {
