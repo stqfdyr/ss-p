@@ -75,7 +75,29 @@ fn check_accepts_valid_files_and_rejects_invalid_ones() {
         .current_dir(&*dir)
         .output()
         .unwrap();
-    assert!(stdout(&out).contains("bytes with its directory"));
+    assert!(stdout(&out).contains("a socket path may have, if the configuration is named by its"));
+    // Counted as it is bound, `.` included.
+    let name = "s".repeat(106 - dir.as_os_str().len());
+    for (name, warned) in [(name.clone(), false), (format!("./{name}"), true)] {
+        fs::write(&file, text(&name)).unwrap();
+        let out = stdout(&ssp(&["check", "-c", path]));
+        assert_eq!(out.contains("109 bytes"), warned, "{out}");
+        assert_eq!(out == "ok\n", !warned, "{out}");
+    }
+    // journald reads a line's priority from its prefix.
+    let (journal, stream) = log_file(&dir);
+    let status = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["check", "-c", path])
+        .env("JOURNAL_STREAM", stream)
+        .stdout(fs::File::create(&journal).unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let logged = read(&journal);
+    assert!(
+        logged.starts_with("<4>warning: control.socket: 109 bytes"),
+        "{logged}"
+    );
     fs::write(&file, text("control.sock")).unwrap();
     // The default path, from the environment.
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))

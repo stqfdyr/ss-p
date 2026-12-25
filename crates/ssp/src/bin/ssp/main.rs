@@ -130,8 +130,9 @@ fn check(out: Out, path: &Path) -> Result<(), Failure> {
     }
     let warnings = Vec::from_iter(config::control_taken(&config::load(path)?));
     out.emit(&Checked { warnings }, |checked, text| {
+        let prefix = logging::warning_prefix();
         for warning in &checked.warnings {
-            writeln!(text, "warning: {warning}")?;
+            writeln!(text, "{prefix}warning: {warning}")?;
         }
         writeln!(text, "ok")
     })

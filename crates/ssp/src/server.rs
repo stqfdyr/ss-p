@@ -250,7 +250,7 @@ impl Running {
             }
         };
         // Last: it changes what is in use, and nothing after it can fail.
-        self.set_fast_open(config.tcp.fast_open)?;
+        self.set_fast_open(&config)?;
         Ok(Prepared {
             config,
             servers,
@@ -260,23 +260,20 @@ impl Running {
         })
     }
 
-    /// Sets the Fast Open queue of the open listeners: of all of them, or on an
-    /// error of none.
-    fn set_fast_open(&self, queue: u32) -> io::Result<()> {
-        let old = self.state.live().config.tcp.fast_open;
-        if queue == old {
+    /// Sets the Fast Open queue of the open listeners that stay open: of all of
+    /// them, or on an error of none.
+    fn set_fast_open(&self, config: &Config) -> io::Result<()> {
+        let (old, new) = (self.state.live().config.tcp.fast_open, config.tcp.fast_open);
+        if new == old {
             return Ok(());
         }
-        for (at, slot) in self.slots.iter().enumerate() {
-            if let Err(e) = ssp_net::set_fast_open(&*slot.tcp, queue) {
-                for slot in &self.slots[..at] {
-                    let _ = ssp_net::set_fast_open(&*slot.tcp, old);
-                }
-                let context = format!("fast_open on {}: {e}", slot.addr);
-                return Err(io::Error::new(e.kind(), context));
-            }
-        }
-        Ok(())
+        let staying = self
+            .slots
+            .iter()
+            .filter(|s| config.listen.contains(&s.addr));
+        let (addrs, listeners): (Vec<_>, Vec<_>) = staying.map(|s| (s.addr, &*s.tcp)).unzip();
+        ssp_net::change_fast_open(&listeners, old, new)
+            .map_err(|(at, e)| io::Error::new(e.kind(), format!("fast_open on {}: {e}", addrs[at])))
     }
 
     /// Refuses a new address that clashes with one this reload closes, which

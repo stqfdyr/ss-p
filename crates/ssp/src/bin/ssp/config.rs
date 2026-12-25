@@ -302,10 +302,16 @@ fn warnings(checked: config::Checked) -> Vec<String> {
 /// whatever this command was given.
 pub(crate) fn control_taken(config: &Config) -> Option<String> {
     let path = config.control.as_deref()?;
-    let len = std::path::absolute(path).map_or(0, |full| full.as_os_str().len());
+    let full = std::env::current_dir().unwrap_or_default().join(path);
+    let len = full.as_os_str().len();
     if len > MAX_SOCKET_PATH {
+        let when = if path.is_absolute() {
+            ""
+        } else {
+            ", if the configuration is named by its full path"
+        };
         return Some(format!(
-            "control.socket: {len} bytes with its directory, over the {MAX_SOCKET_PATH} a socket path may have"
+            "control.socket: {len} bytes with its directory, over the {MAX_SOCKET_PATH} a socket path may have{when}"
         ));
     }
     match std::fs::symlink_metadata(path) {

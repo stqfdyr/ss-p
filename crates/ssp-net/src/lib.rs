@@ -64,12 +64,29 @@ pub fn tcp_listener(addr: SocketAddr, fast_open: u32) -> io::Result<TcpListener>
     Ok(socket.into())
 }
 
-/// Sets the TCP Fast Open queue of a listener; Linux accepts this before
-/// `listen` and on a listening socket alike. 0 turns TFO off for new SYNs.
+/// Changes the TCP Fast Open queue of open listeners from `old` to `new`: of
+/// all of them, or on an error of none. 0 turns TFO off for new SYNs.
 ///
 /// # Errors
-/// The setsockopt call failed.
-pub fn set_fast_open(socket: &impl AsFd, queue: u32) -> io::Result<()> {
+/// Which listener refused it, and why.
+pub fn change_fast_open(
+    listeners: &[impl AsFd],
+    old: u32,
+    new: u32,
+) -> Result<(), (usize, io::Error)> {
+    for (at, listener) in listeners.iter().enumerate() {
+        if let Err(e) = set_fast_open(listener, new) {
+            for changed in &listeners[..at] {
+                let _ = set_fast_open(changed, old);
+            }
+            return Err((at, e));
+        }
+    }
+    Ok(())
+}
+
+/// Linux accepts this before `listen` and on a listening socket alike.
+fn set_fast_open(socket: &impl AsFd, queue: u32) -> io::Result<()> {
     let value = libc::c_int::try_from(queue).unwrap_or(libc::c_int::MAX);
     // SAFETY: the fd is borrowed open for the duration of the call; the option
     // value is a c_int on the stack and the length passed matches its size.
@@ -428,6 +445,21 @@ mod tests {
         // Outbound sockets stay dual-stack.
         let out = udp_socket("[::]:0".parse().unwrap()).unwrap();
         assert!(!SockRef::from(&out).only_v6().unwrap());
+    }
+
+    /// The last one, a Unix socket, refuses the option.
+    #[test]
+    fn a_refused_fast_open_is_set_back_on_the_others() {
+        let tcp = || OwnedFd::from(tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap());
+        let unix = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        let mut listeners = vec![tcp(), tcp(), unix.into()];
+        let (at, _) = change_fast_open(&listeners, 16, 8).unwrap_err();
+        assert_eq!(at, 2);
+        listeners.pop();
+        let queues = |of: &[OwnedFd]| of.iter().map(fast_open_queue).collect::<Vec<_>>();
+        assert_eq!(queues(&listeners), [16, 16]);
+        change_fast_open(&listeners, 16, 8).unwrap();
+        assert_eq!(queues(&listeners), [8, 8]);
     }
 
     #[test]
