@@ -110,10 +110,11 @@ impl<'a> Holder<'a> {
         }
     }
 
-    /// Whether the table had the key, which it now has not.
+    /// Whether the table had the key. It is gone, or if that is a table
+    /// written key by key, the first of these is.
     fn remove(self, name: &str) -> bool {
         match self {
-            Self::Section(table) => table.remove(name).is_some(),
+            Self::Section(table) => remove_first(table, name),
             Self::Inline(table) if !table.contains_key(name) => false,
             Self::Inline(table) if has_lines(table) => {
                 remove_line(table, name);
@@ -126,6 +127,19 @@ impl<'a> Holder<'a> {
             }
         }
     }
+}
+
+/// [`Holder::remove`] for a section.
+fn remove_first(table: &mut Table, name: &str) -> bool {
+    let first = match table.get(name) {
+        Some(Item::Table(dotted)) if dotted.is_dotted() => dotted.iter().next(),
+        _ => return table.remove(name).is_some(),
+    };
+    let first = first.map(|(first, _)| first.to_owned());
+    let dotted = table.get_mut(name).and_then(Item::as_table_mut);
+    dotted
+        .zip(first)
+        .is_some_and(|(dotted, first)| remove_first(dotted, &first))
 }
 
 // An inline table over several lines (TOML 1.1) keeps its layout, in which its
@@ -271,9 +285,12 @@ fn find_or_make<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Holder<'a>, Er
 /// The byte order mark some editors start a file with.
 const BOM: char = '\u{feff}';
 
+/// `text` parsed, its line ends as LF: the parser keeps the CR of some lines
+/// only. [`written`] puts them back.
 fn document(text: &str) -> Result<DocumentMut, Error> {
+    let text = text.replace("\r\n", "\n");
     text.parse()
-        .map_err(|e: toml_edit::TomlError| TomlError::new(text, e.span(), e.message()).into())
+        .map_err(|e: toml_edit::TomlError| TomlError::new(&text, e.span(), e.message()).into())
 }
 
 /// `text` with `key` set to `value`, and the value as it reads back, masked
@@ -339,6 +356,15 @@ fn section(value: Value) -> Item {
 /// # Errors
 /// The text is not TOML, or the path runs through a value.
 pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, Error> {
+    let mut new = None;
+    while let Some(less) = remove(new.as_deref().unwrap_or(text), key)? {
+        new = Some(less);
+    }
+    Ok(new.map(|new| written(new, text)))
+}
+
+/// `text` without `key`, or as [`Holder::remove`] leaves it.
+fn remove(text: &str, key: &KeyPath) -> Result<Option<String>, Error> {
     let mut doc = document(text)?;
     let apart = match find(doc.as_table_mut(), key)? {
         Some(Holder::Section(table)) => mark_set_apart(table, key.name()),
@@ -359,7 +385,7 @@ pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, Error> {
         let ends = below.is_empty() || below.starts_with('\n');
         new.insert_str(at, &fitted(&apart, ends));
     }
-    Ok(Some(written(new, text)))
+    Ok(Some(new))
 }
 
 /// Stands in no TOML text.
@@ -731,10 +757,18 @@ mod tests {
                 "tcp.b",
                 "tcp = {\n  a = 1 # a\n  # notes\n}\n",
             ),
+            // Above each key of a table written key by key.
+            (
+                "w = 1\ntcp.a = 1\n\n# notes\n\ntcp.b = 2\n\n# more\n\n# about c\ntcp.c = 3\nx = 1\n",
+                "tcp",
+                "w = 1\n\n# notes\n\n# more\n\nx = 1\n",
+            ),
             // A blank line alone goes.
             ("a = 1\n\nb = 2\nc = 3\n", "b", "a = 1\nc = 3\n"),
         ] {
             assert_eq!(without(text, name), left, "{text}");
+            let [text, left] = [text, left].map(|text| text.replace('\n', "\r\n"));
+            assert_eq!(without(&text, name), left, "{text}");
         }
     }
 
