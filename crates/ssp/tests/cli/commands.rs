@@ -273,13 +273,15 @@ fn share_prints_a_sip002_link() {
         ],
         "cannot carry the interface",
     );
-    for (server, error) in [
-        ("[fe80::1]:8388", "add its interface index"),
-        ("[fe80::1%eth0]:8388", "an interface is given by its index"),
-        ("224.0.0.1:8388", "multicast"),
-        ("127.0.0.1:0", "port 0"),
+    for (option, addr, error) in [
+        ("--server", "[fe80::1]:8388", "add its interface index"),
+        ("--server", "[fe80::1%eth0]:8388", "given by its index"),
+        ("--server", "224.0.0.1:8388", "multicast"),
+        ("--server", "127.0.0.1:0", "port 0"),
+        ("--target", "255.255.255.255:53", "broadcast"),
+        ("--target", "192.0.2.1:0", "port 0"),
     ] {
-        misused(&["probe", "-c", cfg, "--server", server], error);
+        misused(&["probe", "-c", cfg, option, addr], error);
     }
     let hidden = stdout(&ssp(&["share", "-c", cfg, "--host", "203.0.113.5"]));
     assert!(

@@ -103,6 +103,7 @@ impl Default for OutboundConfig {
 pub struct DnsConfig {
     /// `ip` or `ip:port`, a link-local one with its interface index
     /// (`[fe80::1%2]:53`); empty means the nameservers in /etc/resolv.conf.
+    #[serde(deserialize_with = "dns_servers")]
     pub servers: Vec<DnsServer>,
     /// Whole lookup, across servers and retries; at most `MAX_DNS_TIMEOUT`.
     pub timeout: Span,
@@ -176,51 +177,44 @@ impl Serialize for DnsServer {
     }
 }
 
-impl<'de> Deserialize<'de> for DnsServer {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        parsed(d, |text| {
-            text.parse::<SocketAddr>()
-                .or_else(|_| text.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
-                .ok()
-                .filter(|addr| addr.port() != 0 && unreachable(addr).is_none())
-                // A mapped address is its IPv4 address, dialed over an IPv4
-                // socket; any other address keeps its scope.
-                .map(|addr| match addr.ip().to_canonical() {
-                    IpAddr::V4(v4) => Self(SocketAddr::new(v4.into(), addr.port())),
-                    IpAddr::V6(_) => Self(addr),
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "dns server {text:?}: use one host's IP address, with an optional port \
-                         other than 0; a link-local address needs an interface index, as in \
-                         [fe80::1%2]:53"
-                    )
-                })
-        })
-    }
+/// Reads `dns.servers`.
+fn dns_servers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<DnsServer>, D::Error> {
+    entries(d, "dns.servers", |text| {
+        text.parse::<SocketAddr>()
+            .or_else(|_| text.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+            .ok()
+            .filter(|addr| addr.port() != 0 && unreachable(addr).is_none())
+            // A mapped address is its IPv4 address, dialed over an IPv4
+            // socket; any other address keeps its scope.
+            .map(|addr| match addr.ip().to_canonical() {
+                IpAddr::V4(v4) => DnsServer(SocketAddr::new(v4.into(), addr.port())),
+                IpAddr::V6(_) => DnsServer(addr),
+            })
+            .ok_or(
+                "use one host's IP address, with an optional port other than 0; \
+                 a link-local address needs an interface index, as in [fe80::1%2]:53",
+            )
+    })
 }
 
-/// Reads a string with `parse`. Raised inside the visitor, its error has the
-/// position of the string, even in an array.
-fn parsed<'de, D: Deserializer<'de>, T, E: fmt::Display>(
+/// Reads `listen`.
+fn socket_addresses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Error> {
+    entries(d, "listen", parse_address)
+}
+
+/// Reads an array of strings, each with `parse`. The error for one gives its
+/// number, not its text: that may hold the PSK, in a form masking misses (an
+/// `ss://` link has it percent-encoded).
+fn entries<'de, D: Deserializer<'de>, T, E: fmt::Display>(
     d: D,
-    parse: fn(&str) -> Result<T, E>,
-) -> Result<T, D::Error> {
-    struct Parse<T, E>(fn(&str) -> Result<T, E>);
-
-    impl<T, E: fmt::Display> de::Visitor<'_> for Parse<T, E> {
-        type Value = T;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a string")
-        }
-
-        fn visit_str<X: de::Error>(self, text: &str) -> Result<T, X> {
-            (self.0)(text).map_err(X::custom)
-        }
-    }
-
-    d.deserialize_str(Parse(parse))
+    key: &str,
+    parse: impl Fn(&str) -> Result<T, E>,
+) -> Result<Vec<T>, D::Error> {
+    let texts = Vec::<String>::deserialize(d)?;
+    let parsed = (1..).zip(&texts).map(|(number, text)| {
+        parse(text).map_err(|e| de::Error::custom(format!("{key} entry {number}: {e}")))
+    });
+    parsed.collect()
 }
 
 /// The text is not an IP address and a port.
@@ -531,23 +525,6 @@ struct RawConfig {
     outbound: OutboundConfig,
     #[serde(default)]
     control: RawControl,
-}
-
-fn socket_addresses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Error> {
-    struct Entry(SocketAddr);
-
-    impl<'de> Deserialize<'de> for Entry {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            parsed(d, |text| {
-                parse_address(text)
-                    .map(Self)
-                    .map_err(|e| format!("listen address {text:?}: {e}"))
-            })
-        }
-    }
-
-    let entries = Vec::<Entry>::deserialize(d)?;
-    Ok(entries.into_iter().map(|entry| entry.0).collect())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -937,24 +914,19 @@ mod tests {
                 "invalid type: sequence",
             ),
             ("listen = [1]\n".to_owned(), "expected a string"),
-            // At the entry, not at the array.
             (
                 "listen = [\n  \"[::1]:1\",\n  \"[fe80::1%eth0]:1\",\n]\n".to_owned(),
-                "line 3, column 3: listen address \"[fe80::1%eth0]:1\": use an IP address",
+                "line 1, column 10: listen entry 2: use an IP address",
             ),
             // A PSK the message itself would quote.
-            (format!("listen = [\"{PSK16}\"]\n"), "listen address"),
+            (format!("listen = [\"{PSK16}\"]\n"), "listen entry 1: use"),
             (
                 format!("listen = [\"ss://m:{unpadded}%3D%3D@192.0.2.1:1\"]\n"),
-                "listen address \"ss://m:<hidden",
-            ),
-            (
-                format!("listen = \"ss://m:{unpadded}%3D%3D@192.0.2.1:1\"\n"),
-                "invalid type: string",
+                "listen entry 1: use",
             ),
             (
                 format!("listen = []\n[dns]\nservers = [\"{unpadded}\"]\n"),
-                "line 3, column 12: dns server \"<hidden",
+                "dns.servers entry 1: use",
             ),
             (format!("listen = \"{PSK16}\"\n"), "invalid type: string"),
             (format!("listen = []\n\"{PSK16}\" = 1\n"), "unknown field"),
