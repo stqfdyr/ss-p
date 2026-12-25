@@ -6,7 +6,7 @@ use std::{
     borrow::Cow,
     fmt,
     io::{self, Read as _},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     time::Duration,
@@ -103,6 +103,7 @@ impl Default for OutboundConfig {
 pub struct DnsConfig {
     /// `ip` or `ip:port`, a link-local one with its interface index
     /// (`[fe80::1%2]:53`); empty means the nameservers in /etc/resolv.conf.
+    #[serde(deserialize_with = "dns_servers")]
     pub servers: Vec<DnsServer>,
     /// Whole lookup, across servers and retries; at most `MAX_DNS_TIMEOUT`.
     pub timeout: Span,
@@ -176,34 +177,73 @@ impl Serialize for DnsServer {
     }
 }
 
-impl<'de> Deserialize<'de> for DnsServer {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        s.parse::<SocketAddr>()
-            .or_else(|_| s.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+/// Reads `dns.servers`.
+fn dns_servers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<DnsServer>, D::Error> {
+    entries(d, "dns.servers", |text| {
+        text.parse::<SocketAddr>()
+            .or_else(|_| text.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
             .ok()
-            .filter(|addr| addr.port() != 0)
-            .filter(|addr| !lacks_interface(addr))
+            .filter(|addr| addr.port() != 0 && unreachable(addr).is_none())
             // A mapped address is its IPv4 address, dialed over an IPv4
             // socket; any other address keeps its scope.
             .map(|addr| match addr.ip().to_canonical() {
-                IpAddr::V4(v4) => Self(SocketAddr::new(v4.into(), addr.port())),
-                IpAddr::V6(_) => Self(addr),
+                IpAddr::V4(v4) => DnsServer(SocketAddr::new(v4.into(), addr.port())),
+                IpAddr::V6(_) => DnsServer(addr),
             })
-            .ok_or_else(|| {
-                de::Error::custom(format!(
-                    "dns server {s:?}: use an IP address, with an optional port other than 0; \
-                     a link-local address needs an interface index, as in [fe80::1%2]:53"
-                ))
-            })
-    }
+            .ok_or(
+                "use one host's IP address, with an optional port other than 0; \
+                 a link-local address needs an interface index, as in [fe80::1%2]:53",
+            )
+    })
 }
 
-/// Whether `addr` is link-local without an interface index: it can be neither
-/// reached nor bound.
-fn lacks_interface(addr: &SocketAddr) -> bool {
+/// Reads `listen`.
+fn socket_addresses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Error> {
+    entries(d, "listen", parse_address)
+}
+
+/// Reads an array of strings, each with `parse`. The error for one gives its
+/// number, not its text: that may hold the PSK, in a form masking misses (an
+/// `ss://` link has it percent-encoded).
+fn entries<'de, D: Deserializer<'de>, T, E: fmt::Display>(
+    d: D,
+    key: &str,
+    parse: impl Fn(&str) -> Result<T, E>,
+) -> Result<Vec<T>, D::Error> {
+    let texts = Vec::<String>::deserialize(d)?;
+    let parsed = (1..).zip(&texts).map(|(number, text)| {
+        parse(text).map_err(|e| de::Error::custom(format!("{key} entry {number}: {e}")))
+    });
+    parsed.collect()
+}
+
+/// The text is not an IP address and a port.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "use an IP address and a port, as in [::1]:8388; \
+     an interface is given by its index, as in [fe80::1%2]:8388"
+)]
+pub struct InvalidAddress;
+
+/// Parses an address to listen on or to connect to.
+///
+/// # Errors
+/// `text` is not an IP address and a port.
+pub fn parse_address(text: &str) -> Result<SocketAddr, InvalidAddress> {
+    text.parse().map_err(|_| InvalidAddress)
+}
+
+/// Why nothing can connect to the address of `addr`, if so. A DNS answer from
+/// a multicast or broadcast one would come from another address.
+#[must_use]
+pub fn unreachable(addr: &SocketAddr) -> Option<&'static str> {
+    let ip = addr.ip().to_canonical();
+    if ip.is_multicast() || ip == Ipv4Addr::BROADCAST {
+        return Some("is a multicast or broadcast address: nothing can connect to it");
+    }
     matches!(addr, SocketAddr::V6(v6)
         if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
+    .then_some("is link-local; add its interface index, as in [fe80::1%2]:8388")
 }
 
 /// Address families for domain destinations, and their order.
@@ -466,6 +506,7 @@ impl fmt::Display for LogLevel {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    #[serde(deserialize_with = "socket_addresses")]
     listen: Vec<SocketAddr>,
     method: String,
     psk: Option<String>,
@@ -511,6 +552,12 @@ impl RawControl {
             return Err(invalid(format!(
                 "control.socket must be at most {MAX_SOCKET_PATH} bytes long"
             )));
+        }
+        if matches!(socket.rsplit('/').next(), Some("" | "." | "..")) {
+            return Err(invalid("control.socket names a directory, not a file"));
+        }
+        if socket.contains('\0') {
+            return Err(invalid("control.socket contains a NUL"));
         }
         Ok(())
     }
@@ -703,18 +750,8 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), ConfigError> {
         return Err(invalid("listen: at least one address"));
     }
     for (i, addr) in listen.iter().enumerate() {
-        if let IpAddr::V6(v6) = addr.ip()
-            && let Some(v4) = v6.to_ipv4_mapped()
-        {
-            return Err(invalid(format!(
-                "listen: {addr} is IPv4-mapped; write {}",
-                SocketAddr::new(v4.into(), addr.port())
-            )));
-        }
-        if lacks_interface(addr) {
-            return Err(invalid(format!(
-                "listen: {addr} is link-local; add its interface index, as in [fe80::1%2]:8388"
-            )));
+        if let Some(fault) = listen_fault(addr) {
+            return Err(invalid(format!("listen: {addr} {fault}")));
         }
         for earlier in &listen[..i] {
             if addr == earlier {
@@ -730,6 +767,27 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), ConfigError> {
         }
     }
     Ok(())
+}
+
+/// What keeps `addr` from being listened on, or clients from connecting to it.
+fn listen_fault(addr: &SocketAddr) -> Option<String> {
+    // Linux binds an IPv4 multicast or broadcast address all the same.
+    if let Some(fault) = unreachable(addr) {
+        return Some(fault.to_owned());
+    }
+    if let IpAddr::V6(v6) = addr.ip()
+        && let Some(v4) = v6.to_ipv4_mapped()
+    {
+        let v4 = SocketAddr::new(v4.into(), addr.port());
+        return Some(format!("is IPv4-mapped; write {v4}"));
+    }
+    // Linux ignores the index there: two that differ only in it are one address.
+    if matches!(addr, SocketAddr::V6(v6)
+        if v6.scope_id() != 0 && !v6.ip().is_unicast_link_local())
+    {
+        return Some("has an interface index, which only a link-local address takes".to_owned());
+    }
+    None
 }
 
 /// Two different listen addresses that cannot both be bound, as (wide,
@@ -810,7 +868,6 @@ mod tests {
 
     #[test]
     fn toml_errors_say_where_without_the_text() {
-        const START: &str = "listen = [\"[::]:1\"]\n";
         let key = "tcp.keepalive".parse().unwrap();
         for (text, at) in [
             // Not TOML: around the PSK's line, then on it.
@@ -839,7 +896,13 @@ mod tests {
                 assert!(!shown.contains(PSK16), "{shown}");
             }
         }
-        // TOML, but not a configuration.
+    }
+
+    /// TOML, but not a configuration.
+    #[test]
+    fn errors_about_a_value_leave_the_psk_out() {
+        const START: &str = "listen = [\"[::]:1\"]\n";
+        let unpadded = PSK16.trim_end_matches('=');
         for (text, error) in [
             (format!("psk = \"{PSK16}\"\n"), "missing field `listen`"),
             (
@@ -850,7 +913,21 @@ mod tests {
                 format!("listen = []\npsk = [\"{PSK16}\"]\n"),
                 "invalid type: sequence",
             ),
+            ("listen = [1]\n".to_owned(), "expected a string"),
+            (
+                "listen = [\n  \"[::1]:1\",\n  \"[fe80::1%eth0]:1\",\n]\n".to_owned(),
+                "line 1, column 10: listen entry 2: use an IP address",
+            ),
             // A PSK the message itself would quote.
+            (format!("listen = [\"{PSK16}\"]\n"), "listen entry 1: use"),
+            (
+                format!("listen = [\"ss://m:{unpadded}%3D%3D@192.0.2.1:1\"]\n"),
+                "listen entry 1: use",
+            ),
+            (
+                format!("listen = []\n[dns]\nservers = [\"{unpadded}\"]\n"),
+                "dns.servers entry 1: use",
+            ),
             (format!("listen = \"{PSK16}\"\n"), "invalid type: string"),
             (format!("listen = []\n\"{PSK16}\" = 1\n"), "unknown field"),
             (
@@ -866,7 +943,7 @@ mod tests {
             let e = parse(&text).unwrap_err();
             let shown = format!("{e} {e:?}");
             assert!(shown.contains(error), "{shown}");
-            assert!(!shown.contains(PSK16), "{shown}");
+            assert!(!shown.contains(unpadded), "{shown}");
         }
     }
 
@@ -1145,11 +1222,20 @@ mod tests {
             ("[dns]\nservers = [\"1.1.1.1:0\"]\n", "other than 0"),
             ("[dns]\nservers = [\"fe80::1\"]\n", "interface index"),
             ("[dns]\nservers = [\"[fe80::1]:53\"]\n", "interface index"),
+            ("[dns]\nservers = [\"224.0.0.251\"]\n", "one host's"),
+            (
+                "[dns]\nservers = [\"[::ffff:255.255.255.255]:53\"]\n",
+                "one host's",
+            ),
             ("[control]\nsocket = \"\"\n", "control.socket is empty"),
             (
                 &format!("[control]\nsocket = \"/{}\"\n", "x".repeat(107)),
                 "control.socket must be at most 107 bytes",
             ),
+            ("[control]\nsocket = \"/run/ssp/\"\n", "names a directory"),
+            ("[control]\nsocket = \".\"\n", "names a directory"),
+            ("[control]\nsocket = \"run/..\"\n", "names a directory"),
+            ("[control]\nsocket = \"a\\U00000000b\"\n", "contains a NUL"),
         ] {
             rejected(extra, message);
         }
@@ -1187,11 +1273,19 @@ mod tests {
                 "{mapped}"
             );
         }
-        assert!(
-            listen(&["[fe80::1]:1"])
-                .unwrap_err()
-                .contains("interface index")
-        );
+        for (unusable, error) in [
+            ("[fe80::1]:1", "add its interface index"),
+            ("[::1%5]:1", "only a link-local address takes"),
+            ("[ff02::1%2]:1", "multicast"),
+            ("224.0.0.1:1", "multicast"),
+            ("255.255.255.255:1", "broadcast"),
+            ("[::ffff:224.0.0.1]:1", "multicast"),
+        ] {
+            assert!(
+                listen(&[unusable]).unwrap_err().contains(error),
+                "{unusable}"
+            );
+        }
         for clash in [
             ["[::]:1", "[::1]:1"],
             ["[::1]:1", "[::]:1"],
@@ -1210,6 +1304,7 @@ mod tests {
             ["127.0.0.1:1", "[::1]:1"],
             ["[::]:0", "[::1]:0"],
             ["[fe80::1%2]:1", "169.254.0.1:1"],
+            ["[fe80::1%2]:1", "[fe80::1%3]:1"],
         ] {
             listen(&fine).unwrap();
         }

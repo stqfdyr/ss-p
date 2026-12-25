@@ -218,7 +218,7 @@ fn config_edits_guard_the_file() {
     .unwrap();
     fails(
         &["config", "set", "log.level", "debug", "-c", cfg],
-        "already invalid, so left as it is: tcp.keepalive must be whole seconds",
+        "still invalid with the edit, so left as it is: tcp.keepalive must be whole seconds",
     );
     fails(
         &["config", "set", "method", "bogus", "-c", cfg],

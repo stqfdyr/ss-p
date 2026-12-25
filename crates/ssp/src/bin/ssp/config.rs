@@ -261,9 +261,10 @@ fn given(value: &str) -> Result<toml_edit::Value, Failure> {
 /// returns the warnings.
 fn validate(path: &Path, old: &str, new: &str, key: &KeyPath) -> Result<Vec<String>, Failure> {
     let checked = Config::check(new, path).map_err(|e| match Config::check(old, path) {
-        Err(old) if old.to_string() == e.to_string() => {
-            at(path, format!("already invalid, so left as it is: {e}"))
-        }
+        Err(old) if old.to_string() == e.to_string() => at(
+            path,
+            format!("still invalid with the edit, so left as it is: {e}"),
+        ),
         Err(old) => at(
             path,
             format!("already invalid ({old}), and with the edit, left as it is: {e}"),
