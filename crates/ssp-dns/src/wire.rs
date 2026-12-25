@@ -27,6 +27,8 @@ const TYPE_SOA: u16 = 6;
 const TYPE_AAAA: u16 = 28;
 const TYPE_OPT: u16 = 41;
 const MAX_CNAME_HOPS: usize = 16;
+/// Pointers followed in one name: one before each label it has room for.
+const MAX_POINTERS: usize = MAX_WIRE_NAME / 2;
 const FLAG_TC: u16 = 0x0200;
 /// RFC 2181 section 8: a TTL with the top bit set counts as zero.
 const MAX_TTL: u32 = (1 << 31) - 1;
@@ -140,7 +142,7 @@ pub fn parse_response(
         msg,
         at: HEADER_LEN,
     };
-    r.question(name, family)?;
+    let name = r.question(name, family)?;
     if flags & FLAG_TC != 0 {
         return Err(ResponseError::Truncated);
     }
@@ -179,13 +181,6 @@ impl NameBuf {
         }
     }
 
-    fn set(&mut self, name: &str) {
-        let n = name.len().min(MAX_DOTTED_NAME);
-        self.buf[..n].copy_from_slice(&name.as_bytes()[..n]);
-        self.buf[..n].make_ascii_lowercase();
-        self.len = n;
-    }
-
     fn eq(&self, other: &Self) -> bool {
         self.buf[..self.len] == other.buf[..other.len]
     }
@@ -193,6 +188,14 @@ impl NameBuf {
     fn eq_ignore_case(&self, name: &str) -> bool {
         self.buf[..self.len].eq_ignore_ascii_case(name.as_bytes())
     }
+}
+
+/// What the answer section holds for one name: its addresses or, for want of
+/// any, the name it is an alias of; and the smallest TTL among them.
+struct Held {
+    addrs: Vec<IpAddr>,
+    alias: Option<NameBuf>,
+    ttl: u32,
 }
 
 struct Reader<'a> {
@@ -233,57 +236,80 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    /// Reads the question, which must be the one asked.
-    fn question(&mut self, name: &str, family: Family) -> Result<(), ResponseError> {
+    /// Reads the question, which must be the one asked, and returns its name.
+    fn question(&mut self, name: &str, family: Family) -> Result<NameBuf, ResponseError> {
         let mut asked = NameBuf::new();
         self.name(&mut asked)?;
         let (qtype, qclass) = (self.u16()?, self.u16()?);
         if asked.eq_ignore_case(name) && qtype == family.qtype() && qclass == CLASS_IN {
-            Ok(())
+            Ok(asked)
         } else {
             Err(ResponseError::Mismatch)
         }
     }
 
     /// Reads the answer section: the addresses the chain of CNAMEs from
-    /// `name` leads to, and the smallest TTL on the way. The chain is
-    /// followed in answer order, which is how servers emit it; a CNAME listed
-    /// after the records it leads to is not followed back.
+    /// `name` leads to, and the smallest TTL on the way. The section is read
+    /// again for each name on the chain, since RFC 1034 does not say in which
+    /// order its records come.
     fn answers(
         &mut self,
         count: u16,
-        name: &str,
+        mut name: NameBuf,
         family: Family,
     ) -> Result<(Vec<IpAddr>, u32), ResponseError> {
-        let mut owner = NameBuf::new();
-        let mut target = NameBuf::new();
-        target.set(name);
+        let start = self.at;
         let mut ttl = u32::MAX;
-        let mut hops = 0;
-        let mut addrs = Vec::new();
+        for _ in 0..=MAX_CNAME_HOPS {
+            self.at = start;
+            let held = self.held_by(&name, count, family)?;
+            ttl = ttl.min(held.ttl);
+            match held.alias {
+                Some(alias) if held.addrs.is_empty() => name = alias,
+                _ => return Ok((held.addrs, ttl)),
+            }
+        }
+        // A loop, or as good as one (RFC 1034 3.6.2 makes it an error).
+        Err(ResponseError::Malformed)
+    }
+
+    /// Reads `count` records for what they say about `name`.
+    fn held_by(
+        &mut self,
+        name: &NameBuf,
+        count: u16,
+        family: Family,
+    ) -> Result<Held, ResponseError> {
+        let mut held = Held {
+            addrs: Vec::new(),
+            alias: None,
+            ttl: u32::MAX,
+        };
+        let mut owner = NameBuf::new();
         for _ in 0..count {
             self.name(&mut owner)?;
-            let (rtype, rclass, rttl, rdata) = self.record_header()?;
-            let ours = rclass == CLASS_IN && owner.eq(&target);
+            let (rtype, rclass, ttl, rdata) = self.record_header()?;
+            let ours = rclass == CLASS_IN && owner.eq(name);
             if ours && rtype == family.qtype() {
                 let ip = self.address(rdata, family)?;
-                if addrs.len() < MAX_ADDRS && !addrs.contains(&ip) {
-                    addrs.push(ip);
+                if held.addrs.len() < MAX_ADDRS && !held.addrs.contains(&ip) {
+                    held.addrs.push(ip);
                 }
-            } else if ours && rtype == TYPE_CNAME && addrs.is_empty() {
-                hops += 1;
+            } else if ours && rtype == TYPE_CNAME && held.alias.is_none() {
                 let end = self.at + rdata;
-                self.name(&mut target)?;
-                if hops > MAX_CNAME_HOPS || self.at != end {
+                let mut alias = NameBuf::new();
+                self.name(&mut alias)?;
+                if self.at != end {
                     return Err(ResponseError::Malformed);
                 }
+                held.alias = Some(alias);
             } else {
                 self.skip(rdata)?;
                 continue;
             }
-            ttl = ttl.min(ttl_of(rttl));
+            held.ttl = held.ttl.min(ttl_of(ttl));
         }
-        Ok((addrs, ttl))
+        Ok(held)
     }
 
     fn address(&mut self, rdata: usize, family: Family) -> Result<IpAddr, ResponseError> {
@@ -300,11 +326,10 @@ impl<'a> Reader<'a> {
     /// records without one, a referral (RFC 2308 2.2). The header flags
     /// cannot tell them apart: a forwarder may leave RA clear.
     fn authority(&mut self, count: u16) -> Result<(Option<u32>, bool), ResponseError> {
-        let mut owner = NameBuf::new();
         let mut negative = None;
         let mut delegated = false;
         for _ in 0..count {
-            self.uncompared_name(&mut owner)?;
+            self.skip_name()?;
             let (rtype, rclass, rttl, rdata) = self.record_header()?;
             if rtype != TYPE_SOA || rclass != CLASS_IN || negative.is_some() {
                 delegated |= rtype == TYPE_NS && rclass == CLASS_IN;
@@ -312,8 +337,8 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let end = self.at + rdata;
-            self.uncompared_name(&mut owner)?;
-            self.uncompared_name(&mut owner)?;
+            self.skip_name()?;
+            self.skip_name()?;
             let fixed = self.take(20)?;
             if self.at != end {
                 return Err(ResponseError::Malformed);
@@ -329,14 +354,13 @@ impl<'a> Reader<'a> {
     /// with more than one OPT, or one not owned by the root, is malformed
     /// (6.1.1, 6.1.2).
     fn extended_rcode(&mut self, count: u16) -> Result<u8, ResponseError> {
-        let mut owner = NameBuf::new();
         let mut extended = None;
         for _ in 0..count {
-            self.uncompared_name(&mut owner)?;
+            let root = self.skip_name()?;
             let (rtype, _, rttl, rdata) = self.record_header()?;
             self.skip(rdata)?;
             if rtype == TYPE_OPT {
-                if extended.is_some() || owner.len != 0 {
+                if extended.is_some() || !root {
                     return Err(ResponseError::Malformed);
                 }
                 extended = Some(rttl[0]);
@@ -345,32 +369,40 @@ impl<'a> Reader<'a> {
         Ok(extended.unwrap_or(0))
     }
 
-    /// Reads a possibly compressed name into `out` for comparison. A label
-    /// containing a dot is rejected: in dotted form it would alias another
-    /// name.
+    /// Passes over a name that is never compared, without following its
+    /// pointer; returns whether it is the root.
+    fn skip_name(&mut self) -> Result<bool, ResponseError> {
+        let start = self.at;
+        loop {
+            let len = self.take(1)?[0];
+            match len & 0xC0 {
+                0x00 if len == 0 => return Ok(self.at == start + 1),
+                0x00 => self.skip(usize::from(len))?,
+                0xC0 => {
+                    self.skip(1)?;
+                    return Ok(false);
+                }
+                _ => return Err(ResponseError::Malformed),
+            }
+        }
+    }
+
+    /// Reads a possibly compressed name into `out` for comparison. Every
+    /// pointer must point before the one that led to it (RFC 1035 4.1.4
+    /// allows only prior names), and only [`MAX_POINTERS`] are followed, so
+    /// that a message full of them stays cheap. A name over 255 bytes in wire
+    /// form is rejected (RFC 1035 3.1), and so is a label containing a dot:
+    /// in dotted form it would alias another name.
     fn name(&mut self, out: &mut NameBuf) -> Result<(), ResponseError> {
-        self.read_name(out, false)
-    }
-
-    /// Reads a name that is never compared, such as an SOA mailbox, where a
-    /// dot inside a label is legal (`john\.doe`, RFC 1035 5.1).
-    fn uncompared_name(&mut self, out: &mut NameBuf) -> Result<(), ResponseError> {
-        self.read_name(out, true)
-    }
-
-    /// Every pointer must point before the one that led to it, so decoding
-    /// always terminates. A name over 255 bytes in wire form is rejected
-    /// (RFC 1035 3.1).
-    fn read_name(&mut self, out: &mut NameBuf, dots: bool) -> Result<(), ResponseError> {
         out.len = 0;
         let mut pos = self.at;
         let mut limit = self.at;
-        let mut jumped = false;
+        let mut pointers = 0;
         loop {
             let len = *self.msg.get(pos).ok_or(ResponseError::Malformed)?;
             match len & 0xC0 {
                 0x00 if len == 0 => {
-                    if !jumped {
+                    if pointers == 0 {
                         self.at = pos + 1;
                     }
                     if out.len > 0 {
@@ -383,9 +415,7 @@ impl<'a> Reader<'a> {
                         .msg
                         .get(pos + 1..pos + 1 + usize::from(len))
                         .ok_or(ResponseError::Malformed)?;
-                    if (!dots && label.contains(&b'.'))
-                        || out.len + label.len() + 1 > MAX_DOTTED_NAME
-                    {
+                    if label.contains(&b'.') || out.len + label.len() + 1 > MAX_DOTTED_NAME {
                         return Err(ResponseError::Malformed);
                     }
                     let dst = &mut out.buf[out.len..out.len + label.len()];
@@ -399,13 +429,13 @@ impl<'a> Reader<'a> {
                 0xC0 => {
                     let low = *self.msg.get(pos + 1).ok_or(ResponseError::Malformed)?;
                     let target = usize::from(u16::from_be_bytes([len & 0x3F, low]));
-                    if target >= limit {
+                    if target >= limit || pointers == MAX_POINTERS {
                         return Err(ResponseError::Malformed);
                     }
-                    if !jumped {
+                    if pointers == 0 {
                         self.at = pos + 2;
-                        jumped = true;
                     }
+                    pointers += 1;
                     limit = target;
                     pos = target;
                 }
@@ -505,17 +535,15 @@ mod tests {
     #[test]
     fn follows_the_cname_chain() {
         let alias = wire("edge.cdn.test");
-        let mut cname_to_alias = rr(QNAME, TYPE_CNAME, 300, &alias);
-        cname_to_alias.truncate(cname_to_alias.len());
+        let cname_to_alias = rr(QNAME, TYPE_CNAME, 300, &alias);
         let a_alias = rr(&alias, TYPE_A, 60, &[192, 0, 2, 1]);
         let a_other = rr(&wire("evil.test"), TYPE_A, 60, &[10, 0, 0, 1]);
-        let a_owner = rr(QNAME, TYPE_A, 60, &[10, 0, 0, 2]);
         let msg = response(
             7,
             "www.Example.com",
             Family::V4,
             0x8180,
-            &[&cname_to_alias, &a_other, &a_owner, &a_alias],
+            &[&cname_to_alias, &a_other, &a_alias],
             &[],
         );
         assert_eq!(
@@ -525,6 +553,34 @@ mod tests {
                 ttl: 60
             })
         );
+    }
+
+    #[test]
+    fn a_chain_may_come_in_any_order() {
+        let (alias, host) = (wire("edge.cdn.test"), wire("host.cdn.test"));
+        let records = [
+            rr(QNAME, TYPE_CNAME, 300, &alias),
+            rr(&alias, TYPE_CNAME, 20, &host),
+            rr(&host, TYPE_A, 60, &[192, 0, 2, 1]),
+            rr(&host, TYPE_A, 60, &[192, 0, 2, 2]),
+        ];
+        for order in 0..256usize {
+            let order = [order & 3, order >> 2 & 3, order >> 4 & 3, order >> 6];
+            if (0..4).any(|i| !order.contains(&i)) {
+                continue;
+            }
+            let answer = order.map(|i| &records[i][..]);
+            let msg = response(7, "www.example.com", Family::V4, 0x8180, &answer, &[]);
+            let Ok(Answer::Addresses { mut addrs, ttl }) =
+                parse_response(&msg, 7, "www.example.com", Family::V4)
+            else {
+                panic!("no addresses in order {order:?}");
+            };
+            addrs.sort();
+            assert_eq!(addrs.len(), 2, "{order:?}");
+            assert_eq!(addrs[0], "192.0.2.1".parse::<IpAddr>().unwrap());
+            assert_eq!(ttl, 20);
+        }
     }
 
     #[test]
@@ -551,6 +607,29 @@ mod tests {
             ),
             Ok(Answer::Addresses { .. })
         ));
+    }
+
+    #[test]
+    fn names_never_compared_are_only_passed_over() {
+        // MNAME a pointer, RNAME labels then a pointer.
+        let mut rdata = [QNAME, b"\x05admin", QNAME].concat();
+        rdata.extend_from_slice(&[0; 16]);
+        rdata.extend_from_slice(&120u32.to_be_bytes());
+        let parse = |owner: &[u8], rdata: &[u8]| {
+            let soa = rr(owner, TYPE_SOA, 900, rdata);
+            let msg = response(1, "a.test", Family::V4, 0x8183, &[], &[&soa]);
+            parse_response(&msg, 1, "a.test", Family::V4)
+        };
+        let negative = Ok(Answer::Negative { ttl: Some(120) });
+        assert_eq!(parse(QNAME, &rdata), negative);
+        assert_eq!(parse(b"\x04test\x00", &rdata), negative);
+        // The label types 01 and 10 are not defined (RFC 1035 4.1.4).
+        for owner in [&[0x40, 0][..], &[0x80, 0][..]] {
+            assert_eq!(parse(owner, &rdata), Err(ResponseError::Malformed));
+        }
+        // RDATA longer than the SOA in it.
+        rdata.push(0);
+        assert_eq!(parse(QNAME, &rdata), Err(ResponseError::Malformed));
     }
 
     #[test]
@@ -718,6 +797,22 @@ mod tests {
     }
 
     #[test]
+    fn the_root_is_a_name_like_any_other() {
+        let parse = |records: &[&[u8]]| {
+            let msg = response(1, "a.test", Family::V4, 0x8180, records, &[]);
+            parse_response(&msg, 1, "a.test", Family::V4)
+        };
+        let roots = rr(&[0], TYPE_A, 60, &[192, 0, 2, 9]);
+        let own = rr(QNAME, TYPE_A, 60, &[192, 0, 2, 1]);
+        let alias = rr(QNAME, TYPE_CNAME, 60, &[0]);
+        for (records, last) in [([&*roots, &*own], 1), ([&*roots, &*alias], 9)] {
+            let addrs = vec![IpAddr::from([192, 0, 2, last])];
+            assert_eq!(parse(&records), Ok(Answer::Addresses { addrs, ttl: 60 }));
+        }
+        assert_eq!(parse(&[&alias]), Ok(Answer::Negative { ttl: None }));
+    }
+
+    #[test]
     fn addresses_are_capped_and_deduplicated() {
         let records: Vec<Vec<u8>> = (0..40u8)
             .map(|i| {
@@ -873,8 +968,15 @@ mod tests {
             Ok(Answer::Addresses { .. })
         ));
         assert_eq!(chain(MAX_CNAME_HOPS + 1), Err(ResponseError::Malformed));
-        // Once addresses are found, a later CNAME of the same owner is not
-        // followed; nor are records of the other family.
+        let to_b = rr(QNAME, TYPE_CNAME, 60, &wire("b.test"));
+        let to_a = rr(&wire("b.test"), TYPE_CNAME, 60, &wire("a.test"));
+        let looped = response(1, "a.test", Family::V4, 0x8180, &[&to_b, &to_a], &[]);
+        assert_eq!(
+            parse_response(&looped, 1, "a.test", Family::V4),
+            Err(ResponseError::Malformed)
+        );
+        // A name with an address is not followed further, though it should not
+        // have a CNAME as well (RFC 2181 10.1); nor does the other family count.
         let a = rr(QNAME, TYPE_A, 60, &[192, 0, 2, 1]);
         let aaaa = rr(
             QNAME,
@@ -882,23 +984,47 @@ mod tests {
             60,
             &[0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         );
-        let late = rr(QNAME, TYPE_CNAME, 60, &wire("other.test"));
+        let cname = rr(QNAME, TYPE_CNAME, 60, &wire("other.test"));
         let other = rr(&wire("other.test"), TYPE_A, 60, &[192, 0, 2, 2]);
-        let msg = response(
-            1,
-            "a.test",
-            Family::V4,
-            0x8180,
-            &[&aaaa, &a, &late, &other],
-            &[],
-        );
-        assert_eq!(
-            parse_response(&msg, 1, "a.test", Family::V4),
-            Ok(Answer::Addresses {
-                addrs: vec!["192.0.2.1".parse().unwrap()],
-                ttl: 60
-            })
-        );
+        for answer in [[&aaaa, &a, &cname, &other], [&other, &cname, &a, &aaaa]] {
+            let msg = response(
+                1,
+                "a.test",
+                Family::V4,
+                0x8180,
+                &answer.map(|r| &r[..]),
+                &[],
+            );
+            assert_eq!(
+                parse_response(&msg, 1, "a.test", Family::V4),
+                Ok(Answer::Addresses {
+                    addrs: vec!["192.0.2.1".parse().unwrap()],
+                    ttl: 60
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn only_so_many_pointers_are_followed() {
+        // A TXT record holds a chain of pointers back to the question name;
+        // the A record's owner is one more pointer, to the end of the chain.
+        let parse = |pointers: usize| {
+            let question_end = response(1, "a.test", Family::V4, 0x8180, &[], &[]).len();
+            let chain_at = question_end + QNAME.len() + 10;
+            let pointer = |to: usize| (0xC000 | u16::try_from(to).unwrap()).to_be_bytes();
+            let mut chain = QNAME.to_vec();
+            for i in 1..pointers - 1 {
+                chain.extend_from_slice(&pointer(chain_at + 2 * (i - 1)));
+            }
+            let txt = rr(QNAME, 16, 60, &chain);
+            let last = pointer(chain_at + chain.len() - 2);
+            let a = rr(&last, TYPE_A, 60, &[192, 0, 2, 1]);
+            let msg = response(1, "a.test", Family::V4, 0x8180, &[&txt, &a], &[]);
+            parse_response(&msg, 1, "a.test", Family::V4)
+        };
+        assert!(matches!(parse(MAX_POINTERS), Ok(Answer::Addresses { .. })));
+        assert_eq!(parse(MAX_POINTERS + 1), Err(ResponseError::Malformed));
     }
 
     #[test]

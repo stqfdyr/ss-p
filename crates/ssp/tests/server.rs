@@ -1387,6 +1387,30 @@ fn domains_resolve_through_the_cache() {
     });
 }
 
+#[test]
+fn the_preferred_family_is_asked_first() {
+    run(async || {
+        let (dns, asked) = slow_dns(Duration::ZERO).await;
+        for (strategy, first) in [("prefer_ipv6", 28), ("prefer_ipv4", 1)] {
+            let server = start_with(dns, &format!("strategy = \"{strategy}\"\n{OPEN}"));
+            let echo = tcp_echo().await;
+            // Enough names that an order left to chance would show.
+            for salt in 0..16 {
+                asked.borrow_mut().clear();
+                let name = format!("n{salt}.test");
+                let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+                let target = Address::Domain(&name, echo.port());
+                let wire = request_to(&target, salt, b"hi", &[]);
+                stream.write_all(&wire).await.unwrap();
+                assert_eq!(read_response(&mut stream, salt, 2).await, b"hi");
+                let asked = asked.borrow();
+                let qtype = &asked[0][asked[0].len() - 4..][..2];
+                assert_eq!(qtype, [0, first], "{strategy} {name}");
+            }
+        }
+    });
+}
+
 /// How a routed TCP connection ended: the echoed bytes, or the error kind.
 async fn tcp_outcome(
     server: SocketAddr,

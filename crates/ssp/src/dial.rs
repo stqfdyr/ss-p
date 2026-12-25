@@ -125,6 +125,9 @@ where
             Step::GiveUp(e) => return Err(connect_error.unwrap_or_else(|| e.into())),
         };
         tokio::select! {
+            // In this order, so that the preferred family's query goes out
+            // first (RFC 8305 section 3).
+            biased;
             result = &mut preferred, if schedule.looking[PREFERRED] => {
                 schedule.answered(PREFERRED, result, Instant::now());
             }
