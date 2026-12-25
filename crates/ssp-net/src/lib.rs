@@ -107,13 +107,22 @@ fn set_fast_open(socket: &impl AsFd, queue: u32) -> io::Result<()> {
     }
 }
 
+/// Receive buffer asked for on UDP sockets; the kernel grants no more than
+/// `net.core.rmem_max`, and doubles it for its own overhead. The default holds
+/// some 90 full datagrams, those of 2 ms at 600 Mbit/s: whenever the one
+/// thread is busy for longer, the rest are lost. The send buffer stays as it
+/// is: what a larger one queues takes its share of the link from TCP.
+const UDP_RECV_BUFFER: usize = 1 << 20;
+
 /// Binds a UDP listener. An IPv6 address receives IPv6 only, as
 /// [`tcp_listener`].
 ///
 /// # Errors
 /// Socket creation or bind failed.
 pub fn udp_listener(addr: SocketAddr) -> io::Result<UdpSocket> {
-    udp_bind(addr, true)
+    let socket = udp_bind(addr, true)?;
+    SockRef::from(&socket).set_recv_buffer_size(UDP_RECV_BUFFER)?;
+    Ok(socket)
 }
 
 /// Binds an outbound UDP socket. An IPv6 address is dual-stack, so it
@@ -122,7 +131,9 @@ pub fn udp_listener(addr: SocketAddr) -> io::Result<UdpSocket> {
 /// # Errors
 /// Socket creation or bind failed.
 pub fn udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
-    udp_bind(addr, false)
+    let socket = udp_bind(addr, false)?;
+    SockRef::from(&socket).set_recv_buffer_size(UDP_RECV_BUFFER)?;
+    Ok(socket)
 }
 
 fn udp_bind(addr: SocketAddr, only_v6: bool) -> io::Result<UdpSocket> {
@@ -165,7 +176,7 @@ pub fn has_route(addr: SocketAddr) -> bool {
         SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     };
     // Bound first: connecting an unbound socket fails for want of a port too.
-    match udp_socket(SocketAddr::new(any, 0)) {
+    match udp_bind(SocketAddr::new(any, 0), false) {
         Ok(socket) => socket.connect(addr).is_ok(),
         Err(e) => e.raw_os_error() != Some(libc::EAFNOSUPPORT),
     }
@@ -706,6 +717,17 @@ mod tests {
         assert_eq!(queues(&listeners), [16, 16]);
         change_fast_open(&listeners, 16, 8).unwrap();
         assert_eq!(queues(&listeners), [8, 8]);
+    }
+
+    #[test]
+    fn udp_sockets_get_the_receive_buffer_the_system_allows() {
+        let max = std::fs::read_to_string("/proc/sys/net/core/rmem_max").unwrap();
+        let granted = 2 * UDP_RECV_BUFFER.min(max.trim().parse().unwrap());
+        let any = "127.0.0.1:0".parse().unwrap();
+        for socket in [udp_listener(any).unwrap(), udp_socket(any).unwrap()] {
+            let size = SockRef::from(&socket).recv_buffer_size().unwrap();
+            assert_eq!(size, granted);
+        }
     }
 
     #[test]

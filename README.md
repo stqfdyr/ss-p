@@ -42,6 +42,8 @@ ssp run -c config.toml
 
 部署用的示例配置与 systemd 单元：[`dist/config.toml`](dist/config.toml)、[`dist/ssp.service`](dist/ssp.service)。
 
+UDP 流量大（几百 Mbps 以上）时把 `net.core.rmem_max` 提到 1 MiB：ssp 按 1 MiB 申请 UDP 接收缓冲，系统默认只给到约 208 KiB，突发时会多丢一些包。
+
 ## 常用命令
 
 ```sh
