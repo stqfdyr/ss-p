@@ -479,6 +479,45 @@ fn authenticated_connections_are_never_evicted() {
     });
 }
 
+/// All is written and the target silent, but the client still has most of it to
+/// take: what the target sends then must arrive too.
+#[test]
+fn a_client_that_is_still_receiving_is_not_idle() {
+    run(async || {
+        let server = start_tcp("idle_timeout = \"1s\"\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let mut stream = slow_socket().connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(target, 50, b"x", &[]))
+            .await
+            .unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+        let sent = async {
+            accepted.write_all(&vec![7u8; 400_000]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            accepted.write_all(&vec![7u8; 50_000]).await.unwrap();
+        };
+        // Takes about three seconds.
+        let received = async {
+            let mut taken = 0;
+            while taken < 450_000 {
+                taken += stream.read(&mut [0u8; 8 * 1024]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::join!(sent, received);
+    });
+}
+
+/// A socket that takes little before its owner reads.
+fn slow_socket() -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(16 * 1024).unwrap();
+    socket
+}
+
 #[test]
 fn slow_clients_finish_the_handshake_in_time() {
     run(async || {
