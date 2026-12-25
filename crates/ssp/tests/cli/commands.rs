@@ -273,6 +273,10 @@ fn share_prints_a_sip002_link() {
         ],
         "cannot carry the interface",
     );
+    misused(
+        &["probe", "-c", cfg, "--server", "[fe80::1]:8388"],
+        "add its interface index",
+    );
     let hidden = stdout(&ssp(&["share", "-c", cfg, "--host", "203.0.113.5"]));
     assert!(
         hidden.starts_with(&format!("ss://{AES_128}:<hidden sha256:")),

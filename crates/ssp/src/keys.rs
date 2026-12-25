@@ -223,39 +223,59 @@ fn fill(table: &mut toml::Table, defaults: toml::Table, prefix: &str, filled: &m
 /// # Errors
 /// Nothing is there: the error names what is.
 pub fn get<'a>(table: &'a toml::Table, key: &KeyPath) -> Result<&'a toml::Value, Error> {
-    let (mut table, mut at) = (table, "the top level");
+    // `None` is a section without defaults that the file leaves out.
+    let (mut table, mut at) = (Some(table), "");
     for (name, path) in key.tables() {
-        table = child(table, name, at, key)?
-            .as_table()
-            .ok_or_else(|| Error::NotATable(path.to_owned()))?;
+        table = match table.and_then(|table| table.get(name)) {
+            Some(toml::Value::Table(inner)) => Some(inner),
+            None if !lacks_default(path) => return Err(unknown(table, at, name)),
+            None if !NO_DEFAULT.contains(&path) => None,
+            _ => return Err(Error::NotATable(path.to_owned())),
+        };
         at = path;
     }
-    child(table, key.name(), at, key)
+    table
+        .and_then(|table| table.get(key.name()))
+        .ok_or_else(|| {
+            if lacks_default(key.as_str()) {
+                Error::Unset(key.clone())
+            } else {
+                unknown(table, at, key.name())
+            }
+        })
 }
 
-/// `name` in the table at `at`, on the way to `key`.
-fn child<'a>(
-    table: &'a toml::Table,
-    name: &str,
-    at: &str,
-    key: &KeyPath,
-) -> Result<&'a toml::Value, Error> {
-    table.get(name).ok_or_else(|| {
-        if lacks_default(key.as_str()) {
-            return Error::Unset(key.clone());
-        }
-        let keys: Vec<&str> = table.keys().map(String::as_str).collect();
-        let keys = if keys.is_empty() {
+/// The table at `prefix` has no `name`; what it has includes the keys without
+/// a default, set or not.
+fn unknown(table: Option<&toml::Table>, prefix: &str, name: &str) -> Error {
+    let without_default = NO_DEFAULT.iter().filter_map(|key| {
+        let rest = if prefix.is_empty() {
+            key
+        } else {
+            key.strip_prefix(prefix)?.strip_prefix('.')?
+        };
+        rest.split('.').next()
+    });
+    let keys: BTreeSet<&str> = table
+        .into_iter()
+        .flat_map(toml::Table::keys)
+        .map(String::as_str)
+        .chain(without_default)
+        .collect();
+    let keys: Vec<&str> = keys.into_iter().collect();
+    Error::Unknown {
+        at: if prefix.is_empty() {
+            "the top level".to_owned()
+        } else {
+            prefix.to_owned()
+        },
+        name: name.to_owned(),
+        keys: if keys.is_empty() {
             "none".to_owned()
         } else {
             keys.join(", ")
-        };
-        Error::Unknown {
-            at: at.to_owned(),
-            name: name.to_owned(),
-            keys,
-        }
-    })
+        },
+    }
 }
 
 /// One key whose value differs; `None` where a side does not have it.
@@ -466,7 +486,10 @@ mod tests {
         .config;
         let err = |text: &str| get(&values, &key(text)).unwrap_err().to_string();
         assert!(err("tcp.nope").starts_with("tcp has no key \"nope\"; it has connect_timeout,"));
-        assert!(err("nope").starts_with("the top level has no key"));
+        for unknown in ["nope", "nope.x"] {
+            let error = err(unknown);
+            assert!(error.starts_with("the top level has no key \"nope\"; it has control,"));
+        }
         assert_eq!(
             err("control.socket"),
             "control.socket is not set, and has no default"
@@ -474,6 +497,13 @@ mod tests {
         assert_eq!(err("psk_file"), "psk_file is not set, and has no default");
         assert_eq!(err("control"), "control is not set, and has no default");
         assert!(err("cont").starts_with("the top level has no key"));
+        assert_eq!(
+            err("control.sock"),
+            "control has no key \"sock\"; it has socket"
+        );
+        for value in ["control.socket.x", "tcp.idle_timeout.x"] {
+            assert!(err(value).ends_with("is a value: nothing is under it"));
+        }
         assert_eq!(err("method.x"), "method is a value: nothing is under it");
         assert_eq!(
             err("dns.servers.x"),

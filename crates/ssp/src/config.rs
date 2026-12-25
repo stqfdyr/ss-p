@@ -6,7 +6,7 @@ use std::{
     borrow::Cow,
     fmt,
     io::{self, Read as _},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     time::Duration,
@@ -201,7 +201,8 @@ impl<'de> Deserialize<'de> for DnsServer {
 
 /// Whether `addr` is link-local without an interface index: it can be neither
 /// reached nor bound.
-fn lacks_interface(addr: &SocketAddr) -> bool {
+#[must_use]
+pub fn lacks_interface(addr: &SocketAddr) -> bool {
     matches!(addr, SocketAddr::V6(v6)
         if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
 }
@@ -466,6 +467,7 @@ impl fmt::Display for LogLevel {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    #[serde(deserialize_with = "socket_addresses")]
     listen: Vec<SocketAddr>,
     method: String,
     psk: Option<String>,
@@ -484,6 +486,18 @@ struct RawConfig {
     outbound: OutboundConfig,
     #[serde(default)]
     control: RawControl,
+}
+
+fn socket_addresses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Error> {
+    let parse = |s: String| {
+        s.parse().map_err(|_| {
+            de::Error::custom(format!(
+                "listen address {s:?}: use an IP address and a port, as in [::]:8388; \
+                 an interface is given by its index, as in [fe80::1%2]:8388"
+            ))
+        })
+    };
+    Vec::deserialize(d)?.into_iter().map(parse).collect()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -511,6 +525,12 @@ impl RawControl {
             return Err(invalid(format!(
                 "control.socket must be at most {MAX_SOCKET_PATH} bytes long"
             )));
+        }
+        if matches!(socket.rsplit('/').next(), Some("" | "." | "..")) {
+            return Err(invalid("control.socket names a directory, not a file"));
+        }
+        if socket.contains('\0') {
+            return Err(invalid("control.socket contains a NUL"));
         }
         Ok(())
     }
@@ -703,18 +723,8 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), ConfigError> {
         return Err(invalid("listen: at least one address"));
     }
     for (i, addr) in listen.iter().enumerate() {
-        if let IpAddr::V6(v6) = addr.ip()
-            && let Some(v4) = v6.to_ipv4_mapped()
-        {
-            return Err(invalid(format!(
-                "listen: {addr} is IPv4-mapped; write {}",
-                SocketAddr::new(v4.into(), addr.port())
-            )));
-        }
-        if lacks_interface(addr) {
-            return Err(invalid(format!(
-                "listen: {addr} is link-local; add its interface index, as in [fe80::1%2]:8388"
-            )));
+        if let Some(fault) = listen_fault(addr) {
+            return Err(invalid(format!("listen: {addr} {fault}")));
         }
         for earlier in &listen[..i] {
             if addr == earlier {
@@ -730,6 +740,31 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), ConfigError> {
         }
     }
     Ok(())
+}
+
+/// What keeps `addr` from being listened on, or clients from connecting to it.
+fn listen_fault(addr: &SocketAddr) -> Option<String> {
+    let ip = addr.ip();
+    if let IpAddr::V6(v6) = ip
+        && let Some(v4) = v6.to_ipv4_mapped()
+    {
+        let v4 = SocketAddr::new(v4.into(), addr.port());
+        return Some(format!("is IPv4-mapped; write {v4}"));
+    }
+    // Linux binds the IPv4 ones all the same.
+    if ip.is_multicast() || ip == Ipv4Addr::BROADCAST {
+        return Some("is a multicast or broadcast address: no client can connect to it".to_owned());
+    }
+    if lacks_interface(addr) {
+        return Some("is link-local; add its interface index, as in [fe80::1%2]:8388".to_owned());
+    }
+    // Linux ignores the index there: two that differ only in it are one address.
+    if matches!(addr, SocketAddr::V6(v6)
+        if v6.scope_id() != 0 && !v6.ip().is_unicast_link_local())
+    {
+        return Some("has an interface index, which only a link-local address takes".to_owned());
+    }
+    None
 }
 
 /// Two different listen addresses that cannot both be bound, as (wide,
@@ -850,7 +885,12 @@ mod tests {
                 format!("listen = []\npsk = [\"{PSK16}\"]\n"),
                 "invalid type: sequence",
             ),
+            (
+                "listen = [\"[fe80::1%eth0]:1\"]\n".to_owned(),
+                "an interface is given by its index",
+            ),
             // A PSK the message itself would quote.
+            (format!("listen = [\"{PSK16}\"]\n"), "listen address"),
             (format!("listen = \"{PSK16}\"\n"), "invalid type: string"),
             (format!("listen = []\n\"{PSK16}\" = 1\n"), "unknown field"),
             (
@@ -1150,6 +1190,10 @@ mod tests {
                 &format!("[control]\nsocket = \"/{}\"\n", "x".repeat(107)),
                 "control.socket must be at most 107 bytes",
             ),
+            ("[control]\nsocket = \"/run/ssp/\"\n", "names a directory"),
+            ("[control]\nsocket = \".\"\n", "names a directory"),
+            ("[control]\nsocket = \"run/..\"\n", "names a directory"),
+            ("[control]\nsocket = \"a\\U00000000b\"\n", "contains a NUL"),
         ] {
             rejected(extra, message);
         }
@@ -1187,11 +1231,18 @@ mod tests {
                 "{mapped}"
             );
         }
-        assert!(
-            listen(&["[fe80::1]:1"])
-                .unwrap_err()
-                .contains("interface index")
-        );
+        for (unusable, error) in [
+            ("[fe80::1]:1", "add its interface index"),
+            ("[::1%5]:1", "only a link-local address takes"),
+            ("[ff02::1%2]:1", "multicast"),
+            ("224.0.0.1:1", "multicast"),
+            ("255.255.255.255:1", "broadcast"),
+        ] {
+            assert!(
+                listen(&[unusable]).unwrap_err().contains(error),
+                "{unusable}"
+            );
+        }
         for clash in [
             ["[::]:1", "[::1]:1"],
             ["[::1]:1", "[::]:1"],
@@ -1210,6 +1261,7 @@ mod tests {
             ["127.0.0.1:1", "[::1]:1"],
             ["[::]:0", "[::1]:0"],
             ["[fe80::1%2]:1", "169.254.0.1:1"],
+            ["[fe80::1%2]:1", "[fe80::1%3]:1"],
         ] {
             listen(&fine).unwrap();
         }
