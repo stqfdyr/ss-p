@@ -239,10 +239,11 @@ impl Running {
                 udp.push((addr, Rc::new(UdpSocket::from_std(bind_udp(addr)?)?)));
             }
         }
-        let current = self.socket.as_ref().map(Socket::path);
         let control = match &config.control {
             None => ControlChange::Close,
-            Some(path) if Some(path.as_path()) == current => ControlChange::Keep,
+            Some(path) if self.socket.as_ref().is_some_and(|s| s.is_at(path)) => {
+                ControlChange::Keep
+            }
             Some(path) => {
                 let listener = control::bind(path)?;
                 ControlChange::Open(path.clone(), UnixListener::from_std(listener)?)

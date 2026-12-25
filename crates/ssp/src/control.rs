@@ -6,7 +6,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     io,
-    os::unix::fs::{FileTypeExt as _, PermissionsExt as _},
+    os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -109,6 +109,9 @@ pub(crate) struct Control {
 /// A serving control socket; its file is removed when this is dropped.
 pub(crate) struct Socket {
     path: PathBuf,
+    /// The file at `path` that is this socket's. No other file gets its number
+    /// while the socket is open.
+    file: Option<FileId>,
     _accept: AbortOnDrop,
 }
 
@@ -273,23 +276,37 @@ fn encode(value: &impl Serialize) -> Result<Value, Refusal> {
     serde_json::to_value(value).map_err(Refusal::Encode)
 }
 
+/// Device and inode.
+type FileId = (u64, u64);
+
+fn file_at(path: &Path) -> Option<FileId> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
 impl Socket {
+    /// Serves `listener`, just bound to `path`.
     pub(crate) fn serve(control: &Rc<Control>, path: PathBuf, listener: UnixListener) -> Self {
         let accept = tokio::task::spawn_local(accept_loop(Rc::clone(control), listener));
         Self {
+            file: file_at(&path),
             path,
             _accept: AbortOnDrop(accept),
         }
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+    /// Whether clients reach it at `path`: it was bound there, and its file
+    /// was neither removed nor replaced since.
+    pub(crate) fn is_at(&self, path: &Path) -> bool {
+        self.path == path && self.file.is_some() && self.file == file_at(path)
     }
 }
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.is_at(&self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
