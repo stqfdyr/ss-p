@@ -30,10 +30,8 @@ const OTHER_FILES: usize = 64;
 /// Makes room for as many descriptors as `[limits]` allows: two per TCP
 /// connection, its client's and its destination's, and one per UDP session;
 /// and for DNS queries, those of a resolver just replaced by a reload too,
-/// and the rest. Were they to run out first,
-/// unauthenticated connections would never be evicted and could lock users
-/// out.
-fn raise_open_files_limit(config: &Config) {
+/// and the rest. Returns the limit.
+fn raise_open_files_limit(config: &Config) -> usize {
     let limits = &config.limits;
     let udp = if config.udp.enabled {
         limits.max_udp_sessions
@@ -46,12 +44,20 @@ fn raise_open_files_limit(config: &Config) {
         .saturating_add(udp)
         .saturating_add(2 * dns::MAX_INFLIGHT + OTHER_FILES);
     match ssp_net::raise_open_files_limit() {
-        Ok(limit) if usize::try_from(limit).is_ok_and(|limit| limit < needed) => warn!(
-            limit,
-            needed, "the hard limit on open files is too low for the configured [limits]"
-        ),
-        Ok(_) => {}
-        Err(e) => warn!(error = %e, "raising the limit on open files"),
+        Ok(limit) => {
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            if limit < needed {
+                warn!(
+                    limit,
+                    needed, "the hard limit on open files is too low for the configured [limits]"
+                );
+            }
+            limit
+        }
+        Err(e) => {
+            warn!(error = %e, "raising the limit on open files");
+            usize::MAX
+        }
     }
 }
 
@@ -132,12 +138,12 @@ impl Listeners {
         reloads: Reloads,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        raise_open_files_limit(&config);
+        let open_files = raise_open_files_limit(&config);
         let resolver = Rc::new(Resolver::new(&config.dns, dns::servers(&config.dns)?));
         let live = Rc::new(Live::new(config, resolver));
         let state = Rc::new(State::new(Rc::clone(&live)));
         let mut running = Running {
-            tcp: Rc::new(tcp::Relay::new(Rc::clone(&state))),
+            tcp: Rc::new(tcp::Relay::new(Rc::clone(&state), open_files)),
             udp: Rc::new(udp::Relay::new(Rc::clone(&state))),
             control: Rc::new(Control::new(Rc::clone(&state), reloads.reloader())),
             state: Rc::clone(&state),
@@ -480,7 +486,7 @@ mod tests {
                 slot(std::net::TcpListener::from(OwnedFd::from(unix))),
             ];
             let mut running = Running {
-                tcp: Rc::new(tcp::Relay::new(Rc::clone(&state))),
+                tcp: Rc::new(tcp::Relay::new(Rc::clone(&state), usize::MAX)),
                 udp: Rc::new(udp::Relay::new(Rc::clone(&state))),
                 control: Rc::new(Control::new(Rc::clone(&state), reloader)),
                 state,

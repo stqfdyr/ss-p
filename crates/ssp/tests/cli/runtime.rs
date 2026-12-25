@@ -2,10 +2,15 @@
 
 use std::{
     fs,
-    io::Write as _,
+    io::{ErrorKind, Read as _, Write as _},
     net::{SocketAddr, TcpStream, UdpSocket},
     path::Path,
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use ss2022::{
@@ -464,25 +469,40 @@ fn unauthenticated_connections_make_way_when_descriptors_run_out() {
     let (log, _) = log_file(&dir);
     let mut server = Server::start_with_open_files(&file, &log, 48, 48);
     server.wait_until("the control socket", || dir.join("control.sock").exists());
-    let _held: Vec<_> = (0..100)
+    // Peers that come back as soon as they are evicted.
+    let stop = Arc::new(AtomicBool::new(false));
+    let peers: Vec<_> = (0..60)
         .map(|_| {
-            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            stream.write_all(b"x").unwrap();
-            stream
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    let _ = stream.write_all(b"x");
+                    while !stop.load(Ordering::Relaxed)
+                        && stream.read(&mut [0]).is_err_and(|e| {
+                            matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                        })
+                    {}
+                }
+            })
         })
         .collect();
     let dns = dns_responder().to_string();
     let path = file.to_str().unwrap();
-    // The connection that gets the last descriptor has none for its target,
-    // so not every one goes through.
-    let answered = (0..4)
-        .filter(|_| {
-            ssp(&["probe", "-c", path, "--target", &dns, "--tcp"])
-                .status
-                .success()
-        })
-        .count();
-    assert!(answered >= 2, "{answered}: {}", server.read_log());
+    // Over TCP and UDP: descriptors are left for the destinations of both.
+    let failed: Vec<_> = (0..10)
+        .map(|_| ssp(&["probe", "-c", path, "--target", &dns]))
+        .filter(|out| !out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .collect();
+    stop.store(true, Ordering::Relaxed);
+    for peer in peers {
+        peer.join().unwrap();
+    }
+    assert!(failed.is_empty(), "{failed:?}: {}", server.read_log());
     server.terminate();
 }
 

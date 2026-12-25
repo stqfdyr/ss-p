@@ -200,12 +200,6 @@ pub fn raise_open_files_limit() -> io::Result<u64> {
     Ok(limit.rlim_cur)
 }
 
-/// Whether `e` says that the process, or the system, is out of descriptors.
-#[must_use]
-pub fn out_of_files(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
-}
-
 /// `CLOCK_MONOTONIC` in microseconds, the clock of systemd's `MONOTONIC_USEC=`.
 #[must_use]
 pub fn monotonic_usec() -> u64 {

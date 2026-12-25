@@ -34,24 +34,45 @@ use crate::{
     time::unix_time,
 };
 
+/// Descriptors kept for what is not counted: listeners, control clients, DNS
+/// queries, attempts to reach a destination at several addresses. Half the
+/// limit where that is less.
+const UNCOUNTED_FILES: usize = 128;
+
 /// Every listener's connections: the shared state, and those that have not
-/// authenticated, evictable at the connection limit.
+/// authenticated, evictable at the connection limit or where descriptors run
+/// short of it.
 pub(crate) struct Relay {
     state: Rc<State>,
     pending: Pending,
+    /// Descriptors for connections and UDP sessions.
+    files: usize,
 }
 
 impl Relay {
-    pub(crate) fn new(state: Rc<State>) -> Self {
+    /// `open_files` is the limit on descriptors.
+    pub(crate) fn new(state: Rc<State>, open_files: usize) -> Self {
         Self {
             state,
             pending: Pending::default(),
+            files: open_files - UNCOUNTED_FILES.min(open_files / 2),
         }
     }
 
     /// Ends the connections not worth waiting for, the server stopping.
     pub(crate) fn stop(&self) {
         self.pending.abort_held();
+    }
+
+    /// Evicts as many connections as it takes for one more to leave
+    /// [`UNCOUNTED_FILES`] alone; whether there was any.
+    fn spare_files(&self) -> bool {
+        let stats = &self.state.stats;
+        // Two each once they have authenticated: the client's and the
+        // destination's. An evicted one counts as such until its task has run.
+        let tcp = (2 * stats.tcp_open.get()).saturating_sub(self.pending.len());
+        let over = (tcp + stats.udp_sessions.get() + 1).saturating_sub(self.files);
+        (0..over).take_while(|_| self.evict()).count() > 0
     }
 
     /// Whether a new connection may come in. At the connection limit one that
@@ -104,17 +125,12 @@ impl Relay {
 
 pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
     loop {
+        if relay.spare_files() {
+            // They let go of theirs once their tasks have run.
+            tokio::task::yield_now().await;
+        }
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
-            // Out of descriptors before the connection limit is reached. Two
-            // make way: a newcomer needs one more to reach its destination.
-            Err(e) if ssp_net::out_of_files(&e) && relay.evict() => {
-                relay.evict();
-                debug!(error = %e, "accept failed: evicted");
-                // They let go of theirs once their tasks have run.
-                tokio::task::yield_now().await;
-                continue;
-            }
             Err(e) => {
                 warn!(error = %e, "accept failed");
                 // Back off instead of spinning.
@@ -163,6 +179,10 @@ enum Stage {
 }
 
 impl Pending {
+    fn len(&self) -> usize {
+        self.handshake.borrow().len() + self.held.borrow().len()
+    }
+
     fn insert(&self, id: u64, task: AbortHandle) {
         self.handshake.borrow_mut().insert(id, task);
     }
