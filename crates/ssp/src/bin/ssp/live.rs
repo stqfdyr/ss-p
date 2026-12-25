@@ -21,16 +21,15 @@ use ssp::{
 
 use crate::{
     cli::{ConnFilter, ConnOrder, ControlArgs},
-    out::{Failure, Kind, Out, join, size},
+    config,
+    out::{Failure, Kind, Out, detail, join, size},
 };
 
 /// The control socket: given with -s, or named by the configuration.
 pub(crate) fn socket(args: &ControlArgs) -> Result<PathBuf, Failure> {
     match &args.socket {
         Some(socket) => Ok(socket.clone()),
-        None => {
-            Config::control_socket(&args.config).map_err(|e| crate::config_error(&args.config, &e))
-        }
+        None => Config::control_socket(&args.config).map_err(|e| config::failure(&args.config, &e)),
     }
 }
 
@@ -190,16 +189,14 @@ pub(crate) fn close(
     if let Some(ip) = peer
         && closed.closed.is_empty()
     {
-        return Err(
-            Failure::failed(format!("no connection from {ip}")).with(crate::detail(&closed))
-        );
+        return Err(Failure::failed(format!("no connection from {ip}")).with(detail(&closed)));
     }
     if !closed.unknown.is_empty() && peer.is_none() {
         let mut message = format!("no connection {}", list(&closed.unknown));
         if !closed.closed.is_empty() {
             let _ = write!(message, "; closed {}", list(&closed.closed));
         }
-        return Err(Failure::failed(message).with(crate::detail(&closed)));
+        return Err(Failure::failed(message).with(detail(&closed)));
     }
     out.emit(&closed, |c, text| {
         writeln!(text, "closed {}", list(&c.closed))
@@ -269,7 +266,7 @@ fn cut_short(
     if !pending.is_empty() && !nothing_sent {
         let _ = write!(done, "; not sent: {}", list(pending));
     }
-    let mut fields = crate::detail(closed);
+    let mut fields = detail(closed);
     fields.insert("unconfirmed".to_owned(), serde_json::json!(unconfirmed));
     fields.insert("pending".to_owned(), serde_json::json!(pending));
     Failure::from(e).and(&done).with(fields)

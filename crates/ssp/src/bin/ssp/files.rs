@@ -1,15 +1,37 @@
-//! Replacing a file in one step.
+//! Replacing a file in one step, and telling whether another edit came between.
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write as _,
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+/// What identifies a version of a file without reading it: editors either
+/// rewrite in place (size, mtime) or rename a new file over it (inode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    inode: u64,
+}
+
+impl Stamp {
+    /// `None` when the file cannot be read.
+    pub(crate) fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            inode: meta.ino(),
+        })
+    }
+}
 
 /// Replaces `target` with `contents` through a temporary file beside it,
 /// keeping its permissions; the rename makes the change atomic for a server
 /// reloading it.
 pub(crate) fn replace_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::{
-        io::Write as _,
-        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
-    };
     let metadata = std::fs::metadata(target)?;
     let permissions = metadata.permissions();
     let mut temporary = target.as_os_str().to_owned();

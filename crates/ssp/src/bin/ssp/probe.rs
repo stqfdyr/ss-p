@@ -153,7 +153,7 @@ pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
             "--target {target}: a request cannot carry the interface a link-local address needs"
         )));
     }
-    let config = crate::load(&args.config.config)?;
+    let config = crate::config::load(&args.config.config)?;
     let mut options = Options::from_config(&config, args.server).map_err(Failure::usage)?;
     if args.tcp || args.udp {
         options.tcp = args.tcp;

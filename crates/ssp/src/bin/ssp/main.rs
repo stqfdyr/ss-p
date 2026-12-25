@@ -18,13 +18,7 @@ use base64::Engine as _;
 use clap::{FromArgMatches as _, error::ErrorKind};
 use serde::Serialize;
 use ss2022::Method;
-use ssp::{
-    Listeners, Reloader,
-    config::{Config, ConfigError},
-    logging,
-    proto::IpFamily,
-    random,
-};
+use ssp::{Listeners, Reloader, logging, proto::IpFamily, random};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::info;
 
@@ -125,44 +119,10 @@ fn version(out: Out) -> Result<(), Failure> {
     )
 }
 
-fn load(path: &Path) -> Result<Config, Failure> {
-    Config::load(path).map_err(|e| config_error(path, &e))
-}
-
-/// A configuration error; the hint only when the file itself is missing,
-/// not one it names.
-pub(crate) fn config_error(config: &Path, e: &ConfigError) -> Failure {
-    let hint = match &e {
-        ConfigError::Read { path, source } if *path == config.display().to_string() => {
-            config_hint(source)
-        }
-        _ => "",
-    };
-    Failure::failed(format!("{e}{hint}"))
-}
-
-/// A hint for a configuration file that cannot be read: the default path is
-/// often not the one meant.
-pub(crate) fn config_hint(e: &std::io::Error) -> &'static str {
-    if e.kind() == std::io::ErrorKind::NotFound {
-        " (the configuration file is -c, else $SSP_CONFIG, else /etc/ssp/config.toml)"
-    } else {
-        ""
-    }
-}
-
 /// `ssp check`: runs as `ExecStartPre`, whose output goes to the journal.
 fn check(out: Out, path: &Path) -> Result<(), Failure> {
-    load(path)?;
+    config::load(path)?;
     out.emit(&serde_json::json!({}), |_, text| writeln!(text, "ok"))
-}
-
-/// The fields of `value`, to go with an error; empty if it is not an object.
-pub(crate) fn detail<T: Serialize>(value: &T) -> serde_json::Map<String, serde_json::Value> {
-    match serde_json::to_value(value) {
-        Ok(serde_json::Value::Object(fields)) => fields,
-        _ => serde_json::Map::new(),
-    }
 }
 
 fn generate_psk(out: Out, method: Method) -> Result<(), Failure> {
@@ -184,7 +144,7 @@ fn generate_psk(out: Out, method: Method) -> Result<(), Failure> {
 }
 
 fn run(path: &Path) -> Result<(), Failure> {
-    let config = load(path)?;
+    let config = config::load(path)?;
     logging::init(&config.log);
     let listeners = Listeners::bind(&config).map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()

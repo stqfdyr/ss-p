@@ -53,9 +53,10 @@ use crate::{
     logging::{self, access},
     proto::{ConnInfo, Transport},
     random,
-    state::{AbortOnDrop, Live, State},
+    state::{Live, State},
     stats::{Counted, Reject, Rejection, Stats, add},
     target::{Target, for_socket, unmap},
+    task::AbortOnDrop,
     time::unix_time,
 };
 

@@ -2,19 +2,15 @@
 //! control socket (`ssp conns`).
 
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::RefCell,
     collections::BTreeMap,
-    net::SocketAddr,
     rc::{Rc, Weak},
 };
 
 use ssp_net::Congestion;
-use tokio::{task::AbortHandle, time::Instant};
+use tokio::time::Instant;
 
-use crate::{
-    proto::{ConnInfo, Transport},
-    target::Target,
-};
+use crate::proto::ConnInfo;
 
 /// Something `ssp conns` lists and can close.
 pub(crate) trait Conn {
@@ -93,79 +89,12 @@ impl Drop for Registration {
     }
 }
 
-/// A TCP connection being relayed.
-pub(crate) struct TcpConn {
-    pub(crate) peer: SocketAddr,
-    /// Read once on authentication: ssp never changes it (see
-    /// [`ssp_net::tcp_congestion`] for who else can).
-    congestion: OnceCell<Congestion>,
-    /// When it was accepted.
-    pub(crate) started: Instant,
-    target: OnceCell<Target>,
-    pub(crate) up: Cell<u64>,
-    pub(crate) down: Cell<u64>,
-    /// Set right after the connection's task is spawned.
-    pub(crate) task: OnceCell<AbortHandle>,
-}
-
-impl TcpConn {
-    pub(crate) fn new(peer: SocketAddr) -> Self {
-        Self {
-            peer,
-            congestion: OnceCell::new(),
-            started: Instant::now(),
-            target: OnceCell::new(),
-            up: Cell::new(0),
-            down: Cell::new(0),
-            task: OnceCell::new(),
-        }
-    }
-
-    /// Records the destination, and gives it back; only the first counts.
-    pub(crate) fn set_target(&self, target: Target) -> &Target {
-        self.target.get_or_init(|| target)
-    }
-
-    /// What the client asked for, once the handshake has told.
-    pub(crate) fn target(&self) -> Option<&Target> {
-        self.target.get()
-    }
-
-    pub(crate) fn set_congestion(&self, congestion: Congestion) {
-        let _ = self.congestion.set(congestion);
-    }
-}
-
-impl Conn for TcpConn {
-    fn info(&self, id: u64, now: Instant) -> ConnInfo {
-        ConnInfo {
-            id,
-            transport: Transport::Tcp,
-            peer: self.peer,
-            target: self.target.get().map(ToString::to_string),
-            age_secs: now.duration_since(self.started).as_secs(),
-            idle_secs: None,
-            up: self.up.get(),
-            down: self.down.get(),
-            session: None,
-            congestion: self.congestion.get().map(ToString::to_string),
-        }
-    }
-
-    fn close(&self) {
-        if let Some(task) = self.task.get() {
-            task.abort();
-        }
-    }
-
-    fn congestion(&self) -> Option<Congestion> {
-        self.congestion.get().copied()
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use super::*;
+    use crate::proto::Transport;
 
     struct Fake;
 

@@ -25,7 +25,7 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         /// The link holds the real PSK.
         revealed: bool,
     }
-    let config = crate::load(&options.config.config)?;
+    let config = crate::config::load(&options.config.config)?;
     // The address clients use is not knowable from here (NAT, DNS names,
     // several listeners), so it is always given.
     let host = options.host;

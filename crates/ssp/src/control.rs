@@ -30,8 +30,9 @@ use crate::{
         PROTOCOL, REQUEST_TIMEOUT, ReloadStatus, Request, Status, TcpStatus, Traffic, UdpStatus,
     },
     reload::{ReloadError, Reloader},
-    state::{AbortOnDrop, State},
+    state::State,
     stats,
+    task::AbortOnDrop,
     time::unix_time,
 };
 

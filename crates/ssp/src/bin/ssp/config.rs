@@ -8,14 +8,15 @@ use std::{
 use serde::Serialize;
 use ssp::{
     client,
-    config::{Config, ConfigError, Stamp},
+    config::{Config, ConfigError},
     keys::{self, Change, Effective, KeyPath},
     proto::Request,
 };
 
 use crate::{
     cli::{ConfigCommand, ControlArgs},
-    files, live,
+    files::{self, Stamp},
+    live,
     out::{Failure, Kind, Out},
 };
 
@@ -44,6 +45,31 @@ pub(crate) fn dispatch(out: Out, command: ConfigCommand) -> Result<(), Failure> 
             key,
         } => edit(out, &config.config, reload, &key, None),
         ConfigCommand::Diff(control) => diff(out, &control),
+    }
+}
+
+/// The configuration at `path`, valid.
+pub(crate) fn load(path: &Path) -> Result<Config, Failure> {
+    Config::load(path).map_err(|e| failure(path, &e))
+}
+
+/// A configuration error; the hint only when the file itself is missing,
+/// not one it names.
+pub(crate) fn failure(config: &Path, e: &ConfigError) -> Failure {
+    let hint = match &e {
+        ConfigError::Read { path, source } if *path == config.display().to_string() => hint(source),
+        _ => "",
+    };
+    Failure::failed(format!("{e}{hint}"))
+}
+
+/// A hint for a configuration file that cannot be read: the default path is
+/// often not the one meant.
+pub(crate) fn hint(e: &std::io::Error) -> &'static str {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        " (the configuration file is -c, else $SSP_CONFIG, else /etc/ssp/config.toml)"
+    } else {
+        ""
     }
 }
 
@@ -137,7 +163,7 @@ fn edit(
     let key = parse_key(key)?;
     // Where the server reads requests now, before an edit can move it.
     let socket = if reload {
-        Some(Config::control_socket(path).map_err(|e| crate::config_error(path, &e))?)
+        Some(Config::control_socket(path).map_err(|e| failure(path, &e))?)
     } else {
         None
     };
@@ -363,7 +389,7 @@ fn parse_key(key: &str) -> Result<KeyPath, Failure> {
 
 fn read(path: &Path) -> Result<String, Failure> {
     std::fs::read_to_string(path).map_err(|source| {
-        crate::config_error(
+        failure(
             path,
             &ConfigError::Read {
                 path: path.display().to_string(),
