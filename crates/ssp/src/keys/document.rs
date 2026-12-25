@@ -1,6 +1,6 @@
 //! Configuration text edited in place: comments and layout stay.
 
-use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
+use toml_edit::{Decor, DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value};
 
 use super::{Effective, Error, KeyPath, get, masked};
 use crate::config::{self, TomlError, from_toml};
@@ -14,7 +14,7 @@ pub fn render(effective: &Effective) -> Result<String, Error> {
     for key in &effective.defaults {
         if let Ok(key) = key.parse::<KeyPath>()
             && let Ok(Some(holder)) = find(doc.as_table_mut(), &key)
-            && let Some(Item::Value(value)) = holder.table.get_mut(key.name())
+            && let Some(Item::Value(value)) = holder.into_table().get_mut(key.name())
         {
             value.decor_mut().set_suffix(" # default");
         }
@@ -54,71 +54,165 @@ fn bracketed_address(text: &str) -> bool {
             .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
 }
 
-/// How a table is written. A multi-line inline table (TOML 1.1) is edited
-/// without relaying it out: its comments sit in the decor that would be
-/// reset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Form {
-    /// `[name]`, or the document itself.
-    Section,
-    /// `{ ... }` on one line.
-    Line,
-    /// `{ ... }` over several lines.
-    Lines,
-}
-
 /// A table in a document.
-struct Holder<'a> {
-    table: &'a mut dyn TableLike,
-    form: Form,
+enum Holder<'a> {
+    /// `[name]`, or the document itself.
+    Section(&'a mut Table),
+    /// `{ ... }`.
+    Inline(&'a mut InlineTable),
 }
 
 impl<'a> Holder<'a> {
-    /// The document itself.
-    fn top(table: &'a mut Table) -> Self {
-        Self {
-            table,
-            form: Form::Section,
-        }
-    }
-
     /// The table `item`, at `path`; an error if it is something else.
     fn new(item: &'a mut Item, path: &str) -> Result<Self, Error> {
         match item {
-            Item::Table(table) => Ok(Self::top(table)),
-            Item::Value(Value::InlineTable(table)) => {
-                let form = if table.to_string().contains('\n') {
-                    Form::Lines
-                } else {
-                    Form::Line
-                };
-                if form == Form::Line && table.is_empty() {
-                    // The space in `{ }` would follow that of the first key.
-                    table.set_trailing("");
-                }
-                Ok(Self { table, form })
-            }
+            Item::Table(table) => Ok(Self::Section(table)),
+            Item::Value(Value::InlineTable(table)) => Ok(Self::Inline(table)),
             _ => Err(Error::NotATable(path.to_owned())),
+        }
+    }
+
+    fn into_table(self) -> &'a mut dyn TableLike {
+        match self {
+            Self::Section(table) => table,
+            Self::Inline(table) => table,
         }
     }
 
     /// An empty table to go in this one, written the same way.
     fn empty_table(&self) -> Item {
-        if self.form == Form::Section {
-            let mut table = Table::new();
-            table.set_implicit(true);
-            Item::Table(table)
-        } else {
-            Item::Value(Value::InlineTable(InlineTable::new()))
+        match self {
+            Self::Section(_) => {
+                let mut table = Table::new();
+                table.set_implicit(true);
+                Item::Table(table)
+            }
+            Self::Inline(_) => Item::Value(Value::InlineTable(InlineTable::new())),
         }
+    }
+
+    /// Adds a key the table does not have.
+    fn insert(self, name: &str, value: Value) {
+        match self {
+            Self::Section(table) => {
+                table.insert(name, section(value));
+            }
+            Self::Inline(table) if has_lines(table) => insert_line(table, name, value),
+            Self::Inline(table) => {
+                // One line holds no comments: laid out afresh. The space in
+                // an empty `{ }` would follow that of the first key.
+                if table.is_empty() {
+                    table.set_trailing("");
+                }
+                table.insert(name, value);
+                table.fmt();
+            }
+        }
+    }
+
+    /// Whether the table had the key, which it now has not.
+    fn remove(self, name: &str) -> bool {
+        match self {
+            Self::Section(table) => table.remove(name).is_some(),
+            Self::Inline(table) if !table.contains_key(name) => false,
+            Self::Inline(table) if has_lines(table) => {
+                remove_line(table, name);
+                true
+            }
+            Self::Inline(table) => {
+                table.remove(name);
+                table.fmt();
+                true
+            }
+        }
+    }
+}
+
+// An inline table over several lines (TOML 1.1) keeps its layout, in which its
+// comments are. toml_edit holds the text around a pair in three places: before
+// the key, all from the comma before it on, so the comment that ends the line
+// of the pair before too; after the value, up to its comma; and after the last
+// comma. No valid configuration has a dotted key in one, so those are not
+// followed to where their text is.
+
+fn has_lines(table: &InlineTable) -> bool {
+    table.to_string().contains('\n')
+}
+
+/// The text before a key.
+fn lead(table: &InlineTable, name: &str) -> String {
+    let lead = table.key(name).and_then(|key| key.leaf_decor().prefix());
+    lead.and_then(RawString::as_str).unwrap_or(" ").to_owned()
+}
+
+fn set_lead(table: &mut InlineTable, name: &str, lead: String) {
+    if let Some(mut key) = table.key_mut(name) {
+        key.leaf_decor_mut().set_prefix(lead);
+    }
+}
+
+/// Takes out the text between the last pair, with its comma, and the brace.
+fn take_end(table: &mut InlineTable) -> String {
+    let mut end = String::new();
+    if !table.trailing_comma()
+        && let Some((_, last)) = table.iter_mut().last()
+    {
+        let decor = last.decor_mut();
+        end.push_str(decor.suffix().and_then(RawString::as_str).unwrap_or(""));
+        decor.set_suffix("");
+    }
+    end.push_str(table.trailing().as_str().unwrap_or(""));
+    table.set_trailing("");
+    end
+}
+
+/// Adds a pair at the end, on a line of its own if the last pair is on one.
+fn insert_line(table: &mut InlineTable, name: &str, mut value: Value) {
+    let end = take_end(table);
+    let last = table.iter().last().map(|(last, _)| lead(table, last));
+    let last = last.unwrap_or_else(|| "\n  ".to_owned());
+    let (lead, end) = if let Some(line) = last.rfind('\n') {
+        // A comment that ends the last pair's line stays there.
+        let (comment, end) = end.split_at(end.find('\n').unwrap_or(0));
+        (format!("{comment}{}", &last[line..]), end)
+    } else {
+        (" ".to_owned(), &*end)
+    };
+    *value.decor_mut() = Decor::new(" ", "");
+    table.insert(name, value);
+    set_lead(table, name, lead);
+    table.set_trailing(end);
+}
+
+/// Removes a pair with its comments: those above it, and the one that ends its
+/// line unless it shares that with the pair before.
+fn remove_line(table: &mut InlineTable, name: &str) {
+    let before = lead(table, name);
+    let names = table.iter().map(|(name, _)| name);
+    let next = names.skip_while(|n| *n != name).nth(1).map(str::to_owned);
+    let after = match &next {
+        Some(next) => lead(table, next),
+        None => take_end(table),
+    };
+    table.remove(name);
+    let joined = match (before.find('\n'), after.find('\n')) {
+        (Some(line), Some(own)) => format!("{}{}", &before[..line], &after[own..]),
+        // The next pair, or the brace, takes its place on the line.
+        (Some(_), None) => before,
+        (None, _) => after,
+    };
+    if let Some(next) = next {
+        set_lead(table, &next, joined);
+    } else {
+        table.set_trailing(joined);
     }
 }
 
 /// The table that holds `key`; `None` when the document lacks it.
 fn find<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Option<Holder<'a>>, Error> {
-    let mut holder = Holder::top(root);
+    let mut holder = Holder::Section(root);
     for (name, path) in key.tables() {
-        let Some(item) = holder.table.get_mut(name) else {
+        let Some(item) = holder.into_table().get_mut(name) else {
             return Ok(None);
         };
         holder = Holder::new(item, path)?;
@@ -128,10 +222,10 @@ fn find<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Option<Holder<'a>>, Er
 
 /// The table that holds `key`, made with those on the way to it where missing.
 fn find_or_make<'a>(root: &'a mut Table, key: &KeyPath) -> Result<Holder<'a>, Error> {
-    let mut holder = Holder::top(root);
+    let mut holder = Holder::Section(root);
     for (name, path) in key.tables() {
         let empty = holder.empty_table();
-        holder = Holder::new(holder.table.entry(name).or_insert(empty), path)?;
+        holder = Holder::new(holder.into_table().entry(name).or_insert(empty), path)?;
     }
     Ok(holder)
 }
@@ -154,16 +248,12 @@ fn document(text: &str) -> Result<DocumentMut, Error> {
 /// The text is not TOML, or the path runs through a value.
 pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Value), Error> {
     let mut doc = document(text)?;
-    let Holder { table, form } = find_or_make(doc.as_table_mut(), key)?;
-    if let Some(old) = table.get_mut(key.name()) {
+    if let Some(holder) = find(doc.as_table_mut(), key)?
+        && let Some(old) = holder.into_table().get_mut(key.name())
+    {
         replace(old, value);
     } else {
-        table.insert(key.name(), fresh(value, form));
-        if form == Form::Line {
-            // One line holds no comments: laid out afresh, the space before
-            // `}` stays at the end.
-            table.fmt();
-        }
+        find_or_make(doc.as_table_mut(), key)?.insert(key.name(), value);
     }
     let text = written(&doc, text);
     // The edit must read back where it was meant to land.
@@ -184,20 +274,19 @@ fn replace(old: &mut Item, value: Value) {
         }
         Item::Table(t) => {
             let decor = t.decor().clone();
-            *old = fresh(value, Form::Section);
+            *old = section(value);
             if let Item::Table(t) = old {
                 *t.decor_mut() = decor;
             }
         }
-        Item::ArrayOfTables(_) | Item::None => *old = fresh(value, Form::Section),
+        Item::ArrayOfTables(_) | Item::None => *old = section(value),
     }
 }
 
-/// An item for `value` in a table of `form`: an inline table given to a section
-/// becomes a section.
-fn fresh(value: Value, form: Form) -> Item {
+/// An item for `value` in a section: an inline table becomes a section too.
+fn section(value: Value) -> Item {
     match value {
-        Value::InlineTable(t) if form == Form::Section => {
+        Value::InlineTable(t) => {
             let mut table = t.into_table();
             table.fmt();
             Item::Table(table)
@@ -213,16 +302,8 @@ fn fresh(value: Value, form: Form) -> Item {
 /// The text is not TOML, or the path runs through a value.
 pub fn unset(text: &str, key: &KeyPath) -> Result<Option<String>, Error> {
     let mut doc = document(text)?;
-    let Some(Holder { table, form }) = find(doc.as_table_mut(), key)? else {
-        return Ok(None);
-    };
-    if table.remove(key.name()).is_none() {
-        return Ok(None);
-    }
-    if form == Form::Line {
-        table.fmt();
-    }
-    Ok(Some(written(&doc, text)))
+    let removed = find(doc.as_table_mut(), key)?.is_some_and(|table| table.remove(key.name()));
+    Ok(removed.then(|| written(&doc, text)))
 }
 
 /// `doc` with the byte order mark and the line ends of `text`, which the
@@ -384,17 +465,16 @@ mod tests {
             .unwrap(),
             "tcp = { idle_timeout = \"5m\" }\n"
         );
-        // A multi-line inline table keeps its other comments; the one after
-        // the comma before the removed pair goes with it.
+        // A multi-line inline table keeps its other comments.
         let multi = "tcp = { # timeouts\n  idle_timeout = \"5m\", # clients\n  keepalive = 0,\n}\n";
         assert_eq!(
             unset(multi, &key("tcp.keepalive")).unwrap().unwrap(),
-            "tcp = { # timeouts\n  idle_timeout = \"5m\",\n}\n"
+            "tcp = { # timeouts\n  idle_timeout = \"5m\", # clients\n}\n"
         );
         let (out, _) = set(multi, &key("tcp.fast_open"), parse_value("5").unwrap()).unwrap();
         assert_eq!(
             out,
-            "tcp = { # timeouts\n  idle_timeout = \"5m\", # clients\n  keepalive = 0, fast_open = 5 ,\n}\n"
+            "tcp = { # timeouts\n  idle_timeout = \"5m\", # clients\n  keepalive = 0,\n  fast_open = 5,\n}\n"
         );
         // A comment stays with its own pair.
         let (out, _) = set(
@@ -403,12 +483,12 @@ mod tests {
             parse_value("2").unwrap(),
         )
         .unwrap();
-        assert_eq!(out, "tcp = {\n  a = 1 # one\n, b = 2 }\n");
+        assert_eq!(out, "tcp = {\n  a = 1, # one\n  b = 2\n}\n");
         assert_eq!(
             unset("tcp = {\n  a = 1,\n  z = 2 # two\n}\n", &key("tcp.z"))
                 .unwrap()
                 .unwrap(),
-            "tcp = {\n  a = 1}\n"
+            "tcp = {\n  a = 1\n}\n"
         );
         // One line is laid out afresh. The space toml_edit keeps in a dotted
         // key's table stays: odd, but the values are right.
@@ -444,6 +524,81 @@ mod tests {
         );
         assert!(unset_("listen.x").is_err());
         assert!(unset_("dns.servers.x").is_err());
+    }
+
+    /// In an inline table over several lines, whichever way it is written,
+    /// each comment stays by the pair it is about, or goes with it.
+    #[test]
+    fn edits_keep_the_layout_of_a_table_over_lines() {
+        let cases = [
+            // Lines that end with a comma, and a last one that does not.
+            (
+                "{ # t\n  a = 1, # a\n  b = 2, # b\n  c = 3, # c\n}",
+                [
+                    "{ # t\n  b = 2, # b\n  c = 3, # c\n}",
+                    "{ # t\n  a = 1, # a\n  c = 3, # c\n}",
+                    "{ # t\n  a = 1, # a\n  b = 2, # b\n}",
+                    "{ # t\n  a = 1, # a\n  b = 2, # b\n  c = 3, # c\n  d = 4,\n}",
+                ],
+            ),
+            (
+                "{\n  a = 1, # a\n  b = 2,\n  c = 3 # c\n}",
+                [
+                    "{\n  b = 2,\n  c = 3 # c\n}",
+                    "{\n  a = 1, # a\n  c = 3 # c\n}",
+                    "{\n  a = 1, # a\n  b = 2\n}",
+                    "{\n  a = 1, # a\n  b = 2,\n  c = 3, # c\n  d = 4\n}",
+                ],
+            ),
+            // Comments on lines of their own go with the pair below.
+            (
+                "{\n  # a\n  a = 1,\n  # b\n  b = 2,\n  # c\n  c = 3,\n  # end\n}",
+                [
+                    "{\n  # b\n  b = 2,\n  # c\n  c = 3,\n  # end\n}",
+                    "{\n  # a\n  a = 1,\n  # c\n  c = 3,\n  # end\n}",
+                    "{\n  # a\n  a = 1,\n  # b\n  b = 2,\n  # end\n}",
+                    "{\n  # a\n  a = 1,\n  # b\n  b = 2,\n  # c\n  c = 3,\n  d = 4,\n  # end\n}",
+                ],
+            ),
+            // Pairs that share a line share its comment.
+            (
+                "{\n  a = 1, b = 2, # both\n  c = 3 }",
+                [
+                    "{\n  b = 2, # both\n  c = 3 }",
+                    "{\n  a = 1, # both\n  c = 3 }",
+                    "{\n  a = 1, b = 2 # both\n  }",
+                    "{\n  a = 1, b = 2, # both\n  c = 3,\n  d = 4 }",
+                ],
+            ),
+            // The lines are inside a value.
+            (
+                "{ a = [\n  1,\n], b = 2, c = 3 }",
+                [
+                    "{ b = 2, c = 3 }",
+                    "{ a = [\n  1,\n], c = 3 }",
+                    "{ a = [\n  1,\n], b = 2 }",
+                    "{ a = [\n  1,\n], b = 2, c = 3, d = 4 }",
+                ],
+            ),
+        ];
+        for (table, [no_a, no_b, no_c, with_d]) in cases {
+            let text = format!("tcp = {table}\n");
+            for (name, left) in [("a", no_a), ("b", no_b), ("c", no_c)] {
+                let out = unset(&text, &key(&format!("tcp.{name}"))).unwrap();
+                assert_eq!(out.unwrap(), format!("tcp = {left}\n"), "{text}no {name}");
+            }
+            let (out, _) = set(&text, &key("tcp.d"), parse_value("4").unwrap()).unwrap();
+            assert_eq!(out, format!("tcp = {with_d}\n"));
+        }
+    }
+
+    #[test]
+    fn a_table_over_lines_can_be_emptied_and_filled_again() {
+        let one = "tcp = { # t\n  a = 1, # a\n}\n";
+        let none = unset(one, &key("tcp.a")).unwrap().unwrap();
+        assert_eq!(none, "tcp = { # t\n}\n");
+        let (out, _) = set(&none, &key("tcp.b"), parse_value("2").unwrap()).unwrap();
+        assert_eq!(out, "tcp = { # t\n  b = 2\n}\n");
     }
 
     #[test]
