@@ -100,29 +100,6 @@ impl Default for OutboundConfig {
     }
 }
 
-/// What identifies a version of a file without reading it: editors either
-/// rewrite in place (size, mtime) or rename a new file over it (inode).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stamp {
-    modified: Option<std::time::SystemTime>,
-    len: u64,
-    inode: u64,
-}
-
-impl Stamp {
-    /// `None` when the file cannot be read.
-    #[must_use]
-    pub fn of(path: &Path) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Self {
-            modified: meta.modified().ok(),
-            len: meta.len(),
-            inode: meta.ino(),
-        })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DnsConfig {
@@ -162,7 +139,7 @@ impl Default for DnsConfig {
 
 /// Longest `dns.timeout`: a control client waits for a lookup of both
 /// families in turn, and a client gives up on a connection long before.
-pub const MAX_DNS_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const MAX_DNS_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl DnsConfig {
     fn check(&self) -> Result<(), ConfigError> {
@@ -181,8 +158,7 @@ impl DnsConfig {
         Ok(())
     }
 
-    #[must_use]
-    pub fn cache(&self) -> CacheConfig {
+    pub(crate) fn cache(&self) -> CacheConfig {
         CacheConfig {
             min_ttl: self.min_ttl.get(),
             max_ttl: self.max_ttl.get(),
@@ -732,8 +708,7 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), ConfigError> {
 /// Two different listen addresses that cannot both be bound, as (wide,
 /// other): one port other than 0, and `wide` is the unspecified address of
 /// `other`'s family.
-#[must_use]
-pub fn clash(a: SocketAddr, b: SocketAddr) -> Option<(SocketAddr, SocketAddr)> {
+pub(crate) fn clash(a: SocketAddr, b: SocketAddr) -> Option<(SocketAddr, SocketAddr)> {
     let covers = |w: SocketAddr, o: SocketAddr| {
         w != o
             && w.port() != 0

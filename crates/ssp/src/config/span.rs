@@ -36,7 +36,7 @@ impl Span {
 
     /// `None` for zero, which means "off" where the field allows it.
     #[must_use]
-    pub const fn nonzero(self) -> Option<Duration> {
+    pub(crate) const fn nonzero(self) -> Option<Duration> {
         if self.0.is_zero() { None } else { Some(self.0) }
     }
 }

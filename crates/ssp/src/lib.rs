@@ -22,6 +22,7 @@ mod server;
 mod state;
 mod stats;
 mod target;
+mod task;
 mod tcp;
 pub mod time;
 mod udp;

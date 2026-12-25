@@ -15,7 +15,8 @@ use crate::{
     dns::{self, Resolver},
     logging, notify,
     reload::{ReloadError, Reloads},
-    state::{AbortOnDrop, Live, State},
+    state::{Live, State},
+    task::AbortOnDrop,
     tcp, udp,
 };
 

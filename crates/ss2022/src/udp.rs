@@ -19,7 +19,7 @@ use crate::{
     read_u64,
 };
 
-pub const SEPARATE_HEADER_LEN: usize = 16;
+pub(crate) const SEPARATE_HEADER_LEN: usize = 16;
 
 /// Type, timestamp, padding length.
 pub(crate) const CLIENT_BODY_FIXED_LEN: usize = 1 + 8 + 2;

@@ -101,7 +101,7 @@ const BLOCK_MASK: u64 = RING_BLOCKS as u64 - 1;
 const BIT_MASK: u64 = BLOCK_BITS - 1;
 
 /// Packet IDs accepted behind the highest one seen.
-pub const WINDOW_SIZE: u64 = (RING_BLOCKS as u64 - 1) * BLOCK_BITS;
+pub(crate) const WINDOW_SIZE: u64 = (RING_BLOCKS as u64 - 1) * BLOCK_BITS;
 
 /// Sliding window over packet IDs, as in `WireGuard` (SIP022 3.2.4).
 ///

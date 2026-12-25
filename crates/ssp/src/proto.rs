@@ -16,7 +16,7 @@ use ssp_dns::Family;
 use crate::config::{Limits, LogLevel};
 
 /// Bumped on any change a client of another version would misread.
-pub const PROTOCOL: u32 = 3;
+pub(crate) const PROTOCOL: u32 = 3;
 
 /// Longest request accepted, newline included.
 pub(crate) const MAX_REQUEST: usize = 4096;

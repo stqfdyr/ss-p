@@ -95,7 +95,7 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) => {
-            let hint = crate::config_hint(&e);
+            let hint = crate::config::hint(&e);
             report.add(
                 "config",
                 Status::Fail,

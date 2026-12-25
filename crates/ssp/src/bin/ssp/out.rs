@@ -113,6 +113,14 @@ impl From<client::Error> for Failure {
     }
 }
 
+/// The fields of `value`, to go with an error; empty if it is not an object.
+pub(crate) fn detail<T: Serialize>(value: &T) -> serde_json::Map<String, serde_json::Value> {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
+    }
+}
+
 /// `items` with `separator` between them.
 pub(crate) fn join<T: fmt::Display>(items: impl IntoIterator<Item = T>, separator: &str) -> String {
     let items: Vec<String> = items.into_iter().map(|item| item.to_string()).collect();

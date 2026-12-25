@@ -7,7 +7,6 @@ use std::{
 
 use ss2022::{replay::SaltPool, udp::HeaderKey};
 use ssp_net::TcpOptions;
-use tokio::task::JoinHandle;
 
 use crate::{config::Config, conns::Registry, dns::Resolver, stats::Stats, time::unix_time};
 
@@ -80,14 +79,5 @@ impl State {
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1));
         id
-    }
-}
-
-/// Aborts a task when dropped.
-pub(crate) struct AbortOnDrop(pub(crate) JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
