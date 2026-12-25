@@ -19,7 +19,8 @@ use crate::{
     out::{Failure, Out},
 };
 
-/// Messages of the records these commands read (README "Logs").
+/// Messages of the records these commands read; must match what the server
+/// logs.
 const TCP_CLOSED: &str = "tcp closed";
 const UDP_ROUTED: &str = "udp routed";
 const STATS: &str = "stats";
