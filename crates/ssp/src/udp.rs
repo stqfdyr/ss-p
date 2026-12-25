@@ -44,7 +44,8 @@ use tokio::{
 use tracing::debug;
 
 use self::route::{
-    MEMO_TARGETS, Memo, Passed, Pending, Route, fits, recall, remember, route_domain, route_ip,
+    MEMO_TARGETS, Memo, Passed, Pending, Route, fits, is_cached, recall, remember, route_domain,
+    route_ip,
 };
 use crate::{
     conns::{Conn, Registration},
@@ -83,6 +84,14 @@ const REPLY_PREFIX_MAX: usize = server_prefix_len(
     0,
 );
 const MAX_REPLY_PAYLOAD: usize = MAX_DATAGRAM - REPLY_PREFIX_MAX - TAG_LEN;
+/// What a session relays of its replies before it yields, as one direction of
+/// a TCP relay does. The runtime is single-threaded, and anyone can send to an
+/// outbound port: replies that come faster than they are relayed would
+/// otherwise stop every other connection for as long as they last.
+const REPLY_SLICE: usize = 64 * 1024;
+/// What a datagram counts for at least: its system calls cost as much as
+/// relaying some 2 KiB.
+const DATAGRAM_COST: usize = 2 * 1024;
 const ANY_V4: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 const ANY_V6: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
 
@@ -149,33 +158,6 @@ impl Relay {
     /// Ends every session, the server stopping.
     pub(crate) fn stop(&self) {
         self.retire(SessionEnd::Stopped, |_| true);
-    }
-
-    /// Removes the session whose client has been silent longest, if that is
-    /// past `SESSION_KEEP`, to make room for a new one; whether one went.
-    fn evict(&self, now: Instant) -> bool {
-        if self.full_until.get().is_some_and(|until| now < until) {
-            return false;
-        }
-        let Some((id, last_seen)) = idlest(
-            self.sessions
-                .borrow()
-                .values()
-                .map(|s| (s.client_id, s.last_seen.get())),
-        ) else {
-            return false;
-        };
-        if client_recent(last_seen, now) {
-            // Sessions enter with the present and `last_seen` only moves
-            // forward, so none can be evicted sooner.
-            self.full_until.set(Some(last_seen + SESSION_KEEP));
-            return false;
-        }
-        let evicted = self.sessions.borrow_mut().remove(&id);
-        if let Some(session) = evicted {
-            session.end.set(SessionEnd::Evicted);
-        }
-        true
     }
 
     /// Opens a session for its first packet, which has validated under `key`.
@@ -245,12 +227,28 @@ impl Relay {
         }
     }
 
-    /// Evicts sessions until fewer than `limit` are open: several once a
-    /// reload has lowered it.
+    /// Evicts sessions until fewer than `limit` are open, those whose clients
+    /// have been silent longest and past `SESSION_KEEP`: several at once when
+    /// a reload has lowered it.
     fn make_room(&self, limit: usize, now: Instant) -> Result<(), Reject> {
-        while self.sessions.borrow().len() >= limit {
-            if !self.evict(now) {
+        let mut sessions = self.sessions.borrow_mut();
+        let excess = (sessions.len() + 1).saturating_sub(limit);
+        if excess == 0 {
+            return Ok(());
+        }
+        if self.full_until.get().is_some_and(|until| now < until) {
+            return Err(Reject::Limit);
+        }
+        let seen = sessions.iter().map(|(&id, s)| (s.last_seen.get(), id));
+        for (last_seen, id) in earliest(seen.collect(), excess) {
+            if client_recent(last_seen, now) {
+                // Sessions enter with the present and `last_seen` only moves
+                // forward, so none can be evicted sooner.
+                self.full_until.set(Some(last_seen + SESSION_KEEP));
                 return Err(Reject::Limit);
+            }
+            if let Some(session) = sessions.remove(&id) {
+                session.end.set(SessionEnd::Evicted);
             }
             self.state.stats.udp_rejected.add(Reject::Limit);
         }
@@ -570,9 +568,14 @@ fn client_recent(last_seen: Instant, now: Instant) -> bool {
     now.duration_since(last_seen) < SESSION_KEEP
 }
 
-/// The session whose client has been silent longest, with its last packet.
-fn idlest(sessions: impl Iterator<Item = (u64, Instant)>) -> Option<(u64, Instant)> {
-    sessions.min_by_key(|&(_, last_seen)| last_seen)
+/// The first `n` of `seen`, in order.
+fn earliest(mut seen: Vec<(Instant, u64)>, n: usize) -> Vec<(Instant, u64)> {
+    if n < seen.len() {
+        seen.select_nth_unstable(n);
+        seen.truncate(n);
+    }
+    seen.sort_unstable();
+    seen
 }
 
 /// Serves one listener. When it closes, the sessions replying through it end.
@@ -702,13 +705,19 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
     // Checked before the lookup starts: it runs in its own task, which
     // giving up the route would not cancel.
     let queued = &relay.queued;
-    if let Some(full) = no_room(session, queued, payload.len()) {
+    let full = no_room(session, queued, payload.len());
+    let dropped = |reason| {
         debug!(
             id = session.id,
             target = %format_args!("{host}:{port}"),
-            reason = full,
+            reason,
             "udp destination dropped"
         );
+    };
+    if let Some(reason) = full
+        && !is_cached(&relay.state.live(), host, relay.dual_stack)
+    {
+        dropped(reason);
         return;
     }
     let pending = Rc::new(Pending::new(host, port, payload, Rc::clone(queued)));
@@ -724,6 +733,10 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_pending()
     {
+        if let Some(reason) = full {
+            dropped(reason);
+            return;
+        }
         pending.hold();
         session.pending.borrow_mut().push(pending);
         tokio::task::spawn_local(settle);
@@ -782,40 +795,58 @@ async fn replies(
         let Some(listener) = session.listener.borrow().upgrade() else {
             return;
         };
-        let live = relay.state.live();
-        let mut buf = relay.scratch.borrow_mut();
-        // Drain everything queued; try_recv_from clears readiness on WouldBlock.
-        loop {
-            // One byte more than a reply may carry: a longer datagram is
-            // dropped whole instead of relayed truncated.
-            let (n, from) = match socket
-                .try_recv_from(&mut buf[REPLY_PREFIX_MAX..=REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD])
-            {
-                Ok(received) => received,
-                Err(e) => {
-                    if e.kind() != io::ErrorKind::WouldBlock {
-                        debug!(id = session.id, error = %e, "udp outbound receive");
-                    }
-                    break;
-                }
-            };
-            last_active.set(Instant::now());
-            let source = unmap(from);
-            if n > MAX_REPLY_PAYLOAD {
-                debug!(id = session.id, from = %source, "udp reply too long: dropped");
-                continue;
-            }
-            let packet = session.seal_reply(&live, source, &mut buf, n);
-            // A full send buffer drops the datagram, as the network would.
-            match ssp_net::send_to_now(&*listener, packet, session.client.get()) {
-                Ok(_) => {
-                    add(&relay.state.stats.bytes_down, n);
-                    add(&session.down, n);
-                }
-                Err(e) => debug!(id = session.id, error = %e, "udp reply failed"),
-            }
+        let more = relay_replies(&relay, &session, &listener, &socket, &last_active);
+        drop((relay, session, listener));
+        if more {
+            tokio::task::yield_now().await;
         }
     }
+}
+
+/// Relays the replies `socket` holds, some `REPLY_SLICE` at most; whether it
+/// may hold more.
+fn relay_replies(
+    relay: &Relay,
+    session: &Session,
+    listener: &UdpSocket,
+    socket: &UdpSocket,
+    last_active: &Cell<Instant>,
+) -> bool {
+    let live = relay.state.live();
+    let mut buf = relay.scratch.borrow_mut();
+    let mut relayed = 0;
+    while relayed < REPLY_SLICE {
+        // One byte more than a reply may carry: a longer datagram is dropped
+        // whole instead of relayed truncated.
+        let room = REPLY_PREFIX_MAX..=REPLY_PREFIX_MAX + MAX_REPLY_PAYLOAD;
+        // Clears readiness on WouldBlock.
+        let (n, from) = match socket.try_recv_from(&mut buf[room]) {
+            Ok(received) => received,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::WouldBlock {
+                    debug!(id = session.id, error = %e, "udp outbound receive");
+                }
+                return false;
+            }
+        };
+        relayed += n.max(DATAGRAM_COST);
+        last_active.set(Instant::now());
+        let source = unmap(from);
+        if n > MAX_REPLY_PAYLOAD {
+            debug!(id = session.id, from = %source, "udp reply too long: dropped");
+            continue;
+        }
+        let packet = session.seal_reply(&live, source, &mut buf, n);
+        // A full send buffer drops the datagram, as the network would.
+        match ssp_net::send_to_now(listener, packet, session.client.get()) {
+            Ok(_) => {
+                add(&relay.state.stats.bytes_down, n);
+                add(&session.down, n);
+            }
+            Err(e) => debug!(id = session.id, error = %e, "udp reply failed"),
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -882,8 +913,9 @@ mod tests {
         let timeout = Duration::from_secs(10);
         assert!(!outbound_idle(ago(10), timeout, now));
         assert!(outbound_idle(ago(11), timeout, now));
-        let sessions = [(1, ago(61)), (2, ago(90)), (3, ago(5))];
-        assert_eq!(idlest(sessions.into_iter()), Some((2, ago(90))));
-        assert_eq!(idlest(std::iter::empty()), None);
+        let seen = vec![(ago(61), 1), (ago(90), 2), (ago(5), 3), (ago(70), 4)];
+        assert_eq!(earliest(seen.clone(), 1), [(ago(90), 2)]);
+        assert_eq!(earliest(seen.clone(), 2), [(ago(90), 2), (ago(70), 4)]);
+        assert_eq!(earliest(seen, 4).len(), 4);
     }
 }

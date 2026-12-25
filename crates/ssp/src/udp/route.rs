@@ -119,6 +119,18 @@ pub(super) async fn route_domain(
     Err(passed)
 }
 
+/// Whether `route_domain` would find an address for `host` in the cache.
+pub(super) fn is_cached(live: &Live, host: &str, dual_stack: bool) -> bool {
+    let Some((first, second)) = udp_families(live.config.dns.strategy, dual_stack) else {
+        return false;
+    };
+    let held = |family| live.resolver.held(host, family);
+    match held(first) {
+        Some(found) => found || second.is_some_and(|family| held(family) == Some(true)),
+        None => false,
+    }
+}
+
 /// Families to try for a UDP domain destination, in order. A socket that is
 /// not dual-stack can only reach IPv4.
 fn udp_families(strategy: Strategy, dual_stack: bool) -> Option<(Family, Option<Family>)> {
@@ -218,11 +230,15 @@ pub(super) fn recall<'a>(memo: &'a [Memo], target: &Address<'_>, now: Instant) -
         .find(|m| is_for(&m.target, target) && m.until.is_none_or(|until| now < until))
 }
 
-/// Puts `new` first in place of an older outcome for its target, forgetting
-/// the oldest past `MEMO_TARGETS`.
+/// Puts `new` first in place of an older outcome for its target. Past
+/// `MEMO_TARGETS` the oldest failure is forgotten, else the oldest: names that
+/// keep failing do not push out routes in use.
 pub(super) fn remember(memo: &mut Vec<Memo>, new: Memo) {
     memo.retain(|m| m.target != new.target);
-    memo.truncate(MEMO_TARGETS - 1);
+    if memo.len() == MEMO_TARGETS {
+        let failure = memo.iter().rposition(|m| m.route.is_none());
+        memo.remove(failure.unwrap_or(MEMO_TARGETS - 1));
+    }
     memo.insert(0, new);
 }
 
@@ -543,6 +559,11 @@ mod tests {
         assert_eq!(memo[0].target, ip(5));
         assert_eq!(recall(&memo, &addr(5), now).unwrap().route, None);
         assert_eq!(memo.iter().filter(|m| m.target == ip(5)).count(), 1);
+        // A failure goes before the routes that are older.
+        remember(&mut memo, outcome(20, route(20)));
+        assert!(recall(&memo, &addr(5), now).is_none());
+        assert!(recall(&memo, &addr(2), now).is_some());
+        assert_eq!(memo.len(), MEMO_TARGETS);
     }
 
     #[test]

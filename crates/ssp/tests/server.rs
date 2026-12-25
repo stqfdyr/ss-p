@@ -974,17 +974,25 @@ fn udp_holds_up_to_four_waiting_destinations() {
             let packet = client_packet_to(57, id, target, b"x");
             socket.send_to(&packet, server.udp).await.unwrap();
         };
+        // Looked up for another session.
+        let known = Address::Domain("known.test", echo.port());
+        let packet = client_packet_to(58, 0, &known, b"x");
+        socket.send_to(&packet, server.udp).await.unwrap();
+        receive(&socket).await;
         let names = ["a.test", "b.test", "c.test", "d.test"];
         for (id, name) in (1..).zip(names) {
             send_to(id, &Address::Domain(name, echo.port())).await;
         }
-        // Four wait on their lookups; a destination decided on the spot
-        // still goes out, at once, and a fifth that would wait is dropped.
+        // Four wait on their lookups; destinations decided on the spot
+        // still go out, at once, and a fifth that would wait is dropped.
         send_to(5, &Address::Ip(echo)).await;
-        send_to(6, &Address::Domain("e.test", echo.port())).await;
+        send_to(6, &known).await;
+        send_to(7, &Address::Domain("e.test", echo.port())).await;
         let started = tokio::time::Instant::now();
-        let (mut reply, _) = receive(&socket).await;
-        assert_eq!(open_reply(&mut reply).0, Address::Ip(echo));
+        for _ in 0..2 {
+            let (mut reply, _) = receive(&socket).await;
+            assert_eq!(open_reply(&mut reply).0, Address::Ip(echo));
+        }
         assert!(started.elapsed() < Duration::from_millis(800));
         let mut answered = 0;
         let wait = Duration::from_secs(3);
@@ -1154,6 +1162,34 @@ fn udp_passes_over_an_address_without_a_route() {
         // The preferred family's address cannot be sent to; the other's can.
         let (mut reply, _) = receive(&socket).await;
         assert_eq!(open_reply(&mut reply), (Address::Ip(echo), &b"x"[..]));
+    });
+}
+
+/// Anyone can send to an outbound port, as fast as they like.
+#[test]
+fn udp_replies_in_a_row_let_other_tasks_run() {
+    const REPLIES: usize = 150;
+    run(async || {
+        let server = start();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let packet = client_packet(76, 0, target.local_addr().unwrap(), b"x");
+        client.send_to(&packet, server.udp).await.unwrap();
+        let (_, outbound) = receive(&target).await;
+        for _ in 0..REPLIES {
+            target.try_send_to(b"y", outbound).unwrap();
+        }
+        let (mut relayed, mut most) = (0, 0);
+        while relayed < REPLIES {
+            client.readable().await.unwrap();
+            let mut waiting = 0;
+            while client.try_recv(&mut [0; 128]).is_ok() {
+                waiting += 1;
+            }
+            relayed += waiting;
+            most = most.max(waiting);
+        }
+        assert!(most < REPLIES / 2, "{most} relayed without a break");
     });
 }
 
