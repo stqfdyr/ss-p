@@ -8,7 +8,7 @@ use clap::{
 };
 use ss2022::Method;
 use ssp::{
-    config::{LogLevel, Span},
+    config::{LogLevel, Span, parse_address},
     logging::read,
     time::since_epoch,
 };
@@ -167,7 +167,7 @@ pub(crate) struct ProbeArgs {
     #[arg(long)]
     pub(crate) udp: bool,
     /// Server to probe; default: the first listen address, loopback for a wildcard
-    #[arg(long, value_name = "IP:PORT")]
+    #[arg(long, value_name = "IP:PORT", value_parser = parse_address)]
     pub(crate) server: Option<std::net::SocketAddr>,
     /// DNS server the query goes to; default: the first in dns.servers the server may reach that is not link-local, else 1.1.1.1:53
     #[arg(long, value_name = "IP:PORT")]

@@ -178,25 +178,65 @@ impl Serialize for DnsServer {
 
 impl<'de> Deserialize<'de> for DnsServer {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        s.parse::<SocketAddr>()
-            .or_else(|_| s.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
-            .ok()
-            .filter(|addr| addr.port() != 0)
-            .filter(|addr| !lacks_interface(addr))
-            // A mapped address is its IPv4 address, dialed over an IPv4
-            // socket; any other address keeps its scope.
-            .map(|addr| match addr.ip().to_canonical() {
-                IpAddr::V4(v4) => Self(SocketAddr::new(v4.into(), addr.port())),
-                IpAddr::V6(_) => Self(addr),
-            })
-            .ok_or_else(|| {
-                de::Error::custom(format!(
-                    "dns server {s:?}: use an IP address, with an optional port other than 0; \
-                     a link-local address needs an interface index, as in [fe80::1%2]:53"
-                ))
-            })
+        parsed(d, |text| {
+            text.parse::<SocketAddr>()
+                .or_else(|_| text.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+                .ok()
+                .filter(|addr| addr.port() != 0)
+                .filter(|addr| !lacks_interface(addr) && !names_many(addr.ip()))
+                // A mapped address is its IPv4 address, dialed over an IPv4
+                // socket; any other address keeps its scope.
+                .map(|addr| match addr.ip().to_canonical() {
+                    IpAddr::V4(v4) => Self(SocketAddr::new(v4.into(), addr.port())),
+                    IpAddr::V6(_) => Self(addr),
+                })
+                .ok_or(
+                    "dns server: use one host's IP address, with an optional port other than 0; \
+                     a link-local address needs an interface index, as in [fe80::1%2]:53",
+                )
+        })
     }
+}
+
+/// Reads a string with `parse`. Its error must leave the string out: that may
+/// hold the PSK, in a form masking misses (percent-encoded in an `ss://` link).
+/// The error's position tells which string: raised inside the visitor, it is
+/// that of the string, even in an array.
+fn parsed<'de, D: Deserializer<'de>, T, E: fmt::Display>(
+    d: D,
+    parse: fn(&str) -> Result<T, E>,
+) -> Result<T, D::Error> {
+    struct Parse<T, E>(fn(&str) -> Result<T, E>);
+
+    impl<T, E: fmt::Display> de::Visitor<'_> for Parse<T, E> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a string")
+        }
+
+        fn visit_str<X: de::Error>(self, text: &str) -> Result<T, X> {
+            (self.0)(text).map_err(X::custom)
+        }
+    }
+
+    d.deserialize_str(Parse(parse))
+}
+
+/// The text is not an IP address and a port.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "use an IP address and a port, as in [::1]:8388; \
+     an interface is given by its index, as in [fe80::1%2]:8388"
+)]
+pub struct InvalidAddress;
+
+/// Parses an address to listen on or to connect to.
+///
+/// # Errors
+/// `text` is not an IP address and a port.
+pub fn parse_address(text: &str) -> Result<SocketAddr, InvalidAddress> {
+    text.parse().map_err(|_| InvalidAddress)
 }
 
 /// Whether `addr` is link-local without an interface index: it can be neither
@@ -205,6 +245,13 @@ impl<'de> Deserialize<'de> for DnsServer {
 pub fn lacks_interface(addr: &SocketAddr) -> bool {
     matches!(addr, SocketAddr::V6(v6)
         if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
+}
+
+/// Whether `ip`, IPv4-mapped or not, is multicast or broadcast: nothing can
+/// connect to it, and a DNS answer would come from another address.
+fn names_many(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_multicast() || ip == Ipv4Addr::BROADCAST
 }
 
 /// Address families for domain destinations, and their order.
@@ -489,15 +536,20 @@ struct RawConfig {
 }
 
 fn socket_addresses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Error> {
-    let parse = |s: String| {
-        s.parse().map_err(|_| {
-            de::Error::custom(format!(
-                "listen address {s:?}: use an IP address and a port, as in [::]:8388; \
-                 an interface is given by its index, as in [fe80::1%2]:8388"
-            ))
-        })
-    };
-    Vec::deserialize(d)?.into_iter().map(parse).collect()
+    struct Entry(SocketAddr);
+
+    impl<'de> Deserialize<'de> for Entry {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            parsed(d, |text| {
+                parse_address(text)
+                    .map(Self)
+                    .map_err(|e| format!("listen address: {e}"))
+            })
+        }
+    }
+
+    let entries = Vec::<Entry>::deserialize(d)?;
+    Ok(entries.into_iter().map(|entry| entry.0).collect())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -744,16 +796,15 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), ConfigError> {
 
 /// What keeps `addr` from being listened on, or clients from connecting to it.
 fn listen_fault(addr: &SocketAddr) -> Option<String> {
-    let ip = addr.ip();
-    if let IpAddr::V6(v6) = ip
+    // Linux binds the IPv4 ones all the same.
+    if names_many(addr.ip()) {
+        return Some("is a multicast or broadcast address: no client can connect to it".to_owned());
+    }
+    if let IpAddr::V6(v6) = addr.ip()
         && let Some(v4) = v6.to_ipv4_mapped()
     {
         let v4 = SocketAddr::new(v4.into(), addr.port());
         return Some(format!("is IPv4-mapped; write {v4}"));
-    }
-    // Linux binds the IPv4 ones all the same.
-    if ip.is_multicast() || ip == Ipv4Addr::BROADCAST {
-        return Some("is a multicast or broadcast address: no client can connect to it".to_owned());
     }
     if lacks_interface(addr) {
         return Some("is link-local; add its interface index, as in [fe80::1%2]:8388".to_owned());
@@ -845,7 +896,6 @@ mod tests {
 
     #[test]
     fn toml_errors_say_where_without_the_text() {
-        const START: &str = "listen = [\"[::]:1\"]\n";
         let key = "tcp.keepalive".parse().unwrap();
         for (text, at) in [
             // Not TOML: around the PSK's line, then on it.
@@ -874,7 +924,13 @@ mod tests {
                 assert!(!shown.contains(PSK16), "{shown}");
             }
         }
-        // TOML, but not a configuration.
+    }
+
+    /// TOML, but not a configuration.
+    #[test]
+    fn errors_about_a_value_leave_the_psk_out() {
+        const START: &str = "listen = [\"[::]:1\"]\n";
+        let unpadded = PSK16.trim_end_matches('=');
         for (text, error) in [
             (format!("psk = \"{PSK16}\"\n"), "missing field `listen`"),
             (
@@ -885,12 +941,22 @@ mod tests {
                 format!("listen = []\npsk = [\"{PSK16}\"]\n"),
                 "invalid type: sequence",
             ),
+            ("listen = [1]\n".to_owned(), "expected a string"),
+            // At the entry, not at the array.
             (
-                "listen = [\"[fe80::1%eth0]:1\"]\n".to_owned(),
-                "an interface is given by its index",
+                "listen = [\n  \"[::1]:1\",\n  \"[fe80::1%eth0]:1\",\n]\n".to_owned(),
+                "line 3, column 3: listen address: use an IP address",
             ),
             // A PSK the message itself would quote.
             (format!("listen = [\"{PSK16}\"]\n"), "listen address"),
+            (
+                format!("listen = [\"ss://m:{unpadded}%3D%3D@192.0.2.1:1\"]\n"),
+                "listen address",
+            ),
+            (
+                format!("listen = []\n[dns]\nservers = [\"{unpadded}\"]\n"),
+                "line 3, column 12: dns server: use",
+            ),
             (format!("listen = \"{PSK16}\"\n"), "invalid type: string"),
             (format!("listen = []\n\"{PSK16}\" = 1\n"), "unknown field"),
             (
@@ -906,7 +972,7 @@ mod tests {
             let e = parse(&text).unwrap_err();
             let shown = format!("{e} {e:?}");
             assert!(shown.contains(error), "{shown}");
-            assert!(!shown.contains(PSK16), "{shown}");
+            assert!(!shown.contains(unpadded), "{shown}");
         }
     }
 
@@ -1185,6 +1251,11 @@ mod tests {
             ("[dns]\nservers = [\"1.1.1.1:0\"]\n", "other than 0"),
             ("[dns]\nservers = [\"fe80::1\"]\n", "interface index"),
             ("[dns]\nservers = [\"[fe80::1]:53\"]\n", "interface index"),
+            ("[dns]\nservers = [\"224.0.0.251\"]\n", "one host's"),
+            (
+                "[dns]\nservers = [\"[::ffff:255.255.255.255]:53\"]\n",
+                "one host's",
+            ),
             ("[control]\nsocket = \"\"\n", "control.socket is empty"),
             (
                 &format!("[control]\nsocket = \"/{}\"\n", "x".repeat(107)),
@@ -1237,6 +1308,7 @@ mod tests {
             ("[ff02::1%2]:1", "multicast"),
             ("224.0.0.1:1", "multicast"),
             ("255.255.255.255:1", "broadcast"),
+            ("[::ffff:224.0.0.1]:1", "multicast"),
         ] {
             assert!(
                 listen(&[unusable]).unwrap_err().contains(error),

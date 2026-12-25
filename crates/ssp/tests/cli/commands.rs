@@ -277,6 +277,10 @@ fn share_prints_a_sip002_link() {
         &["probe", "-c", cfg, "--server", "[fe80::1]:8388"],
         "add its interface index",
     );
+    misused(
+        &["probe", "-c", cfg, "--server", "[fe80::1%eth0]:8388"],
+        "an interface is given by its index",
+    );
     let hidden = stdout(&ssp(&["share", "-c", cfg, "--host", "203.0.113.5"]));
     assert!(
         hidden.starts_with(&format!("ss://{AES_128}:<hidden sha256:")),
