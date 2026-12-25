@@ -182,26 +182,26 @@ impl<'de> Deserialize<'de> for DnsServer {
             text.parse::<SocketAddr>()
                 .or_else(|_| text.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
                 .ok()
-                .filter(|addr| addr.port() != 0)
-                .filter(|addr| !lacks_interface(addr) && !names_many(addr.ip()))
+                .filter(|addr| addr.port() != 0 && unreachable(addr).is_none())
                 // A mapped address is its IPv4 address, dialed over an IPv4
                 // socket; any other address keeps its scope.
                 .map(|addr| match addr.ip().to_canonical() {
                     IpAddr::V4(v4) => Self(SocketAddr::new(v4.into(), addr.port())),
                     IpAddr::V6(_) => Self(addr),
                 })
-                .ok_or(
-                    "dns server: use one host's IP address, with an optional port other than 0; \
-                     a link-local address needs an interface index, as in [fe80::1%2]:53",
-                )
+                .ok_or_else(|| {
+                    format!(
+                        "dns server {text:?}: use one host's IP address, with an optional port \
+                         other than 0; a link-local address needs an interface index, as in \
+                         [fe80::1%2]:53"
+                    )
+                })
         })
     }
 }
 
-/// Reads a string with `parse`. Its error must leave the string out: that may
-/// hold the PSK, in a form masking misses (percent-encoded in an `ss://` link).
-/// The error's position tells which string: raised inside the visitor, it is
-/// that of the string, even in an array.
+/// Reads a string with `parse`. Raised inside the visitor, its error has the
+/// position of the string, even in an array.
 fn parsed<'de, D: Deserializer<'de>, T, E: fmt::Display>(
     d: D,
     parse: fn(&str) -> Result<T, E>,
@@ -239,19 +239,17 @@ pub fn parse_address(text: &str) -> Result<SocketAddr, InvalidAddress> {
     text.parse().map_err(|_| InvalidAddress)
 }
 
-/// Whether `addr` is link-local without an interface index: it can be neither
-/// reached nor bound.
+/// Why nothing can connect to the address of `addr`, if so. A DNS answer from
+/// a multicast or broadcast one would come from another address.
 #[must_use]
-pub fn lacks_interface(addr: &SocketAddr) -> bool {
+pub fn unreachable(addr: &SocketAddr) -> Option<&'static str> {
+    let ip = addr.ip().to_canonical();
+    if ip.is_multicast() || ip == Ipv4Addr::BROADCAST {
+        return Some("is a multicast or broadcast address: nothing can connect to it");
+    }
     matches!(addr, SocketAddr::V6(v6)
         if v6.ip().is_unicast_link_local() && v6.scope_id() == 0)
-}
-
-/// Whether `ip`, IPv4-mapped or not, is multicast or broadcast: nothing can
-/// connect to it, and a DNS answer would come from another address.
-fn names_many(ip: IpAddr) -> bool {
-    let ip = ip.to_canonical();
-    ip.is_multicast() || ip == Ipv4Addr::BROADCAST
+    .then_some("is link-local; add its interface index, as in [fe80::1%2]:8388")
 }
 
 /// Address families for domain destinations, and their order.
@@ -543,7 +541,7 @@ fn socket_addresses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, 
             parsed(d, |text| {
                 parse_address(text)
                     .map(Self)
-                    .map_err(|e| format!("listen address: {e}"))
+                    .map_err(|e| format!("listen address {text:?}: {e}"))
             })
         }
     }
@@ -796,18 +794,15 @@ fn check_listen(listen: &[SocketAddr]) -> Result<(), ConfigError> {
 
 /// What keeps `addr` from being listened on, or clients from connecting to it.
 fn listen_fault(addr: &SocketAddr) -> Option<String> {
-    // Linux binds the IPv4 ones all the same.
-    if names_many(addr.ip()) {
-        return Some("is a multicast or broadcast address: no client can connect to it".to_owned());
+    // Linux binds an IPv4 multicast or broadcast address all the same.
+    if let Some(fault) = unreachable(addr) {
+        return Some(fault.to_owned());
     }
     if let IpAddr::V6(v6) = addr.ip()
         && let Some(v4) = v6.to_ipv4_mapped()
     {
         let v4 = SocketAddr::new(v4.into(), addr.port());
         return Some(format!("is IPv4-mapped; write {v4}"));
-    }
-    if lacks_interface(addr) {
-        return Some("is link-local; add its interface index, as in [fe80::1%2]:8388".to_owned());
     }
     // Linux ignores the index there: two that differ only in it are one address.
     if matches!(addr, SocketAddr::V6(v6)
@@ -945,17 +940,21 @@ mod tests {
             // At the entry, not at the array.
             (
                 "listen = [\n  \"[::1]:1\",\n  \"[fe80::1%eth0]:1\",\n]\n".to_owned(),
-                "line 3, column 3: listen address: use an IP address",
+                "line 3, column 3: listen address \"[fe80::1%eth0]:1\": use an IP address",
             ),
             // A PSK the message itself would quote.
             (format!("listen = [\"{PSK16}\"]\n"), "listen address"),
             (
                 format!("listen = [\"ss://m:{unpadded}%3D%3D@192.0.2.1:1\"]\n"),
-                "listen address",
+                "listen address \"ss://m:<hidden",
+            ),
+            (
+                format!("listen = \"ss://m:{unpadded}%3D%3D@192.0.2.1:1\"\n"),
+                "invalid type: string",
             ),
             (
                 format!("listen = []\n[dns]\nservers = [\"{unpadded}\"]\n"),
-                "line 3, column 12: dns server: use",
+                "line 3, column 12: dns server \"<hidden",
             ),
             (format!("listen = \"{PSK16}\"\n"), "invalid type: string"),
             (format!("listen = []\n\"{PSK16}\" = 1\n"), "unknown field"),

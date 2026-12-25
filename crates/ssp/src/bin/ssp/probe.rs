@@ -153,10 +153,14 @@ pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
             "--target {target}: a request cannot carry the interface a link-local address needs"
         )));
     }
-    if let Some(server) = args.server.filter(ssp::config::lacks_interface) {
-        return Err(Failure::usage(format!(
-            "--server {server} is link-local; add its interface index, as in [fe80::1%2]:8388"
-        )));
+    if let Some(server) = args.server {
+        let fault = match server.port() {
+            0 => Some("has port 0, which no server listens on"),
+            _ => ssp::config::unreachable(&server),
+        };
+        if let Some(fault) = fault {
+            return Err(Failure::usage(format!("--server {server} {fault}")));
+        }
     }
     let config = crate::config::load(&args.config.config)?;
     let mut options = Options::from_config(&config, args.server).map_err(Failure::usage)?;
