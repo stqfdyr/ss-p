@@ -23,10 +23,22 @@ use crate::{
 /// How long shutdown waits for open TCP connections to finish.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Makes room for as many descriptors as `[limits]` allows: two per TCP
-/// connection, its client's and its destination's, and one per UDP session;
-/// and for the rest. Returns the limit.
-fn raise_open_files_limit(config: &Config) -> usize {
+/// Makes room for as many descriptors as the system allows, and returns the
+/// limit.
+fn raise_open_files_limit() -> usize {
+    match ssp_net::raise_open_files_limit() {
+        Ok(limit) => usize::try_from(limit).unwrap_or(usize::MAX),
+        Err(e) => {
+            warn!(error = %e, "reading the limit on open files");
+            usize::MAX
+        }
+    }
+}
+
+/// Warns where `limit` is less than `[limits]` takes: two descriptors per TCP
+/// connection, its client's and its destination's, one per UDP session, and
+/// the rest.
+fn check_open_files_limit(limit: usize, config: &Config) {
     let limits = &config.limits;
     let udp = if config.udp.enabled {
         limits.max_udp_sessions
@@ -38,27 +50,18 @@ fn raise_open_files_limit(config: &Config) -> usize {
         .saturating_mul(2)
         .saturating_add(udp)
         .saturating_add(tcp::UNCOUNTED_FILES);
-    match ssp_net::raise_open_files_limit() {
-        Ok(limit) => {
-            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-            if limit < needed {
-                warn!(
-                    limit,
-                    needed, "the limit on open files is too low for the configured [limits]"
-                );
-            }
-            limit
-        }
-        Err(e) => {
-            warn!(error = %e, "reading the limit on open files");
-            usize::MAX
-        }
+    if limit < needed {
+        warn!(
+            limit,
+            needed, "the limit on open files is too low for the configured [limits]"
+        );
     }
 }
 
 /// Descriptors open now, by the server itself if none came in yet.
 fn own_files() -> usize {
-    std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count)
+    // Less the one that lists them.
+    std::fs::read_dir("/proc/self/fd").map_or(0, |files| files.count().saturating_sub(1))
 }
 
 /// Sockets bound for every configured address, before serving starts.
@@ -138,7 +141,10 @@ impl Listeners {
         reloads: Reloads,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        let open_files = raise_open_files_limit(&config).saturating_sub(own_files());
+        let limit = raise_open_files_limit();
+        check_open_files_limit(limit, &config);
+        let own_files = own_files();
+        let open_files = limit.saturating_sub(own_files);
         let resolver = Rc::new(Resolver::new(&config.dns, dns::servers(&config.dns)?));
         let live = Rc::new(Live::new(config, resolver));
         let state = Rc::new(State::new(Rc::clone(&live)));
@@ -149,7 +155,7 @@ impl Listeners {
             state: Rc::clone(&state),
             slots: Vec::new(),
             socket: None,
-            open_files: 0,
+            own_files: 0,
         };
         for bound in self.bound {
             let tcp = Rc::new(TcpListener::from_std(bound.tcp)?);
@@ -162,7 +168,7 @@ impl Listeners {
         if let Some((file, listener)) = self.control {
             running.open_socket(file, UnixListener::from_std(listener)?);
         }
-        running.open_files = open_files.saturating_add(running.listeners());
+        running.own_files = own_files.saturating_sub(running.listeners());
         let _stats = AbortOnDrop(tokio::task::spawn_local(async move {
             state.stats.log_lines().await;
         }));
@@ -202,8 +208,8 @@ struct Running {
     control: Rc<Control>,
     slots: Vec<Slot>,
     socket: Option<Socket>,
-    /// Descriptors there are for the listeners, connections and sessions.
-    open_files: usize,
+    /// Descriptors the server holds besides its listeners.
+    own_files: usize,
 }
 
 impl Running {
@@ -366,9 +372,10 @@ impl Running {
         self.control.set_log_level(config.log.level);
         logging::apply(&config.log);
 
+        let limit = raise_open_files_limit();
         let old = self.state.live();
         if old.config.limits != config.limits || old.config.udp.enabled != config.udp.enabled {
-            raise_open_files_limit(&config);
+            check_open_files_limit(limit, &config);
         }
         let resolver = if old.config.dns == config.dns && *old.resolver.servers() == *servers {
             Rc::clone(&old.resolver)
@@ -404,8 +411,8 @@ impl Running {
                 }
             }
         }
-        let open_files = self.open_files.saturating_sub(self.listeners());
-        self.tcp.open_files.set(open_files);
+        let own_files = self.own_files + self.listeners();
+        self.tcp.open_files.set(limit.saturating_sub(own_files));
         info!(
             listen = ?live.config.listen,
             udp = live.config.udp.enabled,
@@ -504,7 +511,7 @@ mod tests {
                 state,
                 slots,
                 socket: None,
-                open_files: usize::MAX,
+                own_files: 0,
             };
             // The same as before: nothing to set.
             running.reload().await.unwrap();

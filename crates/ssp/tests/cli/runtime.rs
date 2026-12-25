@@ -521,11 +521,12 @@ fn unauthenticated_connections_make_way_when_descriptors_run_out() {
     let dns = dns_responder().to_string();
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
     // Over TCP and UDP: descriptors are left for the destinations of both.
-    // A reload that adds addresses leaves fewer.
-    for (limit, users, protocol, added) in [
-        (48, 0, None, 0),
-        (64, 22, Some("--tcp"), 0),
-        (128, 42, Some("--tcp"), 10),
+    // A reload finds fewer when it adds addresses or the limit is lower now.
+    for (limit, users, protocol, reload) in [
+        (48, 0, None, None),
+        (64, 22, Some("--tcp"), None),
+        (128, 42, Some("--tcp"), Some((10, 128))),
+        (1024, 52, Some("--tcp"), Some((0, 128))),
     ] {
         let port = free_port();
         fs::write(&file, config(port, "warn", "")).unwrap();
@@ -535,7 +536,12 @@ fn unauthenticated_connections_make_way_when_descriptors_run_out() {
         let users: Vec<_> = (0..users)
             .map(|id| open_connection(port, id, &target))
             .collect();
-        if added > 0 {
+        if let Some((added, limit)) = reload {
+            let status = Command::new("prlimit")
+                .arg(format!("--pid={}", server.id()))
+                .arg(format!("--nofile={limit}:{limit}"))
+                .status();
+            assert!(status.unwrap().success());
             let first = format!("\"127.0.0.1:{port}\"");
             let more = (2..2 + added).map(|host| format!("\"127.0.0.{host}:{port}\""));
             let all: Vec<_> = std::iter::once(first.clone()).chain(more).collect();
