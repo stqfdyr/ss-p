@@ -11,6 +11,8 @@
 #
 # `systemctl reload ssp` re-reads the configuration without dropping
 # connections and fails, with the reason in the journal, if it is invalid.
+# A new /etc/ssp/psk takes `systemctl restart ssp`: systemd hands the
+# credential over when the service starts, so a reload keeps the old key.
 # `ssp status` prints counters (the configuration defaults to
 # /etc/ssp/config.toml).
 

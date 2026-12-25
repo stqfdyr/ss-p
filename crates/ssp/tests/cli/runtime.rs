@@ -457,8 +457,11 @@ fn run_serves_reloads_and_stops_on_sigterm() {
     assert_eq!(error["unknown"].as_array().unwrap().len(), 300, "{error}");
     assert_eq!(error["closed"], serde_json::json!([]), "{error}");
 
-    fs::write(&file, config(port, "info", "")).unwrap();
+    // The lines of a reload follow the level it brings.
+    let other = config(port, "info", "").replace(PSK, "ZmVkY2JhOTg3NjU0MzIxMA==");
+    fs::write(&file, other).unwrap();
     assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+    assert!(read(&log).contains("psk changed"), "{}", read(&log));
     assert_eq!(
         json(&ssp(&["reload", "-c", path, "--json"]))["reloaded"],
         true
