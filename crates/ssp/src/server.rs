@@ -249,6 +249,8 @@ impl Running {
                 ControlChange::Open(path.clone(), UnixListener::from_std(listener)?)
             }
         };
+        // Last: it changes what is in use, and nothing after it can fail.
+        self.set_fast_open(config.tcp.fast_open)?;
         Ok(Prepared {
             config,
             servers,
@@ -256,6 +258,25 @@ impl Running {
             udp,
             control,
         })
+    }
+
+    /// Sets the Fast Open queue of the open listeners: of all of them, or on an
+    /// error of none.
+    fn set_fast_open(&self, queue: u32) -> io::Result<()> {
+        let old = self.state.live().config.tcp.fast_open;
+        if queue == old {
+            return Ok(());
+        }
+        for (at, slot) in self.slots.iter().enumerate() {
+            if let Err(e) = ssp_net::set_fast_open(&*slot.tcp, queue) {
+                for slot in &self.slots[..at] {
+                    let _ = ssp_net::set_fast_open(&*slot.tcp, old);
+                }
+                let context = format!("fast_open on {}: {e}", slot.addr);
+                return Err(io::Error::new(e.kind(), context));
+            }
+        }
+        Ok(())
     }
 
     /// Refuses a new address that clashes with one this reload closes, which
@@ -297,13 +318,6 @@ impl Running {
         } else {
             Rc::new(Resolver::new(&config.dns, servers))
         };
-        if old.config.tcp.fast_open != config.tcp.fast_open {
-            for slot in &self.slots {
-                if let Err(e) = ssp_net::set_fast_open(&*slot.tcp, config.tcp.fast_open) {
-                    warn!(listen = %slot.addr, error = %e, "fast_open unchanged on this listener");
-                }
-            }
-        }
         if old.config.psk.as_bytes() != config.psk.as_bytes() {
             info!("psk changed: clients still on the old key are refused");
         }
@@ -378,10 +392,8 @@ enum ControlChange {
 mod tests {
     use std::{os::fd::OwnedFd, path::Path};
 
-    use tracing::Level;
-
     use super::*;
-    use crate::{captured::Captured, reload, scratch::Scratch};
+    use crate::{reload, scratch::Scratch};
 
     /// Writes a configuration with this `fast_open` to `file`.
     fn configure(file: &Path, fast_open: u32) {
@@ -393,13 +405,10 @@ mod tests {
         std::fs::write(file, text).unwrap();
     }
 
-    /// The kernel's queue length cannot be read here, so the listener is a
-    /// Unix socket, which refuses the option: each attempt logs a warning.
+    /// The second listener is a Unix socket, which refuses the option.
     #[test]
-    fn a_reload_sets_fast_open_on_open_listeners_when_it_changes() {
+    fn a_reload_that_cannot_set_fast_open_changes_nothing() {
         let dir = Scratch::new("fast-open");
-        let (log, _default) = Captured::start(Level::WARN);
-        let attempts = || log.lines("fast_open unchanged").len();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -415,25 +424,30 @@ mod tests {
             let (reloader, _reloads) = reload::reloader();
             let unix = std::os::unix::net::UnixListener::bind(dir.join("listener")).unwrap();
             unix.set_nonblocking(true).unwrap();
-            let listener = std::net::TcpListener::from(OwnedFd::from(unix));
+            let slot = |listener| Slot {
+                addr,
+                tcp: Rc::new(TcpListener::from_std(listener).unwrap()),
+                _accept: AbortOnDrop(tokio::task::spawn_local(async {})),
+                udp: None,
+            };
+            let slots = vec![
+                slot(bind_tcp("127.0.0.1:0".parse().unwrap(), 16).unwrap()),
+                slot(std::net::TcpListener::from(OwnedFd::from(unix))),
+            ];
             let mut running = Running {
                 tcp: Rc::new(tcp::Relay::new(Rc::clone(&state))),
                 udp: Rc::new(udp::Relay::new(Rc::clone(&state))),
                 control: Rc::new(Control::new(Rc::clone(&state), reloader)),
                 state,
-                slots: vec![Slot {
-                    addr,
-                    tcp: Rc::new(TcpListener::from_std(listener).unwrap()),
-                    _accept: AbortOnDrop(tokio::task::spawn_local(async {})),
-                    udp: None,
-                }],
+                slots,
                 socket: None,
             };
+            // The same as before: nothing to set.
             running.reload().await.unwrap();
-            assert_eq!(attempts(), 0);
             configure(&file, 8);
-            running.reload().await.unwrap();
-            assert_eq!(attempts(), 1);
+            let e = running.reload().await.unwrap_err();
+            assert!(e.to_string().contains("fast_open on 127.0.0.1:8388"), "{e}");
+            assert_eq!(running.state.live().config.tcp.fast_open, 16);
         });
     }
 }
