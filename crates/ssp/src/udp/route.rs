@@ -198,6 +198,11 @@ impl Passed {
         }
     }
 
+    /// Whether there was no socket to look the name up with.
+    pub(super) fn lacked_socket(&self) -> bool {
+        self.lookup == Some(LookupError::NoSocket)
+    }
+
     /// Whether a family went unanswered for now or an address had no route,
     /// whatever else was passed over: either may yet be usable.
     fn transient(&self) -> bool {
@@ -407,6 +412,9 @@ mod tests {
         assert_eq!(passed.why(), Unreachable::NoRoute);
         passed.lookup = Some(LookupError::Timeout);
         assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Timeout));
+        assert!(!passed.lacked_socket());
+        passed.lookup = Some(LookupError::NoSocket);
+        assert!(passed.lacked_socket());
         passed.forbidden = true;
         assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Forbidden));
         let forbidden = Passed {

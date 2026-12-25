@@ -479,6 +479,75 @@ fn authenticated_connections_are_never_evicted() {
     });
 }
 
+/// All is written and the target silent, but the client still has most of it to
+/// take: what the target sends then must arrive too.
+#[test]
+fn a_client_that_is_still_receiving_is_not_idle() {
+    run(async || {
+        let server = start_tcp("idle_timeout = \"1s\"\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let mut stream = slow_socket().connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(target, 50, b"x", &[]))
+            .await
+            .unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+        let sent = async {
+            accepted.write_all(&vec![7u8; 400_000]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            accepted.write_all(&vec![7u8; 50_000]).await.unwrap();
+        };
+        // Takes about three seconds.
+        let received = async {
+            let mut taken = 0;
+            while taken < 450_000 {
+                taken += stream.read(&mut [0u8; 8 * 1024]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::join!(sent, received);
+    });
+}
+
+/// A chunk that takes longer than the limit to arrive, while both directions
+/// are open and once the target has finished its own.
+#[test]
+fn a_client_that_is_still_sending_a_chunk_is_not_idle() {
+    run(async || {
+        for (salt, limit, target_finishes) in [
+            (51, "idle_timeout = \"1s\"\n", false),
+            (52, "half_close_timeout = \"1s\"\n", true),
+        ] {
+            let server = start_tcp(limit);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = listener.local_addr().unwrap();
+            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+            let wire = request(target, salt, b"x", &[&vec![5; 60_000]]);
+            let (start, rest) = wire.split_at(wire.len() - 50_000);
+            stream.write_all(start).await.unwrap();
+            let (mut accepted, _) = listener.accept().await.unwrap();
+            if target_finishes {
+                accepted.shutdown().await.unwrap();
+            }
+            for part in rest.chunks(10_000) {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                stream.write_all(part).await.unwrap();
+            }
+            let mut received = vec![0u8; 1 + 60_000];
+            accepted.read_exact(&mut received).await.expect(limit);
+        }
+    });
+}
+
+/// A socket that takes little before its owner reads.
+fn slow_socket() -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(16 * 1024).unwrap();
+    socket
+}
+
 #[test]
 fn slow_clients_finish_the_handshake_in_time() {
     run(async || {
@@ -710,17 +779,20 @@ fn shutdown_gives_open_relays_a_grace_period() {
 }
 
 /// Probes held after a failed handshake are dropped at shutdown rather
-/// than waited for.
+/// than waited for, and those that fail during it are not held.
 #[test]
 fn shutdown_does_not_wait_for_held_probes() {
     run_paused(async || {
         let server = start();
         let mut probe = TcpStream::connect(server.tcp).await.unwrap();
         probe.write_all(&[0; 100]).await.unwrap();
+        let mut late = TcpStream::connect(server.tcp).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let started = tokio::time::Instant::now();
         drop(server.stop);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        late.write_all(&[0; 100]).await.unwrap();
         server.served.await.unwrap();
         let took = started.elapsed();
         // The hold would last 2 s.
@@ -1830,6 +1902,49 @@ fn reload_keeps_the_dns_cache_unless_dns_changes() {
             .unwrap();
         connect(84).await;
         assert_eq!(other_queries.get(), 4);
+    });
+}
+
+/// The path is a FIFO that nobody writes to: reading it never ends.
+#[test]
+fn a_reload_that_hangs_gives_way_to_the_next() {
+    run_paused(async || {
+        let dns = NO_DNS.parse().unwrap();
+        let server = start_with(dns, OPEN);
+        let file = server.dir.join("config.toml");
+        std::fs::remove_file(&file).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        for _ in 0..4 {
+            let hanging = tokio::task::spawn_local({
+                let reloader = server.reloader.clone();
+                async move { reloader.reload().await.map_err(|e| e.to_string()) }
+            });
+            // The clock does not run by itself while the file is being read.
+            for _ in 0..11 {
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            let ended = hanging.await.unwrap().unwrap_err();
+            assert!(ended.contains("took longer than 10 s"), "{ended}");
+        }
+        // Each has a thread of its own, so there is an end to it.
+        let refused = server.reloader.reload().await.unwrap_err().to_string();
+        assert!(
+            refused.contains("4 earlier ones still wait for a disk"),
+            "{refused}"
+        );
+
+        // Lets the readers go, for which the runtime would wait at the end, those
+        // that have yet to open the file too.
+        let writer = std::fs::File::options().write(true).open(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        drop(writer);
+        let config = config_with(&["127.0.0.1:0"], dns, OPEN);
+        while let Err(e) = server.reload(&config).await {
+            assert!(e.contains("earlier ones"), "{e}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     });
 }
 

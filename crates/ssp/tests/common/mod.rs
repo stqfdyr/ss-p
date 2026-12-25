@@ -17,10 +17,14 @@ pub(crate) use scratch::Scratch;
 pub(crate) fn free_port() -> u16 {
     static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
     for _ in 0..100 {
-        let tcp = TcpListener::bind("0.0.0.0:0").unwrap();
-        let port = tcp.local_addr().unwrap().port();
+        // Below those Linux gives outgoing sockets, of which other tests open
+        // thousands: one could take the port before the server binds it.
+        let mut random = [0; 2];
+        ssp::random::fill(&mut random).unwrap();
+        let port = 10_000 + u16::from_ne_bytes(random) % 22_768;
         let mut given = GIVEN.lock().unwrap();
         if !given.contains(&port)
+            && let Ok(_tcp) = TcpListener::bind(("0.0.0.0", port))
             && let Ok(_udp) = UdpSocket::bind(("0.0.0.0", port))
             && v6_free(port)
         {

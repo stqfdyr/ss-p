@@ -34,6 +34,7 @@ use crate::{
     state::State,
     stats,
     task::AbortOnDrop,
+    tcp,
     time::unix_time,
 };
 
@@ -118,6 +119,8 @@ fn lock_directory_of(path: &Path) -> Option<File> {
 /// or not there is one: a reload may open it.
 pub(crate) struct Control {
     state: Rc<State>,
+    /// Its unauthenticated connections make way for a client.
+    tcp: Rc<tcp::Relay>,
     reloader: Reloader,
     started: Instant,
     /// The log level in force: the configured one, or one set through the
@@ -143,10 +146,11 @@ pub(crate) struct SocketFile {
 }
 
 impl Control {
-    pub(crate) fn new(state: Rc<State>, reloader: Reloader) -> Self {
+    pub(crate) fn new(state: Rc<State>, tcp: Rc<tcp::Relay>, reloader: Reloader) -> Self {
         let level = state.live().config.log.level;
         Self {
             state,
+            tcp,
             reloader,
             started: Instant::now(),
             log_level: Cell::new(level),
@@ -351,6 +355,9 @@ async fn accept_loop(control: Rc<Control>, listener: UnixListener) {
             }
             Err(e) => {
                 warn!(error = %e, "control accept failed");
+                if ssp_net::out_of_sockets(&e) {
+                    control.tcp.make_room();
+                }
                 sleep(Duration::from_millis(100)).await;
             }
         }

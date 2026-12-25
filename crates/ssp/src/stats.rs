@@ -125,7 +125,10 @@ impl From<LookupError> for Unreached {
     fn from(e: LookupError) -> Self {
         match e {
             LookupError::NotFound => Self::NoAddress,
-            LookupError::Timeout | LookupError::Failed | LookupError::Busy => Self::Dns,
+            LookupError::Timeout
+            | LookupError::Failed
+            | LookupError::NoSocket
+            | LookupError::Busy => Self::Dns,
             LookupError::Forbidden => Self::Private,
         }
     }
@@ -307,7 +310,7 @@ impl<R: Reason> Counter<R> {
     }
 }
 
-/// Counts one open TCP connection or UDP session until dropped.
+/// Counts one of what is open until dropped.
 #[derive(Debug)]
 pub(crate) struct Counted(Rc<Cell<usize>>);
 
@@ -329,6 +332,10 @@ pub(crate) struct Stats {
     /// Each connection holds a [`Counted`] for its whole life, handshake and
     /// hold included.
     pub(crate) tcp_open: Rc<Cell<usize>>,
+    /// Those that have authenticated.
+    pub(crate) tcp_relayed: Rc<Cell<usize>>,
+    /// Attempts to connect to their destinations, besides one for each.
+    pub(crate) tcp_more_attempts: Rc<Cell<usize>>,
     pub(crate) tcp_accepted: Cell<u64>,
     pub(crate) tcp_rejected: Counter<Reject>,
     /// One per connection whose dial failed.
@@ -337,6 +344,8 @@ pub(crate) struct Stats {
     pub(crate) tcp_connect: Counter<ConnectTime>,
     /// Across all listeners; each session holds a [`Counted`].
     pub(crate) udp_sessions: Rc<Cell<usize>>,
+    /// Their outbound sockets, which close long before a session is forgotten.
+    pub(crate) udp_sockets: Rc<Cell<usize>>,
     /// Sessions opened since start.
     pub(crate) udp_opened: Cell<u64>,
     pub(crate) udp_rejected: Counter<Reject>,
@@ -521,6 +530,7 @@ mod tests {
             (LookupError::NotFound, Unreached::NoAddress),
             (LookupError::Timeout, Unreached::Dns),
             (LookupError::Failed, Unreached::Dns),
+            (LookupError::NoSocket, Unreached::Dns),
             (LookupError::Busy, Unreached::Dns),
             (LookupError::Forbidden, Unreached::Private),
         ];

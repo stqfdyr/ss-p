@@ -289,7 +289,9 @@ pub struct TcpConfig {
     pub keepalive: Span,
     pub keepalive_interval: Span,
     pub keepalive_retries: u32,
-    /// 0 disables the idle timeout; keepalive still reaps dead peers.
+    /// 0 disables the idle timeout; keepalive still reaps dead peers. A peer that
+    /// reads so slowly that its system announces room less often than this, or
+    /// than `half_close_timeout`, passes for idle.
     pub idle_timeout: Span,
     /// Idle limit once one direction has closed; `idle_timeout` still applies
     /// if it is shorter, or if this is 0.
@@ -392,7 +394,9 @@ pub struct Limits {
     /// Open TCP connections, including handshakes and rejected ones being held.
     /// At the limit a new connection evicts an unauthenticated one: the oldest
     /// held after a failed handshake, else the oldest handshake. Only when
-    /// every connection is authenticated is the new one refused.
+    /// every connection is authenticated is the new one refused. The same goes
+    /// for fewer connections where the limit on open files is too low for these
+    /// limits: unauthenticated ones leave the others some descriptors.
     pub max_connections: usize,
     /// UDP sessions across all listeners. At the limit a new session evicts
     /// the session whose client has been silent longest, once that reaches

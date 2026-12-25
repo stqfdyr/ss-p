@@ -1,6 +1,6 @@
 //! Asking a running server to read its configuration file again.
 
-use std::io;
+use std::{io, time::Duration};
 
 use tokio::{
     sync::{mpsc, oneshot},
@@ -8,6 +8,13 @@ use tokio::{
 };
 
 use crate::config::ConfigError;
+
+/// How long a reload may take before anything changes. Reading the file can hang
+/// for good, and would keep every later reload waiting.
+pub(crate) const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many reloads may hang with a thread each, before others are refused.
+pub(crate) const MAX_HANGING: usize = 4;
 
 /// Why a reload changed nothing.
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +30,10 @@ pub enum ReloadError {
     /// bound, or an open listener refused the new `fast_open`.
     #[error(transparent)]
     Prepare(#[from] io::Error),
+    #[error("took longer than {} s: is the configuration file on a disk that does not answer?", RELOAD_TIMEOUT.as_secs())]
+    TimedOut,
+    #[error("{MAX_HANGING} earlier ones still wait for a disk to answer: restart if it never will")]
+    Hanging,
     #[error("server is not running")]
     Stopped,
 }

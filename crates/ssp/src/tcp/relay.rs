@@ -1,7 +1,16 @@
 //! The relay of an authenticated connection: dialing its target, then moving
 //! chunks both ways until both directions end or the connection idles out.
 
-use std::{cell::Cell, io, ops::Range, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    io,
+    net::SocketAddr,
+    ops::Range,
+    pin::Pin,
+    rc::Rc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use ss2022::{
     Salt, TAG_LEN,
@@ -11,18 +20,21 @@ use ss2022::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpStream, tcp::WriteHalf},
     sync::Notify,
     time::{Instant, sleep_until},
 };
 
-use super::conn::{End, Record, TcpConn};
+use super::{
+    Relay,
+    conn::{End, Record, TcpConn},
+};
 use crate::{
     config::TcpConfig,
     dial,
     dns::LookupError,
     outbound, random,
-    state::{Live, State},
+    state::Live,
     stats::{Stats, add},
     target::{Target, unmap},
     time::unix_time,
@@ -36,12 +48,20 @@ const _: () = assert!(
     "ReadAhead::fill needs room for the largest chunk"
 );
 
-/// Bytes one relay direction moves before it yields: one full chunk. The
+/// Bytes one relay direction moves before it yields, those of an upload
+/// counted as the client sends them, encrypted: one full chunk. The
 /// runtime is single-threaded, and tokio's per-task budget (128 ready
 /// operations, some 4 MiB of relaying) would let a download whose sockets stay
 /// ready hold up every other connection for milliseconds. The check follows
 /// each write, so a direction moves under two slices between yields.
 const RELAY_SLICE: usize = MAX_CHUNK_PAYLOAD;
+
+/// How often the idle clock asks what the peers have acknowledged. The send
+/// buffer grows to megabytes, and the kernel reports room only once a third of
+/// it is free: a slow reader takes minutes over that, or over what is left once
+/// all is written, and must not pass for an idle one. One so slow that its own
+/// kernel announces no room for as long as the limit still does.
+const PROGRESS_CHECK: Duration = Duration::from_secs(1);
 
 /// An authenticated request, besides its target.
 pub(super) struct Accepted {
@@ -60,7 +80,7 @@ pub(super) struct Upload {
 /// Holds the configuration generation only until the relay starts, so a
 /// long connection does not keep a replaced one alive.
 pub(super) async fn relay(
-    state: &State,
+    shared: &Rc<Relay>,
     live: Rc<Live>,
     mut client: TcpStream,
     target: &Target,
@@ -71,8 +91,9 @@ pub(super) async fn relay(
         upload,
         request_salt,
     } = accepted;
+    let state = &shared.state;
     let dialing = Instant::now();
-    let connected = connect(&live, target).await;
+    let connected = connect(shared, &live, target).await;
     let took = dialing.elapsed();
     record.connect = Some(took);
     let mut remote = match connected {
@@ -98,22 +119,24 @@ pub(super) async fn relay(
     let tcp = live.config.tcp.clone();
     drop(live);
 
-    let (mut client_read, mut client_write) = client.split();
-    let (mut remote_read, mut remote_write) = remote.split();
+    let (mut client_read, client_write) = client.split();
+    let (mut remote_read, remote_write) = remote.split();
+    let [to_client, to_remote] = [client_write, remote_write].map(Outlet::new);
+    let queued = || [&to_client, &to_remote].map(Outlet::queued);
     let up = async {
-        pump_up(&flow, upload, &mut client_read, &mut remote_write).await?;
-        ssp_net::clear_linger(remote_write.as_ref())
+        pump_up(&flow, upload, &mut client_read, &to_remote).await?;
+        ssp_net::clear_linger(to_remote.0.borrow().as_ref())
     };
     let down = pump_down(
         &flow,
         &mut sealer,
         &mut down_buf,
         &mut remote_read,
-        &mut client_write,
+        &to_client,
     );
     tokio::select! {
         result = async { tokio::try_join!(up, down) } => result.map(|_| End::Eof),
-        () = flow.idle(&tcp) => Ok(End::Idle),
+        () = flow.idle(&tcp, queued) => Ok(End::Idle),
     }
 }
 
@@ -122,8 +145,11 @@ pub(super) async fn relay(
 struct Flow<'a> {
     stats: &'a Stats,
     conn: &'a TcpConn,
-    /// When bytes last moved or a direction finished.
+    /// When bytes last came from the client or moved on, in the kernel's hands
+    /// too, or a direction finished.
     activity: Cell<Instant>,
+    /// Told of each write, which the kernel may take a while to deliver.
+    wrote: Notify,
     half_closed: Notify,
 }
 
@@ -133,22 +159,33 @@ impl<'a> Flow<'a> {
             stats,
             conn,
             activity: Cell::new(Instant::now()),
+            wrote: Notify::new(),
             half_closed: Notify::new(),
         }
+    }
+
+    /// Part of a chunk came from the client: one can take longer than the limit.
+    fn received(&self) {
+        self.activity.set(Instant::now());
     }
 
     /// `n` bytes went to the destination.
     fn up(&self, n: usize) {
         add(&self.stats.bytes_up, n);
         add(&self.conn.up, n);
-        self.activity.set(Instant::now());
+        self.written();
     }
 
     /// `n` bytes went to the client.
     fn down(&self, n: usize) {
         add(&self.stats.bytes_down, n);
         add(&self.conn.down, n);
+        self.written();
+    }
+
+    fn written(&self) {
         self.activity.set(Instant::now());
+        self.wrote.notify_one();
     }
 
     /// The end of one direction starts the half-close clock.
@@ -159,10 +196,11 @@ impl<'a> Flow<'a> {
 
     /// Resolves when the connection has been idle too long: `idle_timeout`
     /// while both directions are open; from the moment one ends, the shorter
-    /// of `half_close_timeout` and `idle_timeout`.
-    async fn idle(&self, tcp: &TcpConfig) {
+    /// of `half_close_timeout` and `idle_timeout`. `queued` tells what the
+    /// kernel holds for each peer.
+    async fn idle(&self, tcp: &TcpConfig, queued: impl Fn() -> [usize; 2]) {
         tokio::select! {
-            () = self.expiry(tcp.idle_timeout.nonzero()) => return,
+            () = self.expiry(tcp.idle_timeout.nonzero(), &queued) => return,
             () = self.half_closed.notified() => {}
         }
         // The idle limit still applies after a half-close, whichever is shorter.
@@ -170,21 +208,75 @@ impl<'a> Flow<'a> {
             .into_iter()
             .flatten()
             .min();
-        self.expiry(limit).await;
+        self.expiry(limit, &queued).await;
     }
 
-    /// Resolves once `limit` has passed without activity; never without a limit.
-    async fn expiry(&self, limit: Option<Duration>) {
+    /// Resolves once `limit` has passed without activity, any change in what
+    /// is `queued` included; never without a limit. A write that never ends, with
+    /// nothing queued before it, gets at most twice as long.
+    async fn expiry(&self, limit: Option<Duration>, queued: &impl Fn() -> [usize; 2]) {
         let Some(limit) = limit else {
             return std::future::pending().await;
         };
+        let mut before = queued();
         loop {
+            let now = Instant::now();
             let expires = self.activity.get() + limit;
-            if Instant::now() >= expires {
+            if now >= expires {
                 return;
             }
-            sleep_until(expires).await;
+            // With nothing queued there is nothing to look at until a write, so
+            // a quiet connection costs nothing.
+            let quiet = before == [0; 2];
+            let next = if quiet {
+                limit
+            } else {
+                PROGRESS_CHECK.min(limit / 2)
+            };
+            tokio::select! {
+                () = sleep_until(expires.min(now + next)) => {}
+                () = self.wrote.notified(), if quiet => {}
+            }
+            let after = queued();
+            if after != before {
+                self.activity.set(Instant::now());
+            }
+            before = after;
         }
+    }
+}
+
+/// The writing half of a socket, shared by the relay direction that writes to
+/// it and the idle clock.
+struct Outlet<'a>(RefCell<WriteHalf<'a>>);
+
+impl<'a> Outlet<'a> {
+    fn new(half: WriteHalf<'a>) -> Self {
+        Self(RefCell::new(half))
+    }
+
+    /// Bytes written that the peer has yet to acknowledge; none to a peer that
+    /// is gone.
+    fn queued(&self) -> usize {
+        ssp_net::unacknowledged(self.0.borrow().as_ref()).unwrap_or(0)
+    }
+}
+
+impl AsyncWrite for &Outlet<'_> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.0.borrow_mut()).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0.borrow_mut()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0.borrow_mut()).poll_shutdown(cx)
     }
 }
 
@@ -192,7 +284,7 @@ async fn pump_up(
     flow: &Flow<'_>,
     upload: Upload,
     from: &mut (impl AsyncRead + Unpin),
-    to: &mut (impl AsyncWrite + Unpin),
+    mut to: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
     let Upload {
         mut ahead,
@@ -208,7 +300,7 @@ async fn pump_up(
     }
     loop {
         let need = reader.needed();
-        if !ahead.fill(from, need).await? {
+        if !ahead.fill(from, need, || flow.received()).await? {
             if !reader.at_boundary() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
@@ -222,9 +314,11 @@ async fn pump_up(
             Chunk::Payload(payload) => {
                 to.write_all(payload).await?;
                 flow.up(payload.len());
-                slice.relayed(payload.len()).await;
             }
         }
+        // As read, not the payload alone: chunks may have none, and opening
+        // them takes time too.
+        slice.relayed(need).await;
     }
 }
 
@@ -233,7 +327,7 @@ async fn pump_down(
     sealer: &mut ResponseSealer,
     buf: &mut [u8],
     from: &mut (impl AsyncRead + Unpin),
-    to: &mut (impl AsyncWrite + Unpin),
+    mut to: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
     let mut slice = Slice::default();
     loop {
@@ -294,12 +388,14 @@ impl ReadAhead {
         self.end - self.start
     }
 
-    /// Buffers at least `n` bytes. `Ok(false)` means EOF with nothing buffered;
-    /// EOF with a partial chunk buffered is an error.
+    /// Buffers at least `n` bytes, calling `progress` whenever some arrive.
+    /// `Ok(false)` means EOF with nothing buffered; EOF with a partial chunk
+    /// buffered is an error.
     pub(super) async fn fill(
         &mut self,
         from: &mut (impl AsyncRead + Unpin),
         n: usize,
+        progress: impl Fn(),
     ) -> io::Result<bool> {
         if self.buffered() >= n {
             return Ok(true);
@@ -319,6 +415,7 @@ impl ReadAhead {
                 };
             }
             self.end += read;
+            progress();
         }
         Ok(true)
     }
@@ -337,29 +434,83 @@ impl ReadAhead {
 }
 
 /// Connects to the target: an address as it is, a domain by Happy
-/// Eyeballs over the families `dns.strategy` allows.
-async fn connect(live: &Live, target: &Target) -> io::Result<TcpStream> {
+/// Eyeballs over the families `dns.strategy` allows. Each attempt is bounded by
+/// `tcp.connect_timeout`.
+async fn connect(shared: &Rc<Relay>, live: &Live, target: &Target) -> io::Result<TcpStream> {
+    let limit = live.config.tcp.connect_timeout.get();
     match target {
         Target::Ip(addr) => {
             if live.config.outbound.block_private && outbound::is_forbidden(addr.ip()) {
                 return Err(LookupError::Forbidden.into());
             }
-            dial::connect_one(*addr, live.config.tcp.connect_timeout.get()).await
+            attempt(Rc::clone(shared), *addr, limit).await
         }
         Target::Domain(host, port) => {
-            dial::dial_name(&live.resolver, &live.config, host, *port).await
+            let open = Rc::default();
+            let connect = |addr| {
+                let counted = Attempt::new(&open, &shared.state.stats.tcp_more_attempts);
+                shared.spare_files(0);
+                let attempt = attempt(Rc::clone(shared), addr, limit);
+                async move {
+                    let connected = attempt.await;
+                    drop(counted);
+                    connected
+                }
+            };
+            dial::dial_name(&live.resolver, &live.config, host, *port, connect).await
+        }
+    }
+}
+
+/// Connects to `addr`, a second time where descriptors ran out and a connection
+/// that has not authenticated makes way.
+pub(super) async fn attempt(
+    shared: Rc<Relay>,
+    addr: SocketAddr,
+    limit: Duration,
+) -> io::Result<TcpStream> {
+    match dial::connect_one(addr, limit).await {
+        Err(e) if ssp_net::out_of_sockets(&e) && shared.make_room() => {
+            // Its descriptor is free once its task has run.
+            tokio::task::yield_now().await;
+            dial::connect_one(addr, limit).await
+        }
+        connected => connected,
+    }
+}
+
+/// One of a connection's attempts to reach its destination, while it is open.
+struct Attempt {
+    /// The connection's.
+    open: Rc<Cell<usize>>,
+    /// Every connection's but one each.
+    more: Rc<Cell<usize>>,
+}
+
+impl Attempt {
+    fn new(open: &Rc<Cell<usize>>, more: &Rc<Cell<usize>>) -> Self {
+        if open.get() > 0 {
+            more.set(more.get() + 1);
+        }
+        open.set(open.get() + 1);
+        Self {
+            open: Rc::clone(open),
+            more: Rc::clone(more),
+        }
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.open.set(self.open.get() - 1);
+        if self.open.get() > 0 {
+            self.more.set(self.more.get() - 1);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::SocketAddr,
-        pin::Pin,
-        task::{Context, Poll},
-    };
-
     use ss2022::{
         Address, Method, Psk,
         client::RequestSealer,
@@ -413,12 +564,15 @@ mod tests {
                 let mut ahead = ReadAhead::new();
                 let mut offset = 0;
                 for n in sizes {
-                    assert!(ahead.fill(&mut from, n).await.unwrap(), "step {step}");
+                    assert!(
+                        ahead.fill(&mut from, n, || ()).await.unwrap(),
+                        "step {step}"
+                    );
                     let range = ahead.take(n);
                     assert_eq!(&ahead.buf[range], &data[offset..offset + n], "step {step}");
                     offset += n;
                 }
-                assert!(!ahead.fill(&mut from, 1).await.unwrap());
+                assert!(!ahead.fill(&mut from, 1, || ()).await.unwrap());
             });
         }
         // A stream that ends inside a chunk is an error, not a clean end.
@@ -429,29 +583,27 @@ mod tests {
                 step: 4,
             };
             let mut ahead = ReadAhead::new();
-            let end = ahead.fill(&mut from, 18).await.unwrap_err();
+            let end = ahead.fill(&mut from, 18, || ()).await.unwrap_err();
             assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
         });
     }
 
-    /// Runs `pump` to its end beside a task that yields in a loop; returns
-    /// the most bytes `conn` relayed between two turns of that task.
-    fn largest_run(conn: &Rc<TcpConn>, pump: impl Future<Output = io::Result<()>>) -> u64 {
+    /// Runs `pump` to its end beside a task that yields in a loop and calls
+    /// `turn` each time it runs, the last one after the end.
+    fn beside(pump: impl Future<Output = io::Result<()>>, mut turn: impl FnMut() + 'static) {
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
             let done = Rc::new(Cell::new(false));
             let watcher = tokio::task::spawn_local({
-                let (conn, done) = (Rc::clone(conn), Rc::clone(&done));
+                let done = Rc::clone(&done);
                 async move {
-                    let (mut last, mut largest) = (0, 0);
                     loop {
-                        let relayed = conn.up.get() + conn.down.get();
-                        largest = largest.max(relayed - last);
-                        last = relayed;
+                        turn();
                         if done.get() {
-                            return largest;
+                            return;
                         }
                         tokio::task::yield_now().await;
                     }
@@ -459,12 +611,177 @@ mod tests {
             });
             pump.await.unwrap();
             done.set(true);
-            watcher.await.unwrap()
-        })
+            watcher.await.unwrap();
+        });
+    }
+
+    /// Runs `pump` to its end; returns the most bytes `conn` relayed between
+    /// two turns of another task.
+    fn largest_run(conn: &Rc<TcpConn>, pump: impl Future<Output = io::Result<()>>) -> u64 {
+        let largest = Rc::new(Cell::new(0));
+        beside(pump, {
+            let (conn, largest) = (Rc::clone(conn), Rc::clone(&largest));
+            let mut last = 0;
+            move || {
+                let relayed = conn.up.get() + conn.down.get();
+                largest.set(largest.get().max(relayed - last));
+                last = relayed;
+            }
+        });
+        largest.get()
     }
 
     fn test_conn() -> Rc<TcpConn> {
         Rc::new(TcpConn::new(1, SocketAddr::from(([127, 0, 0, 1], 1))))
+    }
+
+    #[test]
+    fn attempts_beside_one_are_counted_whichever_ends_first() {
+        let (open, more) = (Rc::default(), Rc::default());
+        let other = Attempt::new(&Rc::default(), &more);
+        let [first, second, third] = [(); 3].map(|()| Attempt::new(&open, &more));
+        assert_eq!(more.get(), 2);
+        drop(first);
+        assert_eq!(more.get(), 1);
+        drop(third);
+        assert_eq!(more.get(), 0);
+        drop((second, other));
+        assert_eq!((open.get(), more.get()), (0, 0));
+    }
+
+    #[test]
+    fn a_quiet_connection_is_looked_at_only_when_it_may_expire() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let tcp = TcpConfig {
+            idle_timeout: "300s".parse().unwrap(),
+            ..TcpConfig::default()
+        };
+        let (conn, stats) = (test_conn(), Stats::default());
+        let looks = Cell::new(0);
+        runtime.block_on(async {
+            let started = Instant::now();
+            let flow = Flow::new(&stats, &conn);
+            flow.idle(&tcp, || {
+                looks.set(looks.get() + 1);
+                [0; 2]
+            })
+            .await;
+            assert_eq!(started.elapsed(), Duration::from_secs(300));
+        });
+        assert!(looks.get() <= 2, "{} times", looks.get());
+    }
+
+    /// What was written while the clock slept drains before it would look again.
+    #[test]
+    fn the_limit_runs_from_when_the_last_byte_was_taken() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let tcp = TcpConfig {
+            idle_timeout: "60s".parse().unwrap(),
+            ..TcpConfig::default()
+        };
+        let (conn, stats) = (test_conn(), Stats::default());
+        runtime.block_on(async {
+            let started = Instant::now();
+            let flow = Flow::new(&stats, &conn);
+            // Written after 10 s, taken steadily until 58 s.
+            let queued = || match started.elapsed().as_secs() {
+                0..10 => [0; 2],
+                after => [58_usize.saturating_sub(usize::try_from(after).unwrap()), 0],
+            };
+            tokio::select! {
+                () = flow.idle(&tcp, queued) => {}
+                () = async {
+                    sleep_until(started + Duration::from_secs(10)).await;
+                    flow.down(48);
+                    std::future::pending::<()>().await;
+                } => {}
+            }
+            assert_eq!(started.elapsed().as_secs(), 118);
+        });
+    }
+
+    /// How late progress shows adds to the limit, so a short one is looked at
+    /// more often.
+    #[test]
+    fn a_short_limit_is_at_most_half_as_long_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let tcp = TcpConfig {
+            idle_timeout: "1s".parse().unwrap(),
+            ..TcpConfig::default()
+        };
+        let (conn, stats) = (test_conn(), Stats::default());
+        runtime.block_on(async {
+            let started = Instant::now();
+            let taken = Duration::from_millis(100);
+            let queued = || [usize::from(started.elapsed() < taken), 0];
+            Flow::new(&stats, &conn).idle(&tcp, queued).await;
+            assert_eq!(started.elapsed().as_millis(), 1500);
+        });
+    }
+
+    #[test]
+    fn a_slow_reader_is_not_idle_and_a_stalled_one_is() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        // When a connection counts as idle whose peer takes the 20 kB that are
+        // queued for it at `rate` bytes a second.
+        let idle_after = |limit: &str, rate: usize| {
+            let tcp = TcpConfig {
+                idle_timeout: limit.parse().unwrap(),
+                ..TcpConfig::default()
+            };
+            runtime.block_on(async {
+                let (conn, stats) = (test_conn(), Stats::default());
+                let since = Instant::now();
+                let queued = || {
+                    let taken = rate * usize::try_from(since.elapsed().as_millis()).unwrap() / 1000;
+                    [0, 20_000_usize.saturating_sub(taken)]
+                };
+                Flow::new(&stats, &conn).idle(&tcp, queued).await;
+                since.elapsed().as_secs()
+            })
+        };
+        assert_eq!(idle_after("3s", 1_000), 23);
+        assert_eq!(idle_after("3s", 0), 3);
+        // Shorter than the checks are apart.
+        assert_eq!(idle_after("1s", 1_000), 21);
+        assert_eq!(idle_after("1s", 0), 1);
+    }
+
+    /// Always has room, and unlike tokio's own never makes a writer yield.
+    struct Roomy;
+
+    impl AsyncWrite for Roomy {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
     }
 
     const SLICE_BOUND: u64 = 2 * RELAY_SLICE as u64;
@@ -478,25 +795,23 @@ mod tests {
         let flow = Flow::new(&stats, &conn);
         let total = 8 << 20;
         let mut from = tokio::io::repeat(0).take(total);
-        let mut to = tokio::io::sink();
-        let pump = pump_down(&flow, &mut sealer, &mut buf, &mut from, &mut to);
+        let pump = pump_down(&flow, &mut sealer, &mut buf, &mut from, tokio::io::sink());
         let largest = largest_run(&conn, pump);
         assert_eq!(conn.down.get(), total);
         assert!(largest < SLICE_BOUND, "{largest} bytes without yielding");
     }
 
-    #[test]
-    fn an_upload_that_never_waits_lets_other_tasks_run() {
+    /// An upload of `chunks` chunks of `len` bytes, the first of them read
+    /// already, and the stream the others come from.
+    fn upload(chunks: usize, len: usize) -> (Upload, std::io::Cursor<Vec<u8>>) {
         let psk = Psk::new(Method::Aes128Gcm, &[7; 16]).unwrap();
         let target = Address::Ip(SocketAddr::from(([127, 0, 0, 1], 1)));
         let mut wire = Vec::new();
         let mut sealer = RequestSealer::new(&psk, Salt::new(&[3; 16]))
             .seal_head(&target, 0, b"x", unix_time(), &mut wire)
             .unwrap();
-        let chunks = 128;
-        let mut chunk = vec![0u8; ChunkSealer::PREFIX_LEN + MAX_CHUNK_PAYLOAD + TAG_LEN];
-        for _ in 0..chunks {
-            chunk[ChunkSealer::PREFIX_LEN..ChunkSealer::PREFIX_LEN + MAX_CHUNK_PAYLOAD].fill(0);
+        for _ in 1..chunks {
+            let mut chunk = vec![0u8; ChunkSealer::PREFIX_LEN + len + TAG_LEN];
             sealer.seal(&mut chunk).unwrap();
             wire.extend_from_slice(&chunk);
         }
@@ -506,17 +821,36 @@ mod tests {
         let (_, reader) = head.open_variable(variable).unwrap();
         let upload = Upload {
             ahead: ReadAhead::new(),
-            initial_payload: 0..MAX_CHUNK_PAYLOAD,
+            initial_payload: 0..len,
             reader,
         };
+        (upload, std::io::Cursor::new(stream.to_vec()))
+    }
 
+    #[test]
+    fn an_upload_that_never_waits_lets_other_tasks_run() {
+        let chunks = 128;
+        let (upload, mut from) = upload(chunks, MAX_CHUNK_PAYLOAD);
         let (conn, stats) = (test_conn(), Stats::default());
         let flow = Flow::new(&stats, &conn);
-        let mut from = std::io::Cursor::new(stream.to_vec());
-        let mut to = tokio::io::sink();
-        let pump = pump_up(&flow, upload, &mut from, &mut to);
-        let largest = largest_run(&conn, pump);
-        assert_eq!(conn.up.get(), ((1 + chunks) * MAX_CHUNK_PAYLOAD) as u64);
+        let largest = largest_run(&conn, pump_up(&flow, upload, &mut from, tokio::io::sink()));
+        assert_eq!(conn.up.get(), (chunks * MAX_CHUNK_PAYLOAD) as u64);
         assert!(largest < SLICE_BOUND, "{largest} bytes without yielding");
+    }
+
+    #[test]
+    fn an_upload_counts_what_it_reads_not_its_payload_alone() {
+        // Writes of its payload would yield in time, but chunks without any
+        // are not written.
+        let (upload, mut from) = upload(20_000, 1);
+        let slices = from.get_ref().len() / RELAY_SLICE;
+        let (conn, stats) = (test_conn(), Stats::default());
+        let flow = Flow::new(&stats, &conn);
+        let turns = Rc::new(Cell::new(0));
+        beside(pump_up(&flow, upload, &mut from, Roomy), {
+            let turns = Rc::clone(&turns);
+            move || turns.set(turns.get() + 1)
+        });
+        assert!(turns.get() >= slices, "{} turns", turns.get());
     }
 }

@@ -179,11 +179,43 @@ pub fn send_to_now(socket: &impl AsFd, buf: &[u8], addr: SocketAddr) -> io::Resu
     SockRef::from(socket).send_to(buf, &addr.into())
 }
 
-/// Raises the soft limit on open files to the hard one and returns it.
+/// The soft limit on open files, the one in force.
 ///
 /// # Errors
-/// Reading or setting the limit failed.
-pub fn raise_open_files_limit() -> io::Result<u64> {
+/// Reading the limit failed.
+pub fn open_files_limit() -> io::Result<u64> {
+    Ok(open_files_limits()?.rlim_cur)
+}
+
+/// Raises the soft limit on open files to the hard one.
+///
+/// # Errors
+/// Reading the limit failed, or raising it is not allowed.
+pub fn raise_open_files_limit() -> io::Result<()> {
+    let mut limit = open_files_limits()?;
+    if limit.rlim_cur == limit.rlim_max {
+        return Ok(());
+    }
+    limit.rlim_cur = limit.rlim_max;
+    // SAFETY: `limit` is a valid rlimit, which the kernel only reads.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether `e` says that there was no descriptor left, to the process or the
+/// system, or no memory for a socket: closing others helps.
+#[must_use]
+pub fn out_of_sockets(e: &io::Error) -> bool {
+    let code = e.raw_os_error();
+    matches!(
+        code,
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
+fn open_files_limits() -> io::Result<libc::rlimit> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -192,12 +224,7 @@ pub fn raise_open_files_limit() -> io::Result<u64> {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    limit.rlim_cur = limit.rlim_max;
-    // SAFETY: `limit` is a valid rlimit, which the kernel only reads.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(limit.rlim_cur)
+    Ok(limit)
 }
 
 /// `CLOCK_MONOTONIC` in microseconds, the clock of systemd's `MONOTONIC_USEC=`.
@@ -324,6 +351,21 @@ pub fn unix_served(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// How many bytes written to a TCP socket its peer has yet to acknowledge.
+///
+/// # Errors
+/// The ioctl failed.
+pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
+    let mut queued: libc::c_int = 0;
+    // SAFETY: the fd is open for the borrow, and TIOCOUTQ writes one c_int
+    // through the pointer, which outlives the call.
+    let rc = unsafe { libc::ioctl(stream.as_fd().as_raw_fd(), libc::TIOCOUTQ, &raw mut queued) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    usize::try_from(queued).map_err(io::Error::other)
+}
+
 /// Makes the next close send RST instead of FIN, whatever is left unread
 /// (SIP022 3.1.4, strategy 1).
 ///
@@ -377,6 +419,28 @@ mod tests {
         assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(served.map(Result::unwrap), [true, true]);
         assert!(!left_behind.unwrap());
+    }
+
+    #[test]
+    fn what_the_peer_has_not_acknowledged_is_counted() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        assert_eq!(unacknowledged(&stream).unwrap(), 0);
+        // Until both kernels' buffers are full.
+        stream.set_nonblocking(true).unwrap();
+        let mut block = vec![0; 65_536];
+        while stream.write(&block).is_ok() {}
+        let full = unacknowledged(&stream).unwrap();
+        assert!(full > 0);
+        peer.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unacknowledged(&stream).unwrap() > 0 && Instant::now() < deadline {
+            let _ = peer.read(&mut block);
+        }
+        assert_eq!(unacknowledged(&stream).unwrap(), 0);
     }
 
     #[test]
@@ -594,9 +658,21 @@ mod tests {
             let mut value = || values.next().unwrap().parse::<u64>().unwrap();
             (value(), value())
         };
-        let (_, hard) = limits();
-        assert_eq!(raise_open_files_limit().unwrap(), hard);
+        let (soft, hard) = limits();
+        assert_eq!(open_files_limit().unwrap(), soft);
+        raise_open_files_limit().unwrap();
         assert_eq!(limits(), (hard, hard));
+        assert_eq!(open_files_limit().unwrap(), hard);
+    }
+
+    #[test]
+    fn errors_that_closing_others_helps_are_told_from_the_rest() {
+        let of = |code| out_of_sockets(&io::Error::from_raw_os_error(code));
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(of(code), "{code}");
+        }
+        assert!(!of(libc::ECONNABORTED));
+        assert!(!out_of_sockets(&io::ErrorKind::TimedOut.into()));
     }
 
     #[test]

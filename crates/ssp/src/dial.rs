@@ -36,18 +36,20 @@ use crate::{
 /// the other one has answered.
 const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 
-/// Connects to `name:port`. Each attempt is bounded by `tcp.connect_timeout`;
-/// lookups by the resolver's own timeout.
-pub(crate) async fn dial_name(
+/// Connects to `name:port`, `connect` making each attempt. Lookups are bounded
+/// by the resolver's own timeout.
+pub(crate) async fn dial_name<F>(
     resolver: &Rc<Resolver>,
     config: &Config,
     name: &str,
     port: u16,
-) -> io::Result<TcpStream> {
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<TcpStream>
+where
+    F: Future<Output = io::Result<TcpStream>> + 'static,
+{
     let (preferred, other) = config.dns.strategy.families();
     let block_private = config.outbound.block_private;
-    let connect_timeout = config.tcp.connect_timeout.get();
-    let connect = move |addr| connect_one(addr, connect_timeout);
     let lookup = |family| async move {
         resolver
             .lookup(name, family)
