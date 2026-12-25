@@ -345,6 +345,10 @@ pub(crate) enum LogCommand {
     ///
     /// connect counts the TCP destinations reached by how long that took, the lookup included:
     /// <0.3s is 0.1 s to 0.3 s, >2s is 2 s or more.
+    ///
+    /// A stats line covers the 10 minutes before it and counts in the row it was written in, so
+    /// rows not much wider than that can be off by one. What happens between the last line and a
+    /// stop is in no row.
     Stats {
         #[command(flatten)]
         source: LogSource,
