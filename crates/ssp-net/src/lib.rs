@@ -491,8 +491,9 @@ pub fn unix_served(path: &Path) -> io::Result<bool> {
 /// How many bytes written to a TCP socket its peer has yet to acknowledge.
 ///
 /// # Errors
-/// The ioctl failed.
+/// The connection is gone: the kernel would go on giving the last count.
 pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
+    SockRef::from(stream).peer_addr()?;
     let mut queued: libc::c_int = 0;
     // SAFETY: the fd is open for the borrow, and TIOCOUTQ writes one c_int
     // through the pointer, which outlives the call.

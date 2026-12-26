@@ -167,8 +167,10 @@ pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
             }
         };
         add(&relay.state.stats.tcp_accepted, 1);
-        // Until it authenticates, however the connection ends it ends with RST
-        // (SIP022 3.1.4, strategy 1); `serve` clears this after the handshake.
+        // Until the relay has sent a whole response, however the connection
+        // ends it ends with RST: a failed handshake looks the same whatever
+        // was read (SIP022 3.1.4, strategy 1), and a download that was cut
+        // does not pass for a finished one.
         let _ = ssp_net::set_linger_zero(&stream);
         let live = relay.state.live();
         let evicted = relay.spare_files(1);
@@ -301,9 +303,6 @@ async fn serve(
             drop(pending);
             let _relayed = Counted::new(&state.stats.tcp_relayed);
             let target = conn.set_target(target);
-            if let Err(e) = ssp_net::clear_linger(&stream) {
-                debug!(id, error = %e, "tcp linger");
-            }
             debug!(id, peer = %unmap(conn.peer), target = %target, "tcp open");
             // Only for listed connections: probes never authenticate.
             match ssp_net::tcp_congestion(&stream) {
