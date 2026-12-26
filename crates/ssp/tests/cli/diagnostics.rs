@@ -364,21 +364,18 @@ fn a_probe_reads_the_reply_that_came_while_it_was_stopped() {
     let (log, _) = log_file(&dir);
     let mut server = Server::start(&file, &log, None);
     server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let probes = [("tcp", true), ("tcp", false), ("udp", true), ("udp", false)];
+    // All before the first is run: a process on its way to be another holds
+    // the ports found free for the rest.
+    let probes = probes.map(|(transport, edns)| {
+        let dns = dns_responder_with(Duration::from_millis(600), edns);
+        (transport, dns.to_string())
+    });
     std::thread::scope(|scope| {
-        for (transport, edns) in [("tcp", true), ("tcp", false), ("udp", true), ("udp", false)] {
+        for (transport, dns) in &probes {
             scope.spawn(move || {
-                let dns = dns_responder_with(Duration::from_millis(600), edns).to_string();
                 let only = format!("--{transport}");
-                let args = [
-                    "probe",
-                    &only,
-                    "--timeout",
-                    "1",
-                    "--target",
-                    &dns,
-                    "-c",
-                    cfg,
-                ];
+                let args = ["probe", &only, "--timeout", "1", "--target", dns, "-c", cfg];
                 let said = stdout(&stopped(&args, &[(300, 1500)]));
                 assert!(said.contains(&format!("{transport} ok: ")), "{said}");
                 assert!(said.contains("192.0.2.1"), "{said}");
