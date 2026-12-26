@@ -31,7 +31,7 @@ use ssp::{
     proto::{Closed, Conns, Request, Status, Transport},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::oneshot,
     task::LocalSet,
@@ -231,7 +231,11 @@ fn request_to(target: &Address<'_>, salt_fill: u8, payload: &[u8], extra: &[&[u8
     wire
 }
 
-async fn read_response(stream: &mut TcpStream, salt_fill: u8, want: usize) -> Vec<u8> {
+async fn read_response(
+    stream: &mut (impl AsyncRead + Unpin),
+    salt_fill: u8,
+    want: usize,
+) -> Vec<u8> {
     let mut head = vec![0u8; response_fixed_len(METHOD)];
     stream.read_exact(&mut head).await.unwrap();
     let mut reader: ChunkReader =
@@ -246,6 +250,26 @@ async fn read_response(stream: &mut TcpStream, salt_fill: u8, want: usize) -> Ve
         }
     }
     received
+}
+
+/// Reads until the connection ends, for `pause` between reads; all that came,
+/// and how it ended.
+async fn read_slowly(
+    stream: &mut (impl AsyncRead + Unpin),
+    pause: Duration,
+) -> (Vec<u8>, Result<(), std::io::ErrorKind>) {
+    let mut received = Vec::new();
+    let mut buf = vec![0u8; 8 * 1024];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) => return (received, Ok(())),
+            Ok(n) => received.extend_from_slice(&buf[..n]),
+            Err(e) => return (received, Err(e.kind())),
+        }
+        if !pause.is_zero() {
+            tokio::time::sleep(pause).await;
+        }
+    }
 }
 
 fn run(test: impl AsyncFnOnce()) {
@@ -710,7 +734,7 @@ fn a_client_can_tell_a_cut_download_from_a_finished_one() {
             accepted.read_exact(&mut [0u8; 1]).await.unwrap();
             accepted.write_all(&vec![7u8; 400_000]).await.unwrap();
             // The server has read it all: a reset would drop what it has not.
-            while ssp_net::unacknowledged(&accepted).unwrap() > 0 {
+            while ssp_net::unacknowledged(&accepted).unwrap().bytes > 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -753,16 +777,8 @@ fn a_client_gets_all_of_a_download_that_went_idle() {
         accepted.write_all(&vec![7u8; 400_000]).await.unwrap();
         // The target keeps the connection open.
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let mut taken = 0;
-        let end = loop {
-            match stream.read(&mut [0u8; 8 * 1024]).await {
-                Ok(0) => break Ok(()),
-                Ok(n) => taken += n,
-                Err(e) => break Err(e.kind()),
-            }
-            tokio::time::sleep(Duration::from_millis(60)).await;
-        };
-        assert!(taken > 400_000, "{taken}");
+        let (received, end) = read_slowly(&mut stream, Duration::from_millis(60)).await;
+        read_response(&mut &received[..], 49, 400_000).await;
         assert_eq!(end, Err(std::io::ErrorKind::ConnectionReset));
     });
 }
@@ -790,12 +806,8 @@ fn a_client_still_sending_gets_all_of_an_early_response() {
         accepted.shutdown().await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         drop(accepted);
-        let mut taken = 0;
-        while let Ok(n @ 1..) = read.read(&mut [0u8; 8 * 1024]).await {
-            taken += n;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(taken > 200_000, "{taken}");
+        let (received, _) = read_slowly(&mut read, Duration::from_millis(20)).await;
+        read_response(&mut &received[..], 51, 200_000).await;
         drop(sending.await);
     });
 }
@@ -822,11 +834,67 @@ fn a_client_that_sends_all_before_it_reads_gets_an_early_response() {
             .expect("the upload is stuck")
             .unwrap();
         answering.await.unwrap();
-        let mut taken = 0;
-        while let Ok(n @ 1..) = stream.read(&mut [0u8; 8 * 1024]).await {
-            taken += n;
+        let (received, _) = read_slowly(&mut stream, Duration::ZERO).await;
+        read_response(&mut &received[..], 53, 200_000).await;
+    });
+}
+
+/// Each side learns of a failure as soon as it has what was sent to it, however
+/// long the other takes.
+#[test]
+fn a_client_whose_target_reads_nothing_sees_a_cut_at_once() {
+    run(async || {
+        let server = start();
+        let (_listener, target) = slow_listener();
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        let upload = vec![7u8; 60_000];
+        let mut wire = request(target, 58, b"x", &[&upload[..]; 9]);
+        wire.truncate(wire.len() - 1);
+        stream.write_all(&wire).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let end = timeout(Duration::from_secs(5), stream.read(&mut [0u8; 1]))
+            .await
+            .expect("still open");
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    });
+}
+
+/// Relays that failed and wait for their clients to take what is left make way
+/// for new connections, and their records say what had failed.
+#[test]
+fn a_relay_that_was_cut_short_makes_way_for_a_new_one() {
+    let (written, _default) = Captured::start(Level::DEBUG);
+    run(async || {
+        let limits = format!("{OPEN}[limits]\nmax_connections = 2\n");
+        let server = start_with("127.0.0.1:9".parse().unwrap(), &limits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let mut stalled = Vec::new();
+        for salt in [59, 60] {
+            let mut stream = slow_socket().connect(server.tcp).await.unwrap();
+            let wire = request(target, salt, b"x", &[]);
+            stream.write_all(&wire).await.unwrap();
+            let (mut accepted, _) = listener.accept().await.unwrap();
+            accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+            accepted.write_all(&vec![7u8; 400_000]).await.unwrap();
+            while ssp_net::unacknowledged(&accepted).unwrap().bytes > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            ssp_net::set_linger_zero(&accepted).unwrap();
+            stalled.push(stream);
         }
-        assert!(taken > 200_000, "{taken}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(written.lines("tcp closed").len(), 0);
+        let echo = Address::Ip(tcp_echo().await);
+        let outcome = tcp_outcome(server.tcp, &echo, 61, b"hi").await;
+        assert_eq!(outcome.as_deref(), Ok(&b"hi"[..]));
+        let closed = written.lines("tcp closed");
+        assert!(closed[0].contains("end=\"error\""), "{closed:?}");
+        // Only as many as it takes.
+        let (received, end) = read_slowly(&mut stalled[1], Duration::ZERO).await;
+        read_response(&mut &received[..], 60, 400_000).await;
+        assert_eq!(end, Err(std::io::ErrorKind::ConnectionReset));
     });
 }
 
@@ -857,11 +925,8 @@ fn a_client_that_sends_again_gets_all_of_a_finished_download() {
         tokio::time::sleep(Duration::from_secs(3)).await;
         stream.write_all(later).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut taken = 0;
-        while let Ok(n @ 1..) = stream.read(&mut [0u8; 8 * 1024]).await {
-            taken += n;
-        }
-        assert!(taken > 200_000, "{taken}");
+        let (received, _) = read_slowly(&mut stream, Duration::ZERO).await;
+        read_response(&mut &received[..], 52, 200_000).await;
     });
 }
 

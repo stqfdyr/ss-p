@@ -1,6 +1,7 @@
 //! TCP: accepting connections, the handshake, and what a failed one meets.
 
 mod conn;
+mod deliver;
 mod relay;
 
 use std::{
@@ -25,7 +26,8 @@ use tracing::{debug, warn};
 
 use self::{
     conn::{End, Record, TcpConn},
-    relay::{Accepted, ReadAhead, Upload, relay},
+    deliver::{deliver, delivery_limit},
+    relay::{Accepted, Cut, ReadAhead, Upload, relay},
 };
 use crate::{
     dns,
@@ -40,8 +42,8 @@ use crate::{
 /// the log, the runtime's own.
 pub(crate) const UNCOUNTED_FILES: usize = 2 * dns::MAX_INFLIGHT + 64;
 
-/// Every listener's connections: the shared state, and those that have not
-/// authenticated, evictable at the connection limit or where descriptors run
+/// Every listener's connections: the shared state, and those that serve no user
+/// yet or any more, evictable at the connection limit or where descriptors run
 /// short of it.
 pub(crate) struct Relay {
     state: Rc<State>,
@@ -64,12 +66,11 @@ impl Relay {
         self.pending.abort_held();
     }
 
-    /// Descriptors left to connections that have not authenticated and to those
-    /// yet to come.
+    /// Descriptors left to connections in [`Pending`] and to those yet to come.
     fn files_left(&self) -> usize {
         let stats = &self.state.stats;
-        // Two for each that has: the client's and the destination's.
-        let tcp = 2 * stats.tcp_relayed.get() + stats.tcp_more_attempts.get();
+        // Two for each that is relayed: the client's and the destination's.
+        let tcp = 2 * stats.tcp_relayed.get() + stats.tcp_more_sockets.get();
         let used = tcp + stats.udp_sockets.get();
         self.open_files.get().saturating_sub(used)
     }
@@ -118,12 +119,13 @@ impl Relay {
         admitted
     }
 
-    /// Ends a connection that has not authenticated, if there is one.
+    /// Ends a connection that serves no user, if there is one.
     fn evict(&self) -> bool {
         match self.pending.evict() {
             Some(Stage::Handshake) => self.state.stats.tcp_rejected.add(Reject::Limit),
-            // Already counted under the reason it was rejected for.
-            Some(Stage::Held) => {}
+            // Already counted under the reason it was rejected for, or told by
+            // its record.
+            Some(Stage::Held | Stage::Cut) => {}
             None => return false,
         }
         true
@@ -193,11 +195,12 @@ fn files_for_pending(left: usize) -> usize {
     left - UNCOUNTED_FILES.min(left / 2)
 }
 
-/// Connections that have not authenticated, by ID and so by arrival. Evicting
-/// them at the connection limit keeps peers without the key from locking users
-/// out: they would have to refill every slot within the time an honest
-/// handshake takes. Held connections go first, since they can never
-/// authenticate.
+/// Connections that have not authenticated, and those of relays that were cut
+/// short, by ID and so by arrival. Evicting them at the connection limit keeps
+/// peers without the key from locking users out: they would have to refill every
+/// slot within the time an honest handshake takes. Held connections go first,
+/// since they can never authenticate, then those cut short, which only wait for
+/// their peers to take what is left.
 ///
 /// An evicted task keeps its socket and its place in `tcp_open` until the
 /// runtime next polls it, so one batch of accepts can briefly overshoot the
@@ -207,6 +210,8 @@ struct Pending {
     handshake: RefCell<BTreeMap<u64, AbortHandle>>,
     /// Those whose handshake failed.
     held: RefCell<BTreeMap<u64, AbortHandle>>,
+    /// Those whose relay failed.
+    cut: RefCell<BTreeMap<u64, AbortHandle>>,
     /// Whether the server is stopping, and no longer holds any.
     stopping: Cell<bool>,
 }
@@ -216,25 +221,43 @@ struct Pending {
 enum Stage {
     Handshake,
     Held,
+    Cut,
 }
 
 impl Pending {
     fn len(&self) -> usize {
-        self.handshake.borrow().len() + self.held.borrow().len()
+        [&self.handshake, &self.held, &self.cut]
+            .map(|stage| stage.borrow().len())
+            .iter()
+            .sum()
     }
 
     fn insert(&self, id: u64, task: AbortHandle) {
         self.handshake.borrow_mut().insert(id, task);
     }
 
-    /// Aborts the oldest held connection, else the oldest handshake; `None`
-    /// when there is neither.
+    /// The relay of `conn` failed, and it gives way to others until the entry is
+    /// dropped.
+    fn cut(&self, conn: &TcpConn) -> PendingEntry<'_> {
+        if let Some(task) = conn.task.get() {
+            self.cut.borrow_mut().insert(conn.id, task.clone());
+        }
+        PendingEntry {
+            pending: self,
+            id: conn.id,
+        }
+    }
+
+    /// Aborts the oldest held connection, else the oldest cut short, else the
+    /// oldest handshake; `None` when there is none.
     fn evict(&self) -> Option<Stage> {
-        let held = self.held.borrow_mut().pop_first();
-        let (task, stage) = match held {
-            Some((_, task)) => (task, Stage::Held),
-            None => (self.handshake.borrow_mut().pop_first()?.1, Stage::Handshake),
-        };
+        let (task, stage) = [
+            (&self.held, Stage::Held),
+            (&self.cut, Stage::Cut),
+            (&self.handshake, Stage::Handshake),
+        ]
+        .into_iter()
+        .find_map(|(tasks, stage)| Some((tasks.borrow_mut().pop_first()?.1, stage)))?;
         task.abort();
         Some(stage)
     }
@@ -270,8 +293,15 @@ impl PendingEntry<'_> {
 
 impl Drop for PendingEntry<'_> {
     fn drop(&mut self) {
-        self.pending.handshake.borrow_mut().remove(&self.id);
-        self.pending.held.borrow_mut().remove(&self.id);
+        let Pending {
+            handshake,
+            held,
+            cut,
+            stopping: _,
+        } = self.pending;
+        for stage in [handshake, held, cut] {
+            stage.borrow_mut().remove(&self.id);
+        }
     }
 }
 
@@ -301,7 +331,7 @@ async fn serve(
     match handshake(state, &live, &mut stream, &mut received).await {
         Ok((target, accepted)) => {
             drop(pending);
-            let _relayed = Counted::new(&state.stats.tcp_relayed);
+            let relayed = Counted::new(&state.stats.tcp_relayed);
             let target = conn.set_target(target);
             debug!(id, peer = %unmap(conn.peer), target = %target, "tcp open");
             // Only for listed connections: probes never authenticate.
@@ -312,9 +342,21 @@ async fn serve(
             let weak: Weak<TcpConn> = Rc::downgrade(conn);
             let _listed = state.conns.add(id, weak);
             let mut record = Record::new(conn);
-            record.end = relay(shared, live, stream, target, accepted, &mut record)
-                .await
-                .unwrap_or_else(End::Error);
+            let limit = delivery_limit(&live.config.tcp);
+            let relaying = relay(shared, live, stream, target, accepted, &mut record);
+            match relaying.await {
+                Ok(end) => record.end = end,
+                Err(Cut { error, sockets }) => {
+                    debug!(id, error = %error, "tcp cut short");
+                    record.end = End::Error(error);
+                    if let Some(sockets) = sockets {
+                        let second = Counted::new(&state.stats.tcp_more_sockets);
+                        let _cut = shared.pending.cut(conn);
+                        drop(relayed);
+                        deliver(sockets, limit, second).await;
+                    }
+                }
+            }
         }
         Err(Failure::Closed) => {}
         Err(Failure::Reject(rejection)) => {
@@ -523,7 +565,7 @@ mod tests {
             };
             let mut users = several(&stats.tcp_open, 5);
             users.extend(several(&stats.tcp_relayed, 5));
-            users.extend(several(&stats.tcp_more_attempts, 3));
+            users.extend(several(&stats.tcp_more_sockets, 3));
             users.extend(several(&stats.udp_sockets, 7));
             assert_eq!(relay.files_left(), 20);
 
@@ -595,13 +637,13 @@ mod tests {
     }
 
     #[test]
-    fn pending_evicts_held_before_handshakes_oldest_first() {
+    fn pending_evicts_handshakes_last_and_the_oldest_first() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
             let pending = Pending::default();
-            let tasks = [0, 1, 2, 3].map(|id| {
+            let tasks = [0, 1, 2, 3, 4].map(|id| {
                 let task = tokio::task::spawn_local(std::future::pending::<()>());
                 pending.insert(id, task.abort_handle());
                 task
@@ -610,23 +652,35 @@ mod tests {
                 pending: &pending,
                 id,
             };
-            // 1 authenticates and leaves, 2 is held, 0 and 3 are in handshake.
-            drop(entry(1));
+            // 1 and 4 authenticate, 4 is cut short later, 2 is held, 0 and 3 are
+            // in handshake.
             let (_e0, e2, e3) = (entry(0), entry(2), entry(3));
+            drop((entry(1), entry(4)));
+            let conn = |id: usize| {
+                let conn = TcpConn::new(id as u64, SocketAddr::from(([127, 0, 0, 1], 1)));
+                conn.task.set(tasks[id].abort_handle()).unwrap();
+                conn
+            };
+            let _cut = pending.cut(&conn(4));
             assert!(e2.held());
+            assert_eq!(pending.len(), 4);
             assert_eq!(pending.evict(), Some(Stage::Held));
+            assert_eq!(pending.evict(), Some(Stage::Cut));
             assert_eq!(pending.evict(), Some(Stage::Handshake));
             // At shutdown only held connections are aborted, and a handshake
             // that fails later is not held.
+            let cut = pending.cut(&conn(1));
             assert!(e3.held());
             pending.abort_held();
             assert!(!e3.held());
+            assert_eq!(pending.len(), 1);
+            drop(cut);
             assert_eq!(pending.evict(), None);
 
-            let [first, second, third, fourth] = tasks;
-            assert!(third.await.unwrap_err().is_cancelled());
-            assert!(first.await.unwrap_err().is_cancelled());
-            assert!(fourth.await.unwrap_err().is_cancelled());
+            let [first, second, third, fourth, fifth] = tasks;
+            for evicted in [first, third, fourth, fifth] {
+                assert!(evicted.await.unwrap_err().is_cancelled());
+            }
             assert!(!second.is_finished());
         });
     }

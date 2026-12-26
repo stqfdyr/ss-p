@@ -120,7 +120,8 @@ pub(super) enum End {
     /// Both directions finished.
     Eof,
     /// No traffic for `idle_timeout`, or for `half_close_timeout` after
-    /// one direction finished.
+    /// one direction finished; for ten times that where a peer that still
+    /// answers has yet to take what was sent to it.
     Idle,
     /// The destination could not be reached: its lookup or every connect
     /// attempt failed.
