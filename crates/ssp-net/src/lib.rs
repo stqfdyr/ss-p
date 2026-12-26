@@ -623,6 +623,11 @@ mod tests {
             let _ = peer.read(&mut block);
             unacknowledged(&stream).unwrap() == 0
         }));
+        // With some left when the connection goes.
+        while stream.write(&block).is_ok() {}
+        set_linger_zero(&peer).unwrap();
+        drop(peer);
+        assert!(eventually(|| unacknowledged(&stream).is_err()));
     }
 
     /// Whether `done` holds within some seconds.
