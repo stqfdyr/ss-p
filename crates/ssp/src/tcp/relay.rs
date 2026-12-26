@@ -434,8 +434,8 @@ impl ReadAhead {
 }
 
 /// Connects to the target: an address as it is, a domain by Happy
-/// Eyeballs over the families `dns.strategy` allows. Each address is given up
-/// `tcp.connect_timeout` after its first attempt.
+/// Eyeballs over the families `dns.strategy` allows. Each attempt is bounded by
+/// `tcp.connect_timeout`.
 async fn connect(shared: &Rc<Relay>, live: &Live, target: &Target) -> io::Result<TcpStream> {
     let limit = live.config.tcp.connect_timeout.get();
     match target {

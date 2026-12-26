@@ -6,10 +6,9 @@
 //! alternate families and start every `fallback_delay`, or sooner when one
 //! fails, but at least [`MIN_ATTEMPT_DELAY`] apart; the first connection wins
 //! and the rest are dropped. One that cannot even send a SYN, for want of a
-//! route perhaps, does not count: the next starts at once. When no connection is
-//! made, the error is that of the last attempt to fail after its SYN, or else of
-//! the first to send none, or, with no address to attempt, the lookups' more
-//! telling one.
+//! route perhaps, does not count: the next address follows at once. When no
+//! connection is made, the error is that of the last attempt to fail, or, with
+//! no address to attempt, the lookups' more telling one.
 //!
 //! Once every address in hand has had a first attempt, each one still waiting
 //! gets a second, oldest first, each `fallback_delay` after the attempt
@@ -184,9 +183,9 @@ where
                     schedule.sent(attempt, at);
                     open.spawn_local(async move { (attempt, connecting.await) });
                 }
-                (_, Err(e), _) => {
-                    schedule.not_sent();
-                    connect_error.get_or_insert(e);
+                (attempt, Err(e), at) => {
+                    schedule.not_sent(attempt, at);
+                    connect_error = Some(e);
                 }
             },
             Some(joined) = open.join_next() => match finished(joined) {
@@ -235,9 +234,12 @@ struct Schedule {
     /// `None` when that does not hold it back.
     next_at: Option<Instant>,
     /// Addresses to attempt a second time, oldest first: their first attempt
-    /// is still open. The next is due a fallback delay after the last SYN of
-    /// either kind; a failure, which hurries first attempts, does not hurry it.
+    /// is still open.
     retries: VecDeque<SocketAddr>,
+    /// When the next second attempt is due: a fallback delay after the last SYN
+    /// of either kind, or second attempt that sent none. A failure, which
+    /// hurries first attempts, does not hurry these.
+    retry_at: Option<Instant>,
     /// Addresses whose first attempt is open. The rest have failed, or had none.
     open: Vec<SocketAddr>,
 }
@@ -272,6 +274,7 @@ impl Schedule {
             sent_at: None,
             next_at: None,
             retries: VecDeque::new(),
+            retry_at: None,
             open: Vec::new(),
         }
     }
@@ -298,16 +301,22 @@ impl Schedule {
     fn sent(&mut self, attempt: Attempt, at: Instant) {
         self.beginning = false;
         self.sent_at = Some(at);
+        self.retry_at = Some(at + self.fallback_delay);
         if !attempt.second {
-            self.next_at = Some(at + self.fallback_delay);
+            self.next_at = self.retry_at;
             self.open.push(attempt.addr);
             self.retries.push_back(attempt.addr);
         }
     }
 
-    /// The attempt just started failed without sending anything.
-    fn not_sent(&mut self) {
+    /// The attempt just started, `attempt`, failed then, without sending
+    /// anything.
+    fn not_sent(&mut self, attempt: Attempt, at: Instant) {
         self.beginning = false;
+        // Whatever is wrong may pass before the next address is up for its own.
+        if attempt.second {
+            self.retry_at = Some(at + self.fallback_delay);
+        }
     }
 
     /// An attempt failed after its SYN.
@@ -342,8 +351,7 @@ impl Schedule {
                 return self.start(addr, false);
             }
         }
-        let retry_at = self.sent_at.map(|at| at + self.fallback_delay);
-        if due(retry_at)
+        if due(self.retry_at)
             && let Some(addr) = self.retries.pop_front()
         {
             return self.start(addr, true);
@@ -351,7 +359,7 @@ impl Schedule {
         if self.open.is_empty() && self.looking == [false; 2] {
             return Step::GiveUp(self.lookup_error());
         }
-        Step::Wait(retry_at.filter(|_| !self.retries.is_empty()))
+        Step::Wait(self.retry_at.filter(|_| !self.retries.is_empty()))
     }
 
     /// The next address without an attempt, the families taking turns.
@@ -795,24 +803,23 @@ mod tests {
     }
 
     #[test]
-    fn an_attempt_that_sent_nothing_hides_no_other_error() {
-        // IPv6 has no route, IPv4 refuses: before or after the last of IPv6.
-        for v6_addrs in [vec![v6(1)], vec![v6(1), v6(2)]] {
-            let (won, _) = local(run(
-                (0, Ok(v6_addrs)),
-                (0, Ok(vec![v4(1)])),
-                |ip| if ip == v4(1) { 5 } else { 0 },
-                |_| false,
-            ));
-            assert_eq!(won.unwrap_err().to_string(), "refused");
-        }
-        let (won, _) = local(run(
+    fn a_second_attempt_that_sends_nothing_holds_back_the_next() {
+        // Every first SYN is lost, and at 200 ms, when v6(1) is up again, there
+        // is no route for a moment.
+        let (won, order, took) = timed(
+            100,
             (0, Ok(vec![v6(1)])),
-            (0, Err(LookupError::NotFound)),
-            |_| 0,
-            |_| false,
-        ));
-        assert_eq!(won.unwrap_err().kind(), io::ErrorKind::NetworkUnreachable);
+            (0, Ok(vec![v4(1)])),
+            |ip, before| match before {
+                0 => 1000,
+                _ if ip == v6(1) => 0,
+                _ => 5,
+            },
+            |_| true,
+        );
+        assert_eq!(won.unwrap(), v4(1));
+        assert_eq!(order, [v6(1), v4(1), v6(1), v4(1)]);
+        assert_eq!(took, Duration::from_millis(305));
     }
 
     #[test]

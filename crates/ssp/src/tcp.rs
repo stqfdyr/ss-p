@@ -559,28 +559,18 @@ mod tests {
         });
     }
 
-    /// Only for want of a descriptor does anyone make way for an attempt, and is
-    /// there another.
+    /// Only for want of a descriptor does anyone make way for an attempt.
     #[test]
-    fn a_refused_connection_evicts_nobody() {
+    fn an_attempt_without_a_route_evicts_nobody() {
         run(async || {
             let (relay, addrs) = serve_on(1, 40).await;
             let _quiet = TcpStream::connect(addrs[0]).await.unwrap();
             accepted(&relay, 1).await;
-            let closed = {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                listener.local_addr().unwrap()
-            };
-            let attempt = async {
-                let limit = Duration::from_secs(5);
-                relay::attempt(Rc::clone(&relay), closed, limit)
-                    .await?
-                    .await
-            };
-            // Would let a second attempt through.
-            let open = async { std::net::TcpListener::bind(closed).unwrap() };
-            let (attempted, _open) = tokio::join!(attempt, open);
-            assert!(attempted.is_err());
+            // connect(2) itself fails: TCP has no way to a broadcast address.
+            let nowhere = "255.255.255.255:9".parse().unwrap();
+            let limit = Duration::from_secs(5);
+            let attempt = relay::attempt(Rc::clone(&relay), nowhere, limit).await;
+            assert!(attempt.is_err());
             assert_eq!(relay.pending.len(), 1);
         });
     }
