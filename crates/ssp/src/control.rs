@@ -235,7 +235,7 @@ impl Control {
                 down: stats.bytes_down.get(),
             },
             salts: self.state.salts.borrow().len(),
-            dns: live.resolver.servers().to_vec(),
+            dns: live.resolver.servers(),
         }
     }
 

@@ -9,8 +9,8 @@ const PORT: u16 = 53;
 /// Name servers listed in resolv.conf text, in order, without duplicates
 /// (an IPv4-mapped address counts as its IPv4 address): those of the first
 /// [`MAXNS`] usable `nameserver` lines, duplicates counting, as in the C
-/// library. The keyword must start its line. `interface` finds the index of
-/// the interface a link-local server is on, by its name or number.
+/// library. `interface` finds the index of the interface a link-local server
+/// is on, by its name or number.
 #[must_use]
 pub fn nameservers(text: &str, interface: impl Fn(&str) -> Option<u32>) -> Nameservers<'_> {
     let mut out = Nameservers::default();
@@ -19,22 +19,26 @@ pub fn nameservers(text: &str, interface: impl Fn(&str) -> Option<u32>) -> Names
         if slots == MAXNS {
             break;
         }
-        let Some(value) = line
+        let entry = line.trim_ascii_start();
+        let Some(value) = entry
             .strip_prefix("nameserver")
             .filter(|rest| rest.starts_with([' ', '\t']))
             .and_then(|rest| rest.split_ascii_whitespace().next())
         else {
             continue;
         };
-        match parse(value, &interface) {
-            Some(Ok(server)) => {
+        let Some(server) = parse(value, &interface) else {
+            continue;
+        };
+        match server {
+            _ if entry.len() < line.len() => out.skipped.push((value, Unusable::Indented)),
+            Ok(server) => {
                 slots += 1;
-                if !out.servers.contains(&server) {
+                if out.servers.iter().all(|s| s.addr != server.addr) {
                     out.servers.push(server);
                 }
             }
-            Some(Err(why)) => out.skipped.push((value, why)),
-            None => {}
+            Err(why) => out.skipped.push((value, why)),
         }
     }
     out
@@ -45,36 +49,63 @@ pub fn nameservers(text: &str, interface: impl Fn(&str) -> Option<u32>) -> Names
 fn parse(
     value: &str,
     interface: impl Fn(&str) -> Option<u32>,
-) -> Option<Result<SocketAddr, Unusable>> {
+) -> Option<Result<Nameserver, Unusable>> {
     let (ip, scope) = match value.split_once('%') {
         Some((ip, scope)) => (ip.parse::<Ipv6Addr>().map(IpAddr::V6), Some(scope)),
         None => (value.parse(), None),
     };
     Some(match ip.ok()?.to_canonical() {
         ip if ip.is_multicast() || ip == Ipv4Addr::BROADCAST => Err(Unusable::NotOneHost),
-        IpAddr::V6(ip) if ip.is_unicast_link_local() => scope
-            .and_then(interface)
-            .map(|index| SocketAddrV6::new(ip, PORT, 0, index).into())
-            .ok_or(Unusable::NoInterface),
+        IpAddr::V6(ip) if ip.is_unicast_link_local() => match scope {
+            None => Err(Unusable::Unscoped),
+            Some(name) => interface(name)
+                .map(|index| Nameserver {
+                    addr: SocketAddrV6::new(ip, PORT, 0, index).into(),
+                    interface: Some(name.into()),
+                })
+                .ok_or(Unusable::NoInterface),
+        },
         // Elsewhere a scope says nothing.
-        ip => Ok(SocketAddr::new(ip, PORT)),
+        ip => Ok(SocketAddr::new(ip, PORT).into()),
     })
 }
 
 /// What [`nameservers`] found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Nameservers<'a> {
-    pub servers: Vec<SocketAddr>,
-    /// Servers that can never answer. Each line is skipped and takes no slot:
-    /// the C library would spend a slot on it, and the next line stands in.
+    pub servers: Vec<Nameserver>,
+    /// Servers passed over, and why. None takes a slot: the C library would
+    /// spend one on a server that cannot answer; here the next line stands in.
     pub skipped: Vec<(&'a str, Unusable)>,
 }
 
-/// Why a listed server can never answer.
+/// A server to ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nameserver {
+    pub addr: SocketAddr,
+    /// The interface a link-local `addr` is on, as the file has it. Its index,
+    /// which `addr` holds, changes when the interface is made anew.
+    pub interface: Option<Box<str>>,
+}
+
+impl From<SocketAddr> for Nameserver {
+    fn from(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            interface: None,
+        }
+    }
+}
+
+/// Why a listed server is not asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Unusable {
-    /// Its interface is not named, or not there.
+    /// The C library passes over the line too.
+    #[error("the line is indented")]
+    Indented,
     #[error("a link-local server needs the interface it is on, as in fe80::1%eth0")]
+    Unscoped,
+    #[error("there is no such interface")]
     NoInterface,
     /// Multicast or broadcast: an answer would come from another address.
     #[error("not one host's address")]
@@ -97,7 +128,7 @@ mod tests {
         found(text)
             .servers
             .iter()
-            .map(ToString::to_string)
+            .map(|server| server.addr.to_string())
             .collect()
     }
 
@@ -114,6 +145,12 @@ mod tests {
             servers(text),
             ["[fe80::1%2]:53", "[fe80::1%3]:53", "[2001:db8::3]:53"]
         );
+        let interfaces: Vec<_> = found(text)
+            .servers
+            .into_iter()
+            .map(|server| server.interface)
+            .collect();
+        assert_eq!(interfaces, [Some("eth0".into()), Some("3".into()), None]);
     }
 
     #[test]
@@ -123,7 +160,7 @@ mod tests {
         assert_eq!(
             found(text).skipped,
             [
-                ("fe80::1", Unusable::NoInterface),
+                ("fe80::1", Unusable::Unscoped),
                 ("fe80::2%gone0", Unusable::NoInterface),
                 ("fe80::3%", Unusable::NoInterface),
                 ("224.0.0.251", Unusable::NotOneHost),
@@ -150,5 +187,6 @@ mod tests {
     fn parses_nameserver_lines() {
         let text = "# generated\nsearch example\nnameserver 127.0.0.53\n nameserver 9.9.9.8\n;nameserver 9.9.9.9\nnameserver 127.0.0.53\nnameserver\nnameservers 9.9.9.7\nnameserver\t::1 \noptions edns0\n";
         assert_eq!(servers(text), ["127.0.0.53:53", "[::1]:53"]);
+        assert_eq!(found(text).skipped, [("9.9.9.8", Unusable::Indented)]);
     }
 }

@@ -370,6 +370,10 @@ pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
 /// The index of an interface that is there, given by its name or its index.
 #[must_use]
 pub fn interface_index(name: &str) -> Option<u32> {
+    // musl cuts a longer name short, and may find another interface by it.
+    if name.len() >= libc::IF_NAMESIZE {
+        return None;
+    }
     let c_name = CString::new(name).ok()?;
     // SAFETY: `c_name` is NUL-terminated and outlives the call, which only
     // reads it.

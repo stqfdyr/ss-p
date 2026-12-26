@@ -5,6 +5,7 @@ use std::{
     future::Future, io, net::SocketAddr, path::PathBuf, pin::pin, rc::Rc, sync::Arc, time::Duration,
 };
 
+use ssp_dns::Nameserver;
 use tokio::{
     net::{TcpListener, UdpSocket, UnixListener},
     task::JoinHandle,
@@ -452,7 +453,7 @@ impl Running {
         logging::apply(&config.log);
 
         let old = self.state.live();
-        let resolver = if old.config.dns == config.dns && *old.resolver.servers() == *servers {
+        let resolver = if old.config.dns == config.dns && old.resolver.asks(&servers) {
             Rc::clone(&old.resolver)
         } else {
             Rc::new(Resolver::new(&config.dns, servers))
@@ -519,7 +520,7 @@ impl Running {
 /// What a reload needs, gathered before anything changes.
 struct Prepared {
     config: Config,
-    servers: Vec<SocketAddr>,
+    servers: Vec<Nameserver>,
     /// Listeners for new addresses.
     tcp: Vec<(SocketAddr, Rc<TcpListener>)>,
     udp: Vec<(SocketAddr, Rc<UdpSocket>)>,

@@ -29,13 +29,14 @@ const TYPE_OPT: u16 = 41;
 const NOERROR: u16 = 0;
 const FORMERR: u16 = 1;
 const NXDOMAIN: u16 = 3;
+const NOTIMP: u16 = 4;
 const MAX_CNAME_HOPS: usize = 16;
 /// Pointers followed in one name: one before each label it has room for.
 const MAX_POINTERS: usize = MAX_WIRE_NAME / 2;
 /// Labels and pointers read in one message for the names compared. An answer
-/// of 4000 addresses, as many as fit, behind eight aliases stays within it;
-/// long names read again for alias after alias could take tens of
-/// milliseconds without it.
+/// of 4000 addresses, as many as fit, behind eight aliases stays within it when
+/// their name has up to five labels; long names read again for alias after
+/// alias could take tens of milliseconds without it.
 const MAX_NAME_STEPS: usize = 1 << 18;
 const FLAG_TC: u16 = 0x0200;
 
@@ -86,11 +87,13 @@ pub enum ResponseError {
 }
 
 impl ResponseError {
-    /// Whether this is how a server without EDNS answers (RFC 6891 section 7),
-    /// which may answer the query [`without_edns`].
+    /// Whether this is how a server without EDNS answers (RFC 6891 section 7;
+    /// NOTIMP is from RFC 2671 5.3), which may answer the query
+    /// [`without_edns`]. RFC 2671 has SERVFAIL too, but that is mostly a name
+    /// whose own servers fail.
     #[must_use]
     pub fn refuses_edns(self) -> bool {
-        self == Self::Rcode(FORMERR)
+        matches!(self, Self::Rcode(FORMERR | NOTIMP))
     }
 }
 
@@ -159,9 +162,11 @@ pub fn parse_response(
     }
     let count = |i: usize| u16::from_be_bytes([header[i], header[i + 1]]);
     let (qd, an, ns, ar) = (count(4), count(6), count(8), count(10));
-    if qd == 0 && flags & 0x000F == FORMERR {
-        // From a server that did not make out the question.
-        return Err(ResponseError::Rcode(FORMERR));
+    // A server without EDNS may send back the header alone, or the counts of
+    // the query with no record behind them.
+    let rcode = ResponseError::Rcode(flags & 0x000F);
+    if rcode.refuses_edns() && (qd == 0 || msg.len() == HEADER_LEN) {
+        return Err(rcode);
     }
     if qd != 1 {
         return Err(ResponseError::Mismatch);
@@ -172,6 +177,9 @@ pub fn parse_response(
         name_steps: 0,
     };
     let name = r.question(name, family)?;
+    if rcode.refuses_edns() {
+        return Err(rcode);
+    }
     if flags & FLAG_TC != 0 {
         return Err(ResponseError::Truncated);
     }
@@ -548,8 +556,9 @@ mod tests {
     }
 
     #[test]
-    fn only_formerr_refuses_edns() {
+    fn formerr_and_notimp_refuse_edns() {
         assert!(ResponseError::Rcode(1).refuses_edns());
+        assert!(ResponseError::Rcode(4).refuses_edns());
         for other in [
             ResponseError::Rcode(2),
             ResponseError::Rcode(5),
@@ -558,6 +567,37 @@ mod tests {
         ] {
             assert!(!other.refuses_edns(), "{other}");
         }
+    }
+
+    /// The header alone or with the question, its counts cleared or left as in
+    /// the query, which announces an OPT record.
+    #[test]
+    fn a_refusal_needs_no_more_than_its_header() {
+        for rcode in [1, 4] {
+            let mut msg = response(7, "a.test", Family::V4, 0x8180 | rcode, &[], &[]);
+            msg[11] = 1;
+            let refused = Err(ResponseError::Rcode(rcode));
+            assert_eq!(parse_response(&msg, 7, "a.test", Family::V4), refused);
+            assert_eq!(
+                parse_response(&msg, 7, "b.test", Family::V4),
+                Err(ResponseError::Mismatch)
+            );
+            msg.truncate(HEADER_LEN);
+            assert_eq!(parse_response(&msg, 7, "a.test", Family::V4), refused);
+            msg[5] = 0;
+            assert_eq!(parse_response(&msg, 7, "a.test", Family::V4), refused);
+            assert_eq!(
+                parse_response(&msg, 8, "a.test", Family::V4),
+                Err(ResponseError::Mismatch)
+            );
+        }
+        // Any other error keeps to its question.
+        let mut msg = response(7, "a.test", Family::V4, 0x8182, &[], &[]);
+        msg.truncate(HEADER_LEN);
+        assert_eq!(
+            parse_response(&msg, 7, "a.test", Family::V4),
+            Err(ResponseError::Malformed)
+        );
     }
 
     /// Pointer to the question name.
