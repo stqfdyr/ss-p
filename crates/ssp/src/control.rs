@@ -185,12 +185,9 @@ impl Control {
             }),
             Request::Close { ids } => encode(&self.close(ids)),
             Request::DnsLookup { name, family } => encode(&self.dns_lookup(name, family).await),
-            Request::DnsFlush => {
-                self.state.conns.forget_failures();
-                encode(&DnsFlushed {
-                    entries: self.state.live().resolver.flush(),
-                })
-            }
+            Request::DnsFlush => encode(&DnsFlushed {
+                entries: self.state.live().resolver.flush(),
+            }),
             Request::LogLevel { level } => {
                 if let Some(level) = level {
                     self.override_log_level(level);

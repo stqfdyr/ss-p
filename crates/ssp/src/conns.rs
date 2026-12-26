@@ -17,8 +17,6 @@ pub(crate) trait Conn {
     /// How `ssp conns` shows it, listed under `id`.
     fn info(&self, id: u64, now: Instant) -> ConnInfo;
     fn close(&self);
-    /// UDP: looks up again the names that did not resolve.
-    fn forget_failures(&self) {}
     /// TCP: the congestion control algorithm of the client connection.
     fn congestion(&self) -> Option<Congestion> {
         None
@@ -57,13 +55,6 @@ impl Registry {
             .iter()
             .map(|(id, conn)| conn.info(*id, now))
             .collect()
-    }
-
-    /// Has every session look up again the names that did not resolve.
-    pub(crate) fn forget_failures(&self) {
-        for (_, conn) in self.open() {
-            conn.forget_failures();
-        }
     }
 
     /// Listed connections by congestion control algorithm; those without

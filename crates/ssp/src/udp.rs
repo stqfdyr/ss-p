@@ -15,8 +15,8 @@
 //! A destination is routed when a session first sends to it: an address on
 //! the spot, a domain once looked up. Until then later datagrams to it wait
 //! in a short queue, and go out in order. The session remembers the outcome,
-//! a domain's failure, or its address without a route, only for a while
-//! (`RETRY_AFTER`, `ABSENT_FOR`).
+//! but a domain's failure, or its address without a route, only for
+//! `RETRY_AFTER`.
 
 mod route;
 
@@ -45,8 +45,8 @@ use tokio::{
 use tracing::debug;
 
 use self::route::{
-    Cached, MEMO_TARGETS, Memo, Passed, Pending, Route, fits, has_failed, recall, remember,
-    route_cached, route_domain, route_ip, route_soon,
+    Cached, MEMO_TARGETS, Memo, Passed, Pending, Route, fails_as_before, fits, has_failed, recall,
+    remember, route_cached, route_domain, route_ip, route_soon,
 };
 use crate::{
     conns::{Conn, Registration},
@@ -406,8 +406,7 @@ impl Session {
             relay.state.stats.udp_unreached.add(why.into());
         }
         let mut memos = self.memo.borrow_mut();
-        let negative_ttl = relay.state.live().config.dns.negative_ttl.get();
-        let new = Memo::new(target, routed, negative_ttl);
+        let new = Memo::new(target, routed);
         let (memo, taken) = remember(&mut memos, new, Instant::now());
         let route = memo.route.filter(|_| routed.is_ok());
         access!(
@@ -556,13 +555,6 @@ impl Conn for Session {
             down: self.down.get(),
             session: Some(format!("{:016x}", self.client_id)),
             congestion: None,
-        }
-    }
-
-    fn forget_failures(&self) {
-        let now = Instant::now();
-        for memo in self.memo.borrow_mut().iter_mut() {
-            memo.expire(now);
         }
     }
 
@@ -742,7 +734,15 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
         session.settled(relay, target, routed, [payload]);
     };
     let in_hand = match route_cached(&relay.state.live(), host, port, relay.dual_stack) {
-        Some(Cached::Known(routed)) => return settled(&routed),
+        Some(Cached::Known(routed)) => {
+            let mut memo = session.memo.borrow_mut();
+            // Said and counted before: the cache holds it for longer.
+            if !fails_as_before(&mut memo, host, port, &routed, Instant::now()) {
+                drop(memo);
+                settled(&routed);
+            }
+            return;
+        }
         Some(Cached::InHand(route)) => Some(route),
         None => None,
     };
@@ -770,7 +770,7 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
         Rc::clone(&pending),
     ));
     // Polled once in place: one whose query failed or went unanswered a moment
-    // ago is settled now and needs no room.
+    // ago is settled now and takes no place.
     if settle
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
@@ -830,9 +830,17 @@ async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) 
         .pending
         .borrow_mut()
         .retain(|p| !Rc::ptr_eq(p, &pending));
-    let target = Target::Domain(host.clone(), port);
     let queue = pending.queue.borrow();
     let waited = queue.packets.iter().map(|p| &**p);
+    if pending.in_hand && routed.as_ref().is_err_and(Passed::unanswered) {
+        // The address in hand is gone and the other family unanswered: a name
+        // to wait for like others, if there is a place.
+        for payload in waited {
+            look_up(&relay, &session, host, port, payload);
+        }
+        return;
+    }
+    let target = Target::Domain(host.clone(), port);
     session.settled(&relay, target, &routed, waited);
 }
 

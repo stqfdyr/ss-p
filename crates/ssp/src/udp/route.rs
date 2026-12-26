@@ -34,16 +34,13 @@ const MAX_QUEUED_BYTES: usize = 16 * 1024;
 /// otherwise route every packet anew, a cache lookup for a domain; a longer
 /// list makes each miss scan further.
 pub(super) const MEMO_TARGETS: usize = 8;
-/// How long a failure that may pass is remembered, and a domain's address may
-/// go without a route. Forgotten at once, every datagram to a name that keeps
-/// failing would go through a lookup again, or take back its place among
+/// How long a domain's failure is remembered, and its address may go without a
+/// route. Forgotten at once, every datagram to a name that keeps failing would
+/// go through a lookup again, or take back its place among
 /// `MAX_PENDING_ROUTES` as soon as it left it; remembered for long, the name
-/// would stay unreachable after DNS or the network has recovered.
+/// would stay unreachable after DNS or the network has recovered. That a name
+/// has no address is for the resolver to remember for longer.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
-/// How long a domain without a usable address is remembered as such at most: it
-/// may be given one while a session keeps sending to it. Less if the resolver
-/// is to ask again sooner, by `dns.negative_ttl`.
-const ABSENT_FOR: Duration = Duration::from_secs(30);
 /// Datagram bytes held across all sessions for routes that wait, first
 /// packets included. Beyond it such destinations and later datagrams are
 /// dropped, so a client cycling destinations while DNS stalls cannot grow
@@ -110,9 +107,9 @@ pub(super) async fn route_domain(
 
 /// The same for a domain with an address in hand, waiting only a moment for a
 /// newer one or for a family preferred to its own: a server that is down would
-/// hold up a name without IPv6 for as long as a lookup may take. If that
-/// address is the name's no more, an unanswered family counts as failed for
-/// now: waiting on would take one of the `MAX_PENDING_ROUTES`.
+/// hold up a name without IPv6 for as long as a lookup may take. It fails once
+/// that address is the name's no more; a family left `unanswered` then may
+/// still have one.
 pub(super) async fn route_soon(
     live: &Live,
     host: &str,
@@ -159,7 +156,11 @@ pub(super) fn route_cached(live: &Live, host: &str, port: u16, dual_stack: bool)
     let mut known = true;
     for family in udp_families(live.config.dns.strategy, dual_stack) {
         let held = live.resolver.lookup_now(host, family);
-        known &= matches!(held, Lookup::Fresh(_));
+        match &held {
+            Lookup::Fresh(addrs) if addrs.is_empty() => passed.lookup_failed(LookupError::NotFound),
+            Lookup::Fresh(_) => {}
+            Lookup::Stale(_) | Lookup::Miss => known = false,
+        }
         if let Lookup::Fresh(addrs) | Lookup::Stale(addrs) = held
             && let Some(route) = first_usable(live, &addrs, port, &mut passed)
         {
@@ -256,10 +257,9 @@ impl Passed {
         self.lookup == Some(LookupError::NoSocket)
     }
 
-    /// Whether a family went unanswered for now or an address had no route,
-    /// whatever else was passed over: either may yet be usable.
-    fn transient(&self) -> bool {
-        self.unroutable || self.lookup.is_some_and(LookupError::is_transient)
+    /// Whether a family went unanswered for now, whatever else was passed over.
+    pub(super) fn unanswered(&self) -> bool {
+        self.lookup.is_some_and(LookupError::is_transient)
     }
 }
 
@@ -273,36 +273,20 @@ pub(super) struct Memo {
     /// address is given up if it still has no route. `None`: not while the
     /// session remembers it.
     until: Option<Instant>,
-    /// Whether the last lookup found nothing to send to; `route` may still
-    /// hold the address found before.
-    failed: bool,
+    /// Why the last lookup found nothing to send to, if it did not; `route` may
+    /// still hold the address found before.
+    failure: Option<Unreachable>,
 }
 
 impl Memo {
-    /// `negative_ttl` is the resolver's.
-    pub(super) fn new(
-        target: Target,
-        routed: &Result<Route, Passed>,
-        negative_ttl: Duration,
-    ) -> Self {
+    pub(super) fn new(target: Target, routed: &Result<Route, Passed>) -> Self {
         // An address stays what it is; only what a domain has changes.
-        let hold = match (&target, routed) {
-            (Target::Ip(_), _) | (_, Ok(_)) => None,
-            (Target::Domain(..), Err(passed)) if passed.transient() => Some(RETRY_AFTER),
-            (Target::Domain(..), Err(_)) => Some(negative_ttl.clamp(RETRY_AFTER, ABSENT_FOR)),
-        };
+        let passes = matches!(target, Target::Domain(..)) && routed.is_err();
         Self {
             target,
             route: routed.as_ref().ok().copied(),
-            until: hold.map(|hold| Instant::now() + hold),
-            failed: routed.is_err(),
-        }
-    }
-
-    /// Lets a failed lookup hold no longer than `now`.
-    pub(super) fn expire(&mut self, now: Instant) {
-        if self.failed {
-            self.until = self.until.map(|until| until.min(now));
+            until: passes.then(|| Instant::now() + RETRY_AFTER),
+            failure: routed.as_ref().err().map(Passed::why),
         }
     }
 
@@ -321,7 +305,7 @@ impl Memo {
             }
             _ => {
                 self.until = None;
-                self.failed = false;
+                self.failure = None;
                 false
             }
         }
@@ -355,7 +339,30 @@ pub(super) fn recall<'a>(
 /// Whether `host` was looked up before, the last time in vain.
 pub(super) fn has_failed(memo: &[Memo], host: &str, port: u16) -> bool {
     let target = Address::Domain(host, port);
-    memo.iter().any(|m| m.failed && is_for(&m.target, &target))
+    memo.iter()
+        .any(|m| m.failure.is_some() && is_for(&m.target, &target))
+}
+
+/// Whether `routed` is the failure already remembered for `host`, which holds
+/// anew from `now` then.
+pub(super) fn fails_as_before(
+    memo: &mut [Memo],
+    host: &str,
+    port: u16,
+    routed: &Result<Route, Passed>,
+    now: Instant,
+) -> bool {
+    let target = Address::Domain(host, port);
+    let Err(passed) = routed else {
+        return false;
+    };
+    let same = |m: &Memo| m.failure == Some(passed.why()) && is_for(&m.target, &target);
+    let Some(at) = memo.iter().position(same) else {
+        return false;
+    };
+    memo[at].until = Some(now + RETRY_AFTER);
+    memo[..=at].rotate_right(1);
+    true
 }
 
 /// Puts `new` first in place of an older outcome for its target; returns the
@@ -368,10 +375,10 @@ pub(super) fn remember(memo: &mut Vec<Memo>, new: Memo, now: Instant) -> (&Memo,
     if let Some(at) = memo.iter().position(|m| m.target == new.target) {
         let old = &mut memo[at];
         let given_up = old.until.is_some_and(|until| until <= now);
-        if old.route.is_some() && (new.failed || !given_up) {
+        if old.route.is_some() && (new.failure.is_some() || !given_up) {
             if given_up {
                 old.until = new.until;
-                old.failed = true;
+                old.failure = new.failure;
             }
             return (&memo[at], None);
         }
@@ -520,19 +527,16 @@ mod tests {
             for errors in [[e, NotFound], [NotFound, e]] {
                 let mut passed = passed(&errors);
                 assert_eq!(passed.why(), Unreachable::Lookup(e));
-                assert!(passed.transient());
+                assert!(passed.unanswered());
                 // The other family's address was private: that is the reason
                 // to give, and still not the last word.
                 passed.forbidden = true;
                 assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Forbidden));
-                assert!(passed.transient());
+                assert!(passed.unanswered());
             }
         }
-        assert!(!passed(&[NotFound, NotFound]).transient());
-        assert!(!passed(&[]).transient());
-        let mut unroutable = passed(&[NotFound]);
-        unroutable.unroutable = true;
-        assert!(unroutable.transient());
+        assert!(!passed(&[NotFound, NotFound]).unanswered());
+        assert!(!passed(&[]).unanswered());
     }
 
     /// `extra` configured, and no DNS server to ask.
@@ -553,16 +557,16 @@ mod tests {
         let why = |live: &Live, addr: &str, dual_stack| {
             route_ip(live, addr.parse().unwrap(), dual_stack)
                 .map(|route| route.addr.to_string())
-                .map_err(|passed| (passed.why(), passed.transient()))
+                .map_err(|passed| passed.why())
         };
         let forbidden = Unreachable::Lookup(LookupError::Forbidden);
         let guarded = live("");
         assert_eq!(why(&guarded, "8.8.8.8:9", false).unwrap(), "8.8.8.8:9");
-        assert_eq!(why(&guarded, "10.0.0.1:9", true), Err((forbidden, false)));
-        assert_eq!(why(&guarded, "[fd00::1]:9", true), Err((forbidden, false)));
+        assert_eq!(why(&guarded, "10.0.0.1:9", true), Err(forbidden));
+        assert_eq!(why(&guarded, "[fd00::1]:9", true), Err(forbidden));
         assert_eq!(
             why(&guarded, "[fd00::1]:9", false),
-            Err((Unreachable::NoAddress, false))
+            Err(Unreachable::NoAddress)
         );
         let open = live(OPEN);
         assert_eq!(why(&open, "10.0.0.1:9", true).unwrap(), "10.0.0.1:9");
@@ -578,14 +582,14 @@ mod tests {
                 .unwrap()
                 .block_on(route_domain(live, host, 9, true))
                 .map(|route| route.addr.to_string())
-                .map_err(|passed| (passed.why(), passed.transient()))
+                .map_err(|passed| passed.why())
         };
         let forbidden = Unreachable::Lookup(LookupError::Forbidden);
-        assert_eq!(why(&live(""), "127.0.0.1"), Err((forbidden, false)));
+        assert_eq!(why(&live(""), "127.0.0.1"), Err(forbidden));
         assert_eq!(why(&live(OPEN), "127.0.0.1").unwrap(), "127.0.0.1:9");
         if host_is_dual_stack() {
             // Link-local without its interface: refused on every host.
-            let no_route = Err((Unreachable::NoRoute, true));
+            let no_route = Err(Unreachable::NoRoute);
             assert_eq!(why(&live(OPEN), "fe80::1"), no_route);
         }
     }
@@ -703,7 +707,7 @@ mod tests {
             target,
             route,
             until: None,
-            failed: route.is_none(),
+            failure: route.is_none().then_some(Unreachable::NoRoute),
         };
         let outcome = |port, route| of(ip(port), route);
         let now = Instant::now();
@@ -756,7 +760,7 @@ mod tests {
             target: Target::Domain("example.com".into(), 53),
             route: None,
             until: Some(until),
-            failed: true,
+            failure: Some(Unreachable::NoRoute),
         }];
         let name = Address::Domain("example.com", 53);
         assert!(recall(&mut memo, &name, until - Duration::from_millis(1)).is_some());
@@ -767,34 +771,34 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_can_be_made_to_end_early() {
+    fn the_same_failure_again_only_holds_for_longer() {
         let now = Instant::now();
-        let later = now + ABSENT_FOR;
-        let outcome = |target, route, until| Memo {
-            target,
-            route,
-            until,
-            failed: true,
+        let later = now + RETRY_AFTER;
+        let memo = |port| Memo {
+            target: Target::Domain("example.com".into(), port),
+            route: None,
+            until: Some(now),
+            failure: Some(Unreachable::NoRoute),
         };
-        let name = || Target::Domain("example.com".into(), 53);
-        let mut memo = [outcome(name(), None, Some(later))];
-        memo[0].expire(now);
-        assert!(recall(&mut memo, &Address::Domain("example.com", 53), now).is_none());
-        assert!(has_failed(&memo, "example.com", 53));
-        // The address it kept is up for another lookup.
-        let mut kept = outcome(name(), Some(to("192.0.2.1:53")), Some(later));
-        assert!(!kept.is_given_up(lost(), now));
-        kept.expire(now);
-        assert!(kept.is_given_up(lost(), now));
-        // A refused address stays refused.
-        let mut ip = outcome(Target::Ip("10.0.0.1:53".parse().unwrap()), None, None);
-        ip.expire(now);
-        assert_eq!(ip.until, None);
-        // An address without a route for less than `RETRY_AFTER` has not failed.
-        let mut losing = outcome(name(), Some(to("192.0.2.1:53")), Some(later));
-        losing.failed = false;
-        losing.expire(now);
-        assert_eq!(losing.until, Some(later));
+        let mut memo = [memo(53), memo(54)];
+        let unroutable = || {
+            Err(Passed {
+                unroutable: true,
+                ..Passed::default()
+            })
+        };
+        let mut again =
+            |port, routed| fails_as_before(&mut memo, "example.com", port, &routed, now);
+        assert!(!again(54, Ok(to("192.0.2.1:54"))));
+        assert!(!again(54, Err(Passed::default())));
+        assert!(!again(55, unroutable()));
+        assert!(again(54, unroutable()));
+        let until = memo.map(|m| (m.target, m.until));
+        assert_eq!(
+            until,
+            [(54, later), (53, now)]
+                .map(|(port, until)| (Target::Domain("example.com".into(), port), Some(until)))
+        );
     }
 
     fn lost() -> io::Result<()> {
@@ -816,9 +820,9 @@ mod tests {
             addr: "192.0.2.1:53".parse().unwrap(),
             timeout: RETRY_AFTER,
         };
-        let failed = |e| {
+        let absent = || {
             let mut passed = Passed::default();
-            passed.lookup_failed(e);
+            passed.lookup_failed(LookupError::NotFound);
             Err(passed)
         };
         let forbidden = || {
@@ -828,23 +832,15 @@ mod tests {
             })
         };
         let now = Instant::now();
-        let s = Duration::from_secs;
-        for (target, routed, negative_ttl, hold) in [
-            (name(), Ok(route), 30, None),
-            (name(), failed(LookupError::Timeout), 30, Some(1)),
-            (name(), failed(LookupError::NotFound), 30, Some(30)),
-            (name(), failed(LookupError::NotFound), 5, Some(5)),
-            (name(), failed(LookupError::NotFound), 0, Some(1)),
-            (name(), forbidden(), 3600, Some(30)),
-            (ip(), forbidden(), 30, None),
+        for (target, routed, until) in [
+            (name(), Ok(route), None),
+            (name(), absent(), Some(now + RETRY_AFTER)),
+            (name(), forbidden(), Some(now + RETRY_AFTER)),
+            (ip(), forbidden(), None),
         ] {
-            let memo = Memo::new(target, &routed, s(negative_ttl));
-            assert_eq!(
-                memo.until,
-                hold.map(|hold| now + s(hold)),
-                "{}",
-                memo.target
-            );
+            let memo = Memo::new(target, &routed);
+            assert_eq!(memo.until, until, "{}", memo.target);
+            assert_eq!(memo.failure, routed.err().map(|passed| passed.why()));
         }
     }
 
@@ -856,7 +852,7 @@ mod tests {
             target,
             route: Some(to("192.0.2.1:53")),
             until: None,
-            failed: false,
+            failure: None,
         };
         let mut memo = outcome(Target::Domain("example.com".into(), 53));
         assert!(!memo.is_given_up(lost(), now));
@@ -903,7 +899,7 @@ mod tests {
             target: Target::Domain("example.com".into(), 53),
             route,
             until,
-            failed: route.is_none(),
+            failure: route.is_none().then_some(Unreachable::NoRoute),
         };
         let name = Address::Domain("example.com", 53);
         let given_up = || {
@@ -939,7 +935,7 @@ mod tests {
             assert!(!memo[0].is_given_up(Ok(()), later));
             let (kept, taken) = remember(&mut memo, found, later);
             assert_eq!((kept.route, kept.until, taken), (first, None, None));
-            assert!(!kept.failed);
+            assert_eq!(kept.failure, None);
         }
         let mut memo = given_up();
         assert!(!memo[0].is_given_up(Ok(()), later));

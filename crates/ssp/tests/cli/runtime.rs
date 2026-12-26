@@ -847,11 +847,11 @@ fn unauthenticated_connections_make_way_where_the_count_is_wrong() {
     }
 }
 
-/// A session remembers that a name has no address it may send to, but not past a
-/// flush or a reload.
+/// Open sessions go by the cache: after a flush they look up again a name that
+/// had no address they may send to.
 #[test]
-fn a_flush_or_a_reload_has_sessions_look_names_up_again() {
-    let dir = scratch("sessions-forget");
+fn a_flush_has_sessions_look_names_up_again() {
+    let dir = scratch("flush-sessions");
     let file = dir.join("config.toml");
     let port = free_port();
     let config = config(port, "warn", "")
@@ -867,14 +867,13 @@ fn a_flush_or_a_reload_has_sessions_look_names_up_again() {
     let target = Address::Domain("a.test", 53);
     let client = open_udp_session_to(&target, port, 1);
     server.wait_until("the first lookup", || refused() == 1);
-    for (id, command) in [
-        (1, ["dns", "flush", "-c", path].as_slice()),
-        (2, &["reload", "-c", path]),
-    ] {
-        assert!(ssp(command).status.success());
+    assert!(ssp(&["dns", "flush", "-c", path]).status.success());
+    let mut id = 0;
+    server.wait_until("the second lookup", || {
+        id += 1;
         send_udp(&client, &target, port, 1, id);
-        server.wait_until("another lookup", || refused() == id + 1);
-    }
+        refused() == 2
+    });
     server.terminate();
 }
 
