@@ -181,13 +181,13 @@ pub fn parse_response(
         name_steps: 0,
     };
     let name = r.question(name, family)?;
+    if flags & FLAG_TC != 0 {
+        return Err(ResponseError::Truncated);
+    }
     if !matches!(rcode, NOERROR | NXDOMAIN) {
         // Nothing after the question matters, and what the counts of the query
         // announce may not be there.
         return Err(ResponseError::Rcode(rcode));
-    }
-    if flags & FLAG_TC != 0 {
-        return Err(ResponseError::Truncated);
     }
     let (addrs, ttl) = r.answers(an, name, family)?;
     let (negative, delegated) = r.authority(ns)?;
@@ -585,6 +585,11 @@ mod tests {
             assert_eq!(parse_response(&msg, 7, "a.test", Family::V4), refused);
             msg[11] = 1;
             assert_eq!(parse_response(&msg, 7, "a.test", Family::V4), refused);
+            msg[2] |= 0x02;
+            assert_eq!(
+                parse_response(&msg, 7, "a.test", Family::V4),
+                Err(ResponseError::Truncated)
+            );
             assert_eq!(
                 parse_response(&msg, 7, "b.test", Family::V4),
                 Err(ResponseError::Mismatch)

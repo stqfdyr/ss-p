@@ -8,6 +8,7 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
     os::fd::AsFd,
     rc::Rc,
     sync::Arc,
@@ -350,15 +351,15 @@ fn udp_socket(server: &Nameserver) -> io::Result<std::net::UdpSocket> {
 }
 
 /// Where `socket` reaches `server`, tied to its interface if that is named; a
-/// number no interface has for a name is an index.
+/// number it cannot be tied to as a name is an index.
 fn address(server: &Nameserver, socket: &impl AsFd) -> io::Result<SocketAddr> {
     let mut addr = server.addr;
     if let (Some(name), SocketAddr::V6(v6)) = (&server.interface, &mut addr)
         && let Err(e) = ssp_net::bind_to_interface(socket, name)
     {
         let digits = name.bytes().all(|b| b.is_ascii_digit());
-        let index = name.parse().ok().filter(|_| digits);
-        v6.set_scope_id(index.ok_or(e)?);
+        let index = name.parse::<NonZeroU32>().ok().filter(|_| digits);
+        v6.set_scope_id(index.ok_or(e)?.get());
     }
     Ok(addr)
 }
@@ -521,6 +522,9 @@ mod tests {
         FailsEdns,
         /// NOERROR without records.
         NoData,
+        /// Truncated over UDP; over TCP FORMERR to a query with an OPT record,
+        /// 192.0.2.7 to one without.
+        TcpNoEdns,
         /// Truncated over UDP; 192.0.2.7 over TCP.
         Truncated,
         /// 192.0.2.7 with trailing bytes to this length over UDP.
@@ -581,7 +585,7 @@ mod tests {
                     Mode::Fail => reply(&buf[..n], 0x8182, false),
                     Mode::Refuse => reply(&buf[..n], 0x8184, false),
                     Mode::NoData => reply(&buf[..n], 0x8180, false),
-                    Mode::Truncated => reply(&buf[..n], 0x8380, false),
+                    Mode::Truncated | Mode::TcpNoEdns => reply(&buf[..n], 0x8380, false),
                     _ => reply(&buf[..n], 0x8180, true),
                 };
                 if let Mode::Stray = mode {
@@ -604,7 +608,10 @@ mod tests {
                 stream.read_exact(&mut len).await.unwrap();
                 let mut query = vec![0u8; usize::from(u16::from_be_bytes(len))];
                 stream.read_exact(&mut query).await.unwrap();
-                let answer = reply(&query, 0x8180, true);
+                let answer = match mode {
+                    Mode::TcpNoEdns if query[11] == 1 => no_edns(&query, true),
+                    _ => reply(&query, 0x8180, true),
+                };
                 let mut framed = u16::try_from(answer.len()).unwrap().to_be_bytes().to_vec();
                 framed.extend_from_slice(&answer);
                 stream.write_all(&framed).await.unwrap();
@@ -697,6 +704,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_server_that_refuses_edns_over_tcp_is_asked_again_without() {
+        run(async || {
+            let (addr, udp, tcp) = server(Mode::TcpNoEdns).await;
+            let addrs = resolver(&[addr]).lookup("a.test", Family::V4).await;
+            assert_eq!(*addrs.unwrap(), [HIT]);
+            assert_eq!((udp.get(), tcp.get()), (2, 2));
+        });
+    }
+
     /// Not twice in each round: the first refusal holds for the lookup. The
     /// other server is still asked with EDNS: it would answer otherwise.
     #[test]
@@ -723,7 +740,7 @@ mod tests {
         // Tied by its name, the socket needs no index.
         assert_eq!(on("lo").as_deref(), Some("[fe80::1]:53"));
         assert_eq!(on("1").as_deref(), Some("[fe80::1%1]:53"));
-        for name in ["no-such", "+1", "4294967296", ""] {
+        for name in ["no-such", "0", "+1", "4294967296", ""] {
             assert_eq!(on(name), None, "{name:?}");
         }
     }

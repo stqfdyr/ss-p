@@ -12,7 +12,8 @@ const PORT: u16 = 53;
 /// Name servers listed in resolv.conf text, in order, without duplicates
 /// (an IPv4-mapped address counts as its IPv4 address): those of the first
 /// [`MAXNS`] usable `nameserver` lines, duplicates counting, as in the C
-/// library.
+/// library. An interface given by its name and by its index counts as two:
+/// which index a name has is not known here, and may change.
 #[must_use]
 pub fn nameservers(text: &str) -> Nameservers<'_> {
     let mut out = Nameservers::default();

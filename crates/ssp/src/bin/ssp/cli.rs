@@ -175,7 +175,7 @@ pub(crate) struct ProbeArgs {
     /// Name to look up
     #[arg(long, default_value = "example.com")]
     pub(crate) name: String,
-    /// Seconds to wait for each answer
+    /// Seconds each of TCP and UDP may take
     #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
     pub(crate) timeout: u64,
 }
