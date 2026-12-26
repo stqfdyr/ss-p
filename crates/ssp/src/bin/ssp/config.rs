@@ -60,16 +60,21 @@ pub(crate) fn load(path: &Path) -> Result<Config, Failure> {
 /// A configuration error; the hint only when the file itself is missing,
 /// not one it names.
 pub(crate) fn failure(config: &Path, e: &ConfigError) -> Failure {
+    Failure::failed(explained(config, e))
+}
+
+/// `e`, met with the configuration file `config`, and a hint if there is one.
+pub(crate) fn explained(config: &Path, e: &ConfigError) -> String {
     let hint = match e {
         ConfigError::Read { path, source } if *path == config.display().to_string() => hint(source),
         _ => "",
     };
-    Failure::failed(format!("{e}{hint}"))
+    format!("{e}{hint}")
 }
 
 /// A hint for a configuration file that cannot be read: the default path is
 /// often not the one meant.
-pub(crate) fn hint(e: &std::io::Error) -> &'static str {
+fn hint(e: &std::io::Error) -> &'static str {
     if e.kind() == std::io::ErrorKind::NotFound {
         " (the configuration file is -c, else $SSP_CONFIG, else /etc/ssp/config.toml)"
     } else {

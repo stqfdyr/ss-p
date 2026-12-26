@@ -2,25 +2,30 @@
 
 use std::{
     fmt::Write as _,
+    iter::repeat_n,
     net::{IpAddr, SocketAddr},
 };
 
 use base64::Engine as _;
-use ss2022::{Method, Psk};
+use ss2022::{Method, Psk, leaving_no_copies};
 use zeroize::Zeroizing;
 
 /// A PSK as it is shown: the first 32 bits of the SHA-256 of its text,
 /// enough to tell two keys apart and nothing more.
 #[must_use]
 pub fn psk(psk: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, psk.trim().as_bytes());
+    format!("<hidden sha256:{}>", hash(psk))
+}
+
+fn hash(psk: &str) -> String {
+    let digest =
+        leaving_no_copies(|| ring::digest::digest(&ring::digest::SHA256, psk.trim().as_bytes()));
     digest.as_ref()[..4]
         .iter()
-        .fold("<hidden sha256:".to_owned(), |mut text, b| {
+        .fold(String::new(), |mut text, b| {
             let _ = write!(text, "{b:02x}");
             text
         })
-        + ">"
 }
 
 /// `key` as [`psk`] shows its text.
@@ -59,12 +64,15 @@ pub fn may_hold_key(text: &str) -> bool {
         .iter()
         .any(|start| text.starts_with(start));
     let address = text.parse::<SocketAddr>().is_ok() || text.parse::<IpAddr>().is_ok();
-    let mixed = text.bytes().any(|b| b.is_ascii_lowercase())
-        && text.bytes().any(|b| b.is_ascii_uppercase());
     let padded = Method::ALL
         .into_iter()
         .any(|method| find(text, method).is_some());
-    padded || (mixed && text.len() >= SHORTEST && !path && !address)
+    padded || (is_mixed(text) && text.len() >= SHORTEST && !path && !address)
+}
+
+/// Whether `text` has both small letters and capitals.
+fn is_mixed(text: &str) -> bool {
+    text.bytes().any(|b| b.is_ascii_lowercase()) && text.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 /// `text`, a message that may repeat a PSK, with every one in it shown as by
@@ -80,42 +88,52 @@ pub fn within(text: &str) -> String {
     shown
 }
 
-/// Whether `text` is a PSK as generated, and nothing else.
+/// Whether `text` is a PSK, with its padding or without, and nothing else.
 pub(crate) fn is_key(text: &str) -> bool {
-    Method::ALL
-        .into_iter()
-        .any(|method| Psk::from_base64(method, text).is_ok())
+    Method::ALL.into_iter().any(|method| {
+        Psk::from_base64(method, text).is_ok() || find_unpadded(text, method) == Some(text)
+    })
 }
 
-/// `text` with as many asterisks for every PSK in it, as generated: to look for
-/// what is wrong with a configuration where no copy of a key is left behind.
+/// `text` with other letters and digits in whatever may be a PSK: to look for what
+/// is wrong with a configuration where no copy of a key is left behind. Nothing
+/// moves, what differs goes on differing, and the last eight are of the hash that
+/// [`psk`] shows.
 pub(crate) fn blanked(text: &str) -> Zeroizing<String> {
-    let mut blanked = Zeroizing::new(text.to_owned());
-    for (at, key) in Method::ALL.into_iter().flat_map(|m| keys(text, m)) {
-        // Not where a longer run ends in one: that may be a TOML escape.
-        let before = text.as_bytes()[..at].last();
-        if !before.is_some_and(|b| b.is_ascii_alphanumeric() || b"+/\\".contains(b)) {
-            blanked.replace_range(at..at + key.len(), &"*".repeat(key.len()));
+    let of_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '%');
+    let mut blanked = Zeroizing::new(String::with_capacity(text.len()));
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (run, after) = rest.split_at(rest.find(|c| !of_key(c)).unwrap_or(rest.len()));
+        // After a backslash it starts with an escape.
+        if run.len() >= SHORTEST && is_mixed(run) && !blanked.ends_with('\\') {
+            let padding = after.len() - after.trim_start_matches('=').len();
+            let hash = hash(&rest[..run.len() + padding]);
+            let count = run.bytes().filter(u8::is_ascii_alphanumeric).count();
+            let mut other = repeat_n('_', count.saturating_sub(hash.len())).chain(hash.chars());
+            blanked.extend(run.chars().map(|c| match c {
+                '+' | '/' | '%' => c,
+                _ => other.next().unwrap_or('_'),
+            }));
+        } else {
+            blanked.push_str(run);
         }
+        let (between, next) = after.split_at(after.find(of_key).unwrap_or(after.len()));
+        blanked.push_str(between);
+        rest = next;
     }
     blanked
 }
 
 /// The first PSK for `method` in `text`.
 fn find(text: &str, method: Method) -> Option<&str> {
-    keys(text, method).next().map(|(_, key)| key)
-}
-
-/// Every PSK for `method` in `text`, and where it starts.
-fn keys(text: &str, method: Method) -> impl Iterator<Item = (usize, &str)> {
     let len = method.key_len().div_ceil(3) * 4;
     text.as_bytes()
         .windows(len)
-        .enumerate()
         // Both key lengths need padding, which most text has none of.
-        .filter(|(_, window)| window.ends_with(b"="))
-        .filter_map(|(at, window)| Some((at, std::str::from_utf8(window).ok()?)))
-        .filter(move |(_, window)| Psk::from_base64(method, window).is_ok())
+        .filter(|window| window.ends_with(b"="))
+        .filter_map(|window| std::str::from_utf8(window).ok())
+        .find(|window| Psk::from_base64(method, window).is_ok())
 }
 
 /// The first PSK for `method` in `text` that lacks its padding, as a copy
@@ -127,7 +145,10 @@ fn find_unpadded(text: &str, method: Method) -> Option<&str> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/'))
         .filter(|run| run.len() == len && !run.starts_with('/'))
         .filter(|run| run.bytes().any(|b| b.is_ascii_uppercase()))
-        .find(|run| Psk::from_base64(method, &format!("{run}{padding}")).is_ok())
+        .find(|run| {
+            let padded = Zeroizing::new([run, padding.as_str()].concat());
+            Psk::from_base64(method, &padded).is_ok()
+        })
 }
 
 #[cfg(test)]
@@ -213,24 +234,37 @@ mod tests {
     #[test]
     fn a_blanked_text_has_no_key_and_everything_else_in_place() {
         for key in [PSK16, PSK32] {
-            let blank = "*".repeat(key.len());
-            for (before, after) in [
-                ("", ""),
-                ("psk = \"", "\"\n[tcp]\n"),
-                ("psk=", " # é"),
-                ("ss://m:", "@192.0.2.1:1"),
-            ] {
-                let text = format!("{before}{key}{after}{before}{key}");
-                let expected = format!("{before}{blank}{after}{before}{blank}");
-                assert_eq!(*blanked(&text), expected);
+            for key in [key, key.trim_end_matches('=')] {
+                let run = key.trim_end_matches('=').len();
+                let blank = "_".repeat(run - 8) + &hash(key) + &key[run..];
+                for (before, after) in [
+                    ("", ""),
+                    ("psk = \"", "\"\n[tcp]"),
+                    ("psk=", " # é"),
+                    ("ss://m:", "@192.0.2.1:1"),
+                ] {
+                    let text = format!("{before}{key}{after}\n{before}{key}");
+                    let expected = format!("{before}{blank}{after}\n{before}{blank}");
+                    assert_eq!(*blanked(&text), expected);
+                }
             }
-            // The end of a longer run, or of an escape.
-            for text in [
-                format!("x{key}"),
-                format!("\"\\u004{}\"", &format!("d{}", &key[1..])),
-            ] {
-                assert_eq!(*blanked(&text), text);
-            }
+        }
+        // What is no letter or digit stays: TOML may care.
+        let encoded = "/etc/MDEyMzQ1+Njc4%3D";
+        let hash = hash(encoded);
+        let expected = format!("/___/______{}+{}%{}", &hash[..2], &hash[2..6], &hash[6..]);
+        assert_eq!(*blanked(encoded), expected);
+        // Two of a length are still two.
+        assert_ne!(*blanked(PSK16), *blanked("MDEyMzQ1Njc4OWFiY2RlZw=="));
+        for text in [
+            "",
+            "keepaliveInterval = 1",
+            "2022-blake3-aes-128-gcm",
+            "123456789012345678901234567890",
+            // It starts with an escape.
+            &format!("\\{PSK16}"),
+        ] {
+            assert_eq!(*blanked(text), text);
         }
     }
 

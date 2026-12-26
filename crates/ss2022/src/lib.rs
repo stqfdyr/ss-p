@@ -18,6 +18,7 @@ pub mod tcp;
 pub mod udp;
 
 pub use addr::Address;
+pub use crypto::leaving_no_copies;
 pub use error::ProtocolError;
 pub use key::{Method, Psk, PskError, Salt};
 

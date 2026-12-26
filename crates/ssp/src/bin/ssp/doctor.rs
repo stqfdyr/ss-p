@@ -92,15 +92,10 @@ pub(crate) fn doctor(out: Out, path: &Path, probe: bool) -> Result<(), Failure> 
 }
 
 fn run(report: &mut Report, path: &Path, probe: bool) {
-    let text = match std::fs::read_to_string(path) {
+    let text = match config::read(path) {
         Ok(text) => text,
         Err(e) => {
-            let hint = crate::config::hint(&e);
-            report.add(
-                "config",
-                Status::Fail,
-                format!("{}: {e}{hint}", path.display()),
-            );
+            report.add("config", Status::Fail, crate::config::explained(path, &e));
             return;
         }
     };

@@ -1032,13 +1032,22 @@ fn a_replaced_psk_does_not_stay_in_memory() {
         let (log, _) = log_file(&dir);
         let mut server = Server::start(&file, &log, None);
         server.wait_until("the control socket", || dir.join("control.sock").exists());
-        // Not over UDP: without optimization, deciphering a header leaves round
-        // keys on the stack.
         let probe = || {
-            let out = ssp(&["probe", "-c", path, "--target", &dns, "--tcp"]);
+            let mut args = vec!["probe", "-c", path, "--target", &dns];
+            // Without optimization, deciphering a UDP header leaves round keys on
+            // the stack.
+            if cfg!(debug_assertions) {
+                args.push("--tcp");
+            }
+            let out = ssp(&args);
             assert!(out.status.success(), "{}", stdout(&out));
         };
+        let show = || {
+            let out = ssp(&["config", "show", "--live", "-c", path]);
+            assert!(out.status.success(), "{}", stderr(&out));
+        };
         probe();
+        show();
         let held = |at: usize| {
             let raw = copies_in_memory(server.id(), psks[at]);
             (raw, copies_in_memory(server.id(), texts[at].as_bytes()))
@@ -1051,11 +1060,7 @@ fn a_replaced_psk_does_not_stay_in_memory() {
         // At once: what runs next may use the stack where copies were left.
         assert_eq!(held(0), (0, 0), "{method}");
         probe();
-        assert!(
-            ssp(&["config", "show", "--live", "-c", path])
-                .status
-                .success()
-        );
+        show();
         assert_eq!(held(0), (0, 0), "{method}");
         server.terminate();
     }
@@ -1064,11 +1069,17 @@ fn a_replaced_psk_does_not_stay_in_memory() {
 /// Nor does what a reload refused while it held the PSK, somewhere in it.
 #[test]
 fn a_refused_configuration_leaves_no_psk_in_memory() {
-    let mistakes: [fn(String) -> Vec<u8>; 5] = [
+    let mistakes: [fn(String) -> Vec<u8>; 8] = [
         |text| (text + "[tcp]\nidle_timeout =\n").into(),
         |text| (text + "[tcp]\nnone = 1\n").into(),
+        |text| (text.replace("=\"", "\"") + "[tcp]\nnone = 1\n").into(),
+        |text| (text.replace("=\"", "%3D\"") + "[tcp]\nnone = 1\n").into(),
         |text| [text.as_bytes(), b"# \xff\n"].concat(),
         |text| text.replace("psk = ", "psk_file = ").into(),
+        |text| {
+            let text = text.replace("==\"", "\"").replace("=\"", "\"");
+            text.replace("psk = ", "psk_file = ").into()
+        },
         |text| {
             let text = text.replace("method = ", "is = ");
             let text = text.replace("psk = ", "method = ");
@@ -1080,7 +1091,7 @@ fn a_refused_configuration_leaves_no_psk_in_memory() {
         let file = dir.join("config.toml");
         let path = file.to_str().unwrap();
         let port = free_port();
-        let psks = [11, 22, 33, 44, 55, 66].map(|n| {
+        let psks = [11, 22, 33, 44, 55, 66, 77, 88, 99].map(|n| {
             let bytes = (1..=32_u8).map(|at| at.wrapping_mul(101) ^ n);
             let psk: Vec<_> = bytes.take(method.key_len()).collect();
             base64::engine::general_purpose::STANDARD.encode(psk)
@@ -1097,7 +1108,7 @@ fn a_refused_configuration_leaves_no_psk_in_memory() {
             fs::write(&file, mistake(with(&psks[at]))).unwrap();
             let refused = ssp(&["reload", "-c", path]);
             assert!(!refused.status.success(), "{at}");
-            let old = psks[at].as_bytes();
+            let old = psks[at].trim_end_matches('=').as_bytes();
             // The configuration in force holds one.
             assert_eq!(copies_in_memory(server.id(), old), 1, "{method}: {at}");
             fs::write(&file, with(&psks[at + 1])).unwrap();

@@ -22,9 +22,9 @@ fn derive_subkey(psk: &Psk, salt: &[u8]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(hasher.finalize().into())
 }
 
-/// Runs `f`, then overwrites the stack it used: neither BLAKE3 nor the AES
-/// key schedules wipe their copies of a key there.
-fn leaving_no_copies<T>(f: impl FnOnce() -> T) -> T {
+/// Runs `f`, then overwrites the stack it used: BLAKE3, SHA-256 and the AES key
+/// schedules do not wipe their copies of a key there.
+pub fn leaving_no_copies<T>(f: impl FnOnce() -> T) -> T {
     // Not inlined, both have their frames in the same place.
     #[inline(never)]
     fn apart<T>(f: impl FnOnce() -> T) -> T {
@@ -34,7 +34,9 @@ fn leaving_no_copies<T>(f: impl FnOnce() -> T) -> T {
     #[expect(clippy::large_stack_arrays, reason = "the stack is what it is for")]
     fn overwrite() {
         // `f` takes up to 7 KiB of it, and over 16 where it is not optimized.
-        std::hint::black_box(&mut [0u8; 32 * 1024]);
+        // No more than needed: every UDP packet pays for it, forged ones too.
+        const LEN: usize = if cfg!(debug_assertions) { 32 } else { 12 } * 1024;
+        std::hint::black_box(&mut [0u8; LEN]);
     }
     let result = apart(f);
     overwrite();

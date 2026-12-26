@@ -138,7 +138,7 @@ fn a_psk_in_the_wrong_place_is_not_repeated() {
         };
         let hidden = |args: &[&str]| {
             let shown = shown(args);
-            let marks = ["<hidden sha256:", "****"];
+            let marks = ["<hidden sha256:", "____"];
             let masked = marks.iter().any(|mark| shown.contains(mark));
             assert!(masked, "{args:?}: {shown}");
         };
@@ -159,8 +159,8 @@ fn a_psk_in_the_wrong_place_is_not_repeated() {
 
         let psk_file = format!("psk_file = \"{key}\"");
         fs::write(&file, valid.replace(&format!("psk = \"{PSK}\""), &psk_file)).unwrap();
-        let why = if key == PSK {
-            "psk_file: this is a PSK, not the name of a file"
+        let why = if [PSK, bare].contains(&key) {
+            "psk_file takes a path, and this is a PSK"
         } else {
             "psk_file: no such file; not repeated here, as it may be a PSK"
         };
@@ -234,6 +234,17 @@ fn a_file_there_is_may_have_any_name() {
     fails(&["check", "-c", cfg], "psk_file: no such file");
     fs::create_dir(dir.join("keys")).unwrap();
     fs::write(dir.join(name), PSK).unwrap();
+    assert_eq!(stdout(&ssp(&["check", "-c", cfg])), "ok\n");
+    // Even that of a key, if it is written as a path.
+    fs::write(dir.join(PSK), PSK).unwrap();
+    let written = |name: &str| {
+        let text = config(free_port(), "info", "");
+        let text = text.replace("psk = ", "psk_file = ").replace(PSK, name);
+        fs::write(&file, text).unwrap();
+    };
+    written(PSK);
+    fails(&["check", "-c", cfg], "write it with ./ in front");
+    written(&format!("./{PSK}"));
     assert_eq!(stdout(&ssp(&["check", "-c", cfg])), "ok\n");
     // Nor is it hidden from a message.
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))

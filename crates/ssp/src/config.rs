@@ -766,7 +766,9 @@ impl RawConfig {
             (None, Some(file)) => {
                 // Asked for a file of that name, the system would keep a copy.
                 if mask::is_key(file) {
-                    return Err(invalid("psk_file: this is a PSK, not the name of a file"));
+                    return Err(invalid(
+                        "psk_file takes a path, and this is a PSK; if it is a path, write it with ./ in front",
+                    ));
                 }
                 let path = base.join(&**file);
                 read = read_psk_file(&path).map_err(|source| match source.kind() {
@@ -911,42 +913,41 @@ pub fn read_psk_file(path: &Path) -> io::Result<Zeroizing<String>> {
             "not a regular file",
         ));
     }
-    // Large enough from the start: growing it would leave parts behind.
-    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PSK_FILE + 1));
-    std::fs::File::open(path)?
-        .take(MAX_PSK_FILE as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_PSK_FILE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("longer than {MAX_PSK_FILE} bytes"),
-        ));
-    }
-    to_text(&bytes)
+    read_text(path, MAX_PSK_FILE)
 }
 
-/// `bytes` as text. Not `String::from_utf8`: its error would hold them.
-fn to_text(bytes: &[u8]) -> io::Result<Zeroizing<String>> {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => Ok(Zeroizing::new(text.to_owned())),
-        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
-    }
-}
+/// Longest configuration file, far more than one has.
+const MAX_CONFIG_FILE: usize = 256 * 1024;
 
 /// Reads the text of a configuration file, which may hold a PSK.
 ///
 /// # Errors
-/// The file cannot be read, or is not valid UTF-8.
+/// The file cannot be read, is longer than 256 KiB, or is not valid UTF-8.
 pub fn read(path: &Path) -> Result<Zeroizing<String>, ConfigError> {
-    let text = || {
-        let mut bytes = Zeroizing::new(Vec::new());
-        std::fs::File::open(path)?.read_to_end(&mut bytes)?;
-        to_text(&bytes)
-    };
-    text().map_err(|source| ConfigError::Read {
+    read_text(path, MAX_CONFIG_FILE).map_err(|source| ConfigError::Read {
         path: path.display().to_string(),
         source,
     })
+}
+
+/// The text at `path`, at most `max` bytes, leaving no copy of it behind.
+fn read_text(path: &Path, max: usize) -> io::Result<Zeroizing<String>> {
+    // Large enough from the start: growing it would leave parts behind.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(max + 1));
+    std::fs::File::open(path)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("longer than {max} bytes"),
+        ));
+    }
+    // Not `String::from_utf8`: its error would hold the bytes.
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => Ok(Zeroizing::new(text.to_owned())),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+    }
 }
 
 #[cfg(test)]
@@ -1036,7 +1037,7 @@ mod tests {
             ),
             (
                 format!("{START}method = \"2022-blake3-aes-128-gcm\"\npsk_file = \"{PSK16}\"\n"),
-                "psk_file: this is a PSK",
+                "psk_file takes a path, and this is a PSK",
             ),
         ] {
             let e = parse(&text).unwrap_err();
@@ -1197,6 +1198,17 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         assert!(!e.to_string().contains("longer than"), "{e}");
         assert!(!format!("{e:?}").contains("254"), "the bytes: {e:?}");
+    }
+
+    #[test]
+    fn a_configuration_file_is_read_up_to_its_limit() {
+        let dir = scratch("long-config");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, vec![b'#'; MAX_CONFIG_FILE]).unwrap();
+        assert_eq!(read(&path).unwrap().len(), MAX_CONFIG_FILE);
+        std::fs::write(&path, vec![b'#'; MAX_CONFIG_FILE + 1]).unwrap();
+        let e = read(&path).unwrap_err().to_string();
+        assert!(e.ends_with("longer than 262144 bytes"), "{e}");
     }
 
     #[test]
