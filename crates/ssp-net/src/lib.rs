@@ -154,9 +154,10 @@ pub fn configure_tcp(stream: &impl AsFd, options: &TcpOptions) -> io::Result<()>
 
 /// Whether the host has a route to `addr`: connecting a UDP socket looks it
 /// up and sends nothing. True when it cannot tell, no socket or no local port
-/// being left: a socket opened earlier may still send. False for a link-local
-/// address without its interface, which TCP cannot connect to either; an
-/// unconnected socket would send to it through whichever the kernel picks.
+/// being left: a socket opened earlier may still send. False for a family that
+/// the kernel does not have, and for a link-local address without its
+/// interface, which TCP cannot connect to either; an unconnected socket would
+/// send to it through whichever the kernel picks.
 #[must_use]
 pub fn has_route(addr: SocketAddr) -> bool {
     let any: IpAddr = match addr {
@@ -166,7 +167,7 @@ pub fn has_route(addr: SocketAddr) -> bool {
     // Bound first: connecting an unbound socket fails for want of a port too.
     match udp_socket(SocketAddr::new(any, 0)) {
         Ok(socket) => socket.connect(addr).is_ok(),
-        Err(_) => true,
+        Err(e) => e.raw_os_error() != Some(libc::EAFNOSUPPORT),
     }
 }
 

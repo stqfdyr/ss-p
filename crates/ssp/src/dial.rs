@@ -9,9 +9,7 @@
 //! route perhaps, does not count: the next address follows at once.
 //!
 //! When no connection is made, the error is that of the last attempt to fail,
-//! or, with no address to attempt, the lookups' more telling one. An attempt
-//! that sent no SYN may only show that the host lacks a family: see
-//! [`Failures`].
+//! unless that only lacked a route, or of the lookups: see [`Failures::reason`].
 //!
 //! Once every address in hand has had a first attempt, each one still waiting
 //! gets a second, oldest first, each `fallback_delay` after the attempt
@@ -44,7 +42,7 @@ use tokio::{
 use crate::{
     config::{Config, MIN_ATTEMPT_DELAY},
     dns::{Addrs, LookupError, Resolver},
-    outbound::is_forbidden,
+    outbound::{is_forbidden, lacks_route},
     proto::CacheState,
 };
 
@@ -188,7 +186,7 @@ where
                 }
                 (attempt, Err(e), at) => {
                     schedule.not_sent(attempt, at);
-                    failures.not_sent(e);
+                    failures.not_sent(attempt.addr, e);
                 }
             },
             Some(joined) = open.join_next() => match finished(joined) {
@@ -212,26 +210,28 @@ fn finished<T>(joined: Result<T, JoinError>) -> T {
 /// Why attempts failed.
 #[derive(Default)]
 struct Failures {
-    /// The last to fail after its SYN, or for want of a socket to send it from.
+    /// The last to fail, but for want of a route.
     last: Option<io::Error>,
-    /// The last to send none for another reason, usually that the host does not
-    /// have the family.
-    unsent: Option<io::Error>,
+    /// The last to send no SYN for want of a route, as all do of a family that
+    /// the host does not have.
+    no_route: Option<io::Error>,
 }
 
 impl Failures {
-    fn not_sent(&mut self, e: io::Error) {
-        if ssp_net::out_of_sockets(&e) {
-            self.last = Some(e);
+    fn not_sent(&mut self, addr: SocketAddr, e: io::Error) {
+        if lacks_route(&e, addr) {
+            self.no_route = Some(e);
         } else {
-            self.unsent = Some(e);
+            self.last = Some(e);
         }
     }
 
-    /// The one to report, or `lookup`, the lookups' error, where that tells more.
+    /// The error to report, `lookup` being that of the lookups. The last
+    /// attempt's comes first; then, in the same order as for UDP, a lookup that
+    /// went wrong, the want of a route, and that there is no address.
     fn reason(self, lookup: LookupError) -> io::Error {
-        let unsent = self.unsent.filter(|_| lookup == LookupError::NotFound);
-        self.last.or(unsent).unwrap_or_else(|| lookup.into())
+        let no_route = self.no_route.filter(|_| lookup == LookupError::NotFound);
+        self.last.or(no_route).unwrap_or_else(|| lookup.into())
     }
 }
 
@@ -876,17 +876,21 @@ mod tests {
     }
 
     #[test]
-    fn a_shortage_of_sockets_is_told() {
-        const EMFILE: i32 = 24;
-        const EADDRNOTAVAIL: i32 = 99;
-        // The host has IPv6 disabled and no descriptor for IPv4.
-        for errnos in [[EMFILE, EADDRNOTAVAIL], [EADDRNOTAVAIL, EMFILE]] {
+    fn what_fails_despite_a_route_is_told() {
+        // The first has no local port left. To the other, as to all of a family
+        // that is turned off, there is no route, and the error is the same.
+        let failed = [
+            ("127.0.0.1:9", "no port"),
+            ("255.255.255.255:9", "no route"),
+        ];
+        for order in [failed, [failed[1], failed[0]]] {
             let mut failures = Failures::default();
-            for errno in errnos {
-                failures.not_sent(io::Error::from_raw_os_error(errno));
+            for (addr, why) in order {
+                let e = io::Error::new(io::ErrorKind::AddrNotAvailable, why);
+                failures.not_sent(addr.parse().unwrap(), e);
             }
             let reason = failures.reason(LookupError::Timeout);
-            assert_eq!(reason.raw_os_error(), Some(EMFILE));
+            assert_eq!(reason.to_string(), "no port");
         }
     }
 

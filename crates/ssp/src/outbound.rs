@@ -1,6 +1,22 @@
-//! The addresses `outbound.block_private` keeps clients from.
+//! What keeps clients from an address: `outbound.block_private`, or the want of
+//! a route.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
+
+use crate::stats::Unreached;
+
+/// Whether `e`, from sending or connecting to `addr`, came of the want of a
+/// route. Some errors say so; others may come of it too (IPv6 turned off, a
+/// `prohibit` route).
+pub(crate) fn lacks_route(e: &io::Error, addr: SocketAddr) -> bool {
+    match Unreached::from(e) {
+        Unreached::NoRoute => true,
+        _ => !ssp_net::has_route(addr),
+    }
+}
 
 /// Whether `block_private` refuses this address: every block the IANA
 /// special-purpose registries (RFC 6890) mark not globally reachable, as of
@@ -87,6 +103,18 @@ mod tests {
     use std::net::Ipv6Addr;
 
     use super::*;
+
+    #[test]
+    fn an_error_that_says_little_has_the_route_checked() {
+        let lacks = |addr: &str| {
+            use io::ErrorKind::{AddrNotAvailable, NetworkUnreachable};
+            [NetworkUnreachable, AddrNotAvailable]
+                .map(|kind| lacks_route(&kind.into(), addr.parse().unwrap()))
+        };
+        assert_eq!(lacks("127.0.0.1:9"), [true, false]);
+        // Only a socket set up for broadcasts may send there.
+        assert_eq!(lacks("255.255.255.255:9"), [true, true]);
+    }
 
     /// The first and the last address of a block, or the address itself.
     fn ends(block: &str) -> [IpAddr; 2] {
