@@ -118,8 +118,11 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
     );
     psk(report, &checked, path);
     clock(report);
+    if let Some(broadcast) = crate::config::broadcast(&checked.config) {
+        report.add("listen", Status::Fail, broadcast);
+    }
     if let Some(taken) = crate::config::control_taken(&checked.config) {
-        report.add("control socket", Status::Warn, taken);
+        report.add("control socket", Status::Fail, taken);
     }
     let (warnings, fatal) = ssp::check_nameservers(&checked.config.dns);
     for warning in warnings {
