@@ -24,6 +24,7 @@ use tokio::{
     sync::Notify,
     time::{Instant, sleep, sleep_until},
 };
+use tracing::debug;
 
 use super::{
     Relay,
@@ -67,10 +68,12 @@ const PROGRESS_CHECK: Duration = Duration::from_secs(1);
 /// end of the relay may drop: with a reset, at once or in answer to what the
 /// peer sends later. One that reads little at a time out of a full buffer lets
 /// the kernel announce no room for minutes, and until then looks like one that
-/// does not read.
+/// does not read. One that vanished does too, and is kept as long: by default
+/// still less than the quarter of an hour the kernel takes to give it up.
 const PATIENCE: u32 = 10;
 
-/// How often a relay cut short asks whether all it wrote has arrived.
+/// How often a relay cut short asks whether all it wrote has arrived, less and
+/// less while nothing changes.
 const DELIVERY_CHECK: Duration = Duration::from_millis(50);
 
 /// An authenticated request, besides its target.
@@ -153,8 +156,9 @@ pub(super) async fn relay(
         () = flow.idle(&tcp, held) => Ok(End::Idle),
     };
     // An idle one has nothing on its way that still moves.
-    if ended.is_err() {
-        flow.deliver(&tcp, held).await;
+    if let Err(e) = &ended {
+        debug!(id = record.conn.id, error = %e, "tcp cut short");
+        flow.deliver(&tcp, held, [client_read, remote_read]).await;
     }
     ended
 }
@@ -215,18 +219,38 @@ impl<'a> Flow<'a> {
 
     /// Waits until the peers have acknowledged all that was written to them, as
     /// long as they keep at it. This has a limit even where the configuration
-    /// sets none.
-    async fn deliver(&self, tcp: &TcpConfig, held: impl Fn() -> [usize; 2]) {
+    /// sets none. A system may still drop on a reset what it acknowledged and
+    /// the application has yet to read (RFC 9293 3.10.7.4); nothing tells.
+    ///
+    /// What comes `from` them meanwhile is dropped: a peer may not read before it
+    /// has sent all it has.
+    async fn deliver(
+        &self,
+        tcp: &TcpConfig,
+        held: impl Fn() -> [usize; 2],
+        from: [impl AsyncRead + Unpin; 2],
+    ) {
         self.activity.set(Instant::now());
         let delivered = async {
-            while held() != [0; 2] {
-                sleep(DELIVERY_CHECK).await;
+            let mut check = DELIVERY_CHECK;
+            let mut before = held();
+            while before != [0; 2] {
+                sleep(check).await;
+                let after = held();
+                check = if after == before {
+                    PROGRESS_CHECK.min(check * 2)
+                } else {
+                    DELIVERY_CHECK
+                };
+                before = after;
             }
         };
         let limit = half_closed_limit(tcp).or_else(|| half_closed_limit(&TcpConfig::default()));
+        let [client, remote] = from.map(discard);
         tokio::select! {
             () = delivered => {}
             () = self.expiry(limit, &held) => {}
+            () = async { tokio::join!(client, remote, std::future::pending()).2 } => {}
         }
     }
 
@@ -407,6 +431,11 @@ impl Slice {
             tokio::task::yield_now().await;
         }
     }
+}
+
+/// Reads all there is and drops it.
+async fn discard(mut from: impl AsyncRead + Unpin) {
+    let _ = tokio::io::copy(&mut from, &mut tokio::io::sink()).await;
 }
 
 fn invalid(e: ss2022::ProtocolError) -> io::Error {

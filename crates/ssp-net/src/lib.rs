@@ -488,12 +488,23 @@ pub fn unix_served(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// How many bytes written to a TCP socket its peer has yet to acknowledge.
+/// States of a TCP socket as `TCP_INFO` gives them, which libc lacks
+/// (`include/net/tcp_states.h`).
+const TCP_SYN_RECV: u8 = 3;
+const TCP_CLOSE: u8 = 7;
+
+/// How many bytes written to a TCP socket its peer has yet to acknowledge. The
+/// kernel tells no count until a handshake that carried data (TCP Fast Open) is
+/// over: one until then, written or not.
 ///
 /// # Errors
 /// The connection is gone: the kernel would go on giving the last count.
 pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
-    SockRef::from(stream).peer_addr()?;
+    match tcp_state(stream)? {
+        TCP_SYN_RECV => return Ok(1),
+        TCP_CLOSE => return Err(io::ErrorKind::NotConnected.into()),
+        _ => {}
+    }
     let mut queued: libc::c_int = 0;
     // SAFETY: the fd is open for the borrow, and TIOCOUTQ writes one c_int
     // through the pointer, which outlives the call.
@@ -502,6 +513,27 @@ pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
         return Err(io::Error::last_os_error());
     }
     usize::try_from(queued).map_err(io::Error::other)
+}
+
+fn tcp_state(stream: &impl AsFd) -> io::Result<u8> {
+    // The first field of `tcp_info`; the kernel gives as much as is asked for.
+    let mut state = 0u8;
+    let mut len: libc::socklen_t = 1;
+    // SAFETY: the fd is open for the borrow, and TCP_INFO writes at most `len`
+    // bytes, one, through the pointer; both outlive the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_fd().as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut state).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(state)
 }
 
 /// Ties `socket` to the interface called `name`, so that it can reach a
@@ -647,6 +679,49 @@ mod tests {
         names.sort();
         assert_eq!(names, [c"user.a".to_owned(), c"user.b".to_owned()]);
         assert!(set_attribute(&file, c"nowhere.a", b"").is_err());
+    }
+
+    /// Runs in a network namespace, which allows Fast Open on both ends without
+    /// a cookie; does nothing where there can be none.
+    #[test]
+    fn a_handshake_that_carried_data_counts_as_unacknowledged() {
+        const INSIDE: &str = "SSP_NET_TEST_FAST_OPEN";
+        if std::env::var_os(INSIDE).is_none() {
+            let script = "ip link set lo up && echo 519 >/proc/sys/net/ipv4/tcp_fastopen";
+            let isolated = |script: &str| {
+                let mut command = std::process::Command::new("unshare");
+                command.args(["--user", "--map-root-user", "--net", "sh", "-ec", script]);
+                command.env(INSIDE, "1");
+                command
+            };
+            if !isolated(script).status().is_ok_and(|s| s.success()) {
+                eprintln!("skipped: no network namespace");
+                return;
+            }
+            let test = isolated(&format!("{script}; exec \"$0\" \"$@\""))
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .status();
+            assert!(test.unwrap().success());
+            return;
+        }
+        let listener = tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let client = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        // Puts off the last step of its handshake, by 200 ms at most.
+        client.set_tcp_quickack(false).unwrap();
+        let addr = listener.local_addr().unwrap().into();
+        client
+            .send_to_with_flags(b"x", &addr, libc::MSG_FASTOPEN)
+            .unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        assert_eq!(tcp_state(&stream).unwrap(), TCP_SYN_RECV);
+        assert_eq!(unacknowledged(&stream).unwrap(), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unacknowledged(&stream).unwrap() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(unacknowledged(&stream).unwrap(), 0);
     }
 
     #[test]

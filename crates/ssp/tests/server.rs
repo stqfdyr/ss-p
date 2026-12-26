@@ -800,6 +800,36 @@ fn a_client_still_sending_gets_all_of_an_early_response() {
     });
 }
 
+/// So does one that reads nothing before it has sent all, however much the
+/// target left.
+#[test]
+fn a_client_that_sends_all_before_it_reads_gets_an_early_response() {
+    run(async || {
+        let server = start();
+        let (listener, target) = slow_listener();
+        let mut stream = slow_socket().connect(server.tcp).await.unwrap();
+        let upload = vec![7u8; 60_000];
+        let wire = request(target, 53, b"x", &[&upload[..]; 200]);
+        let answering = tokio::task::spawn_local(async move {
+            let (mut accepted, _) = listener.accept().await.unwrap();
+            accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+            accepted.write_all(&vec![7u8; 200_000]).await.unwrap();
+            accepted.shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        timeout(Duration::from_secs(10), stream.write_all(&wire))
+            .await
+            .expect("the upload is stuck")
+            .unwrap();
+        answering.await.unwrap();
+        let mut taken = 0;
+        while let Ok(n @ 1..) = stream.read(&mut [0u8; 8 * 1024]).await {
+            taken += n;
+        }
+        assert!(taken > 200_000, "{taken}");
+    });
+}
+
 fn slow_listener() -> (TcpListener, SocketAddr) {
     let socket = slow_socket();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
