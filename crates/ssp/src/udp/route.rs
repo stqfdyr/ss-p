@@ -11,11 +11,11 @@ use std::{
 
 use ss2022::Address;
 use ssp_dns::Family;
-use tokio::time::{Instant, timeout};
+use tokio::time::Instant;
 
 use crate::{
     config::Strategy,
-    dns::{LookupError, REFRESH_WAIT},
+    dns::{Addrs, LookupError},
     outbound,
     state::Live,
     stats::Unreached,
@@ -23,8 +23,9 @@ use crate::{
 };
 
 /// Datagrams held for one destination while its address is looked up,
-/// beyond the first.
-const MAX_QUEUED_PACKETS: usize = 8;
+/// beyond the first. With `MAX_QUEUED_BYTES`, room for what a QUIC client may
+/// send before it hears back: 10 datagrams, 14 720 bytes (RFC 9002 7.2).
+const MAX_QUEUED_PACKETS: usize = 16;
 /// Bytes of the datagrams held for one destination, beyond the first.
 const MAX_QUEUED_BYTES: usize = 16 * 1024;
 /// Outcomes one session remembers of each kind: addresses and failures, of IP
@@ -95,30 +96,36 @@ pub(super) fn route_ip(live: &Live, addr: SocketAddr, dual_stack: bool) -> Resul
 /// internet, and nothing but the route tells: UDP has no connection attempt
 /// that fails.
 ///
-/// With an address in hand the lookups get only `REFRESH_WAIT`: a server that
-/// is down would hold up a name without IPv6 for as long as they may take.
+/// With an address in hand no query is waited for past `REFRESH_WAIT`: a server
+/// that is down would hold up a name without IPv6 for as long as one may take.
 pub(super) async fn route_domain(
     live: &Live,
     host: &str,
     port: u16,
     dual_stack: bool,
 ) -> Result<Route, Passed> {
-    let looked_up = route_looked_up(live, host, port, dual_stack);
-    match route_cached(live, host, port, dual_stack) {
-        Some(route) => timeout(REFRESH_WAIT, looked_up).await.unwrap_or(Ok(route)),
-        None => looked_up.await,
+    let resolver = &live.resolver;
+    if route_cached(live, host, port, dual_stack).is_some() {
+        let lookup = async |family| resolver.lookup_soon(host, family).await;
+        let routed = route_by(live, port, dual_stack, lookup).await;
+        // Otherwise the address in hand is gone, by what a refresh found.
+        if routed.is_ok() {
+            return routed;
+        }
     }
+    let lookup = async |family| resolver.lookup(host, family).await;
+    route_by(live, port, dual_stack, lookup).await
 }
 
-async fn route_looked_up(
+async fn route_by(
     live: &Live,
-    host: &str,
     port: u16,
     dual_stack: bool,
+    lookup: impl AsyncFn(Family) -> Result<Addrs, LookupError>,
 ) -> Result<Route, Passed> {
     let mut passed = Passed::default();
     for family in udp_families(live.config.dns.strategy, dual_stack) {
-        match live.resolver.lookup(host, family).await {
+        match lookup(family).await {
             Ok(addrs) => {
                 if let Some(route) = first_usable(live, &addrs, port, &mut passed) {
                     return Ok(route);
@@ -130,7 +137,7 @@ async fn route_looked_up(
     Err(passed)
 }
 
-/// The same from what the cache holds, without waiting. A family it knows
+/// The route from what the cache holds, without waiting. A family it knows
 /// nothing of is passed over: the other's address will do.
 pub(super) fn route_cached(live: &Live, host: &str, port: u16, dual_stack: bool) -> Option<Route> {
     udp_families(live.config.dns.strategy, dual_stack).find_map(|family| {

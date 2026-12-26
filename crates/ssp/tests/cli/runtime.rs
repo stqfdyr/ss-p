@@ -531,14 +531,7 @@ impl Peers {
 /// A connection through the server at `port` to `target`, both ends of it.
 /// `id` makes its salt.
 fn open_connection(port: u16, id: u8, target: &TcpListener) -> [TcpStream; 2] {
-    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
-    let addr = Address::Ip(target.local_addr().unwrap());
-    let mut request = Vec::new();
-    RequestSealer::new(&psk, Salt::new(&[id; 16]))
-        .seal_head(&addr, 0, b"x", now(), &mut request)
-        .unwrap();
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.write_all(&request).unwrap();
+    let stream = ask_for(port, id, &Address::Ip(target.local_addr().unwrap()));
     target.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let upstream = loop {
@@ -549,6 +542,18 @@ fn open_connection(port: u16, id: u8, target: &TcpListener) -> [TcpStream; 2] {
         std::thread::sleep(Duration::from_millis(1));
     };
     [stream, upstream]
+}
+
+/// The client's end alone.
+fn ask_for(port: u16, id: u8, target: &Address<'_>) -> TcpStream {
+    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
+    let mut request = Vec::new();
+    RequestSealer::new(&psk, Salt::new(&[id; 16]))
+        .seal_head(target, 0, b"x", now(), &mut request)
+        .unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.write_all(&request).unwrap();
+    stream
 }
 
 /// Sets the limit on open files of a running server.
@@ -868,6 +873,36 @@ fn unauthenticated_connections_make_way_for_a_lookup() {
     assert_eq!(
         (&unreached["dns"], &unreached["private"]),
         (&1.into(), &1.into()),
+        "{}",
+        server.read_log()
+    );
+    drop(quiet);
+    server.terminate();
+}
+
+/// Over TCP the client's connection takes the last descriptor. Room for one
+/// lookup is made as it comes in, but there is one for each family.
+#[test]
+fn unauthenticated_connections_make_way_for_the_lookups_of_a_connection() {
+    let dir = scratch("open-files-lookup-tcp");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    let dns = dns_responder();
+    let config = config(port, "warn", "")
+        .replace("127.0.0.1:9", &dns.to_string())
+        // For the address found to end it there.
+        .replace("block_private = false", "block_private = true");
+    fs::write(&file, config).unwrap();
+    let path = file.to_str().unwrap();
+    let (server, quiet) = crowded(&file, port, 1);
+    let _client = ask_for(port, 1, &Address::Domain("a.test", 80));
+    // Asking the server would make room as well, so not before it is done.
+    std::thread::sleep(Duration::from_millis(250));
+    let status = json(&ssp(&["status", "-c", path, "--json"]));
+    let unreached = &status["tcp"]["unreached"];
+    assert_eq!(
+        (&unreached["dns"], &unreached["private"]),
+        (&0.into(), &1.into()),
         "{}",
         server.read_log()
     );

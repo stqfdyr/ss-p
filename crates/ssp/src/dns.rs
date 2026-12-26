@@ -49,10 +49,10 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// advertising 1232 bytes. A longer datagram is cut short by the kernel, so
 /// the query is asked again over TCP.
 const MAX_RESPONSE: usize = 4096;
-/// How long an expired answer is held back for its refresh, from when that
-/// was sent: a working resolver nearby answers well within this, and one that
-/// is down costs a connection no more.
-pub(crate) const REFRESH_WAIT: Duration = Duration::from_millis(50);
+/// How long a query is waited for, from when it was sent, with an address in
+/// hand, be it an expired one or the other family's: a working resolver nearby
+/// answers well within this, and one that is down costs a connection no more.
+const REFRESH_WAIT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum LookupError {
@@ -76,6 +76,11 @@ pub(crate) enum LookupError {
 }
 
 impl LookupError {
+    /// The failed lookup behind the error of a dial, if it is one.
+    pub(crate) fn behind(e: &io::Error) -> Option<Self> {
+        e.get_ref()?.downcast_ref().copied()
+    }
+
     /// Whether the answer is only unknown for now, so that asking again may
     /// find the name.
     pub(crate) const fn is_transient(self) -> bool {
@@ -128,6 +133,15 @@ struct InFlight {
 }
 
 impl InFlight {
+    /// The result, if it is there within [`REFRESH_WAIT`] of asking. Counted
+    /// from the query, not from now, so that a server that is down does not
+    /// delay one caller after another.
+    async fn soon(self) -> Result<Addrs, LookupError> {
+        timeout_at(self.since + REFRESH_WAIT, self.result())
+            .await
+            .unwrap_or(Err(LookupError::Timeout))
+    }
+
     async fn result(mut self) -> Result<Addrs, LookupError> {
         let result = self.result.wait_for(Option::is_some).await;
         result
@@ -232,6 +246,26 @@ impl Resolver {
         name: &str,
         family: Family,
     ) -> Result<Addrs, LookupError> {
+        self.find(name, family, InFlight::result).await
+    }
+
+    /// The same for a caller that has another address to go to: no query is
+    /// waited for past [`REFRESH_WAIT`].
+    pub(crate) async fn lookup_soon(
+        self: &Rc<Self>,
+        name: &str,
+        family: Family,
+    ) -> Result<Addrs, LookupError> {
+        self.find(name, family, InFlight::soon).await
+    }
+
+    /// `wait` is for the query of a name the cache knows nothing of.
+    async fn find(
+        self: &Rc<Self>,
+        name: &str,
+        family: Family,
+        wait: impl AsyncFnOnce(InFlight) -> Result<Addrs, LookupError>,
+    ) -> Result<Addrs, LookupError> {
         let mut buf = [0u8; 255];
         let name = normalize(name, &mut buf).ok_or(LookupError::NotFound)?;
         if let Ok(ip) = name.parse() {
@@ -243,17 +277,13 @@ impl Resolver {
                 let Ok(refresh) = self.start(name, family) else {
                     return Ok(addrs);
                 };
-                // Counted from the query, not from this lookup, so that a
-                // server that is down does not delay one connection after
-                // another.
-                let until = refresh.since + REFRESH_WAIT;
-                match timeout_at(until, refresh.result()).await {
+                match refresh.soon().await {
                     // The name has no address any more: an answer like others.
-                    Ok(newer @ (Ok(_) | Err(LookupError::NotFound))) => newer,
-                    _ => Ok(addrs),
+                    newer @ (Ok(_) | Err(LookupError::NotFound)) => newer,
+                    Err(_) => Ok(addrs),
                 }
             }
-            Lookup::Miss => self.start(name, family)?.result().await,
+            Lookup::Miss => wait(self.start(name, family)?).await,
         }
     }
 

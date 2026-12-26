@@ -457,7 +457,15 @@ async fn connect(shared: &Rc<Relay>, live: &Live, target: &Target) -> io::Result
                     connected
                 }
             };
-            dial::dial_name(&live.resolver, &live.config, host, *port, connect).await
+            let dial = || dial::dial_name(&live.resolver, &live.config, host, *port, &connect);
+            let dialed = dial().await;
+            let lacked_socket = |e| LookupError::behind(e) == Some(LookupError::NoSocket);
+            if dialed.as_ref().is_err_and(lacked_socket) && shared.make_room() {
+                // As in `attempt`.
+                tokio::task::yield_now().await;
+                return dial().await;
+            }
+            dialed
         }
     }
 }

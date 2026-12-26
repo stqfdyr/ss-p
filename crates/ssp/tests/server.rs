@@ -974,8 +974,9 @@ fn udp_drops_oversized_replies_whole() {
 
 /// A DNS server answering every A query with 127.0.0.1, and anything else
 /// with NODATA, after `delay`, but nothing for names that start with "dead",
-/// nor a second time for one that starts with "once"; keeps the questions it
-/// gets.
+/// nor a second time for one that starts with "once". One that starts with
+/// "moved" has 127.0.0.2 at first, and no second answer to anything but A.
+/// Keeps the questions it gets.
 async fn slow_dns(delay: Duration) -> (SocketAddr, Rc<RefCell<Vec<Vec<u8>>>>) {
     let socket = Rc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = socket.local_addr().unwrap();
@@ -992,14 +993,19 @@ async fn slow_dns(delay: Duration) -> (SocketAddr, Rc<RefCell<Vec<Vec<u8>>>>) {
             let again = questions.borrow().contains(&question);
             questions.borrow_mut().push(question.clone());
             let name = &question[1..];
-            if name.starts_with(b"dead") || (again && name.starts_with(b"once")) {
+            let moved = name.starts_with(b"moved");
+            if name.starts_with(b"dead")
+                || (again && (name.starts_with(b"once") || (moved && !hit)))
+            {
                 continue;
             }
             let mut reply = buf[..2].to_vec();
             reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(hit), 0, 0, 0, 0]);
             reply.extend_from_slice(&question);
             if hit {
-                reply.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+                let host = 1 + u8::from(moved && !again);
+                reply.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0]);
+                reply.push(host);
             }
             let socket = Rc::clone(&socket);
             tokio::task::spawn_local(async move {
@@ -1128,16 +1134,63 @@ fn udp_does_not_wait_out_a_silent_dns_server_with_an_address_in_hand() {
         let echo = udp_echo().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = Address::Domain("once.test", echo.port());
-        // No IPv6: known for 30 s. The IPv4 address: for 60 s.
-        for (session, later) in [(70, 0), (71, 40), (72, 40)] {
+        // No IPv6: known for 30 s. The IPv4 address: for 60 s. A second session
+        // does not wait again for the query the first one gave up on.
+        for (session, later, limit) in [
+            (70, 0, 60),
+            (71, 40, 60),
+            (72, 1, 10),
+            (73, 40, 60),
+            (74, 1, 10),
+        ] {
             tokio::time::sleep(Duration::from_secs(later)).await;
             let started = tokio::time::Instant::now();
             let packet = client_packet_to(session, 0, &target, b"x");
             socket.send_to(&packet, server.udp).await.unwrap();
             receive(&socket).await;
             let took = started.elapsed();
-            assert!(took < Duration::from_millis(60), "{session}: {took:?}");
+            assert!(took < Duration::from_millis(limit), "{session}: {took:?}");
         }
+    });
+}
+
+/// Nor does it hold up a connection for longer than it takes to give up on it:
+/// both families are given up on at once.
+#[test]
+fn tcp_gives_a_silent_dns_server_one_wait_with_an_address_in_hand() {
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::ZERO).await;
+        let server = start_with(dns, OPEN);
+        let echo = tcp_echo().await;
+        let target = Address::Domain("once.test", echo.port());
+        for (salt, later) in [(1, 0), (2, 70)] {
+            tokio::time::sleep(Duration::from_secs(later)).await;
+            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+            let started = tokio::time::Instant::now();
+            let wire = request_to(&target, salt, b"x", &[]);
+            stream.write_all(&wire).await.unwrap();
+            assert_eq!(read_response(&mut stream, salt, 1).await, b"x");
+            let took = started.elapsed();
+            assert!(took < Duration::from_millis(60), "{salt}: {took:?}");
+        }
+    });
+}
+
+/// The address in hand is no longer the name's: the refresh says so in time,
+/// though whether there is an IPv6 address stays open.
+#[test]
+fn udp_takes_the_newer_address_when_the_other_family_goes_unanswered() {
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::ZERO).await;
+        let server = start_with(dns, OPEN);
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = Address::Domain("moved.test", echo.port());
+        let first = client_packet_to(75, 0, &target, b"x");
+        assert!(!answered(&socket, server.udp, &first).await);
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        let later = client_packet_to(76, 0, &target, b"x");
+        assert!(answered(&socket, server.udp, &later).await);
     });
 }
 

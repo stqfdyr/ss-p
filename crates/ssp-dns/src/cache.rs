@@ -1,6 +1,6 @@
 //! Answers by name and family, with TTL bounds, negative entries and a
-//! window in which an expired positive answer is still served while the
-//! caller refreshes it.
+//! window in which an expired positive answer is kept for when refreshing it
+//! is slow or fails.
 
 use std::{
     cmp::Ordering,
@@ -21,7 +21,7 @@ pub struct CacheConfig {
     /// Lifetime of a negative answer without an SOA; one with an SOA is
     /// bounded by `min_ttl` and this value too.
     pub negative_ttl: Duration,
-    /// How long past expiry a positive answer is still served.
+    /// How long past expiry a positive answer is kept.
     pub stale: Duration,
     /// Entries per family.
     pub capacity: usize,
