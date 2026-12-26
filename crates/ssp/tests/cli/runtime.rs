@@ -1033,13 +1033,7 @@ fn a_replaced_psk_does_not_stay_in_memory() {
         let mut server = Server::start(&file, &log, None);
         server.wait_until("the control socket", || dir.join("control.sock").exists());
         let probe = || {
-            let mut args = vec!["probe", "-c", path, "--target", &dns];
-            // Without optimization, deciphering a UDP header leaves round keys on
-            // the stack.
-            if cfg!(debug_assertions) {
-                args.push("--tcp");
-            }
-            let out = ssp(&args);
+            let out = ssp(&["probe", "-c", path, "--target", &dns]);
             assert!(out.status.success(), "{}", stdout(&out));
         };
         let show = || {
