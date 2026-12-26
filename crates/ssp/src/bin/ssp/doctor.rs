@@ -121,6 +121,9 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
     if let Some(taken) = crate::config::control_taken(&checked.config) {
         report.add("control socket", Status::Warn, taken);
     }
+    for warning in ssp::nameserver_warnings(&checked.config.dns) {
+        report.add("nameservers", Status::Warn, warning);
+    }
     match &checked.config.control {
         None => report.add(
             "server",

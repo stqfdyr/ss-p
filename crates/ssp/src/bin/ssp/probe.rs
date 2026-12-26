@@ -17,7 +17,9 @@ use ss2022::{
     udp::{HeaderKey, SeparateHeader, SessionKey},
 };
 use ssp::{config::Config, random, time::unix_time};
-use ssp_dns::{Answer, Family, MAX_QUERY_LEN, ResponseError, encode_query, parse_response};
+use ssp_dns::{
+    Answer, Family, MAX_QUERY_LEN, ResponseError, encode_query, parse_response, without_edns,
+};
 
 use crate::{
     cli::ProbeArgs,
@@ -203,12 +205,26 @@ pub(crate) fn probe(psk: &Psk, options: &Options) -> Probed {
         server: options.server,
         target: options.target,
         name: options.name.clone(),
-        tcp: options.tcp.then(|| leg(tcp(psk, options))),
-        udp: options.udp.then(|| leg(udp(psk, options))),
+        tcp: options
+            .tcp
+            .then(|| leg(asked(|edns| tcp(psk, options, edns)))),
+        udp: options
+            .udp
+            .then(|| leg(asked(|edns| udp(psk, options, edns)))),
     }
 }
 
 type RoundTrip = Result<(Duration, Result<Answer, ResponseError>), String>;
+
+/// Asks with EDNS, and again without if the DNS server refuses that, as the
+/// server does for its own lookups.
+fn asked(ask: impl Fn(bool) -> RoundTrip) -> RoundTrip {
+    let first = ask(true)?;
+    if first.1.as_ref().is_err_and(|e| e.refuses_edns()) {
+        return ask(false).or(Ok(first));
+    }
+    Ok(first)
+}
 
 fn leg(result: RoundTrip) -> Leg {
     let (elapsed, answer) = match result {
@@ -241,13 +257,16 @@ fn leg(result: RoundTrip) -> Leg {
 }
 
 /// A query for `name` with a random ID.
-fn query(name: &str) -> Result<(u16, Vec<u8>), String> {
+fn query(name: &str, edns: bool) -> Result<(u16, Vec<u8>), String> {
     let mut id = [0u8; 2];
     random::fill(&mut id).map_err(|e| e.to_string())?;
     let id = u16::from_be_bytes(id);
     let mut buf = [0u8; MAX_QUERY_LEN];
-    let len = encode_query(id, name, Family::V4, &mut buf)
+    let mut len = encode_query(id, name, Family::V4, &mut buf)
         .ok_or_else(|| format!("{name:?} is not a host name"))?;
+    if !edns {
+        len = without_edns(&mut buf, len);
+    }
     Ok((id, buf[..len].to_vec()))
 }
 
@@ -282,8 +301,8 @@ fn timed_out(e: &io::Error) -> bool {
 }
 
 /// DNS over TCP inside one ss stream: the query rides in the request header.
-fn tcp(psk: &Psk, options: &Options) -> RoundTrip {
-    let (id, query) = query(&options.name)?;
+fn tcp(psk: &Psk, options: &Options, edns: bool) -> RoundTrip {
+    let (id, query) = query(&options.name, edns)?;
     let start = Instant::now();
     let deadline = start + options.timeout;
     let mut stream = TcpStream::connect_timeout(&options.server, options.timeout)
@@ -373,8 +392,8 @@ fn stopped_partway(e: &io::Error, options: &Options) -> String {
 
 /// One ss UDP packet each way. Packets that are not the answer, or not
 /// for this session, are passed over until the time is up.
-fn udp(psk: &Psk, options: &Options) -> RoundTrip {
-    let (id, query) = query(&options.name)?;
+fn udp(psk: &Psk, options: &Options, edns: bool) -> RoundTrip {
+    let (id, query) = query(&options.name, edns)?;
     let session = random::number().map_err(|e| e.to_string())?;
     let socket = udp_socket(options.server)
         .map_err(|e| format!("udp socket for {}: {e}", options.server))?;
@@ -438,6 +457,25 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn a_dns_server_that_refuses_edns_is_asked_without() {
+        let refused = || Ok((Duration::ZERO, Err(ResponseError::Rcode(1))));
+        let answered = || Ok((Duration::ZERO, Ok(Answer::Negative { ttl: None })));
+        let ask = |edns| if edns { refused() } else { answered() };
+        assert_eq!(asked(ask), answered());
+        // The refusal says more than a retry that fails.
+        let ask = |edns| {
+            if edns {
+                refused()
+            } else {
+                Err("lost".to_owned())
+            }
+        };
+        assert_eq!(asked(ask), refused());
+        let ask = |edns| if edns { answered() } else { refused() };
+        assert_eq!(asked(ask), answered());
+    }
 
     #[test]
     fn a_leg_is_summed_up_by_its_answer_or_its_failure() {

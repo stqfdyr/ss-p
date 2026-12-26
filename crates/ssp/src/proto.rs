@@ -81,7 +81,8 @@ pub struct Status {
     pub bytes: Traffic,
     /// Salts remembered for replay protection.
     pub salts: usize,
-    pub dns: Vec<SocketAddr>,
+    /// Servers asked; one named by its interface as in `[fe80::1%eth0]:53`.
+    pub dns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

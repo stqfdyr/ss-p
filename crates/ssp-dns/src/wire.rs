@@ -1,8 +1,9 @@
 //! Query encoding and response parsing for one question (A or AAAA, class
-//! IN, recursion desired, EDNS0 with a 1232-byte UDP payload).
+//! IN, recursion desired, EDNS0 with a 1232-byte UDP payload, or without for
+//! servers that refuse it).
 //!
-//! A response is accepted only if its ID, question and flags match the query;
-//! addresses count only along the CNAME chain from the queried name, so
+//! A response is accepted only if its ID, question and flags match the query,
+//! an error also if it has no question; addresses count only along the CNAME chain from the queried name, so
 //! records for unrelated names in the same message are ignored.
 
 use std::net::IpAddr;
@@ -89,20 +90,22 @@ pub enum ResponseError {
 impl ResponseError {
     /// Whether this is how a server without EDNS answers (RFC 6891 section 7;
     /// NOTIMP is from RFC 2671 5.3), which may answer the query
-    /// [`without_edns`]. RFC 2671 has SERVFAIL too, but that is mostly a name
-    /// whose own servers fail.
+    /// [`without_edns`]. So may one that knows EDNS and says so with an OPT
+    /// record in its FORMERR. RFC 2671 has SERVFAIL too, but that is mostly a
+    /// name whose own servers fail.
     #[must_use]
     pub fn refuses_edns(self) -> bool {
         matches!(self, Self::Rcode(FORMERR | NOTIMP))
     }
 }
 
-/// `query`, as [`encode_query`] wrote it, without its OPT record.
+/// Takes the OPT record off the first `len` bytes of `query`, as
+/// [`encode_query`] wrote them, and returns the length left.
 #[must_use]
-pub fn without_edns(mut query: [u8; MAX_QUERY_LEN], len: usize) -> ([u8; MAX_QUERY_LEN], usize) {
+pub fn without_edns(query: &mut [u8; MAX_QUERY_LEN], len: usize) -> usize {
     // No additional records.
     query[10..HEADER_LEN].fill(0);
-    (query, len - OPT_LEN)
+    len - OPT_LEN
 }
 
 /// Writes a query for `name` into `out` and returns its length. `None` if
@@ -162,11 +165,11 @@ pub fn parse_response(
     }
     let count = |i: usize| u16::from_be_bytes([header[i], header[i + 1]]);
     let (qd, an, ns, ar) = (count(4), count(6), count(8), count(10));
-    // A server without EDNS may send back the header alone, or the counts of
-    // the query with no record behind them.
-    let rcode = ResponseError::Rcode(flags & 0x000F);
-    if rcode.refuses_edns() && (qd == 0 || msg.len() == HEADER_LEN) {
-        return Err(rcode);
+    // Some servers send an error without the question, as a header alone whose
+    // counts may still be those of the query.
+    let rcode = flags & 0x000F;
+    if rcode != NOERROR && (qd == 0 || msg.len() == HEADER_LEN) {
+        return Err(ResponseError::Rcode(rcode));
     }
     if qd != 1 {
         return Err(ResponseError::Mismatch);
@@ -177,8 +180,10 @@ pub fn parse_response(
         name_steps: 0,
     };
     let name = r.question(name, family)?;
-    if rcode.refuses_edns() {
-        return Err(rcode);
+    let refused = ResponseError::Rcode(rcode);
+    if refused.refuses_edns() {
+        // The OPT record of the query may be counted, but not there.
+        return Err(refused);
     }
     if flags & FLAG_TC != 0 {
         return Err(ResponseError::Truncated);
@@ -186,7 +191,7 @@ pub fn parse_response(
     let (addrs, ttl) = r.answers(an, name, family)?;
     let (negative, delegated) = r.authority(ns)?;
     let extended = r.extended_rcode(ar)?;
-    match u16::from(extended) << 4 | flags & 0x000F {
+    match u16::from(extended) << 4 | rcode {
         NOERROR if !addrs.is_empty() => Ok(Answer::Addresses { addrs, ttl }),
         NOERROR if delegated && negative.is_none() => Err(ResponseError::Referral),
         NOERROR | NXDOMAIN => Ok(Answer::Negative { ttl: negative }),
@@ -547,7 +552,8 @@ mod tests {
     fn a_query_goes_without_its_opt_record() {
         let mut query = [0; MAX_QUERY_LEN];
         let len = encode_query(7, "example.com", Family::V6, &mut query).unwrap();
-        let (plain, plain_len) = without_edns(query, len);
+        let mut plain = query;
+        let plain_len = without_edns(&mut plain, len);
         assert_eq!(plain_len, len - OPT_LEN);
         // One question, no additional record; the rest as it was.
         assert_eq!(plain[4..HEADER_LEN], [0, 1, 0, 0, 0, 0, 0, 0]);
@@ -572,12 +578,15 @@ mod tests {
     /// The header alone or with the question, its counts cleared or left as in
     /// the query, which announces an OPT record.
     #[test]
-    fn a_refusal_needs_no_more_than_its_header() {
-        for rcode in [1, 4] {
+    fn an_error_needs_no_more_than_its_header() {
+        for rcode in [1, 2, 4, 5] {
             let mut msg = response(7, "a.test", Family::V4, 0x8180 | rcode, &[], &[]);
-            msg[11] = 1;
             let refused = Err(ResponseError::Rcode(rcode));
             assert_eq!(parse_response(&msg, 7, "a.test", Family::V4), refused);
+            msg[11] = 1;
+            if matches!(rcode, 1 | 4) {
+                assert_eq!(parse_response(&msg, 7, "a.test", Family::V4), refused);
+            }
             assert_eq!(
                 parse_response(&msg, 7, "b.test", Family::V4),
                 Err(ResponseError::Mismatch)
@@ -591,12 +600,17 @@ mod tests {
                 Err(ResponseError::Mismatch)
             );
         }
-        // Any other error keeps to its question.
-        let mut msg = response(7, "a.test", Family::V4, 0x8182, &[], &[]);
+        // Not an error: an answer keeps to its question.
+        let mut msg = response(7, "a.test", Family::V4, 0x8180, &[], &[]);
         msg.truncate(HEADER_LEN);
         assert_eq!(
             parse_response(&msg, 7, "a.test", Family::V4),
             Err(ResponseError::Malformed)
+        );
+        msg[5] = 0;
+        assert_eq!(
+            parse_response(&msg, 7, "a.test", Family::V4),
+            Err(ResponseError::Mismatch)
         );
     }
 

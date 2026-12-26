@@ -453,7 +453,7 @@ impl Running {
         logging::apply(&config.log);
 
         let old = self.state.live();
-        let resolver = if old.config.dns == config.dns && old.resolver.asks(&servers) {
+        let resolver = if old.config.dns == config.dns && *old.resolver.servers() == *servers {
             Rc::clone(&old.resolver)
         } else {
             Rc::new(Resolver::new(&config.dns, servers))

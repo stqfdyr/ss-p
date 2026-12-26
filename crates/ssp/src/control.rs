@@ -235,7 +235,12 @@ impl Control {
                 down: stats.bytes_down.get(),
             },
             salts: self.state.salts.borrow().len(),
-            dns: live.resolver.servers(),
+            dns: live
+                .resolver
+                .servers()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         }
     }
 

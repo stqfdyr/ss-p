@@ -8,7 +8,6 @@
 )]
 
 use std::{
-    ffi::CString,
     fs::{File, Permissions},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
@@ -367,26 +366,19 @@ pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
     usize::try_from(queued).map_err(io::Error::other)
 }
 
-/// The index of an interface that is there, given by its name or its index.
-#[must_use]
-pub fn interface_index(name: &str) -> Option<u32> {
-    // musl cuts a longer name short, and may find another interface by it.
-    if name.len() >= libc::IF_NAMESIZE {
-        return None;
+/// Ties `socket` to the interface called `name`, so that it can reach a
+/// link-local address without the index of its interface. Needs Linux 5.7 or
+/// `CAP_NET_RAW`.
+///
+/// # Errors
+/// There is no such interface.
+pub fn bind_to_interface(socket: &impl AsFd, name: &str) -> io::Result<()> {
+    // The kernel would cut the name short there, and may find another
+    // interface by the rest.
+    if name.len() >= libc::IF_NAMESIZE || name.contains('\0') {
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
     }
-    let c_name = CString::new(name).ok()?;
-    // SAFETY: `c_name` is NUL-terminated and outlives the call, which only
-    // reads it.
-    let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
-    if index != 0 {
-        return Some(index);
-    }
-    let index = name.parse().ok()?;
-    let mut found = [0; libc::IF_NAMESIZE];
-    // SAFETY: the call writes at most IF_NAMESIZE bytes to `found`, which
-    // holds that many and outlives it.
-    let there = unsafe { !libc::if_indextoname(index, found.as_mut_ptr()).is_null() };
-    there.then_some(index)
+    SockRef::from(socket).bind_device(Some(name.as_bytes()))
 }
 
 /// Makes the next close send RST instead of FIN, whatever is left unread
@@ -467,12 +459,17 @@ mod tests {
     }
 
     #[test]
-    fn interfaces_are_found_by_name_or_index() {
-        assert_eq!(interface_index("lo"), Some(1));
-        assert_eq!(interface_index("1"), Some(1));
-        for name in ["", "no-such-interface", "lo\0", "0", "4294967295", "-1"] {
-            assert_eq!(interface_index(name), None, "{name:?}");
+    fn a_socket_is_tied_to_an_interface_by_its_whole_name() {
+        let socket = UdpSocket::bind("[::]:0").unwrap();
+        for name in ["no-such", "lo\0x", "0123456789abcdef", "2", "0"] {
+            let e = bind_to_interface(&socket, name).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENODEV), "{name:?}");
         }
+        bind_to_interface(&socket, "lo").unwrap();
+        assert_eq!(
+            SockRef::from(&socket).device().unwrap().as_deref(),
+            Some(&b"lo"[..])
+        );
     }
 
     #[test]
