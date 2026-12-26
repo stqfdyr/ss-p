@@ -241,7 +241,7 @@ pub struct FamilyAnswer {
 #[serde(rename_all = "lowercase")]
 pub enum CacheState {
     Fresh,
-    /// Expired but served while it refreshes.
+    /// Expired, but still good if refreshing it is slow or fails.
     Stale,
     Miss,
 }

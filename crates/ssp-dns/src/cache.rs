@@ -43,8 +43,8 @@ impl Default for CacheConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
     Fresh(Arc<[IpAddr]>),
-    /// Expired but inside the stale window: use it and refresh. Never
-    /// negative.
+    /// Expired but inside the stale window: refresh it, and use it if that
+    /// is slow or fails. Never negative.
     Stale(Arc<[IpAddr]>),
     Miss,
 }

@@ -15,8 +15,8 @@
 //! A destination is routed when a session first sends to it: an address on
 //! the spot, a domain once looked up. Until then later datagrams to it wait
 //! in a short queue, and go out in order. The session remembers the outcome,
-//! but a failure that may pass, or a domain's address that has lost its route,
-//! only for `RETRY_AFTER`.
+//! a domain's failure, or its address without a route, only for a while
+//! (`RETRY_AFTER`, `ABSENT_FOR`).
 
 mod route;
 
@@ -45,7 +45,7 @@ use tokio::{
 use tracing::debug;
 
 use self::route::{
-    MEMO_TARGETS, Memo, Passed, Pending, Route, fits, has_failed, is_cached, recall, remember,
+    MEMO_TARGETS, Memo, Passed, Pending, Route, fits, has_failed, recall, remember, route_cached,
     route_domain, route_ip,
 };
 use crate::{
@@ -282,7 +282,7 @@ struct Session {
     outbound: RefCell<Option<Outbound>>,
     /// Destinations waiting on their route, at most `MAX_PENDING_ROUTES`.
     pending: RefCell<Vec<Rc<Pending>>>,
-    /// Latest routing outcomes, newest first, at most `MEMO_TARGETS` of a kind.
+    /// Latest routing outcomes, last used first, at most `MEMO_TARGETS` of a kind.
     memo: RefCell<Vec<Memo>>,
     _counted: Counted,
     created: Instant,
@@ -729,19 +729,18 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
     // giving up the route would not cancel.
     let queued = &relay.queued;
     let again = has_failed(&session.memo.borrow(), host, port);
-    let full = no_room(session, queued, payload.len(), again);
-    let dropped = |reason| {
-        debug!(
-            id = session.id,
-            target = %format_args!("{host}:{port}"),
-            reason,
-            "udp destination dropped"
-        );
-    };
-    if let Some(reason) = full
-        && !is_cached(&relay.state.live(), host, relay.dual_stack)
-    {
-        dropped(reason);
+    if let Some(reason) = no_room(session, queued, payload.len(), again) {
+        if let Some(route) = route_cached(&relay.state.live(), host, port, relay.dual_stack) {
+            let target = Target::Domain(host.into(), port);
+            session.settled(relay, target, &Ok(route), [payload]);
+        } else {
+            debug!(
+                id = session.id,
+                target = %format_args!("{host}:{port}"),
+                reason,
+                "udp destination dropped"
+            );
+        }
         return;
     }
     let pending = Rc::new(Pending::new(host, port, payload, Rc::clone(queued)));
@@ -750,17 +749,12 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
         Rc::downgrade(session),
         Rc::clone(&pending),
     ));
-    // Polled once in place: a cached name is settled now, and only one that
-    // waits takes up the room checked above.
+    // Polled once in place: a cached name is settled now and needs no room.
     if settle
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_pending()
     {
-        if let Some(reason) = full {
-            dropped(reason);
-            return;
-        }
         pending.hold();
         session.pending.borrow_mut().push(pending);
         tokio::task::spawn_local(settle);
