@@ -302,7 +302,7 @@ impl Memo {
         };
         match sent {
             Err(e) if e.kind() != io::ErrorKind::WouldBlock => {
-                outbound::lacks_route(&e, route.addr)
+                outbound::unreached(&e, route.addr) == Unreached::NoRoute
                     && *self.until.get_or_insert(now + RETRY_AFTER) <= now
             }
             _ => {

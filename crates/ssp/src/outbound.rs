@@ -8,14 +8,13 @@ use std::{
 
 use crate::stats::Unreached;
 
-/// Whether `e`, from sending or connecting to `addr`, came of the want of a
-/// route. Some errors tell; others may come of it or not (`EADDRNOTAVAIL`: IPv6
-/// is turned off, or no local port is left).
-pub(crate) fn lacks_route(e: &io::Error, addr: SocketAddr) -> bool {
-    match Unreached::from(e) {
-        Unreached::NoRoute => true,
-        Unreached::Refused | Unreached::Timeout => false,
-        _ => !ssp_net::has_route(addr),
+/// Why sending or connecting to `addr` failed with `e`. An error that does not
+/// tell may have come of the want of a route (`EADDRNOTAVAIL`: IPv6 is turned
+/// off, or no local port is left), so that is checked.
+pub(crate) fn unreached(e: &io::Error, addr: SocketAddr) -> Unreached {
+    match e.into() {
+        Unreached::Other if !ssp_net::has_route(addr) => Unreached::NoRoute,
+        why => why,
     }
 }
 
@@ -107,16 +106,17 @@ mod tests {
 
     #[test]
     fn an_error_that_says_little_has_the_route_checked() {
-        let lacks = |addr: &str| {
+        use Unreached::{NoRoute, Other, Refused};
+        let why = |addr: &str| {
             use io::ErrorKind::{AddrNotAvailable, ConnectionRefused, NetworkUnreachable};
             [NetworkUnreachable, ConnectionRefused, AddrNotAvailable]
-                .map(|kind| lacks_route(&kind.into(), addr.parse().unwrap()))
+                .map(|kind| unreached(&kind.into(), addr.parse().unwrap()))
         };
-        assert_eq!(lacks("127.0.0.1:9"), [true, false, false]);
+        assert_eq!(why("127.0.0.1:9"), [NoRoute, Refused, Other]);
         // Only a socket set up for broadcasts may send there.
-        assert_eq!(lacks("255.255.255.255:9"), [true, false, true]);
+        assert_eq!(why("255.255.255.255:9"), [NoRoute, Refused, NoRoute]);
         // Link-local without its interface, or no IPv6 at all.
-        assert_eq!(lacks("[fe80::1]:9"), [true, false, true]);
+        assert_eq!(why("[fe80::1]:9"), [NoRoute, Refused, NoRoute]);
     }
 
     /// The first and the last address of a block, or the address itself.

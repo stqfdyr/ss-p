@@ -42,8 +42,9 @@ use tokio::{
 use crate::{
     config::{Config, MIN_ATTEMPT_DELAY},
     dns::{Addrs, LookupError, Resolver},
-    outbound::{is_forbidden, lacks_route},
+    outbound::{is_forbidden, unreached},
     proto::CacheState,
+    stats::Unreached,
 };
 
 /// RFC 8305 Resolution Delay: wait this long for the preferred family once
@@ -184,14 +185,14 @@ where
                 }
                 (attempt, Err(e), at) => {
                     schedule.not_sent(attempt, at);
-                    failures.push((attempt.addr, e));
+                    failures.push(Failure::before_syn(attempt.addr, e));
                 }
             },
             Some(joined) = open.join_next() => match finished(joined) {
                 (_, Ok(stream)) => return Ok(stream),
                 (attempt, Err(e)) => {
                     schedule.failed(attempt);
-                    failures.push((attempt.addr, e));
+                    failures.push(Failure::after_syn(attempt.addr, e));
                 }
             },
             () = sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => {}
@@ -205,24 +206,51 @@ fn finished<T>(joined: Result<T, JoinError>) -> T {
     joined.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
-/// The error to report where the attempts all failed, as `failures` has it in
-/// that order, and the lookups' error is `lookup`. The last failure to come of
-/// anything but the want of a route goes first; then, in the same order as for
-/// UDP, a lookup that went wrong, the want of a route, and that there is no
-/// address.
-pub(crate) fn reason(mut failures: Vec<(SocketAddr, io::Error)>, lookup: LookupError) -> io::Error {
-    let told = failures
-        .iter()
-        .rposition(|(addr, e)| !lacks_route(e, *addr));
-    if let Some(told) = told {
-        return failures.swap_remove(told).1;
+/// An attempt that failed.
+pub(crate) struct Failure {
+    addr: SocketAddr,
+    /// Whether its SYN went out.
+    sent: bool,
+    error: io::Error,
+}
+
+impl Failure {
+    pub(crate) const fn before_syn(addr: SocketAddr, error: io::Error) -> Self {
+        let sent = false;
+        Self { addr, sent, error }
     }
-    match failures.pop() {
+
+    const fn after_syn(addr: SocketAddr, error: io::Error) -> Self {
+        let sent = true;
+        Self { addr, sent, error }
+    }
+}
+
+/// The error to report where the attempts all failed, as `failures` has it in
+/// that order, and the lookups' error is `lookup`. In this order, and of equals
+/// the last: an attempt's failure that is not for want of a route; a router's
+/// word that there is none, which still tells of an address that was found; then,
+/// as for UDP, a lookup that went wrong; that the host has no route, perhaps to
+/// the whole family; that there is no address.
+pub(crate) fn reason(failures: Vec<Failure>, lookup: LookupError) -> io::Error {
+    const HERE: u8 = 0;
+    const BEYOND: u8 = 1;
+    const OTHERWISE: u8 = 2;
+    let ranked = failures.into_iter().map(|Failure { addr, sent, error }| {
+        let rank = match unreached(&error, addr) {
+            Unreached::NoRoute if sent => BEYOND,
+            Unreached::NoRoute => HERE,
+            _ => OTHERWISE,
+        };
+        (rank, error)
+    });
+    match ranked.max_by_key(|&(rank, _)| rank) {
         // Whichever error the system had for it.
-        Some((_, e)) if lookup == LookupError::NotFound => {
+        Some((HERE, e)) if lookup == LookupError::NotFound => {
             io::Error::new(io::ErrorKind::NetworkUnreachable, e)
         }
-        _ => lookup.into(),
+        Some((HERE, _)) | None => lookup.into(),
+        Some((_, e)) => e,
     }
 }
 
@@ -412,7 +440,6 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
-    use crate::stats::Unreached;
 
     fn v6(n: u16) -> IpAddr {
         IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, n))
@@ -865,36 +892,89 @@ mod tests {
         assert_eq!(none, io::ErrorKind::NetworkUnreachable);
     }
 
+    type Failed = (
+        fn(SocketAddr, io::Error) -> Failure,
+        &'static str,
+        io::ErrorKind,
+    );
+
+    /// What `reason` makes of `failures`, each error naming its address.
+    fn told(failures: &[Failed], lookup: LookupError) -> (Unreached, String) {
+        let failures = failures.iter().map(|&(failure, addr, kind)| {
+            let e = io::Error::new(kind, format!("{kind:?} {addr}"));
+            failure(addr.parse().unwrap(), e)
+        });
+        let e = reason(failures.collect(), lookup);
+        (Unreached::from(&e), e.to_string())
+    }
+
     #[test]
     fn the_failure_that_explains_the_most_is_told() {
         use LookupError::{Forbidden, NotFound, Timeout};
-        use io::ErrorKind::{AddrNotAvailable, ConnectionRefused, NetworkUnreachable};
-        let told = |failures: &[(&str, io::ErrorKind)], lookup| {
-            let failures = failures.iter().map(|&(addr, kind)| {
-                let addr = addr.parse().unwrap();
-                (addr, io::Error::new(kind, format!("{kind:?} {addr}")))
-            });
-            let e = reason(failures.collect(), lookup);
-            (Unreached::from(&e), e.to_string())
-        };
-        let (here, nowhere) = ("127.0.0.1:9", "255.255.255.255:9");
-        // A router may say that there is no route, after the SYN.
-        let refused = (here, ConnectionRefused);
-        let unrouted = (nowhere, NetworkUnreachable);
-        for failures in [[refused, unrouted], [unrouted, refused]] {
-            assert_eq!(told(&failures, Forbidden).0, Unreached::Refused);
-        }
+        use io::ErrorKind::{AddrNotAvailable, ConnectionRefused, HostUnreachable};
+
+        let refused: Failed = (Failure::after_syn, "127.0.0.1:9", ConnectionRefused);
+        let gone: Failed = (Failure::after_syn, "127.0.0.2:9", HostUnreachable);
         // The same error for want of a port, and from a family turned off.
-        let (no_port, off) = ((here, AddrNotAvailable), (nowhere, AddrNotAvailable));
-        for failures in [[no_port, off], [off, no_port]] {
-            let (_, text) = told(&failures, Timeout);
-            assert_eq!(text, "AddrNotAvailable 127.0.0.1:9");
+        let no_port: Failed = (Failure::before_syn, "127.0.0.1:9", AddrNotAvailable);
+        let off: Failed = (Failure::before_syn, "255.255.255.255:9", AddrNotAvailable);
+
+        for (failures, lookup, why, text) in [
+            (
+                [refused, gone],
+                Forbidden,
+                Unreached::Refused,
+                "ConnectionRefused 127.0.0.1:9",
+            ),
+            (
+                [refused, no_port],
+                NotFound,
+                Unreached::Other,
+                "AddrNotAvailable 127.0.0.1:9",
+            ),
+            (
+                [no_port, off],
+                Timeout,
+                Unreached::Other,
+                "AddrNotAvailable 127.0.0.1:9",
+            ),
+            (
+                [gone, off],
+                Timeout,
+                Unreached::NoRoute,
+                "HostUnreachable 127.0.0.2:9",
+            ),
+            ([off, off], Timeout, Unreached::Dns, "dns timed out"),
+            (
+                [off, off],
+                NotFound,
+                Unreached::NoRoute,
+                "AddrNotAvailable 255.255.255.255:9",
+            ),
+        ] {
+            assert_eq!(told(&failures, lookup), (why, text.to_owned()));
         }
-        assert_eq!(told(&[off], Timeout).0, Unreached::Dns);
-        let (why, text) = told(&[off], NotFound);
-        assert_eq!(why, Unreached::NoRoute);
-        assert_eq!(text, "AddrNotAvailable 255.255.255.255:9");
+        assert_eq!(
+            told(&[off, no_port], Timeout),
+            told(&[no_port, off], Timeout)
+        );
+        assert_eq!(
+            told(&[gone, refused], Timeout),
+            told(&[refused, gone], Timeout)
+        );
         assert_eq!(told(&[], NotFound).0, Unreached::NoAddress);
+    }
+
+    #[test]
+    fn a_host_that_cannot_be_reached_is_told_before_a_failed_lookup() {
+        let lost = local(race(
+            after(0, Ok(vec![v4(1)])),
+            Some(after(0, Err(LookupError::Timeout))),
+            1,
+            Duration::from_millis(100),
+            |_| async { Ok(async { Err::<(), io::Error>(io::ErrorKind::HostUnreachable.into()) }) },
+        ));
+        assert_eq!(lost.unwrap_err().kind(), io::ErrorKind::HostUnreachable);
     }
 
     #[test]

@@ -51,6 +51,7 @@ use self::route::{
 use crate::{
     conns::{Conn, Registration},
     logging::{self, access},
+    outbound,
     proto::{ConnInfo, Transport},
     random,
     state::{Live, State},
@@ -443,7 +444,8 @@ impl Session {
             }
         }
         if let Some(e) = failed {
-            relay.state.stats.udp_unreached.add((&e).into());
+            let why = outbound::unreached(&e, route.addr);
+            relay.state.stats.udp_unreached.add(why);
         }
     }
 
