@@ -1,16 +1,15 @@
 //! How long peers get to take what was sent to them: while a relay runs, and
 //! once it was cut short.
 
-use std::{cell::Cell, time::Duration};
+use std::time::Duration;
 
-use ssp_net::Unacknowledged;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _},
     net::TcpStream,
     time::{Instant, sleep},
 };
 
-use crate::{config::TcpConfig, stats::Counted};
+use crate::config::TcpConfig;
 
 /// How often to ask what a peer has acknowledged. The send buffer grows to
 /// megabytes, and the kernel reports room only once a third of it is free: a slow
@@ -22,8 +21,10 @@ pub(super) const PROGRESS_CHECK: Duration = Duration::from_secs(1);
 /// end of the relay may drop: with a reset, at once or in answer to what the
 /// peer sends later. One that reads little at a time out of a full buffer lets
 /// its kernel announce no room for minutes, and until then looks like one that
-/// does not read. One that no longer answers at all gets no more than others.
-const PATIENCE: u32 = 10;
+/// does not read. One that vanished is kept as long, or until the kernel gives it
+/// up after some quarter of an hour: what the kernel counts does not tell the
+/// two apart for sure.
+pub(super) const PATIENCE: u32 = 10;
 
 /// How often a relay cut short asks whether all it wrote has arrived, less and
 /// less while nothing changes.
@@ -44,27 +45,12 @@ pub(super) fn delivery_limit(tcp: &TcpConfig) -> Duration {
     half_closed_limit(tcp).unwrap_or(TcpConfig::default().half_close_timeout.get())
 }
 
-/// What `limit` comes to, given what the kernel holds for the peers.
-pub(super) fn patient(limit: Duration, held: &[Unacknowledged]) -> Duration {
-    if held.iter().any(|peer| peer.bytes > 0 && !peer.silent) {
-        limit * PATIENCE
-    } else {
-        limit
-    }
-}
-
 /// Closes each of the `sockets` of a relay that was cut short once its peer has
 /// acknowledged all that was written to it, or no longer keeps at it. A system
 /// may still drop on a reset what it acknowledged and the application has yet to
 /// read (RFC 9293 3.10.7.4); nothing tells.
-///
-/// `second` counts one of the two for as long as there are two.
-pub(super) async fn deliver(sockets: [TcpStream; 2], limit: Duration, second: Counted) {
-    let second = Cell::new(Some(second));
-    let [client, remote] = sockets.map(async |socket| {
-        deliver_to(socket, limit).await;
-        second.take();
-    });
+pub(super) async fn deliver(sockets: [TcpStream; 2], limit: Duration) {
+    let [client, remote] = sockets.map(|socket| deliver_to(socket, limit));
     tokio::join!(client, remote);
 }
 
@@ -72,23 +58,23 @@ pub(super) async fn deliver(sockets: [TcpStream; 2], limit: Duration, second: Co
 /// all it has.
 async fn deliver_to(mut socket: TcpStream, limit: Duration) {
     let (read, write) = socket.split();
-    let held = || ssp_net::unacknowledged(write.as_ref()).unwrap_or_default();
+    let held = || ssp_net::unacknowledged(write.as_ref()).unwrap_or(0);
     tokio::select! {
         () = taken(limit, held) => {}
         () = async { discard(read).await; std::future::pending().await } => {}
     }
 }
 
-/// Waits until nothing is `held` for the peer, or `limit` has passed without a
-/// change.
-async fn taken(limit: Duration, held: impl Fn() -> Unacknowledged) {
+/// Waits until nothing is `held` for the peer, or [`PATIENCE`] times `limit` has
+/// passed without a change.
+async fn taken(limit: Duration, held: impl Fn() -> usize) {
     let mut before = held();
     let mut since = Instant::now();
     let mut check = DELIVERY_CHECK;
-    while before.bytes > 0 && since.elapsed() < patient(limit, &[before]) {
+    while before > 0 && since.elapsed() < limit * PATIENCE {
         sleep(check).await;
         let after = held();
-        if after.bytes == before.bytes {
+        if after == before {
             check = PROGRESS_CHECK.min(check * 2);
         } else {
             since = Instant::now();
@@ -108,11 +94,13 @@ async fn discard(mut from: impl AsyncRead + Unpin) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     /// How long a peer has for whom `held` tells, by the seconds since the
     /// start, what the kernel holds; and how often that was asked.
-    fn time_for(held: impl Fn(u64) -> Unacknowledged) -> (u64, u32) {
+    fn time_for(held: impl Fn(u64) -> usize) -> (u64, u32) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
@@ -132,20 +120,14 @@ mod tests {
 
     #[test]
     fn a_peer_has_as_long_as_it_keeps_at_it() {
-        let held = |bytes, silent| Unacknowledged { bytes, silent };
-        assert_eq!(time_for(|_| held(0, false)), (0, 1));
-        // Takes a byte a minute.
-        let (took, _) = time_for(|at| {
-            let taken = usize::try_from(at / 60).unwrap();
-            held(20_usize.saturating_sub(taken), false)
-        });
-        assert_eq!(took, 20 * 60);
+        assert_eq!(time_for(|_| 0), (0, 1));
+        // Takes a byte every five minutes.
+        let (took, _) = time_for(|at| 20_usize.saturating_sub(usize::try_from(at / 300).unwrap()));
+        assert_eq!(took, 20 * 300);
         // Takes nothing: about a look a second.
-        let (took, looks) = time_for(|_| held(1, false));
+        let (took, looks) = time_for(|_| 1);
         assert_eq!(took, 600);
         assert!(looks < 620, "{looks} times");
-        // No longer answers.
-        assert_eq!(time_for(|_| held(1, true)).0, 60);
     }
 
     #[test]

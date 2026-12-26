@@ -115,13 +115,13 @@ impl<'a> Record<'a> {
 /// How a relayed connection ended.
 #[derive(Debug)]
 pub(super) enum End {
-    /// `ssp conns close`, or the server stopping.
+    /// `ssp conns close`, or the server stopping, before anything else ended it.
     Aborted,
     /// Both directions finished.
     Eof,
     /// No traffic for `idle_timeout`, or for `half_close_timeout` after
-    /// one direction finished; for ten times that where a peer that still
-    /// answers has yet to take what was sent to it.
+    /// one direction finished; for ten times that where a peer has yet to
+    /// take what was sent to it.
     Idle,
     /// The destination could not be reached: its lookup or every connect
     /// attempt failed.

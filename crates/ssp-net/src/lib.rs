@@ -493,28 +493,15 @@ pub fn unix_served(path: &Path) -> io::Result<bool> {
 const TCP_SYN_RECV: u8 = 3;
 const TCP_CLOSE: u8 = 7;
 
-/// How often in a row the kernel asks a peer in vain, by sending data again or
-/// probing a window that was shut, before the peer counts as silent. One that
-/// answers lets two pass at 2% loss; one that is gone, six within half a minute.
-const SILENT_AFTER: u8 = 3;
-
-/// What was written to a TCP socket and its peer has yet to acknowledge.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Unacknowledged {
-    /// How many bytes. The kernel tells no count until a handshake that carried
-    /// data (TCP Fast Open) is over: one until then, written or not.
-    pub bytes: usize,
-    /// Whether the peer no longer answers, unlike one that only does not read.
-    pub silent: bool,
-}
-
+/// How many bytes written to a TCP socket its peer has yet to acknowledge. The
+/// kernel tells no count until a handshake that carried data (TCP Fast Open) is
+/// over: one until then, written or not.
+///
 /// # Errors
 /// The connection is gone: the kernel would go on giving the last count.
-pub fn unacknowledged(stream: &impl AsFd) -> io::Result<Unacknowledged> {
-    let info = tcp_info(stream)?;
-    let silent = info.retransmits.saturating_add(info.probes) >= SILENT_AFTER;
-    match info.state {
-        TCP_SYN_RECV => return Ok(Unacknowledged { bytes: 1, silent }),
+pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
+    match tcp_state(stream)? {
+        TCP_SYN_RECV => return Ok(1),
         TCP_CLOSE => return Err(io::ErrorKind::NotConnected.into()),
         _ => {}
     }
@@ -525,39 +512,28 @@ pub fn unacknowledged(stream: &impl AsFd) -> io::Result<Unacknowledged> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    let bytes = usize::try_from(queued).map_err(io::Error::other)?;
-    Ok(Unacknowledged { bytes, silent })
+    usize::try_from(queued).map_err(io::Error::other)
 }
 
-/// How `struct tcp_info` begins; the kernel gives as much as is asked for.
-#[repr(C)]
-#[derive(Default)]
-struct TcpInfo {
-    state: u8,
-    _ca_state: u8,
-    retransmits: u8,
-    probes: u8,
-}
-
-fn tcp_info(stream: &impl AsFd) -> io::Result<TcpInfo> {
-    let mut info = TcpInfo::default();
-    let mut len = libc::socklen_t::try_from(size_of::<TcpInfo>()).map_err(io::Error::other)?;
+fn tcp_state(stream: &impl AsFd) -> io::Result<u8> {
+    // The first field of `tcp_info`; the kernel gives as much as is asked for.
+    let mut state = 0u8;
+    let mut len: libc::socklen_t = 1;
     // SAFETY: the fd is open for the borrow, and TCP_INFO writes at most `len`
-    // bytes, the size of `info`, through the pointer; any bytes make a valid
-    // one, and both outlive the call.
+    // bytes, one, through the pointer; both outlive the call.
     let rc = unsafe {
         libc::getsockopt(
             stream.as_fd().as_raw_fd(),
             libc::IPPROTO_TCP,
             libc::TCP_INFO,
-            (&raw mut info).cast(),
+            (&raw mut state).cast(),
             &raw mut len,
         )
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(info)
+    Ok(state)
 }
 
 /// Ties `socket` to the interface called `name`, so that it can reach a
@@ -636,16 +612,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
-        assert_eq!(unacknowledged(&stream).unwrap(), Unacknowledged::default());
+        assert_eq!(unacknowledged(&stream).unwrap(), 0);
         // Until both kernels' buffers are full.
         stream.set_nonblocking(true).unwrap();
         let mut block = vec![0; 65_536];
         while stream.write(&block).is_ok() {}
-        assert!(unacknowledged(&stream).unwrap().bytes > 0);
+        assert!(unacknowledged(&stream).unwrap() > 0);
         peer.set_nonblocking(true).unwrap();
         assert!(eventually(|| {
             let _ = peer.read(&mut block);
-            unacknowledged(&stream).unwrap().bytes == 0
+            unacknowledged(&stream).unwrap() == 0
         }));
     }
 
@@ -659,31 +635,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         true
-    }
-
-    /// Has a socket receive nothing any more: a filter that keeps no byte of any
-    /// packet.
-    const DEAF: socket2::SockFilter = socket2::SockFilter::new(0x06, 0, 0, 0);
-
-    #[test]
-    fn a_peer_that_does_not_read_answers_and_one_that_is_gone_does_not() {
-        use std::io::Write as _;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let connect = || {
-            let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            stream.set_nonblocking(true).unwrap();
-            (stream, listener.accept().unwrap().0)
-        };
-        let (mut unread, _peer) = connect();
-        while unread.write(&[0; 4096]).is_ok() {}
-        let (mut gone, peer) = connect();
-        SockRef::from(&peer).attach_filter(&[DEAF]).unwrap();
-        assert_eq!(gone.write(b"x").unwrap(), 1);
-        assert!(!unacknowledged(&gone).unwrap().silent);
-        assert!(eventually(|| unacknowledged(&gone).unwrap().silent));
-        assert_eq!(unacknowledged(&gone).unwrap().bytes, 1);
-        assert!(!unacknowledged(&unread).unwrap().silent);
     }
 
     #[test]
@@ -740,12 +691,17 @@ mod tests {
         assert!(set_attribute(&file, c"nowhere.a", b"").is_err());
     }
 
+    /// Has a socket receive nothing any more: a filter that keeps no byte of any
+    /// packet.
+    const DEAF: socket2::SockFilter = socket2::SockFilter::new(0x06, 0, 0, 0);
+
     /// Where the system allows Fast Open on both ends, as CI does.
     #[test]
     fn data_sent_before_the_handshake_is_over_counts_as_unacknowledged() {
         let allowed = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_fastopen").unwrap();
         if allowed.trim().parse::<u32>().unwrap() & 3 != 3 {
             assert!(std::env::var_os("CI").is_none(), "net.ipv4.tcp_fastopen");
+            eprintln!("skipped: net.ipv4.tcp_fastopen lacks 3");
             return;
         }
         let listener = tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap();
@@ -767,11 +723,11 @@ mod tests {
         // Deaf to the answer, that one does not finish its handshake.
         drop(connect(&[]));
         let (client, stream) = connect(&[DEAF]);
-        assert_eq!(tcp_info(&stream).unwrap().state, TCP_SYN_RECV);
-        assert_eq!(unacknowledged(&stream).unwrap().bytes, 1);
+        assert_eq!(tcp_state(&stream).unwrap(), TCP_SYN_RECV);
+        assert_eq!(unacknowledged(&stream).unwrap(), 1);
         client.detach_filter().unwrap();
-        assert!(eventually(|| unacknowledged(&stream).unwrap().bytes == 0));
-        assert_ne!(tcp_info(&stream).unwrap().state, TCP_SYN_RECV);
+        assert!(eventually(|| unacknowledged(&stream).unwrap() == 0));
+        assert_ne!(tcp_state(&stream).unwrap(), TCP_SYN_RECV);
     }
 
     #[test]

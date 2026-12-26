@@ -18,7 +18,6 @@ use ss2022::{
         Chunk, ChunkReader, LENGTH_CHUNK_LEN, MAX_CHUNK_PAYLOAD, ResponseSealer, response_fixed_len,
     },
 };
-use ssp_net::Unacknowledged;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, tcp::WriteHalf},
@@ -29,7 +28,7 @@ use tokio::{
 use super::{
     Relay,
     conn::{End, Record, TcpConn},
-    deliver::{PROGRESS_CHECK, half_closed_limit, patient},
+    deliver::{PATIENCE, PROGRESS_CHECK, half_closed_limit},
 };
 use crate::{
     config::TcpConfig,
@@ -217,7 +216,7 @@ impl<'a> Flow<'a> {
     /// Resolves when the connection has been idle too long: `idle_timeout`
     /// while both directions are open; [`half_closed_limit`] from the moment
     /// one ends.
-    async fn idle(&self, tcp: &TcpConfig, held: impl Fn() -> [Unacknowledged; 2]) {
+    async fn idle(&self, tcp: &TcpConfig, held: impl Fn() -> [usize; 2]) {
         tokio::select! {
             () = self.expiry(tcp.idle_timeout.nonzero(), &held) => return,
             () = self.half_closed.notified() => {}
@@ -225,35 +224,35 @@ impl<'a> Flow<'a> {
         self.expiry(half_closed_limit(tcp), &held).await;
     }
 
-    /// Resolves once `limit` has passed without activity, longer with data on its
-    /// way ([`patient`]); never without a limit. Any change in what the kernel
-    /// holds for the peers is activity. A write that never ends, with nothing on
-    /// its way before it, gets one `limit` more.
-    async fn expiry(&self, limit: Option<Duration>, held: &impl Fn() -> [Unacknowledged; 2]) {
+    /// Resolves once `limit` has passed without activity, or [`PATIENCE`]
+    /// times that with data on its way; never without a limit. Any change in
+    /// what the kernel holds for the peers is activity. A write that never ends,
+    /// with nothing on its way before it, gets one `limit` more.
+    async fn expiry(&self, limit: Option<Duration>, held: &impl Fn() -> [usize; 2]) {
         let Some(limit) = limit else {
             return std::future::pending().await;
         };
         let mut before = held();
         loop {
             let now = Instant::now();
-            let expires = self.activity.get() + patient(limit, &before);
+            // With nothing on its way there is nothing to look at until a write,
+            // so a quiet connection costs nothing.
+            let quiet = before == [0; 2];
+            let (patience, next) = if quiet {
+                (1, limit)
+            } else {
+                (PATIENCE, PROGRESS_CHECK.min(limit / 2))
+            };
+            let expires = self.activity.get() + limit * patience;
             if now >= expires {
                 return;
             }
-            // With nothing on its way there is nothing to look at until a write,
-            // so a quiet connection costs nothing.
-            let quiet = before.iter().all(|peer| peer.bytes == 0);
-            let next = if quiet {
-                limit
-            } else {
-                PROGRESS_CHECK.min(limit / 2)
-            };
             tokio::select! {
                 () = sleep_until(expires.min(now + next)) => {}
                 () = self.wrote.notified(), if quiet => {}
             }
             let after = held();
-            if after.map(|peer| peer.bytes) != before.map(|peer| peer.bytes) {
+            if after != before {
                 self.activity.set(Instant::now());
             }
             before = after;
@@ -275,9 +274,10 @@ impl<'a> Outlet<'a> {
         ssp_net::clear_linger(self.0.borrow().as_ref())
     }
 
-    /// Nothing for a peer that is gone.
-    fn held(&self) -> Unacknowledged {
-        ssp_net::unacknowledged(self.0.borrow().as_ref()).unwrap_or_default()
+    /// Bytes written that the peer has yet to acknowledge; none for one that is
+    /// gone.
+    fn held(&self) -> usize {
+        ssp_net::unacknowledged(self.0.borrow().as_ref()).unwrap_or(0)
     }
 }
 
@@ -473,7 +473,7 @@ async fn connect(shared: &Rc<Relay>, live: &Live, target: &Target) -> io::Result
         Target::Domain(host, port) => {
             let open = Rc::default();
             let begin = |addr| {
-                let counted = Attempt::new(&open, &shared.state.stats.tcp_more_sockets);
+                let counted = Attempt::new(&open, &shared.state.stats.tcp_more_attempts);
                 shared.spare_files(0);
                 let attempt = attempt(Rc::clone(shared), addr, limit);
                 async move {
@@ -677,13 +677,6 @@ mod tests {
         assert_eq!((open.get(), more.get()), (0, 0));
     }
 
-    fn reading(bytes: usize) -> Unacknowledged {
-        Unacknowledged {
-            bytes,
-            silent: false,
-        }
-    }
-
     #[test]
     fn a_quiet_connection_is_looked_at_only_when_it_may_expire() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -702,7 +695,7 @@ mod tests {
             let flow = Flow::new(&stats, &conn);
             flow.idle(&tcp, || {
                 looks.set(looks.get() + 1);
-                [reading(0); 2]
+                [0; 2]
             })
             .await;
             assert_eq!(started.elapsed(), Duration::from_secs(300));
@@ -732,7 +725,7 @@ mod tests {
                     0..10 => 0,
                     after => 58_usize.saturating_sub(usize::try_from(after).unwrap()),
                 };
-                [left, 0].map(reading)
+                [left, 0]
             };
             tokio::select! {
                 () = flow.idle(&tcp, held) => {}
@@ -763,7 +756,7 @@ mod tests {
         runtime.block_on(async {
             let started = Instant::now();
             let taken = Duration::from_millis(100);
-            let held = || [usize::from(started.elapsed() < taken), 0].map(reading);
+            let held = || [usize::from(started.elapsed() < taken), 0];
             Flow::new(&stats, &conn).idle(&tcp, held).await;
             assert_eq!(started.elapsed().as_millis(), 1500);
         });
@@ -778,7 +771,7 @@ mod tests {
             .unwrap();
         // When a connection counts as idle whose peer takes the `bytes` that
         // are held for it at `rate` a second.
-        let idle_after = |limit: &str, bytes: usize, rate: usize, silent: bool| {
+        let idle_after = |limit: &str, bytes: usize, rate: usize| {
             let tcp = TcpConfig {
                 idle_timeout: limit.parse().unwrap(),
                 ..TcpConfig::default()
@@ -788,20 +781,19 @@ mod tests {
                 let since = Instant::now();
                 let held = || {
                     let taken = rate * usize::try_from(since.elapsed().as_millis()).unwrap() / 1000;
-                    [0, bytes.saturating_sub(taken)].map(|bytes| Unacknowledged { bytes, silent })
+                    [0, bytes.saturating_sub(taken)]
                 };
                 Flow::new(&stats, &conn).idle(&tcp, held).await;
                 since.elapsed().as_secs()
             })
         };
-        assert_eq!(idle_after("3s", 20_000, 1_000, false), 23);
-        // Longer where the end could drop what is held for a peer that is there.
-        assert_eq!(idle_after("3s", 20_000, 0, false), 30);
-        assert_eq!(idle_after("3s", 20_000, 0, true), 3);
-        assert_eq!(idle_after("3s", 0, 0, false), 3);
+        assert_eq!(idle_after("3s", 20_000, 1_000), 23);
+        // Longer where the end could drop what is held.
+        assert_eq!(idle_after("3s", 20_000, 0), 30);
+        assert_eq!(idle_after("3s", 0, 0), 3);
         // Shorter than the checks are apart.
-        assert_eq!(idle_after("1s", 20_000, 1_000, false), 21);
-        assert_eq!(idle_after("1s", 0, 0, false), 1);
+        assert_eq!(idle_after("1s", 20_000, 1_000), 21);
+        assert_eq!(idle_after("1s", 0, 0), 1);
     }
 
     /// Always has room, and unlike tokio's own never makes a writer yield.

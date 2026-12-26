@@ -734,7 +734,7 @@ fn a_client_can_tell_a_cut_download_from_a_finished_one() {
             accepted.read_exact(&mut [0u8; 1]).await.unwrap();
             accepted.write_all(&vec![7u8; 400_000]).await.unwrap();
             // The server has read it all: a reset would drop what it has not.
-            while ssp_net::unacknowledged(&accepted).unwrap().bytes > 0 {
+            while ssp_net::unacknowledged(&accepted).unwrap() > 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -859,42 +859,40 @@ fn a_client_whose_target_reads_nothing_sees_a_cut_at_once() {
     });
 }
 
-/// Relays that failed and wait for their clients to take what is left make way
-/// for new connections, and their records say what had failed.
+/// A relay that failed says so in its record, even if it is closed before its
+/// client has taken what is left.
 #[test]
-fn a_relay_that_was_cut_short_makes_way_for_a_new_one() {
+fn a_relay_closed_while_it_delivers_is_recorded_with_what_had_failed() {
     let (written, _default) = Captured::start(Level::DEBUG);
     run(async || {
-        let limits = format!("{OPEN}[limits]\nmax_connections = 2\n");
-        let server = start_with("127.0.0.1:9".parse().unwrap(), &limits);
+        let server = start_with(NO_DNS.parse().unwrap(), &format!("{CONTROL}{OPEN}"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = listener.local_addr().unwrap();
-        let mut stalled = Vec::new();
-        for salt in [59, 60] {
-            let mut stream = slow_socket().connect(server.tcp).await.unwrap();
-            let wire = request(target, salt, b"x", &[]);
-            stream.write_all(&wire).await.unwrap();
-            let (mut accepted, _) = listener.accept().await.unwrap();
-            accepted.read_exact(&mut [0u8; 1]).await.unwrap();
-            accepted.write_all(&vec![7u8; 400_000]).await.unwrap();
-            while ssp_net::unacknowledged(&accepted).unwrap().bytes > 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            ssp_net::set_linger_zero(&accepted).unwrap();
-            stalled.push(stream);
+        let mut stream = slow_socket().connect(server.tcp).await.unwrap();
+        let wire = request(target, 59, b"x", &[]);
+        stream.write_all(&wire).await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+        accepted.write_all(&vec![7u8; 400_000]).await.unwrap();
+        while ssp_net::unacknowledged(&accepted).unwrap() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        ssp_net::set_linger_zero(&accepted).unwrap();
+        drop(accepted);
+        while written.lines("tcp cut short").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(written.lines("tcp closed").len(), 0);
-        let echo = Address::Ip(tcp_echo().await);
-        let outcome = tcp_outcome(server.tcp, &echo, 61, b"hi").await;
-        assert_eq!(outcome.as_deref(), Ok(&b"hi"[..]));
+        let socket = server.dir.join("control.sock");
+        let list = control::<Conns>(&socket, Request::Conns).await.unwrap();
+        let ids = vec![list.conns[0].id];
+        control::<Closed>(&socket, Request::Close { ids })
+            .await
+            .unwrap();
+        let (_, end) = read_slowly(&mut stream, Duration::ZERO).await;
+        assert_eq!(end, Err(std::io::ErrorKind::ConnectionReset));
         let closed = written.lines("tcp closed");
         assert!(closed[0].contains("end=\"error\""), "{closed:?}");
-        // Only as many as it takes.
-        let (received, end) = read_slowly(&mut stalled[1], Duration::ZERO).await;
-        read_response(&mut &received[..], 60, 400_000).await;
-        assert_eq!(end, Err(std::io::ErrorKind::ConnectionReset));
     });
 }
 

@@ -336,9 +336,8 @@ pub(crate) struct Stats {
     pub(crate) tcp_open: Rc<Cell<usize>>,
     /// Those that have authenticated.
     pub(crate) tcp_relayed: Rc<Cell<usize>>,
-    /// Sockets to destinations besides one for each of those: of further attempts
-    /// to connect, and of relays that were cut short.
-    pub(crate) tcp_more_sockets: Rc<Cell<usize>>,
+    /// Attempts to connect to their destinations, besides one for each.
+    pub(crate) tcp_more_attempts: Rc<Cell<usize>>,
     pub(crate) tcp_accepted: Cell<u64>,
     pub(crate) tcp_rejected: Counter<Reject>,
     /// One per connection whose dial failed.
