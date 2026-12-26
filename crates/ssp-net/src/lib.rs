@@ -119,33 +119,33 @@ const UDP_RECV_BUFFER: usize = 1 << 20;
 /// [`tcp_listener`].
 ///
 /// # Errors
-/// Socket creation or bind failed.
+/// Socket creation, an option or bind failed.
 pub fn udp_listener(addr: SocketAddr) -> io::Result<UdpSocket> {
-    let socket = udp_bind(addr, true)?;
-    raise_recv_buffer(&socket, UDP_RECV_BUFFER)?;
-    Ok(socket)
+    udp_bind_buffered(addr, true, UDP_RECV_BUFFER)
 }
 
 /// Binds an outbound UDP socket. An IPv6 address is dual-stack, so it
 /// also sends to IPv4 in IPv4-mapped form.
 ///
 /// # Errors
-/// Socket creation or bind failed.
+/// Socket creation, an option or bind failed.
 pub fn udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
-    let socket = udp_bind(addr, false)?;
-    raise_recv_buffer(&socket, UDP_RECV_BUFFER)?;
-    Ok(socket)
+    udp_bind_buffered(addr, false, UDP_RECV_BUFFER)
 }
 
-/// Asks for a receive buffer of `size`, unless the socket has as much from a
-/// raised `net.core.rmem_default`.
-fn raise_recv_buffer(socket: &UdpSocket, size: usize) -> io::Result<()> {
-    let socket = SockRef::from(socket);
-    // Reported as doubled.
-    if socket.recv_buffer_size()? < 2 * size {
-        socket.set_recv_buffer_size(size)?;
+/// As [`udp_bind`], with a receive buffer of `size` asked for, unless the
+/// socket gets a larger one unasked, `net.core.rmem_default` being raised.
+fn udp_bind_buffered(addr: SocketAddr, only_v6: bool, size: usize) -> io::Result<UdpSocket> {
+    let socket = udp_bind(addr, only_v6)?;
+    let unasked = SockRef::from(&socket).recv_buffer_size()?;
+    SockRef::from(&socket).set_recv_buffer_size(size)?;
+    if SockRef::from(&socket).recv_buffer_size()? >= unasked {
+        return Ok(socket);
     }
-    Ok(())
+    // `net.core.rmem_max` keeps this one from asking for it back; a new socket
+    // has it.
+    drop(socket);
+    udp_bind(addr, only_v6)
 }
 
 fn udp_bind(addr: SocketAddr, only_v6: bool) -> io::Result<UdpSocket> {
@@ -753,14 +753,15 @@ mod tests {
     }
 
     #[test]
-    fn a_receive_buffer_is_raised_and_never_lowered() {
-        let socket = udp_bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
-        let size = || SockRef::from(&socket).recv_buffer_size().unwrap();
-        let default = size();
-        raise_recv_buffer(&socket, default / 4).unwrap();
-        assert_eq!(size(), default);
-        raise_recv_buffer(&socket, default / 4 * 3).unwrap();
-        assert!(size() > default);
+    fn a_larger_receive_buffer_the_system_gives_is_kept() {
+        let size = |socket: &UdpSocket| SockRef::from(socket).recv_buffer_size().unwrap();
+        // An address of its own, so that no other test takes the port.
+        let plain = udp_bind("127.1.2.3:0".parse().unwrap(), false).unwrap();
+        let (addr, default) = (plain.local_addr().unwrap(), size(&plain));
+        drop(plain);
+        let socket = udp_bind_buffered(addr, false, default / 4).unwrap();
+        assert_eq!(size(&socket), default);
+        assert_eq!(socket.local_addr().unwrap(), addr);
     }
 
     /// With `net.ipv4.tcp_fastopen` at 1027, as CI sets it, `listen` gives a
