@@ -313,10 +313,10 @@ impl Visit for Fields {
     }
 }
 
-/// Characters a text line writes as escapes: control characters, which
-/// could end the line, and those a terminal shows as nothing or that
-/// reorder the text around them (zero-width, bidirectional and line or
-/// paragraph separators), which could make a line read as something else.
+/// Characters written as escapes, in text and in JSON: control characters,
+/// which could end the line, and those a terminal shows as nothing or as a
+/// blank or that reorder the text around them, which could make a line read
+/// as something else.
 fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(

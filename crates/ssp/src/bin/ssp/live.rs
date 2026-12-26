@@ -22,7 +22,7 @@ use ssp::{
 use crate::{
     cli::{ConnFilter, ConnOrder, ControlArgs},
     config,
-    out::{Failure, Out, detail, join, size},
+    out::{Failure, Out, detail, join, size, visible_lines},
 };
 
 /// The control socket: given with -s, or named by the configuration.
@@ -68,13 +68,21 @@ fn status_text(s: &Status, text: &mut String) -> fmt::Result {
     }
     text.push('\n');
     if let Some(config) = &s.config {
-        writeln!(text, "config {config}")?;
+        writeln!(text, "config {}", visible(config))?;
     }
     let r = &s.reloads;
     match (r.last_at, &r.last_error) {
         (None, _) => writeln!(text, "reloads 0"),
         (Some(at), None) => writeln!(text, "reloads {}, last {} ok", r.count, ago(at)),
-        (Some(at), Some(e)) => writeln!(text, "reloads {}, last {} failed: {e}", r.count, ago(at)),
+        (Some(at), Some(e)) => {
+            let error = visible_lines(e);
+            writeln!(
+                text,
+                "reloads {}, last {} failed: {error}",
+                r.count,
+                ago(at)
+            )
+        }
     }?;
     writeln!(text, "log {}", s.log_level)?;
     writeln!(text, "listen {}", join(&s.listen, " "))?;
@@ -421,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn status_counts_connections_by_congestion_control() {
+    fn status_counts_by_congestion_control_and_escapes_what_it_quotes() {
         let mut status: Status = serde_json::from_value(serde_json::json!({
             "version": "1", "commit": null, "pid": 1, "started_at": 0, "uptime_secs": 0,
             "rss_bytes": null, "config": null,
@@ -445,6 +453,12 @@ mod tests {
             text
         };
         assert!(shown(&status).contains("\ntcp cc bbr=2 brutal=1\n"));
+        status.config = Some("a\u{202e}b.toml".into());
+        status.reloads.last_at = Some(0);
+        status.reloads.last_error = Some("line 1\nc\u{202e}d".to_owned());
+        let text = shown(&status);
+        assert!(text.contains("\nconfig a\\u{202e}b.toml\n"), "{text}");
+        assert!(text.contains(" failed: line 1\nc\\u{202e}d\n"), "{text}");
         status.tcp.congestion.clear();
         assert!(!shown(&status).contains("tcp cc"));
     }

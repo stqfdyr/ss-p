@@ -638,10 +638,12 @@ fn log_stats_puts_a_line_in_the_row_it_mostly_covers() {
 }
 
 #[test]
-fn json_output_escapes_what_a_terminal_would_not_show() {
+fn results_and_errors_escape_what_a_terminal_would_not_show() {
     let dir = scratch("log-json-hidden");
     let file = dir.join("a\u{202e}b.log");
-    let conns = ["log", "conns", "--json", "--file", file.to_str().unwrap()];
+    let path = file.to_str().unwrap();
+    fails(&["log", "conns", "--file", path], r"a\u{202e}b.log: ");
+    let conns = ["log", "conns", "--json", "--file", path];
     let missing = ssp(&conns);
     let escaped = ["a", "u202eb.log"].join("\\");
     assert!(stdout(&missing).contains(&escaped), "{missing:?}");

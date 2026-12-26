@@ -106,13 +106,13 @@ fn matches(entry: &Entry, filter: &RecordFilter, host: Option<&str>) -> bool {
 
 /// Whether the host of the destination `target` contains `host`, which is in
 /// lower case, or the part of it before a port, the port being the target's.
+/// Only brackets tell the port of an IPv6 address from its last group.
 fn is_at(target: &str, host: &str) -> bool {
     let target = target.to_ascii_lowercase();
     let (name, port) = target.rsplit_once(':').unwrap_or((&target, ""));
-    // An IPv6 address without brackets has no port.
     let with_port = host
         .rsplit_once(':')
-        .filter(|(h, _)| !h.contains(':') || h.ends_with(']'));
+        .filter(|(h, _)| !name.starts_with('[') || h.is_empty() || h.ends_with(']'));
     name.contains(host) || with_port.is_some_and(|(h, p)| p == port && name.contains(h))
 }
 
@@ -173,6 +173,9 @@ mod tests {
             ("[2001:db8::12]:443", "[2001:db8::1]:443", false),
             ("[2001:db8::12]:443", "2001:db8", true),
             ("[2001:db8::1]:53", "2001:db8::53", false),
+            ("[2001:db8::1]:8000", "2001:8000", false),
+            ("[2001:db8::1]:443", "db8::1]:443", true),
+            ("[2001:db8::1]:443", ":443", true),
         ] {
             assert_eq!(is_at(target, host), at, "{target} {host}");
         }

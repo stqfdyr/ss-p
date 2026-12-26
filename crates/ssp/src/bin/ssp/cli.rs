@@ -348,6 +348,7 @@ pub(crate) enum LogCommand {
     ///
     /// A stats line covers the 10 minutes before it, or less when the server stops, and counts
     /// whole where the middle of that time is: in that row, and in or out of --since and --until.
+    /// What happened after the last line is in no row if the server was killed.
     Stats {
         #[command(flatten)]
         source: LogSource,

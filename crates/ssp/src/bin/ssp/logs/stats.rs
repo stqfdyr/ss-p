@@ -116,7 +116,8 @@ fn stats_text(report: &StatsReport, text: &mut String) -> fmt::Result {
     if report.rows.is_empty() {
         return writeln!(
             text,
-            "no timed stats lines in range: they come every 10 minutes while anything is open or happens"
+            "no timed stats lines in range: they come every 10 minutes while anything is open or \
+             happens, each counted at the middle of the time it covers; try a wider range"
         );
     }
     let rejected = |b: &Bucket| by_side(&b.tcp_rejected, &b.udp_rejected);

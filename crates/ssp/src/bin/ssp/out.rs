@@ -135,6 +135,11 @@ pub(crate) fn join<T: fmt::Display>(items: impl IntoIterator<Item = T>, separato
     items.join(separator)
 }
 
+/// `text` for a terminal, each line [`logging::visible`].
+pub(crate) fn visible_lines(text: &str) -> String {
+    join(text.lines().map(logging::visible), "\n")
+}
+
 /// Bytes in the largest binary unit that keeps a whole part.
 pub(crate) fn size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -255,7 +260,7 @@ impl Out {
                 Kind::Failed | Kind::Unreachable => format!("ssp: {message}"),
             };
             let mut stderr = std::io::stderr().lock();
-            for line in text.lines() {
+            for line in visible_lines(&text).lines() {
                 let _ = writeln!(stderr, "{prefix}{line}");
             }
         }
