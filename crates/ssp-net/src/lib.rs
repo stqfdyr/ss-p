@@ -58,6 +58,10 @@ pub fn tcp_listener(addr: SocketAddr, fast_open: u32) -> io::Result<TcpListener>
     }
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
+    if is_broadcast(addr) {
+        let why = "a broadcast address: nothing can connect to it";
+        return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, why));
+    }
     if fast_open > 0 {
         set_fast_open(&socket, fast_open)?;
     }
@@ -150,6 +154,17 @@ pub fn configure_tcp(stream: &impl AsFd, options: &TcpOptions) -> io::Result<()>
         socket.set_tcp_keepalive(&keepalive)?;
     }
     Ok(())
+}
+
+/// Whether `addr` is the broadcast address of a network this host is on, which
+/// Linux binds like one of its own: connecting a UDP socket to one is refused
+/// without `SO_BROADCAST`. Bound to it as well, since a route may prohibit an
+/// address that is not here.
+#[must_use]
+pub fn is_broadcast(addr: SocketAddr) -> bool {
+    let refused = |e: io::Error| e.raw_os_error() == Some(libc::EACCES);
+    udp_socket(SocketAddr::new(addr.ip(), 0))
+        .is_ok_and(|socket| socket.connect(addr).is_err_and(refused))
 }
 
 /// Whether the host has a route to `addr`: connecting a UDP socket looks it
@@ -798,6 +813,19 @@ mod tests {
         assert_eq!(reno.0, *b"reno\0\0\0\0\0\0\0\0\0\0\0\0");
         let udp = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
         assert!(tcp_congestion(&udp).is_err());
+    }
+
+    #[test]
+    fn a_broadcast_address_is_told_from_one_of_the_hosts() {
+        // That of 127.0.0.0/8, on every host.
+        let broadcast = "127.255.255.255:0".parse().unwrap();
+        assert!(is_broadcast(broadcast));
+        let e = tcp_listener(broadcast, 0).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AddrNotAvailable);
+        // One not here, which cannot be listened on at all.
+        for addr in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "192.0.2.255:0"] {
+            assert!(!is_broadcast(addr.parse().unwrap()), "{addr}");
+        }
     }
 
     #[test]

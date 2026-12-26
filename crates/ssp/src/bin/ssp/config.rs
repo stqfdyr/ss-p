@@ -257,7 +257,7 @@ fn given(value: &str) -> Result<toml_edit::Value, Failure> {
 /// returns the warnings.
 fn validate(path: &Path, old: &str, new: &str, key: &KeyPath) -> Result<Vec<String>, Failure> {
     let checked = Config::check(new, path).map_err(|e| match Config::check(old, path) {
-        Err(old) if old.to_string() == e.to_string() => at(
+        Err(old) if old.is_same_fault(&e) => at(
             path,
             format!("still invalid with the edit, so left as it is: {e}"),
         ),
@@ -297,8 +297,18 @@ fn warnings(checked: config::Checked) -> Vec<String> {
 pub(crate) fn host_warnings(config: &Config) -> Vec<String> {
     let (mut warnings, fatal) = ssp::check_nameservers(&config.dns);
     warnings.extend(fatal);
+    warnings.extend(broadcast(config));
     warnings.extend(control_taken(config));
     warnings
+}
+
+/// The first of the addresses to listen on that this host has, but that no
+/// client can connect to.
+pub(crate) fn broadcast(config: &Config) -> Option<String> {
+    let addr = config.listen.iter().find(|a| ssp_net::is_broadcast(**a))?;
+    Some(format!(
+        "listen: {addr} is a broadcast address: nothing can connect to it"
+    ))
 }
 
 /// Whether `ssp run` would fail over what stands where the control socket
@@ -343,20 +353,39 @@ impl Reloaded {
     }
 }
 
+/// What a reload would make of the file.
+#[derive(Serialize)]
+struct Reloadable {
+    ok: bool,
+    error: Option<String>,
+    warnings: Vec<String>,
+}
+
+impl Reloadable {
+    /// For a valid file. A key file that is not there is no fault before the
+    /// unit is started, which may provide it, but is one while the server runs.
+    fn new(checked: config::Checked) -> Self {
+        let missing = checked.key_unread.clone().filter(|_| checked.key_missing);
+        let error = missing
+            .or_else(|| ssp::check_nameservers(&checked.config.dns).1)
+            .or_else(|| broadcast(&checked.config));
+        let mut warnings = warnings(checked);
+        warnings.retain(|warning| Some(warning) != error.as_ref());
+        Self {
+            ok: error.is_none(),
+            error,
+            warnings,
+        }
+    }
+}
+
 /// `ssp config diff`: fails, after printing, when the file would not load.
 fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
     #[derive(Serialize)]
     struct Diffed {
         /// `from` is the running server's value, `to` the file's.
         changes: Vec<Change>,
-        check: Checked,
-    }
-    #[derive(Serialize)]
-    struct Checked {
-        /// A reload would load the file.
-        ok: bool,
-        error: Option<String>,
-        warnings: Vec<String>,
+        check: Reloadable,
     }
     let running: Effective = live::ask(control, &Request::Config)?;
     let path = &control.config;
@@ -365,13 +394,9 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
     let check = match Config::check(&text, path) {
         Ok(checked) => {
             file.file_psk = checked.file_psk();
-            Checked {
-                ok: true,
-                error: None,
-                warnings: warnings(checked),
-            }
+            Reloadable::new(checked)
         }
-        Err(e) => Checked {
+        Err(e) => Reloadable {
             ok: false,
             error: Some(e.to_string()),
             warnings: Vec::new(),

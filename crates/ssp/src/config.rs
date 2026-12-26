@@ -15,6 +15,7 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use ss2022::{Method, Psk, PskError};
 use ssp_dns::{CacheConfig, Family};
+use toml::Spanned;
 
 use crate::mask;
 
@@ -26,28 +27,61 @@ pub enum ConfigError {
     Read { path: String, source: io::Error },
     #[error("parse: {0}")]
     Parse(#[from] TomlError),
+    /// An entry of `listen`.
+    #[error("{0}")]
+    Listen(TomlError),
     #[error("psk: {0}")]
     Psk(#[from] PskError),
     #[error("{0}")]
     Invalid(String),
 }
 
-/// Where the TOML parser refused a text, and why. Its own error quotes the
+impl ConfigError {
+    /// Whether `other` is about the same fault, though it may have moved to
+    /// another line.
+    #[must_use]
+    pub fn is_same_fault(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Parse(a), Self::Parse(b)) | (Self::Listen(a), Self::Listen(b)) => {
+                a.message == b.message
+            }
+            _ => self.to_string() == other.to_string(),
+        }
+    }
+}
+
+/// What is wrong in a text, and where. The TOML parser's own error quotes the
 /// line, which may be the PSK's, and holds the whole text.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct TomlError(String);
+#[derive(Debug)]
+pub struct TomlError {
+    /// Line and column.
+    at: Option<(usize, usize)>,
+    message: String,
+}
+
+impl std::error::Error for TomlError {}
+
+impl fmt::Display for TomlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((line, column)) = self.at {
+            write!(f, "line {line}, column {column}: ")?;
+        }
+        f.write_str(&self.message)
+    }
+}
 
 impl TomlError {
     /// For `message` about the bytes `span` of `text`.
     pub(crate) fn new(text: &str, span: Option<Range<usize>>, message: &str) -> Self {
-        let message = without_key(message.trim_end());
-        let Some(before) = span.and_then(|span| text.get(..span.start)) else {
-            return Self(message);
-        };
-        let line = before.matches('\n').count() + 1;
-        let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
-        Self(format!("line {line}, column {column}: {message}"))
+        let at = span.and_then(|span| text.get(..span.start)).map(|before| {
+            let line = before.matches('\n').count() + 1;
+            let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
+            (line, column)
+        });
+        Self {
+            at,
+            message: without_key(message.trim_end()),
+        }
     }
 }
 
@@ -193,44 +227,34 @@ impl Serialize for DnsServer {
     }
 }
 
-/// Reads `dns.servers`.
+/// Reads `dns.servers`. The error for one gives its number, not its text: that
+/// may hold the PSK, in a form masking misses (an `ss://` link has it
+/// percent-encoded).
 fn dns_servers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<DnsServer>, D::Error> {
-    entries(d, "dns.servers", |text| {
-        text.parse::<SocketAddr>()
-            .or_else(|_| text.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
-            .ok()
-            .filter(|addr| addr.port() != 0 && unreachable(addr).is_none())
-            // A mapped address is its IPv4 address, dialed over an IPv4
-            // socket; any other address keeps its scope.
-            .map(|addr| match addr.ip().to_canonical() {
-                IpAddr::V4(v4) => DnsServer(SocketAddr::new(v4.into(), addr.port())),
-                IpAddr::V6(_) => DnsServer(addr),
-            })
-            .ok_or(
-                "use one host's IP address, with an optional port other than 0; \
-                 a link-local address needs an interface index, as in [fe80::1%2]:53",
-            )
-    })
-}
-
-/// Reads `listen`.
-fn socket_addresses<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Error> {
-    entries(d, "listen", parse_address)
-}
-
-/// Reads an array of strings, each with `parse`. The error for one gives its
-/// number, not its text: that may hold the PSK, in a form masking misses (an
-/// `ss://` link has it percent-encoded).
-fn entries<'de, D: Deserializer<'de>, T, E: fmt::Display>(
-    d: D,
-    key: &str,
-    parse: impl Fn(&str) -> Result<T, E>,
-) -> Result<Vec<T>, D::Error> {
     let texts = Vec::<String>::deserialize(d)?;
     let parsed = (1..).zip(&texts).map(|(number, text)| {
-        parse(text).map_err(|e| de::Error::custom(format!("{key} entry {number}: {e}")))
+        dns_server(text).ok_or_else(|| {
+            de::Error::custom(format!(
+                "dns.servers entry {number}: use one host's IP address, with an optional port \
+                 other than 0; a link-local address needs an interface index, as in \
+                 [fe80::1%2]:53"
+            ))
+        })
     });
     parsed.collect()
+}
+
+fn dns_server(text: &str) -> Option<DnsServer> {
+    text.parse::<SocketAddr>()
+        .or_else(|_| text.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+        .ok()
+        .filter(|addr| addr.port() != 0 && unreachable(addr).is_none())
+        // A mapped address is its IPv4 address, dialed over an IPv4
+        // socket; any other address keeps its scope.
+        .map(|addr| match addr.ip().to_canonical() {
+            IpAddr::V4(v4) => DnsServer(SocketAddr::new(v4.into(), addr.port())),
+            IpAddr::V6(_) => DnsServer(addr),
+        })
 }
 
 /// The text is not an IP address and a port.
@@ -526,8 +550,7 @@ impl fmt::Display for LogLevel {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
-    #[serde(deserialize_with = "socket_addresses")]
-    listen: Vec<SocketAddr>,
+    listen: Vec<Spanned<String>>,
     method: String,
     psk: Option<String>,
     psk_file: Option<String>,
@@ -611,6 +634,9 @@ pub struct Checked {
     /// Why `psk_file` could not be read; neither it nor whether it fits
     /// `method` was then checked.
     pub key_unread: Option<String>,
+    /// Whether that is because there is no such file: for a server that is
+    /// running, one no user can read.
+    pub key_missing: bool,
 }
 
 /// Every key that has a default, with its default. Keys without one
@@ -678,9 +704,10 @@ impl Config {
     /// # Errors
     /// The PSK file cannot be read, or the content is invalid.
     pub fn parse(text: &str, base: &Path) -> Result<Self, ConfigError> {
-        let raw = RawConfig::parse(text)?;
+        let raw: RawConfig = from_toml(text)?;
+        let listen = listen_addresses(&raw.listen, text)?;
         let psk = raw.psk(base)?;
-        raw.validate(psk, text, base)
+        raw.validate(listen, psk, text, base)
     }
 
     /// Validates configuration text for the file at `path` as `load`
@@ -692,18 +719,25 @@ impl Config {
     /// The content is invalid.
     pub fn check(text: &str, path: &Path) -> Result<Checked, ConfigError> {
         let base = base_of(path);
-        let raw = RawConfig::parse(text)?;
+        let raw: RawConfig = from_toml(text)?;
+        let listen = listen_addresses(&raw.listen, text)?;
+        let mut key_missing = false;
         let (psk, key_unread) = match raw.psk(base) {
             Ok(psk) => (psk, None),
-            Err(e @ ConfigError::Read { .. }) => (
-                raw.stand_in_psk()?,
-                Some(format!("psk_file: {e}; the key is not checked")),
-            ),
+            Err(e @ ConfigError::Read { .. }) => {
+                key_missing = matches!(&e, ConfigError::Read { source, .. }
+                    if source.kind() == io::ErrorKind::NotFound);
+                (
+                    raw.stand_in_psk()?,
+                    Some(format!("psk_file: {e}; the key is not checked")),
+                )
+            }
             Err(e) => return Err(e),
         };
         Ok(Checked {
-            config: raw.validate(psk, text, base)?,
+            config: raw.validate(listen, psk, text, base)?,
             key_unread,
+            key_missing,
         })
     }
 
@@ -723,12 +757,6 @@ impl Checked {
 }
 
 impl RawConfig {
-    fn parse(text: &str) -> Result<Self, ConfigError> {
-        let raw: Self = from_toml(text)?;
-        check_listen(&raw.listen)?;
-        Ok(raw)
-    }
-
     fn method(&self) -> Result<Method, ConfigError> {
         Method::from_name(&self.method).ok_or_else(|| {
             invalid(format!(
@@ -773,14 +801,20 @@ impl RawConfig {
     }
 
     /// The configuration, its sections checked.
-    fn validate(self, psk: Psk, text: &str, base: &Path) -> Result<Config, ConfigError> {
+    fn validate(
+        self,
+        listen: Vec<SocketAddr>,
+        psk: Psk,
+        text: &str,
+        base: &Path,
+    ) -> Result<Config, ConfigError> {
         self.tcp.check()?;
         self.udp.check()?;
         self.limits.check(self.udp.enabled)?;
         self.dns.check()?;
         self.control.check()?;
         Ok(Config {
-            listen: self.listen,
+            listen,
             psk,
             psk_file: self.psk_file.map(|file| base.join(file)),
             tcp: self.tcp,
@@ -796,34 +830,46 @@ impl RawConfig {
     }
 }
 
-/// Addresses that can all be bound at once: distinct, and no two on one port
-/// where one is unspecified and takes the other's traffic. An IPv6 listener
-/// serves IPv6 only (see `ssp_net`), so IPv4-mapped addresses, which only an
-/// IPv4 socket could serve, are written as IPv4. A wildcard on port 0 binds a
-/// free port, so it overlaps nothing; one address listed twice is refused all
-/// the same.
-fn check_listen(listen: &[SocketAddr]) -> Result<(), ConfigError> {
-    if listen.is_empty() {
+/// The addresses of `listen` as written in `text`, which can all be bound at
+/// once: distinct, and no two on one port where one is unspecified and takes the
+/// other's traffic. An IPv6 listener serves IPv6 only (see `ssp_net`), so
+/// IPv4-mapped addresses, which only an IPv4 socket could serve, are written as
+/// IPv4. A wildcard on port 0 binds a free port, so it overlaps nothing; one
+/// address listed twice is refused all the same.
+///
+/// One that is no address is given by its number, as in `dns_servers`.
+fn listen_addresses(
+    entries: &[Spanned<String>],
+    text: &str,
+) -> Result<Vec<SocketAddr>, ConfigError> {
+    if entries.is_empty() {
         return Err(invalid("listen: at least one address"));
     }
-    for (i, addr) in listen.iter().enumerate() {
-        if let Some(fault) = listen_fault(addr) {
-            return Err(invalid(format!("listen: {addr} {fault}")));
+    let mut addrs = Vec::with_capacity(entries.len());
+    for (number, entry) in (1..).zip(entries) {
+        let fault = |message: String| {
+            ConfigError::Listen(TomlError::new(text, Some(entry.span()), &message))
+        };
+        let addr = parse_address(entry.get_ref())
+            .map_err(|e| fault(format!("listen entry {number}: {e}")))?;
+        if let Some(why) = listen_fault(&addr) {
+            return Err(fault(format!("listen: {addr} {why}")));
         }
-        for earlier in &listen[..i] {
+        for &earlier in &addrs {
             if addr == earlier {
-                return Err(invalid(format!(
+                return Err(fault(format!(
                     "listen: {earlier} and {addr} are the same address"
                 )));
             }
-            if let Some((wide, other)) = clash(*earlier, *addr) {
-                return Err(invalid(format!(
+            if let Some((wide, other)) = clash(earlier, addr) {
+                return Err(fault(format!(
                     "listen: {wide} already accepts connections to {other}; keep one"
                 )));
             }
         }
+        addrs.push(addr);
     }
-    Ok(())
+    Ok(addrs)
 }
 
 /// What keeps `addr` from being listened on, or clients from connecting to it.
@@ -974,13 +1020,21 @@ mod tests {
             ),
             ("listen = [1]\n".to_owned(), "expected a string"),
             (
-                "listen = [\n  \"[::1]:1\",\n  \"[fe80::1%eth0]:1\",\n]\n".to_owned(),
-                "line 1, column 10: listen entry 2: use an IP address",
+                "method = \"\"\nlisten = [\n  \"[::1]:1\",\n  \"[fe80::1%eth0]:1\",\n]\n"
+                    .to_owned(),
+                "line 4, column 3: listen entry 2: use an IP address",
+            ),
+            (
+                "method = \"\"\nlisten = [\"[::1]:1\", \"[::1]:1\"]\n".to_owned(),
+                "line 2, column 22: listen: [::1]:1 and [::1]:1 are the same",
             ),
             // A PSK the message itself would quote.
-            (format!("listen = [\"{PSK16}\"]\n"), "listen entry 1: use"),
             (
-                format!("listen = [\"ss://m:{unpadded}%3D%3D@192.0.2.1:1\"]\n"),
+                format!("method = \"\"\nlisten = [\"{PSK16}\"]\n"),
+                "listen entry 1: use",
+            ),
+            (
+                format!("method = \"\"\nlisten = [\"ss://m:{unpadded}%3D%3D@192.0.2.1:1\"]\n"),
                 "listen entry 1: use",
             ),
             (
@@ -1315,8 +1369,11 @@ mod tests {
     #[test]
     fn listen_addresses_must_be_bindable_together() {
         let listen = |addrs: &[&str]| {
-            check_listen(&addrs.iter().map(|a| a.parse().unwrap()).collect::<Vec<_>>())
-                .map_err(|e| e.to_string())
+            let method = "method = \"2022-blake3-aes-128-gcm\"";
+            parse(&format!(
+                "listen = {addrs:?}\n{method}\npsk = \"{PSK16}\"\n"
+            ))
+            .map_err(|e| e.to_string())
         };
         assert!(listen(&[]).is_err());
         assert!(

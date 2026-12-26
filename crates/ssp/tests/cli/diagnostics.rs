@@ -162,10 +162,78 @@ fn probe_and_doctor_go_through_the_running_server() {
     fs::write(dir.join("control.sock"), "").unwrap();
     let out = ssp(&["doctor", "-c", cfg, "--no-probe"]);
     assert!(
-        stdout(&out).contains("warn  control socket   control.socket: something that is not"),
+        stdout(&out).contains("FAIL  control socket   control.socket: something that is not"),
         "{}",
         stdout(&out)
     );
+}
+
+/// Linux binds the broadcast address of a network it is on, that of loopback
+/// here, and then no client gets through.
+#[test]
+fn a_broadcast_address_is_not_listened_on() {
+    let dir = scratch("broadcast");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let text = config(free_port(), "info", "");
+    fs::write(&file, &text).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    fs::write(&file, text.replace("[\"127.0.0.1:", "[\"127.255.255.255:")).unwrap();
+    let fault = "a broadcast address: nothing can connect to it";
+    let diff = ssp(&["config", "diff", "-c", cfg]);
+    assert_eq!(diff.status.code(), Some(1));
+    let diff = stdout(&diff);
+    assert!(diff.contains("a reload would fail: listen: 127.255.255.255:"));
+    assert_eq!(diff.matches(fault).count(), 1, "{diff}");
+    let reload = ssp(&["reload", "-c", cfg]);
+    assert_eq!(reload.status.code(), Some(1));
+    assert!(stderr(&reload).contains(fault), "{}", stderr(&reload));
+    server.terminate();
+
+    let check = stdout(&ssp(&["check", "-c", cfg]));
+    assert!(check.contains(fault), "{check}");
+    let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+    assert_eq!(check_status(&report, "listen").as_deref(), Some("fail"));
+    let run = ssp(&["run", "-c", cfg]);
+    assert_eq!(run.status.code(), Some(1));
+}
+
+#[test]
+fn probe_names_the_setting_that_forbids_its_target() {
+    let dir = scratch("probe-private");
+    let file = dir.join("config.toml");
+    let text = config(free_port(), "info", "");
+    fs::write(
+        &file,
+        text.replace("block_private = false", "block_private = true"),
+    )
+    .unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let dns = dns_responder().to_string();
+    let probed = json(&ssp(&[
+        "probe",
+        "-c",
+        file.to_str().unwrap(),
+        "--target",
+        &dns,
+        "--timeout",
+        "1",
+        "--json",
+    ]));
+    for transport in ["tcp", "udp"] {
+        let error = probed[transport]["error"].as_str().unwrap();
+        assert!(
+            error.ends_with(&format!(
+                "; outbound.block_private is on, which keeps clients from {dns}"
+            )),
+            "{error}"
+        );
+    }
+    server.terminate();
 }
 
 #[test]

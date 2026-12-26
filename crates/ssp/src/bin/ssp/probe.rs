@@ -66,6 +66,8 @@ pub(crate) struct Options {
     pub(crate) timeout: Duration,
     pub(crate) tcp: bool,
     pub(crate) udp: bool,
+    /// The configuration keeps clients from `target`.
+    pub(crate) forbidden: bool,
 }
 
 impl Options {
@@ -82,9 +84,7 @@ impl Options {
             .servers
             .iter()
             .map(|s| s.0)
-            .find(|s| {
-                nameable(*s) && (!config.outbound.block_private || !ssp::is_forbidden(s.ip()))
-            })
+            .find(|s| nameable(*s) && !forbidden(config, *s))
             .unwrap_or(FALLBACK_TARGET);
         Ok(Self {
             server,
@@ -93,8 +93,24 @@ impl Options {
             timeout: Duration::from_secs(5),
             tcp: true,
             udp: config.udp.enabled,
+            forbidden: false,
         })
     }
+
+    /// `error`, and what else may be behind it.
+    fn explain(&self, error: String) -> String {
+        if !self.forbidden {
+            return error;
+        }
+        format!(
+            "{error}; outbound.block_private is on, which keeps clients from {}",
+            self.target
+        )
+    }
+}
+
+fn forbidden(config: &Config, target: SocketAddr) -> bool {
+    config.outbound.block_private && ssp::is_forbidden(target.ip())
 }
 
 #[derive(Debug, Serialize)]
@@ -171,6 +187,7 @@ pub(crate) fn command(out: Out, args: ProbeArgs) -> Result<(), Failure> {
         options.udp = args.udp;
     }
     options.target = args.target.unwrap_or(options.target);
+    options.forbidden = forbidden(&config, options.target);
     if encode_query(0, &args.name, Family::V4, &mut [0u8; MAX_QUERY_LEN]).is_none() {
         return Err(Failure::usage(format!(
             "--name {:?} is not a host name",
@@ -206,14 +223,16 @@ pub(crate) fn probe(psk: &Psk, options: &Options) -> Probed {
         target: options.target,
         name: mask::within(&options.name),
         tcp: options.tcp.then(|| {
-            leg(asked(options, |edns, deadline| {
-                tcp(psk, options, edns, deadline)
-            }))
+            leg(
+                options,
+                asked(options, |edns, deadline| tcp(psk, options, edns, deadline)),
+            )
         }),
         udp: options.udp.then(|| {
-            leg(asked(options, |edns, deadline| {
-                udp(psk, options, edns, deadline)
-            }))
+            leg(
+                options,
+                asked(options, |edns, deadline| udp(psk, options, edns, deadline)),
+            )
         }),
     }
 }
@@ -231,7 +250,7 @@ fn asked(options: &Options, ask: impl Fn(bool, Instant) -> RoundTrip) -> RoundTr
     Ok(first)
 }
 
-fn leg(result: RoundTrip) -> Leg {
+fn leg(options: &Options, result: RoundTrip) -> Leg {
     let (elapsed, answer) = match result {
         Ok(reply) => reply,
         Err(error) => {
@@ -240,7 +259,7 @@ fn leg(result: RoundTrip) -> Leg {
                 ms: None,
                 addrs: Vec::new(),
                 note: None,
-                error: Some(error),
+                error: Some(options.explain(error)),
             };
         }
     };
@@ -482,6 +501,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             tcp: true,
             udp: true,
+            forbidden: false,
         };
         let refused = || Ok((Duration::ZERO, Err(ResponseError::Rcode(1))));
         let answered = || Ok((Duration::ZERO, Ok(Answer::Negative { ttl: None })));

@@ -467,6 +467,42 @@ fn config_edits_guard_the_file() {
     );
 }
 
+/// An edit that only moves what is wrong to another line did not cause it.
+#[test]
+fn config_edit_is_not_blamed_for_a_fault_it_moves() {
+    let dir = scratch("config-moved-fault");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let port = free_port();
+    let twice = format!("listen = [\"127.0.0.1:{port}\", \"127.0.0.1:{port}\"]");
+    let valid = config(port, "info", "");
+    let (listen, rest) = valid.split_once('\n').unwrap();
+    assert!(twice.starts_with(listen.trim_end_matches(']')));
+    for (text, line, fault) in [
+        (format!("{valid}[tcp]\nbogus = 1\n"), 13, "unknown field"),
+        (
+            rest.replacen("[control]", &format!("{twice}\n[control]"), 1),
+            3,
+            "are the same address",
+        ),
+    ] {
+        fs::write(&file, &text).unwrap();
+        let said = |out: &std::process::Output| {
+            assert_eq!(out.status.code(), Some(1));
+            let said = stderr(out);
+            assert!(said.contains(fault), "{said}");
+            said
+        };
+        let at = |line: usize| format!("line {line}, column ");
+        let checked = said(&ssp(&["check", "-c", cfg]));
+        assert!(checked.contains(&at(line)), "{checked}");
+        let edited = said(&ssp(&["config", "unset", "psk", "-c", cfg]));
+        assert!(edited.contains(&at(line - 1)), "{edited}");
+        assert!(edited.contains("still invalid with the edit"), "{edited}");
+        assert_eq!(read(&file), text);
+    }
+}
+
 /// A path JSON cannot hold as it is: the result says what was written.
 #[test]
 fn config_edit_reports_a_non_utf8_path() {
@@ -521,6 +557,22 @@ fn config_diff_tells_another_key_in_the_psk_file() {
     );
     assert_eq!(stdout(&run(&["reload"])), "reloaded\n");
     assert_eq!(stdout(&run(&["config", "diff"])), "no changes\n");
+
+    // No file at all: only a server yet to start may be given one.
+    fs::remove_file(&key).unwrap();
+    assert!(
+        run(&["config", "set", "log.level", "warn"])
+            .status
+            .success()
+    );
+    let out = run(&["config", "diff", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let check = json(&out)["check"].clone();
+    assert_eq!(check["ok"], false);
+    let error = check["error"].as_str().unwrap();
+    assert!(error.starts_with("psk_file: read "), "{error}");
+    assert_eq!(check["warnings"], serde_json::json!([]));
+    assert!(!run(&["reload"]).status.success());
     server.terminate();
 }
 
