@@ -8,6 +8,7 @@
 )]
 
 use std::{
+    ffi::{CStr, CString},
     fs::{File, Permissions},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
@@ -225,6 +226,118 @@ fn open_files_limits() -> io::Result<libc::rlimit> {
         return Err(io::Error::last_os_error());
     }
     Ok(limit)
+}
+
+/// The extended attribute that holds a file's access control list.
+const ACL: &CStr = c"system.posix_acl_access";
+/// The most an extended attribute holds (`XATTR_SIZE_MAX`).
+const XATTR_SIZE_MAX: usize = 65536;
+
+/// A file's access control list, as the kernel gives it; `None` when the mode
+/// says it all.
+///
+/// # Errors
+/// Reading it failed.
+pub fn acl(file: &impl AsFd) -> io::Result<Option<Vec<u8>>> {
+    attribute(file, ACL)
+}
+
+/// Gives a file the access control list [`acl`] returned, and with it the
+/// permission bits of its mode; `None` takes away the one it has.
+///
+/// # Errors
+/// The filesystem has none, or the file is another user's.
+pub fn set_acl(file: &impl AsFd, acl: Option<&[u8]>) -> io::Result<()> {
+    if let Some(acl) = acl {
+        return set_attribute(file, ACL, acl);
+    }
+    // SAFETY: `ACL` ends in NUL.
+    if unsafe { libc::fremovexattr(file.as_fd().as_raw_fd(), ACL.as_ptr()) } == 0 {
+        return Ok(());
+    }
+    none_there(io::Error::last_os_error())
+}
+
+/// The names of a file's `user.*` extended attributes, which are its users'
+/// to give a meaning.
+///
+/// # Errors
+/// Listing them failed.
+pub fn user_attributes(file: &impl AsFd) -> io::Result<Vec<CString>> {
+    let mut names = vec![0u8; XATTR_SIZE_MAX];
+    // SAFETY: the kernel writes at most `names.len()` bytes to `names`.
+    let len = unsafe {
+        libc::flistxattr(
+            file.as_fd().as_raw_fd(),
+            names.as_mut_ptr().cast(),
+            names.len(),
+        )
+    };
+    let Ok(len) = usize::try_from(len) else {
+        return none_there(io::Error::last_os_error()).map(|()| Vec::new());
+    };
+    // Each ends in NUL.
+    Ok(names[..len]
+        .split_inclusive(|byte| *byte == 0)
+        .filter(|name| name.starts_with(b"user."))
+        .filter_map(|name| CStr::from_bytes_with_nul(name).ok())
+        .map(CStr::to_owned)
+        .collect())
+}
+
+/// The value of a file's extended attribute `name`; `None` if it has none.
+///
+/// # Errors
+/// Reading it failed.
+pub fn attribute(file: &impl AsFd, name: &CStr) -> io::Result<Option<Vec<u8>>> {
+    let mut value = vec![0u8; XATTR_SIZE_MAX];
+    // SAFETY: `name` ends in NUL, and the kernel writes at most `value.len()`
+    // bytes to `value`.
+    let len = unsafe {
+        libc::fgetxattr(
+            file.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    let Ok(len) = usize::try_from(len) else {
+        return none_there(io::Error::last_os_error()).map(|()| None);
+    };
+    value.truncate(len);
+    Ok(Some(value))
+}
+
+/// Sets a file's extended attribute `name`.
+///
+/// # Errors
+/// The filesystem has none, lacks the space, or the file is another user's.
+pub fn set_attribute(file: &impl AsFd, name: &CStr, value: &[u8]) -> io::Result<()> {
+    // SAFETY: `name` ends in NUL, and the kernel only reads `value.len()`
+    // bytes of `value`.
+    let done = unsafe {
+        libc::fsetxattr(
+            file.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether `e`, from reading or removing an extended attribute, says only
+/// that there is none, or that the filesystem has none.
+fn none_there(e: io::Error) -> io::Result<()> {
+    match e.raw_os_error() {
+        Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(()),
+        _ => Err(e),
+    }
 }
 
 /// `CLOCK_MONOTONIC` in microseconds, the clock of systemd's `MONOTONIC_USEC=`.
@@ -469,6 +582,46 @@ mod tests {
             SockRef::from(&socket).device().unwrap().as_deref(),
             Some(&b"lo"[..])
         );
+    }
+
+    #[test]
+    fn an_access_control_list_is_set_and_taken_away() {
+        let path = std::env::temp_dir().join(format!("ssp-net-acl.{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(acl(&file).unwrap(), None);
+        set_acl(&file, None).unwrap();
+        // Version 2, then tag, permissions and ID of the owner, user 1000,
+        // the group, the mask and others.
+        let mut list = vec![2, 0, 0, 0];
+        for (tag, permissions, id) in [
+            (0x01, 6, u32::MAX),
+            (0x02, 4, 1000),
+            (0x04, 0, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            list.extend([tag, 0, permissions, 0]);
+            list.extend(id.to_le_bytes());
+        }
+        set_acl(&file, Some(&list)).unwrap();
+        assert_eq!(acl(&file).unwrap(), Some(list.clone()));
+        set_acl(&file, None).unwrap();
+        assert_eq!(acl(&file).unwrap(), None);
+        assert!(set_acl(&file, Some(&[0; 4])).is_err());
+
+        // Only the users' own are listed, not the access control list.
+        set_acl(&file, Some(&list)).unwrap();
+        assert_eq!(user_attributes(&file).unwrap(), Vec::<CString>::new());
+        for (name, value) in [(c"user.a", &b"one"[..]), (c"user.b", b"")] {
+            assert_eq!(attribute(&file, name).unwrap(), None);
+            set_attribute(&file, name, value).unwrap();
+            assert_eq!(attribute(&file, name).unwrap(), Some(value.to_vec()));
+        }
+        let mut names = user_attributes(&file).unwrap();
+        names.sort();
+        assert_eq!(names, [c"user.a".to_owned(), c"user.b".to_owned()]);
+        assert!(set_attribute(&file, c"nowhere.a", b"").is_err());
     }
 
     #[test]

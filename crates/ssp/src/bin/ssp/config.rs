@@ -12,6 +12,7 @@ use ssp::{
     client,
     config::{self, Config, ConfigError, MAX_SOCKET_PATH},
     keys::{self, Change, Effective, KeyPath},
+    mask,
     proto::Request,
 };
 
@@ -173,7 +174,7 @@ fn edit(
     let reloaded = socket.map(|socket| client::request::<()>(&socket, &Request::Reload));
     let edited = Edited {
         path: path.to_string_lossy().into_owned(),
-        key: key.to_string(),
+        key: mask::value(key.as_str()),
         edit,
         reload: reloaded.as_ref().map(Reloaded::new),
     };
@@ -223,16 +224,9 @@ fn rewrite(path: &Path, key: &KeyPath, value: Option<&str>) -> Result<Edit, Fail
         });
     };
     let warnings = validate(path, &old, &new, key)?;
-    // Another edit since the read would be lost.
-    if Stamp::of(path) != stamp {
-        return Err(at(
-            path,
-            "changed while being edited; left as it is, run again",
-        ));
-    }
     // Replace the file a symlink points to.
     let target = std::fs::canonicalize(path).map_err(|e| at(path, e))?;
-    files::replace_file(&target, new.as_bytes()).map_err(|e| at(&target, e))?;
+    files::replace_file(&target, stamp, new.as_bytes()).map_err(|e| at(&target, e))?;
     Ok(Edit {
         value,
         changed: true,
@@ -367,13 +361,16 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
     let running: Effective = live::ask(control, &Request::Config)?;
     let path = &control.config;
     let text = read(path)?;
-    let file = keys::effective(&text, false).map_err(|e| at(path, e))?;
+    let mut file = keys::effective(&text, false).map_err(|e| at(path, e))?;
     let check = match Config::check(&text, path) {
-        Ok(checked) => Checked {
-            ok: true,
-            error: None,
-            warnings: warnings(checked),
-        },
+        Ok(checked) => {
+            file.file_psk = checked.file_psk();
+            Checked {
+                ok: true,
+                error: None,
+                warnings: warnings(checked),
+            }
+        }
         Err(e) => Checked {
             ok: false,
             error: Some(e.to_string()),
@@ -382,7 +379,7 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
     };
     let ok = check.ok;
     let diffed = Diffed {
-        changes: keys::diff(&running.config, &file.config),
+        changes: keys::diff(&running, &file),
         check,
     };
     out.emit(&diffed, |d, text| {

@@ -130,6 +130,23 @@ impl Server {
         }
     }
 
+    /// `ssp run -c config.toml` in `dir`.
+    fn start_in(dir: &Path, log: &Path) -> Self {
+        let child = Command::new(env!("CARGO_BIN_EXE_ssp"))
+            .args(["run", "-c", "config.toml"])
+            .current_dir(dir)
+            .env_remove("JOURNAL_STREAM")
+            .env_remove("NOTIFY_SOCKET")
+            .stdout(Stdio::null())
+            .stderr(fs::File::options().append(true).open(log).unwrap())
+            .spawn()
+            .unwrap();
+        Self {
+            child,
+            log: log.to_path_buf(),
+        }
+    }
+
     fn id(&self) -> u32 {
         self.child.id()
     }
@@ -257,6 +274,11 @@ fn try_notification(socket: &std::os::unix::net::UnixDatagram) -> Option<String>
 /// A DNS server on 127.0.0.1, TCP and UDP on one port, answering every
 /// A query with 192.0.2.1.
 fn dns_responder() -> SocketAddr {
+    dns_responder_after(Duration::ZERO)
+}
+
+/// [`dns_responder`], its answers over UDP that much later.
+fn dns_responder_after(delay: Duration) -> SocketAddr {
     fn answer(query: &[u8]) -> Vec<u8> {
         // The question ends after the name's zero byte, type and class.
         let end = 12 + query[12..].iter().position(|&b| b == 0).unwrap() + 1 + 4;
@@ -271,6 +293,7 @@ fn dns_responder() -> SocketAddr {
     std::thread::spawn(move || {
         let mut buf = [0u8; 512];
         while let Ok((n, from)) = udp.recv_from(&mut buf) {
+            std::thread::sleep(delay);
             let _ = udp.send_to(&answer(&buf[..n]), from);
         }
     });

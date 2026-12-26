@@ -110,6 +110,138 @@ fn check_accepts_valid_files_and_rejects_invalid_ones() {
     fails(&["check", "-c", path], "parse");
 }
 
+/// As generated, cut short, or as an `ss://` link has it.
+#[test]
+fn a_psk_in_the_wrong_place_is_not_repeated() {
+    let dir = scratch("misplaced");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let bare = PSK.trim_end_matches('=');
+    // Base64 of the method and the key.
+    let user = "MjAyMi1ibGFrZTMtYWVzLTEyOC1nY206TURFeU16UTFOamM0T1dGaVkyUmxaZz09";
+    let link = format!("ss://{AES_128}:{bare}%3D%3D@192.0.2.1:8388");
+    let valid = config(free_port(), "info", "");
+    for key in [
+        PSK,
+        bare,
+        &bare[..20],
+        &link,
+        &format!("ss://{user}@192.0.2.1:8388"),
+    ] {
+        let shown = |args: &[&str]| {
+            let out = ssp(args);
+            let shown = stdout(&out) + &stderr(&out);
+            for part in [&bare[..12], &bare[8..20], &user[..12], &user[40..52]] {
+                assert!(!shown.contains(part), "{args:?}: {shown}");
+            }
+            shown
+        };
+        let hidden = |args: &[&str]| {
+            let shown = shown(args);
+            assert!(shown.contains("<hidden sha256:"), "{args:?}: {shown}");
+        };
+        let refused = |args: &[&str], why: &str| {
+            let shown = shown(args);
+            assert!(shown.contains(why), "{args:?}: {shown}");
+        };
+
+        fs::write(&file, valid.replace("control.sock", key)).unwrap();
+        let why = "control.socket takes a path, and this may be a PSK";
+        // Before the one that would go on running.
+        refused(&["check", "-c", cfg], why);
+        refused(&["run", "-c", cfg], why);
+        refused(&["status", "-c", cfg], why);
+        refused(&["reload", "-c", cfg, "--json"], why);
+        refused(&["doctor", "--no-probe", "-c", cfg], why);
+        hidden(&["config", "show", "-c", cfg]);
+
+        let psk_file = format!("psk_file = \"{key}\"");
+        fs::write(&file, valid.replace(&format!("psk = \"{PSK}\""), &psk_file)).unwrap();
+        let why = "psk_file: no such file; not repeated here, as it may be a PSK";
+        refused(&["check", "-c", cfg], why);
+        refused(&["doctor", "--no-probe", "-c", cfg], why);
+        hidden(&["config", "get", "psk_file", "-c", cfg]);
+
+        fs::write(&file, valid.replace(AES_128, key)).unwrap();
+        refused(&["check", "-c", cfg], "method: use 2022-");
+        hidden(&["config", "show", "-c", cfg]);
+
+        for (from, to) in [
+            ("\"info\"", format!("\"{key}\"")),
+            ("[\"127.0.0.1:9\"]", format!("\"{key}\"")),
+            ("block_private", format!("\"{key}\"")),
+            ("[log]", format!("[tcp]\nidle_timeout = \"{key}\"\n[log]")),
+        ] {
+            fs::write(&file, valid.replace(from, &to)).unwrap();
+            hidden(&["check", "-c", cfg]);
+            hidden(&["config", "show", "-c", cfg, "--json"]);
+        }
+
+        fs::write(&file, &valid).unwrap();
+        for args in [
+            &["config", "get", key][..],
+            &["config", "set", key, "1"],
+            &["config", "set", "log.level", key],
+        ] {
+            hidden(&[args, &["-c", cfg]].concat());
+            hidden(&[args, &["-c", cfg, "--json"]].concat());
+        }
+        shown(&["config", "unset", key, "-c", cfg]);
+        for path in [format!("tcp.{key}"), format!("{key}.x")] {
+            hidden(&["config", "get", &path, "-c", cfg]);
+            hidden(&["config", "set", &path, "1", "-c", cfg]);
+        }
+        hidden(&[key]);
+        hidden(&["check", key]);
+        hidden(&["log", "level", key]);
+        hidden(&["check", "--json", key]);
+        // In place of a path or a host.
+        for args in [
+            &["check", "-c", key][..],
+            &["check", &format!("--config={key}")],
+            &["check", &format!("-c{key}")],
+            &["status", "--socket", key],
+            &["doctor", "--no-probe", "-c", key],
+            &["log", "errors", "--file", key],
+        ] {
+            hidden(args);
+        }
+        // Without a scheme or padding it would do as the host of the link.
+        if key.contains([':', '=']) {
+            hidden(&["share", "-c", cfg, "--host", key]);
+        }
+    }
+    let name = ["probe", "-c", cfg, "--name", bare];
+    assert!(!stdout(&ssp(&name)).contains(bare));
+}
+
+/// What may be a PSK by its looks is a path where there is such a file.
+#[test]
+fn a_file_there_is_may_have_any_name() {
+    let dir = scratch("mixed-case");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let name = "keys/ServerKeyOne.txt";
+    let psk_file = format!("psk_file = \"{name}\"");
+    let text = config(free_port(), "info", "").replace(&format!("psk = \"{PSK}\""), &psk_file);
+    fs::write(&file, text).unwrap();
+    fails(&["check", "-c", cfg], "psk_file: no such file");
+    fs::create_dir(dir.join("keys")).unwrap();
+    fs::write(dir.join(name), PSK).unwrap();
+    assert_eq!(stdout(&ssp(&["check", "-c", cfg])), "ok\n");
+    // Nor is it hidden from a message.
+    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["check", "-c", name])
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert!(stderr(&out).contains("parse: "), "{}", stderr(&out));
+    fails(
+        &["config", "set", "tcp.keepaliveInterval", "10s", "-c", cfg],
+        "unknown field `keepaliveInterval`, expected one of ",
+    );
+}
+
 #[test]
 fn config_reads_and_edits_the_file() {
     let dir = scratch("config");
@@ -351,6 +483,45 @@ fn config_edit_reports_a_non_utf8_path() {
     let edited = json(&out);
     assert_eq!(edited["path"], file.to_string_lossy().as_ref());
     assert_eq!(edited["changed"], true);
+}
+
+/// A key put into `psk_file` since the server read it is a change a reload
+/// makes.
+#[test]
+fn config_diff_tells_another_key_in_the_psk_file() {
+    let dir = scratch("config-psk-file");
+    let file = dir.join("config.toml");
+    let text = config(free_port(), "info", "[tcp]\nidle_timeout = \"5m\"\n")
+        .replace(&format!("psk = \"{PSK}\""), "psk_file = \"psk\"");
+    fs::write(&file, &text).unwrap();
+    let key = dir.join("psk");
+    fs::write(&key, format!("{PSK}\n")).unwrap();
+    let run = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["-c", file.to_str().unwrap()]);
+        ssp(&all)
+    };
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    // The same timeout and the same key, written another way.
+    fs::write(&file, text.replace("5m", "300s")).unwrap();
+    fs::write(&key, PSK).unwrap();
+    assert_eq!(stdout(&run(&["config", "diff"])), "no changes\n");
+
+    let other = "AAAAAAAAAAAAAAAAAAAAAA==";
+    fs::write(&key, other).unwrap();
+    let diff = stdout(&run(&["config", "diff"]));
+    let (from, to) = (ssp::mask::psk(PSK), ssp::mask::psk(other));
+    assert_eq!(diff, format!("psk: \"{from}\" -> \"{to}\"\n"));
+    let doctor = stdout(&run(&["doctor", "--no-probe"]));
+    assert!(
+        doctor.contains("1 key(s) differ from the file (psk)"),
+        "{doctor}"
+    );
+    assert_eq!(stdout(&run(&["reload"])), "reloaded\n");
+    assert_eq!(stdout(&run(&["config", "diff"])), "no changes\n");
+    server.terminate();
 }
 
 /// What a reload would change, and edits that reload.

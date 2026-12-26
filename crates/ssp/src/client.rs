@@ -145,22 +145,22 @@ mod tests {
     fn replies_decode_or_say_why_not() {
         let closed = |reply| decode::<Closed>(reply).map_err(|e| (e.may_have_run(), e.to_string()));
         assert_eq!(
-            closed("{\"v\":3,\"ok\":{\"closed\":[1],\"unknown\":[]}}\n"),
+            closed("{\"v\":4,\"ok\":{\"closed\":[1],\"unknown\":[]}}\n"),
             Ok(Closed {
                 closed: vec![1],
                 unknown: Vec::new(),
             })
         );
         assert_eq!(
-            closed("{\"v\":3,\"error\":\"bad\"}\n"),
+            closed("{\"v\":4,\"error\":\"bad\"}\n"),
             Err((false, "bad".to_owned()))
         );
         for (reply, why) in [
             ("", "no reply"),
-            ("ok\nmore", "protocol 3 (it answered \"ok\")"),
-            ("{\"v\":2,\"ok\":null}", "protocol 3"),
-            ("{\"v\":3}", "protocol 3"),
-            ("{\"v\":3,\"ok\":null}", "decoding the reply"),
+            ("ok\nmore", "protocol 4 (it answered \"ok\")"),
+            ("{\"v\":3,\"ok\":null}", "protocol 4"),
+            ("{\"v\":4}", "protocol 4"),
+            ("{\"v\":4,\"ok\":null}", "decoding the reply"),
         ] {
             let (may_have_run, e) = closed(reply).unwrap_err();
             assert!(may_have_run && e.contains(why), "{reply}: {e}");

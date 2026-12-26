@@ -16,7 +16,7 @@ use ss2022::{
     tcp::{Chunk, response_fixed_len},
     udp::{HeaderKey, SeparateHeader, SessionKey},
 };
-use ssp::{config::Config, random, time::unix_time};
+use ssp::{config::Config, mask, random, time::unix_time};
 use ssp_dns::{
     Answer, Family, MAX_QUERY_LEN, ResponseError, encode_query, parse_response, without_edns,
 };
@@ -204,7 +204,7 @@ pub(crate) fn probe(psk: &Psk, options: &Options) -> Probed {
     Probed {
         server: options.server,
         target: options.target,
-        name: options.name.clone(),
+        name: mask::within(&options.name),
         tcp: options.tcp.then(|| {
             leg(asked(options, |edns, deadline| {
                 tcp(psk, options, edns, deadline)
@@ -395,9 +395,12 @@ fn stopped_partway(e: &io::Error, options: &Options) -> String {
     }
 }
 
+/// Least time to read a reply in once the probe, stopped for a while, goes on.
+const AFTER_A_STOP: Duration = Duration::from_millis(100);
+
 /// One ss UDP packet each way. Packets that are not the answer, or not
 /// for this session, are passed over until the time is up.
-fn udp(psk: &Psk, options: &Options, edns: bool, deadline: Instant) -> RoundTrip {
+fn udp(psk: &Psk, options: &Options, edns: bool, mut deadline: Instant) -> RoundTrip {
     let (id, query) = query(&options.name, edns)?;
     let session = random::number().map_err(|e| e.to_string())?;
     let socket = udp_socket(options.server)
@@ -421,17 +424,25 @@ fn udp(psk: &Psk, options: &Options, edns: bool, deadline: Instant) -> RoundTrip
         .map_err(|e| format!("send to {}: {e}", options.server))?;
     let mut buf = vec![0u8; 0xFFFF];
     loop {
-        let n = left(deadline)
+        let received = left(deadline)
             .and_then(|left| socket.set_read_timeout(Some(left)))
-            .and_then(|()| socket.recv(&mut buf))
-            .map_err(|e| match e.kind() {
-                _ if timed_out(&e) => no_reply(options),
-                io::ErrorKind::ConnectionRefused => format!(
+            .and_then(|()| socket.recv(&mut buf));
+        let n = match received {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                // Stopped and continued: a reply may have come meanwhile.
+                deadline = deadline.max(Instant::now() + AFTER_A_STOP);
+                continue;
+            }
+            Err(e) if timed_out(&e) => return Err(no_reply(options)),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                return Err(format!(
                     "nothing receives UDP at {} (udp.enabled = false?)",
                     options.server
-                ),
-                _ => e.to_string(),
-            })?;
+                ));
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let Ok(packet) = open_server_packet(&key, psk, &mut buf[..n], unix_time()) else {
             continue;
         };

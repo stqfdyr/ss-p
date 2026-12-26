@@ -213,7 +213,10 @@ impl Control {
             started_at: unix_time().saturating_sub(uptime_secs),
             uptime_secs,
             rss_bytes: stats::rss_bytes(),
-            config: live.config.source.as_ref().map(|p| p.display().to_string()),
+            config: live.config.source.as_ref().map(|path| {
+                let absolute = std::path::absolute(path);
+                absolute.as_ref().unwrap_or(path).display().to_string()
+            }),
             reloads: self.reloads.borrow().clone(),
             log_level: self.log_level.get(),
             limits: live.config.limits.clone(),
@@ -300,6 +303,7 @@ impl Control {
     fn config_in_force(&self) -> Result<Effective, keys::Error> {
         let live = self.state.live();
         let mut effective = keys::effective(live.config.text.as_str(), false)?;
+        effective.file_psk = live.config.file_psk();
         let level = self.log_level.get();
         if level != live.config.log.level {
             effective.set_log_level(level);
