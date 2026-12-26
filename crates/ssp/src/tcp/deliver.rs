@@ -1,13 +1,12 @@
 //! How long peers get to take what was sent to them: while a relay runs, and
 //! once it was cut short.
 
-use std::time::Duration;
+use std::{io, time::Duration};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _},
     net::TcpStream,
-    sync::Notify,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep},
 };
 
 use crate::config::TcpConfig;
@@ -31,14 +30,15 @@ pub(super) const PATIENCE: u32 = 10;
 /// less while nothing changes.
 const DELIVERY_CHECK: Duration = Duration::from_millis(50);
 
-/// How long a client gets to read what it was sent last, unless it ends the
-/// connection before: on a reset, a system may drop what it acknowledged and the
-/// application has yet to read (RFC 9293 3.10.7.4). A destination gets none: one
-/// whose client went away in the middle of a download would send on for nobody.
-pub(super) const LINGER: Duration = Duration::from_secs(2);
+/// How long a client gets to read what it has acknowledged: on a reset, a system
+/// may drop what the application has yet to read (RFC 9293 3.10.7.4), and nothing
+/// tells how much that is. A destination gets none: one whose client went away in
+/// the middle of a download would send on for nobody.
+const LINGER: Duration = Duration::from_secs(2);
 
-/// How many bytes to drop at most of what a destination sends on for nobody. It
-/// may not read the rest of the upload before it has sent all it has.
+/// How many bytes to drop at most of what a destination sends on for nobody, while
+/// the relay goes on and again once it was cut short. It may not read the rest of
+/// the upload before it has sent all it has.
 pub(super) const DROPPED: u64 = 16 << 20;
 
 /// How long a connection of which one direction has ended may be idle: the
@@ -57,10 +57,10 @@ pub(super) fn delivery_limit(tcp: &TcpConfig) -> Duration {
 }
 
 /// Closes each of the `sockets` of a relay that was cut short once its peer has
-/// acknowledged all that was written to it, or no longer keeps at it. Nothing
-/// tells what the application has read; a client still `reading` gets time for it.
-pub(super) async fn deliver([client, remote]: [TcpStream; 2], reading: bool, limit: Duration) {
-    let linger = if reading { LINGER } else { Duration::ZERO };
+/// acknowledged all that was written to it, or no longer keeps at it. A client
+/// that was `answered`, if only in part, gets [`LINGER`] on top.
+pub(super) async fn deliver([client, remote]: [TcpStream; 2], answered: bool, limit: Duration) {
+    let linger = if answered { LINGER } else { Duration::ZERO };
     tokio::join!(
         deliver_to(client, u64::MAX, limit, linger),
         deliver_to(remote, DROPPED, limit, Duration::ZERO)
@@ -68,23 +68,24 @@ pub(super) async fn deliver([client, remote]: [TcpStream; 2], reading: bool, lim
 }
 
 /// What the peer sends meanwhile is dropped, `most` bytes of it: it may not read
-/// before it has sent all it has. It may go on for `linger` after it has taken all.
+/// before it has sent all it has, and may still read once it has.
 async fn deliver_to(mut socket: TcpStream, most: u64, limit: Duration, linger: Duration) {
     let (read, write) = socket.split();
-    let held = || ssp_net::unacknowledged(write.as_ref()).unwrap_or(0);
-    let ended = Notify::new();
-    let drained = async {
-        discard(read.take(most)).await;
-        ended.notify_one();
-        std::future::pending::<()>().await;
-    };
+    let held = || ssp_net::unacknowledged(write.as_ref());
     let delivered = async {
-        taken(limit, held).await;
-        let _ = timeout(linger, ended.notified()).await;
+        taken(limit, || held().unwrap_or(0)).await;
+        if held().is_ok() {
+            sleep(linger).await;
+        }
+    };
+    let gone = async {
+        if discard(read.take(most)).await.is_ok() {
+            std::future::pending::<()>().await;
+        }
     };
     tokio::select! {
         () = delivered => {}
-        () = drained => {}
+        () = gone => {}
     }
 }
 
@@ -108,11 +109,12 @@ async fn taken(limit: Duration, held: impl Fn() -> usize) {
 }
 
 /// Reads all there is and drops it, no more in a row than a relay moves.
-pub(super) async fn discard(mut from: impl AsyncRead + Unpin) {
+pub(super) async fn discard(mut from: impl AsyncRead + Unpin) -> io::Result<()> {
     let mut buf = vec![0u8; 16 * 1024];
-    while let Ok(1..) = from.read(&mut buf).await {
+    while from.read(&mut buf).await? > 0 {
         tokio::task::yield_now().await;
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1053,42 +1053,116 @@ fn a_target_gets_what_the_client_sent_before_it_went() {
     });
 }
 
-/// A client that was sent the whole response has a moment to read it before
-/// what it still sends is answered with a reset.
+/// How long a client goes on sending until it is reset, one piece every 100 ms,
+/// once the target has answered and closed and `pause` has passed. Where the
+/// target leaves some `unread`, it closes with a reset.
+async fn reset_after(server: SocketAddr, salt: u8, unread: bool, pause: Duration) -> Duration {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let mut stream = TcpStream::connect(server).await.unwrap();
+    let wire = request(target, salt, b"x", &[&[7u8; 1000][..]; 40]);
+    let mut pieces = wire.chunks(wire.len() / 40);
+    stream.write_all(pieces.next().unwrap()).await.unwrap();
+    let (mut accepted, _) = listener.accept().await.unwrap();
+    accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+    if unread {
+        stream.write_all(pieces.next().unwrap()).await.unwrap();
+        accepted.peek(&mut [0u8; 1]).await.unwrap();
+    }
+    accepted.write_all(b"no").await.unwrap();
+    drop(accepted);
+    tokio::time::sleep(pause).await;
+    let started = tokio::time::Instant::now();
+    for piece in pieces {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if stream.write_all(piece).await.is_err() {
+            assert_eq!(read_response(&mut stream, salt, 2).await, b"no");
+            return started.elapsed();
+        }
+    }
+    panic!("never reset");
+}
+
+/// A client that was sent something has a moment to read it before what it
+/// still sends is answered with a reset, however long ago that was: it may have
+/// got it only now.
 #[test]
 fn a_client_is_not_reset_right_after_an_early_response() {
     run(async || {
         let server = start();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = listener.local_addr().unwrap();
-        // The target closes having read all there was, or not: with a reset then.
-        for (salt, unread) in [(62, false), (64, true)] {
-            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
-            let wire = request(target, salt, b"x", &[&[7u8; 1000][..]; 40]);
-            let mut pieces = wire.chunks(wire.len() / 40);
-            stream.write_all(pieces.next().unwrap()).await.unwrap();
-            let (mut accepted, _) = listener.accept().await.unwrap();
-            accepted.read_exact(&mut [0u8; 1]).await.unwrap();
-            if unread {
-                stream.write_all(pieces.next().unwrap()).await.unwrap();
-                accepted.peek(&mut [0u8; 1]).await.unwrap();
-            }
-            accepted.write_all(b"no").await.unwrap();
-            drop(accepted);
-            let started = tokio::time::Instant::now();
-            let mut refused = None;
-            for piece in pieces {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if stream.write_all(piece).await.is_err() {
-                    refused = Some(started.elapsed());
-                    break;
-                }
-            }
-            let refused = refused.expect("never reset");
-            assert!(refused > Duration::from_secs(1), "{unread} {refused:?}");
-            assert_eq!(read_response(&mut stream, salt, 2).await, b"no");
+        let (none, late) = (Duration::ZERO, Duration::from_millis(2500));
+        let after = tokio::join!(
+            reset_after(server.tcp, 62, false, none),
+            reset_after(server.tcp, 64, true, none),
+            reset_after(server.tcp, 67, false, late),
+        );
+        for after in <[Duration; 3]>::from(after) {
+            assert!(after > Duration::from_secs(1), "{after:?}");
         }
     });
+}
+
+/// The end of what a client sends is not the end of what it reads.
+#[test]
+fn a_half_closed_client_is_not_reset_right_after_a_cut_response() {
+    run(async || {
+        let server = start();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(target, 68, b"x", &[]))
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        assert_eq!(accepted.read_to_end(&mut Vec::new()).await.unwrap(), 1);
+        accepted.write_all(b"no").await.unwrap();
+        ssp_net::set_linger_zero(&accepted).unwrap();
+        drop(accepted);
+        assert_eq!(read_response(&mut stream, 68, 2).await, b"no");
+        let started = tokio::time::Instant::now();
+        let end = stream.read(&mut [0u8; 1]).await;
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+        let after = started.elapsed();
+        assert!(after > Duration::from_secs(1), "{after:?}");
+    });
+}
+
+/// The target answers and closes. What the client sends after that meets a reset,
+/// which only the end of the upload can tell of; a reset that lost nothing is
+/// none of its concern.
+#[test]
+fn a_relay_is_recorded_as_failed_if_its_target_dropped_the_end_of_an_upload() {
+    for (salt, last, end) in [(69, &[&b"the end"[..]][..], "error"), (70, &[], "eof")] {
+        let (written, _default) = Captured::start(Level::DEBUG);
+        run(async || {
+            let server = start();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = listener.local_addr().unwrap();
+            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+            let first = request(target, salt, b"x", &[]).len();
+            let wire = request(target, salt, b"x", last);
+            stream.write_all(&wire[..first]).await.unwrap();
+            let (mut accepted, _) = listener.accept().await.unwrap();
+            accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+            accepted.write_all(b"no").await.unwrap();
+            accepted.shutdown().await.unwrap();
+            assert_eq!(read_response(&mut stream, salt, 2).await, b"no");
+            if last.is_empty() {
+                ssp_net::set_linger_zero(&accepted).unwrap();
+            }
+            drop(accepted);
+            stream.write_all(&wire[first..]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stream.shutdown().await.unwrap();
+            while written.lines("tcp closed").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let closed = written.lines("tcp closed");
+            assert!(closed[0].contains(&format!("end=\"{end}\"")), "{closed:?}");
+        });
+    }
 }
 
 /// The target may have to send all it has before it reads the rest of the
@@ -1115,6 +1189,7 @@ fn a_target_does_not_send_on_for_long_to_a_client_that_is_gone() {
 /// the client to see that it is gone.
 #[test]
 fn a_relay_whose_client_is_gone_ends_though_its_target_reads_nothing() {
+    let (written, _default) = Captured::start(Level::DEBUG);
     run(async || {
         let server = start_tcp("half_close_timeout = \"100ms\"\n");
         let (stream, mut accepted) = stuck_upload(server.tcp, 63).await;
@@ -1131,6 +1206,11 @@ fn a_relay_whose_client_is_gone_ends_though_its_target_reads_nothing() {
             .expect("still there");
         let (_, end) = read_slowly(&mut accepted, Duration::ZERO).await;
         assert_eq!(end, Err(std::io::ErrorKind::ConnectionReset));
+        while written.lines("tcp closed").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let closed = written.lines("tcp closed");
+        assert!(closed[0].contains("end=\"error\""), "{closed:?}");
     });
 }
 

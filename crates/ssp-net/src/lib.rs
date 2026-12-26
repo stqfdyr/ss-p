@@ -502,10 +502,15 @@ const TCP_CLOSE_WAIT: u8 = 8;
 /// The connection is gone: the kernel would go on giving the last count.
 pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
     match tcp_state(stream)? {
-        TCP_SYN_RECV => return Ok(1),
-        TCP_CLOSE => return Err(io::ErrorKind::NotConnected.into()),
-        _ => {}
+        TCP_SYN_RECV => Ok(1),
+        TCP_CLOSE => Err(io::ErrorKind::NotConnected.into()),
+        _ => queued(stream),
     }
+}
+
+/// How many bytes written to a TCP socket were never acknowledged. Once the
+/// connection is gone, the last count stays.
+fn queued(stream: &impl AsFd) -> io::Result<usize> {
     let mut queued: libc::c_int = 0;
     // SAFETY: the fd is open for the borrow, and TIOCOUTQ writes one c_int
     // through the pointer, which outlives the call.
@@ -514,6 +519,20 @@ pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
         return Err(io::Error::last_os_error());
     }
     usize::try_from(queued).map_err(io::Error::other)
+}
+
+/// Ends what is sent on a TCP socket.
+///
+/// # Errors
+/// The connection broke before the peer had acknowledged all that was written,
+/// which tokio's own `shutdown` passes over: with what broke it, unless another
+/// call was told before.
+pub fn finish_sending(stream: &impl AsFd) -> io::Result<()> {
+    let socket = SockRef::from(stream);
+    match socket.shutdown(std::net::Shutdown::Write) {
+        Err(e) if queued(stream)? > 0 => Err(socket.take_error()?.unwrap_or(e)),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the peer of a TCP socket that has yet to end its own side has ended
@@ -579,6 +598,7 @@ pub fn clear_linger(stream: &impl AsFd) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
     use std::time::Instant;
 
     use super::*;
@@ -654,6 +674,35 @@ mod tests {
         set_linger_zero(&peer).unwrap();
         drop(peer);
         assert!(eventually(|| !peer_has_ended(&stream).unwrap()));
+    }
+
+    /// A peer may reset the connection once it has all.
+    #[test]
+    fn only_a_connection_that_broke_with_data_on_the_way_does_not_end_well() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for lost in [false, true] {
+            let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            stream.write_all(b"x").unwrap();
+            peer.read_exact(&mut [0u8; 1]).unwrap();
+            if lost {
+                drop(peer);
+                assert!(eventually(|| peer_has_ended(&stream).unwrap()));
+                stream.write_all(b"y").unwrap();
+            } else {
+                set_linger_zero(&peer).unwrap();
+                drop(peer);
+            }
+            assert!(eventually(|| unacknowledged(&stream).is_err()));
+            let ended = finish_sending(&stream).map_err(|e| e.kind());
+            let again = finish_sending(&stream).map_err(|e| e.kind());
+            if lost {
+                assert_eq!(ended, Err(io::ErrorKind::BrokenPipe));
+                assert_eq!(again, Err(io::ErrorKind::NotConnected));
+            } else {
+                assert_eq!((ended, again), (Ok(()), Ok(())));
+            }
+        }
     }
 
     /// Whether `done` holds within some seconds.

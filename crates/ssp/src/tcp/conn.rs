@@ -29,8 +29,8 @@ pub(super) struct TcpConn {
     target: OnceCell<Target>,
     pub(super) up: Cell<u64>,
     pub(super) down: Cell<u64>,
-    /// What broke one direction while the other went on. However the relay ended
-    /// after that, this is what ended it.
+    /// Why a peer was gone while the relay went on for the other. However that
+    /// ended, this is what ended it.
     pub(super) broken: OnceCell<io::Error>,
     /// Set right after the connection's task is spawned.
     pub(super) task: OnceCell<AbortHandle>,
@@ -124,8 +124,8 @@ pub(super) enum End {
     /// Both directions finished.
     Eof,
     /// No traffic for `idle_timeout`, or for `half_close_timeout` after
-    /// one direction finished or the client was gone; for ten times that where
-    /// a peer has yet to take what was sent to it.
+    /// one direction finished; for ten times that where a peer has yet to
+    /// take what was sent to it.
     Idle,
     /// The destination could not be reached: its lookup or every connect
     /// attempt failed.
