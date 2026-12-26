@@ -246,7 +246,10 @@ fn share_prints_a_sip002_link() {
     )
     .unwrap();
     let mut args = vec!["share", "-c", cfg, "--host", "203.0.113.5"];
-    misused(&args, "give --port");
+    misused(
+        &args,
+        "listen has no single fixed port ([::]:8389, 192.0.2.7:8390): give --port",
+    );
     args.extend(["--port", "8390"]);
     let given = ssp(&args);
     assert_eq!(stderr(&given), "");
