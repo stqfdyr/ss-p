@@ -157,6 +157,20 @@ mod tests {
         assert!(looks < 620, "{looks} times");
     }
 
+    /// Rather than being read over and over until the relay is done.
+    #[test]
+    fn dropping_what_comes_ends_with_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dropped = discard(&b"data"[..]);
+            let ended = tokio::time::timeout(Duration::from_secs(1), dropped).await;
+            ended.expect("still reading").unwrap();
+        });
+    }
+
     #[test]
     fn delivery_has_a_limit_where_none_is_set() {
         for (set, limit) in [("5s", 5), ("0", 60)] {

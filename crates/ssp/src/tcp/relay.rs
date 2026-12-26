@@ -1021,6 +1021,22 @@ mod tests {
     }
 
     #[test]
+    fn a_direction_that_failed_to_read_does_not_wait_for_the_other() {
+        with_a_waiting_upload(async |to_client, to_remote, client_end| {
+            ssp_net::set_linger_zero(&client_end).unwrap();
+            drop(client_end);
+            sleep(SOON).await;
+            assert!(to_client.is_gone());
+            let (conn, stats) = (test_conn(), Stats::default());
+            let flow = Flow::new(&stats, &conn);
+            let failed = Err(io::ErrorKind::InvalidData.into());
+            let end = flow.end(failed, tokio::io::empty(), to_client, to_remote);
+            let error = timeout(SOON, end).await.unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        });
+    }
+
+    #[test]
     fn a_client_that_was_sent_all_may_go_before_its_upload_is_taken() {
         for answered in [true, false] {
             with_a_waiting_upload(async |to_client, to_remote, client_end| {
