@@ -139,8 +139,8 @@ impl From<LookupError> for Unreached {
 /// A failed dial: a [`LookupError`] inside, or what connecting gave.
 impl From<&io::Error> for Unreached {
     fn from(e: &io::Error) -> Self {
-        if let Some(lookup) = LookupError::behind(e) {
-            return lookup.into();
+        if let Some(lookup) = e.get_ref().and_then(|e| e.downcast_ref::<LookupError>()) {
+            return (*lookup).into();
         }
         match e.kind() {
             io::ErrorKind::TimedOut => Self::Timeout,

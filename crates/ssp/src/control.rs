@@ -185,9 +185,12 @@ impl Control {
             }),
             Request::Close { ids } => encode(&self.close(ids)),
             Request::DnsLookup { name, family } => encode(&self.dns_lookup(name, family).await),
-            Request::DnsFlush => encode(&DnsFlushed {
-                entries: self.state.live().resolver.flush(),
-            }),
+            Request::DnsFlush => {
+                self.state.conns.forget_failures();
+                encode(&DnsFlushed {
+                    entries: self.state.live().resolver.flush(),
+                })
+            }
             Request::LogLevel { level } => {
                 if let Some(level) = level {
                     self.override_log_level(level);
@@ -265,8 +268,8 @@ impl Control {
         };
         let mut answers = Vec::new();
         for family in families {
-            let cache = resolver.cached(&name, family.into());
-            let (addrs, error) = match resolver.lookup(&name, family.into()).await {
+            let (found, cache) = resolver.lookup_from(&name, family.into()).await;
+            let (addrs, error) = match found {
                 Ok(addrs) => (addrs.to_vec(), None),
                 Err(e) => (Vec::new(), Some(io::Error::from(e).to_string())),
             };

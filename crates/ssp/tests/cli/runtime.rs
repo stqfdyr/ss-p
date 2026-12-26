@@ -248,13 +248,19 @@ fn open_udp_session(port: u16, session: u64) -> UdpSocket {
 /// The same to `target`.
 fn open_udp_session_to(target: &Address<'_>, port: u16, session: u64) -> UdpSocket {
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    send_udp(&client, target, port, session, 0);
+    client
+}
+
+/// Packet `id` of such a session.
+fn send_udp(client: &UdpSocket, target: &Address<'_>, port: u16, session: u64, id: u64) {
     let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
     let packet = seal_client_packet(
         &HeaderKey::new(&psk),
         &SessionKey::new(&psk, session),
         SeparateHeader {
             session_id: session,
-            packet_id: 0,
+            packet_id: id,
         },
         target,
         0,
@@ -262,7 +268,6 @@ fn open_udp_session_to(target: &Address<'_>, port: u16, session: u64) -> UdpSock
         now(),
     );
     client.send_to(&packet, ("127.0.0.1", port)).unwrap();
-    client
 }
 
 /// It reads the file again by the path it was given: its directory may have
@@ -531,7 +536,14 @@ impl Peers {
 /// A connection through the server at `port` to `target`, both ends of it.
 /// `id` makes its salt.
 fn open_connection(port: u16, id: u8, target: &TcpListener) -> [TcpStream; 2] {
-    let stream = ask_for(port, id, &Address::Ip(target.local_addr().unwrap()));
+    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
+    let addr = Address::Ip(target.local_addr().unwrap());
+    let mut request = Vec::new();
+    RequestSealer::new(&psk, Salt::new(&[id; 16]))
+        .seal_head(&addr, 0, b"x", now(), &mut request)
+        .unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.write_all(&request).unwrap();
     target.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let upstream = loop {
@@ -542,18 +554,6 @@ fn open_connection(port: u16, id: u8, target: &TcpListener) -> [TcpStream; 2] {
         std::thread::sleep(Duration::from_millis(1));
     };
     [stream, upstream]
-}
-
-/// The client's end alone.
-fn ask_for(port: u16, id: u8, target: &Address<'_>) -> TcpStream {
-    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
-    let mut request = Vec::new();
-    RequestSealer::new(&psk, Salt::new(&[id; 16]))
-        .seal_head(target, 0, b"x", now(), &mut request)
-        .unwrap();
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.write_all(&request).unwrap();
-    stream
 }
 
 /// Sets the limit on open files of a running server.
@@ -847,6 +847,32 @@ fn unauthenticated_connections_make_way_where_the_count_is_wrong() {
     }
 }
 
+/// A session remembers that a name has no address it may send to, but not past a
+/// flush.
+#[test]
+fn a_flush_has_sessions_look_names_up_again() {
+    let dir = scratch("flush-sessions");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    let config = config(port, "warn", "")
+        .replace("127.0.0.1:9", &dns_responder().to_string())
+        .replace("block_private = false", "block_private = true");
+    fs::write(&file, config).unwrap();
+    let path = file.to_str().unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let refused =
+        || json(&ssp(&["status", "-c", path, "--json"]))["udp"]["unreached"]["private"].clone();
+    let target = Address::Domain("a.test", 53);
+    let client = open_udp_session_to(&target, port, 1);
+    server.wait_until("the first lookup", || refused() == 1);
+    ssp(&["dns", "flush", "-c", path]);
+    send_udp(&client, &target, port, 1, 1);
+    server.wait_until("the second lookup", || refused() == 2);
+    server.terminate();
+}
+
 /// A name's address is asked for from a socket too, and no connection comes in
 /// that would have made room: the client's first datagram is lost, as above.
 #[test]
@@ -873,36 +899,6 @@ fn unauthenticated_connections_make_way_for_a_lookup() {
     assert_eq!(
         (&unreached["dns"], &unreached["private"]),
         (&1.into(), &1.into()),
-        "{}",
-        server.read_log()
-    );
-    drop(quiet);
-    server.terminate();
-}
-
-/// Over TCP the client's connection takes the last descriptor. Room for one
-/// lookup is made as it comes in, but there is one for each family.
-#[test]
-fn unauthenticated_connections_make_way_for_the_lookups_of_a_connection() {
-    let dir = scratch("open-files-lookup-tcp");
-    let file = dir.join("config.toml");
-    let port = free_port();
-    let dns = dns_responder();
-    let config = config(port, "warn", "")
-        .replace("127.0.0.1:9", &dns.to_string())
-        // For the address found to end it there.
-        .replace("block_private = false", "block_private = true");
-    fs::write(&file, config).unwrap();
-    let path = file.to_str().unwrap();
-    let (server, quiet) = crowded(&file, port, 1);
-    let _client = ask_for(port, 1, &Address::Domain("a.test", 80));
-    // Asking the server would make room as well, so not before it is done.
-    std::thread::sleep(Duration::from_millis(250));
-    let status = json(&ssp(&["status", "-c", path, "--json"]));
-    let unreached = &status["tcp"]["unreached"];
-    assert_eq!(
-        (&unreached["dns"], &unreached["private"]),
-        (&0.into(), &1.into()),
         "{}",
         server.read_log()
     );

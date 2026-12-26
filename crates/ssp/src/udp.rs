@@ -45,8 +45,8 @@ use tokio::{
 use tracing::debug;
 
 use self::route::{
-    MEMO_TARGETS, Memo, Passed, Pending, Route, fits, has_failed, recall, remember, route_cached,
-    route_domain, route_ip,
+    Cached, MEMO_TARGETS, Memo, Passed, Pending, Route, fits, has_failed, recall, remember,
+    route_cached, route_domain, route_ip, route_soon,
 };
 use crate::{
     conns::{Conn, Registration},
@@ -75,6 +75,9 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// packets to further destinations that would wait are dropped, as a
 /// congested network would, instead of queueing unbounded tasks.
 const MAX_PENDING_ROUTES: usize = 4;
+/// The same for destinations with an address in hand, which wait but a moment
+/// for a newer one; further ones do without.
+const MAX_PENDING_REFRESHES: usize = 64;
 /// Largest UDP payload over IPv4.
 const MAX_DATAGRAM: usize = 65_507;
 /// Client packets are read whole: this exceeds the largest UDP payload over
@@ -280,7 +283,8 @@ struct Session {
     listener: RefCell<Weak<UdpSocket>>,
     last_seen: Cell<Instant>,
     outbound: RefCell<Option<Outbound>>,
-    /// Destinations waiting on their route, at most `MAX_PENDING_ROUTES`.
+    /// Destinations waiting on their route, at most `MAX_PENDING_ROUTES` and
+    /// `MAX_PENDING_REFRESHES`.
     pending: RefCell<Vec<Rc<Pending>>>,
     /// Latest routing outcomes, last used first, at most `MEMO_TARGETS` of a kind.
     memo: RefCell<Vec<Memo>>,
@@ -402,7 +406,8 @@ impl Session {
             relay.state.stats.udp_unreached.add(why.into());
         }
         let mut memos = self.memo.borrow_mut();
-        let new = Memo::new(target, routed);
+        let negative_ttl = relay.state.live().config.dns.negative_ttl.get();
+        let new = Memo::new(target, routed, negative_ttl);
         let (memo, taken) = remember(&mut memos, new, Instant::now());
         let route = memo.route.filter(|_| routed.is_ok());
         access!(
@@ -552,6 +557,10 @@ impl Conn for Session {
             session: Some(format!("{:016x}", self.client_id)),
             congestion: None,
         }
+    }
+
+    fn forget_failures(&self) {
+        self.memo.borrow_mut().retain(|m| !m.may_pass());
     }
 
     fn close(&self) {
@@ -725,31 +734,40 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
         pending.enqueue(payload);
         return;
     }
+    let settled = |route| {
+        let target = Target::Domain(host.into(), port);
+        session.settled(relay, target, &Ok(route), [payload]);
+    };
+    let in_hand = match route_cached(&relay.state.live(), host, port, relay.dual_stack) {
+        Some(Cached::Current(route)) => return settled(route),
+        Some(Cached::InHand(route)) => Some(route),
+        None => None,
+    };
     // Checked before the lookup starts: it runs in its own task, which
     // giving up the route would not cancel.
     let queued = &relay.queued;
     let again = has_failed(&session.memo.borrow(), host, port);
-    if let Some(reason) = no_room(session, queued, payload.len(), again) {
-        if let Some(route) = route_cached(&relay.state.live(), host, port, relay.dual_stack) {
-            let target = Target::Domain(host.into(), port);
-            session.settled(relay, target, &Ok(route), [payload]);
-        } else {
-            debug!(
-                id = session.id,
-                target = %format_args!("{host}:{port}"),
-                reason,
-                "udp destination dropped"
-            );
+    if let Some(reason) = no_room(session, queued, payload.len(), again, in_hand.is_some()) {
+        if let Some(route) = in_hand {
+            return settled(route);
         }
+        debug!(
+            id = session.id,
+            target = %format_args!("{host}:{port}"),
+            reason,
+            "udp destination dropped"
+        );
         return;
     }
-    let pending = Rc::new(Pending::new(host, port, payload, Rc::clone(queued)));
+    let budget = Rc::clone(queued);
+    let pending = Rc::new(Pending::new(host, port, payload, budget, in_hand.is_some()));
     let mut settle = Box::pin(settle(
         Rc::clone(relay),
         Rc::downgrade(session),
         Rc::clone(&pending),
     ));
-    // Polled once in place: a cached name is settled now and needs no room.
+    // Polled once in place: a name cached as absent is settled now and needs no
+    // room.
     if settle
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
@@ -769,8 +787,16 @@ fn no_room(
     queued: &Cell<usize>,
     first: usize,
     again: bool,
+    in_hand: bool,
 ) -> Option<&'static str> {
-    if session.pending.borrow().len() >= MAX_PENDING_ROUTES - usize::from(again) {
+    let places = if in_hand {
+        MAX_PENDING_REFRESHES
+    } else {
+        MAX_PENDING_ROUTES
+    };
+    let pending = session.pending.borrow();
+    let taken = pending.iter().filter(|p| p.in_hand.get() == in_hand);
+    if taken.count() >= places - usize::from(again) {
         Some("too many routes waiting")
     } else if !fits(queued, first) {
         Some("route queue full")
@@ -783,7 +809,16 @@ fn no_room(
 /// ended meanwhile is gone and sends nothing more.
 async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) {
     let (host, port) = (&pending.host, pending.port);
-    let routed = route_domain(&relay.state.live(), host, port, relay.dual_stack).await;
+    let (live, dual_stack) = (relay.state.live(), relay.dual_stack);
+    let mut routed = Err(Passed::default());
+    if pending.in_hand.get() {
+        routed = route_soon(&live, host, port, dual_stack).await;
+    }
+    if routed.is_err() {
+        pending.in_hand.set(false);
+        routed = route_domain(&live, host, port, dual_stack).await;
+    }
+    drop(live);
     let Some(session) = session.upgrade() else {
         return;
     };

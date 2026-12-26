@@ -10,7 +10,7 @@ use std::{
 };
 
 use ss2022::Address;
-use ssp_dns::Family;
+use ssp_dns::{Family, Lookup};
 use tokio::time::Instant;
 
 use crate::{
@@ -40,9 +40,9 @@ pub(super) const MEMO_TARGETS: usize = 8;
 /// `MAX_PENDING_ROUTES` as soon as it left it; remembered for long, the name
 /// would stay unreachable after DNS or the network has recovered.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
-/// How long a domain without a usable address is remembered as such: it may
-/// be given one while a session keeps sending to it. No shorter than the
-/// resolver by default keeps an answer without addresses.
+/// How long a domain without a usable address is remembered as such at most: it
+/// may be given one while a session keeps sending to it. Less if the resolver
+/// is to ask again sooner, by `dns.negative_ttl`.
 const ABSENT_FOR: Duration = Duration::from_secs(30);
 /// Datagram bytes held across all sessions for routes that wait, first
 /// packets included. Beyond it such destinations and later datagrams are
@@ -96,24 +96,29 @@ pub(super) fn route_ip(live: &Live, addr: SocketAddr, dual_stack: bool) -> Resul
 /// internet, and nothing but the route tells: UDP has no connection attempt
 /// that fails.
 ///
-/// With an address in hand no query is waited for past `REFRESH_WAIT`: a server
-/// that is down would hold up a name without IPv6 for as long as one may take.
+/// Waits for every answer it needs; with an address in hand, `route_soon` does
+/// not.
 pub(super) async fn route_domain(
     live: &Live,
     host: &str,
     port: u16,
     dual_stack: bool,
 ) -> Result<Route, Passed> {
-    let resolver = &live.resolver;
-    if route_cached(live, host, port, dual_stack).is_some() {
-        let lookup = async |family| resolver.lookup_soon(host, family).await;
-        let routed = route_by(live, port, dual_stack, lookup).await;
-        // Otherwise the address in hand is gone, by what a refresh found.
-        if routed.is_ok() {
-            return routed;
-        }
-    }
-    let lookup = async |family| resolver.lookup(host, family).await;
+    let lookup = async |family| live.resolver.lookup(host, family).await;
+    route_by(live, port, dual_stack, lookup).await
+}
+
+/// The same for a domain with an address in hand, waiting only a moment for a
+/// newer one or for a family preferred to its own: a server that is down would
+/// hold up a name without IPv6 for as long as a lookup may take. An error if
+/// that address is the name's no more.
+pub(super) async fn route_soon(
+    live: &Live,
+    host: &str,
+    port: u16,
+    dual_stack: bool,
+) -> Result<Route, Passed> {
+    let lookup = async |family| live.resolver.lookup_soon(host, family).await;
     route_by(live, port, dual_stack, lookup).await
 }
 
@@ -137,13 +142,31 @@ async fn route_by(
     Err(passed)
 }
 
-/// The route from what the cache holds, without waiting. A family it knows
-/// nothing of is passed over: the other's address will do.
-pub(super) fn route_cached(live: &Live, host: &str, port: u16, dual_stack: bool) -> Option<Route> {
-    udp_families(live.config.dns.strategy, dual_stack).find_map(|family| {
-        let addrs = live.resolver.lookup_now(host, family)?;
-        first_usable(live, &addrs, port, &mut Passed::default())
-    })
+/// A route from what the cache holds.
+pub(super) enum Cached {
+    /// The one `route_domain` would find.
+    Current(Route),
+    /// To an address in hand: it has expired, or a family preferred to its own
+    /// is not known to have none.
+    InHand(Route),
+}
+
+/// The route from the cache alone, without waiting. What has expired is asked
+/// for again.
+pub(super) fn route_cached(live: &Live, host: &str, port: u16, dual_stack: bool) -> Option<Cached> {
+    let mut cached: fn(Route) -> Cached = Cached::Current;
+    for family in udp_families(live.config.dns.strategy, dual_stack) {
+        let held = live.resolver.lookup_now(host, family);
+        if !matches!(held, Lookup::Fresh(_)) {
+            cached = Cached::InHand;
+        }
+        if let Lookup::Fresh(addrs) | Lookup::Stale(addrs) = held
+            && let Some(route) = first_usable(live, &addrs, port, &mut Passed::default())
+        {
+            return Some(cached(route));
+        }
+    }
+    None
 }
 
 /// The route to the first of `addrs` that may be used, noting in `passed` why
@@ -252,12 +275,17 @@ pub(super) struct Memo {
 }
 
 impl Memo {
-    pub(super) fn new(target: Target, routed: &Result<Route, Passed>) -> Self {
+    /// `negative_ttl` is the resolver's.
+    pub(super) fn new(
+        target: Target,
+        routed: &Result<Route, Passed>,
+        negative_ttl: Duration,
+    ) -> Self {
         // An address stays what it is; only what a domain has changes.
         let hold = match (&target, routed) {
             (Target::Ip(_), _) | (_, Ok(_)) => None,
             (Target::Domain(..), Err(passed)) if passed.transient() => Some(RETRY_AFTER),
-            (Target::Domain(..), Err(_)) => Some(ABSENT_FOR),
+            (Target::Domain(..), Err(_)) => Some(negative_ttl.clamp(RETRY_AFTER, ABSENT_FOR)),
         };
         Self {
             target,
@@ -265,6 +293,11 @@ impl Memo {
             until: hold.map(|hold| Instant::now() + hold),
             failed: routed.is_err(),
         }
+    }
+
+    /// Whether this is a failure that looking up again may end.
+    pub(super) fn may_pass(&self) -> bool {
+        self.route.is_none() && self.until.is_some()
     }
 
     /// Whether to look a domain up again after sending to its address came to
@@ -366,6 +399,8 @@ pub(super) struct Pending {
     budget: Rc<Cell<usize>>,
     /// Whether `budget` counts this queue: not until the route has to wait.
     held: Cell<bool>,
+    /// Whether an address is in hand, so that it waits but a moment.
+    pub(super) in_hand: Cell<bool>,
 }
 
 pub(super) struct Queue {
@@ -376,7 +411,13 @@ pub(super) struct Queue {
 }
 
 impl Pending {
-    pub(super) fn new(host: &str, port: u16, first: &[u8], budget: Rc<Cell<usize>>) -> Self {
+    pub(super) fn new(
+        host: &str,
+        port: u16,
+        first: &[u8],
+        budget: Rc<Cell<usize>>,
+        in_hand: bool,
+    ) -> Self {
         Self {
             host: host.into(),
             port,
@@ -386,6 +427,7 @@ impl Pending {
             }),
             budget,
             held: Cell::new(false),
+            in_hand: Cell::new(in_hand),
         }
     }
 
@@ -569,7 +611,7 @@ mod tests {
     /// A pending route that waits, its first datagram charged if it fits.
     fn held(first: &[u8], budget: Rc<Cell<usize>>) -> Option<Pending> {
         fits(&budget, first.len()).then(|| {
-            let pending = Pending::new("a.test", 443, first, budget);
+            let pending = Pending::new("a.test", 443, first, budget, false);
             pending.hold();
             pending
         })
@@ -578,7 +620,13 @@ mod tests {
     #[test]
     fn an_unheld_route_charges_nothing() {
         let budget = Rc::new(Cell::new(100));
-        drop(Pending::new("a.test", 443, &[0; 1200], Rc::clone(&budget)));
+        drop(Pending::new(
+            "a.test",
+            443,
+            &[0; 1200],
+            Rc::clone(&budget),
+            false,
+        ));
         assert_eq!(budget.get(), 100);
     }
 
@@ -743,15 +791,23 @@ mod tests {
             })
         };
         let now = Instant::now();
-        for (target, routed, hold) in [
-            (name(), Ok(route), None),
-            (name(), failed(LookupError::Timeout), Some(RETRY_AFTER)),
-            (name(), failed(LookupError::NotFound), Some(ABSENT_FOR)),
-            (name(), forbidden(), Some(ABSENT_FOR)),
-            (ip(), forbidden(), None),
+        let s = Duration::from_secs;
+        for (target, routed, negative_ttl, hold) in [
+            (name(), Ok(route), 30, None),
+            (name(), failed(LookupError::Timeout), 30, Some(1)),
+            (name(), failed(LookupError::NotFound), 30, Some(30)),
+            (name(), failed(LookupError::NotFound), 5, Some(5)),
+            (name(), failed(LookupError::NotFound), 0, Some(1)),
+            (name(), forbidden(), 3600, Some(30)),
+            (ip(), forbidden(), 30, None),
         ] {
-            let memo = Memo::new(target, &routed);
-            assert_eq!(memo.until, hold.map(|hold| now + hold), "{}", memo.target);
+            let memo = Memo::new(target, &routed, s(negative_ttl));
+            assert_eq!(
+                memo.until,
+                hold.map(|hold| now + s(hold)),
+                "{}",
+                memo.target
+            );
         }
     }
 

@@ -1,7 +1,8 @@
 //! Outbound TCP: Happy Eyeballs (RFC 8305) over the resolver.
 //!
 //! Both families are looked up at once. Connecting starts as soon as the
-//! preferred family answers, or 50 ms after the other one did. Attempts
+//! preferred family answers, or 50 ms after the other one did; if that came
+//! from the cache, 50 ms after the preferred one was asked for. Attempts
 //! alternate families and start every `fallback_delay`, or at once when the
 //! previous attempt failed; the first connection wins and the rest are
 //! dropped. When none is made, the error is that of the last attempt to fail,
@@ -52,15 +53,15 @@ where
     let (preferred, other) = config.dns.strategy.families();
     let block_private = config.outbound.block_private;
     let lookup = |family| async move {
-        let asked = Instant::now();
+        let in_hand = resolver.cached(name, family) != CacheState::Miss;
         let found = resolver.lookup(name, family).await;
-        // An expired address was in hand all along, and the other family has
-        // had as long to answer.
-        let at = match resolver.cached(name, family) {
-            CacheState::Stale => asked,
-            CacheState::Fresh | CacheState::Miss => Instant::now(),
-        };
-        (found.and_then(|a| guard(block_private, a)), at)
+        // An address in hand all along waits for the preferred family from when
+        // that was asked for, if only by another connection.
+        let asked = resolver.asked_at(name, preferred).filter(|_| in_hand);
+        (
+            found.and_then(|a| guard(block_private, a)),
+            asked.unwrap_or_else(Instant::now),
+        )
     };
     race(
         lookup(preferred),
@@ -95,7 +96,7 @@ pub(crate) async fn connect_one(addr: SocketAddr, limit: Duration) -> io::Result
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect {addr} timed out")))?
 }
 
-/// What a lookup came to, and since when that was known.
+/// What a lookup came to, and since when the other may keep it waiting.
 type Found = (Result<Addrs, LookupError>, Instant);
 
 /// Runs the attempts [`Schedule`] calls for, generic over lookups and connects.

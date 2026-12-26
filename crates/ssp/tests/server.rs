@@ -1163,7 +1163,8 @@ fn tcp_gives_a_silent_dns_server_one_wait_with_an_address_in_hand() {
         let server = start_with(dns, OPEN);
         let echo = tcp_echo().await;
         let target = Address::Domain("once.test", echo.port());
-        for (salt, later) in [(1, 0), (2, 70)] {
+        // The third comes while the second's queries are still out.
+        for (salt, later, limit) in [(1, 0, 60), (2, 70, 60), (3, 1, 10)] {
             tokio::time::sleep(Duration::from_secs(later)).await;
             let mut stream = TcpStream::connect(server.tcp).await.unwrap();
             let started = tokio::time::Instant::now();
@@ -1171,7 +1172,34 @@ fn tcp_gives_a_silent_dns_server_one_wait_with_an_address_in_hand() {
             stream.write_all(&wire).await.unwrap();
             assert_eq!(read_response(&mut stream, salt, 1).await, b"x");
             let took = started.elapsed();
-            assert!(took < Duration::from_millis(60), "{salt}: {took:?}");
+            assert!(took < Duration::from_millis(limit), "{salt}: {took:?}");
+        }
+    });
+}
+
+/// Names that only wait to see whether their address is still good leave the
+/// places to those without one.
+#[test]
+fn udp_names_being_refreshed_leave_room_for_a_new_one() {
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::from_millis(10)).await;
+        let server = start_with(dns, OPEN);
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let names = ["a.test", "b.test", "c.test", "d.test", "e.test"];
+        let known = names.map(|name| Address::Domain(name, echo.port()));
+        for (id, target) in (0..).zip(&known) {
+            let packet = client_packet_to(77, id, target, b"x");
+            assert!(answered(&socket, server.udp, &packet).await);
+        }
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        let new = Address::Domain("new.test", echo.port());
+        for (id, target) in (0..).zip(known.iter().chain([&new])) {
+            let packet = client_packet_to(78, id, target, b"x");
+            socket.send_to(&packet, server.udp).await.unwrap();
+        }
+        for _ in 0..=known.len() {
+            receive(&socket).await;
         }
     });
 }

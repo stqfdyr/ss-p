@@ -76,11 +76,6 @@ pub(crate) enum LookupError {
 }
 
 impl LookupError {
-    /// The failed lookup behind the error of a dial, if it is one.
-    pub(crate) fn behind(e: &io::Error) -> Option<Self> {
-        e.get_ref()?.downcast_ref().copied()
-    }
-
     /// Whether the answer is only unknown for now, so that asking again may
     /// find the name.
     pub(crate) const fn is_transient(self) -> bool {
@@ -210,22 +205,28 @@ impl Resolver {
         }
     }
 
-    /// The addresses of `name` in `family` the cache holds, for a caller that
-    /// cannot wait: expired ones as they are, a refresh of them started.
-    pub(crate) fn lookup_now(self: &Rc<Self>, name: &str, family: Family) -> Option<Addrs> {
+    /// What the cache holds for `name` in `family`, for a caller that cannot
+    /// wait. A refresh of what has expired is started.
+    pub(crate) fn lookup_now(self: &Rc<Self>, name: &str, family: Family) -> Lookup {
         let mut buf = [0u8; 255];
-        let name = normalize(name, &mut buf)?;
+        let Some(name) = normalize(name, &mut buf) else {
+            return Lookup::Fresh(Arc::default());
+        };
         if let Ok(ip) = name.parse() {
-            return literal(ip, family).ok();
+            return Lookup::Fresh(literal(ip, family).unwrap_or_default());
         }
-        match self.look_in_cache(name, family) {
-            Lookup::Fresh(addrs) => found(addrs).ok(),
-            Lookup::Stale(addrs) => {
-                let _ = self.start(name, family);
-                Some(addrs)
-            }
-            Lookup::Miss => None,
+        let held = self.look_in_cache(name, family);
+        if let Lookup::Stale(_) = held {
+            let _ = self.start(name, family);
         }
+        held
+    }
+
+    /// When the query for `name` in `family` was sent, if one is in flight.
+    pub(crate) fn asked_at(&self, name: &str, family: Family) -> Option<Instant> {
+        let mut buf = [0u8; 255];
+        let key: Key = (normalize(name, &mut buf)?.into(), family);
+        self.inflight.borrow().get(&key).map(|query| query.since)
     }
 
     /// Forgets every cached answer and failure; returns how many answers there
@@ -246,17 +247,26 @@ impl Resolver {
         name: &str,
         family: Family,
     ) -> Result<Addrs, LookupError> {
+        self.lookup_from(name, family).await.0
+    }
+
+    /// The same, and where the answer came from.
+    pub(crate) async fn lookup_from(
+        self: &Rc<Self>,
+        name: &str,
+        family: Family,
+    ) -> (Result<Addrs, LookupError>, CacheState) {
         self.find(name, family, InFlight::result).await
     }
 
-    /// The same for a caller that has another address to go to: no query is
+    /// As `lookup`, for a caller that has another address to go to: no query is
     /// waited for past [`REFRESH_WAIT`].
     pub(crate) async fn lookup_soon(
         self: &Rc<Self>,
         name: &str,
         family: Family,
     ) -> Result<Addrs, LookupError> {
-        self.find(name, family, InFlight::soon).await
+        self.find(name, family, InFlight::soon).await.0
     }
 
     /// `wait` is for the query of a name the cache knows nothing of.
@@ -265,25 +275,28 @@ impl Resolver {
         name: &str,
         family: Family,
         wait: impl AsyncFnOnce(InFlight) -> Result<Addrs, LookupError>,
-    ) -> Result<Addrs, LookupError> {
+    ) -> (Result<Addrs, LookupError>, CacheState) {
         let mut buf = [0u8; 255];
-        let name = normalize(name, &mut buf).ok_or(LookupError::NotFound)?;
+        let Some(name) = normalize(name, &mut buf) else {
+            return (Err(LookupError::NotFound), CacheState::Miss);
+        };
         if let Ok(ip) = name.parse() {
-            return literal(ip, family);
+            return (literal(ip, family), CacheState::Miss);
         }
-        match self.look_in_cache(name, family) {
-            Lookup::Fresh(addrs) => found(addrs),
-            Lookup::Stale(addrs) => {
-                let Ok(refresh) = self.start(name, family) else {
-                    return Ok(addrs);
-                };
-                match refresh.soon().await {
-                    // The name has no address any more: an answer like others.
-                    newer @ (Ok(_) | Err(LookupError::NotFound)) => newer,
-                    Err(_) => Ok(addrs),
-                }
-            }
-            Lookup::Miss => wait(self.start(name, family)?).await,
+        let held = match self.look_in_cache(name, family) {
+            Lookup::Fresh(addrs) => return (found(addrs), CacheState::Fresh),
+            Lookup::Stale(addrs) => Some(addrs),
+            Lookup::Miss => None,
+        };
+        let asked = match self.start(name, family) {
+            Ok(query) if held.is_some() => query.soon().await,
+            Ok(query) => wait(query).await,
+            Err(e) => Err(e),
+        };
+        match (asked, held) {
+            // That the name has no address any more is an answer like others.
+            (Err(e), Some(addrs)) if e != LookupError::NotFound => (Ok(addrs), CacheState::Stale),
+            (asked, _) => (asked, CacheState::Miss),
         }
     }
 
@@ -318,8 +331,7 @@ impl Resolver {
                 }
                 Err(e) => {
                     debug!(name, error = %e, "dns lookup failed");
-                    // Without a socket no server was asked, and room is made
-                    // for the next lookup.
+                    // Without a socket no server was asked.
                     if matches!(e, LookupError::Timeout | LookupError::Failed) {
                         this.failures.borrow_mut().insert(key.clone(), e);
                     }
@@ -919,8 +931,10 @@ mod tests {
             for i in 0..MAX_FAILURES - 2 {
                 failures.insert(key(i), LookupError::Failed);
             }
-            tokio::time::advance(FAILURE_TTL).await;
+            tokio::time::advance(FAILURE_TTL / 2).await;
             failures.insert(key(MAX_FAILURES + 1), LookupError::Failed);
+            assert_eq!(failures.0.len(), MAX_FAILURES);
+            tokio::time::advance(FAILURE_TTL / 2).await;
             failures.insert(key(MAX_FAILURES + 2), LookupError::Timeout);
             assert_eq!(failures.0.len(), 2);
         });
@@ -1001,11 +1015,39 @@ mod tests {
 
             // At once for a caller that cannot wait, the refresh under way.
             let (resolver, count) = expired(Mode::Moved(soon)).await;
-            assert_eq!(resolver.lookup_now("b.test", Family::V4), None);
-            assert_eq!(*resolver.lookup_now("A.test.", Family::V4).unwrap(), [HIT]);
+            assert_eq!(resolver.lookup_now("b.test", Family::V4), Lookup::Miss);
+            let held = resolver.lookup_now("A.test.", Family::V4);
+            assert_eq!(held, Lookup::Stale(Arc::from([HIT])));
             tokio::time::sleep(soon * 2).await;
             assert_eq!(timed(&resolver).await, (Ok(MOVED), Duration::ZERO));
             assert_eq!(count.get(), 2);
+        });
+    }
+
+    #[test]
+    fn an_answer_says_where_it_came_from() {
+        run(async || {
+            let from = async |resolver: &Rc<Resolver>, name| {
+                let (found, from) = resolver.lookup_from(name, Family::V4).await;
+                (found.map(|addrs| addrs[0]), from)
+            };
+            // Refreshed in time: the expired address is not the one given.
+            let (resolver, _) = expired(Mode::Moved(Duration::ZERO)).await;
+            assert_eq!(
+                from(&resolver, "a.test").await,
+                (Ok(MOVED), CacheState::Miss)
+            );
+            assert_eq!(
+                from(&resolver, "a.test").await,
+                (Ok(MOVED), CacheState::Fresh)
+            );
+            let (resolver, _) = expired(Mode::First(1)).await;
+            assert_eq!(
+                from(&resolver, "a.test").await,
+                (Ok(HIT), CacheState::Stale)
+            );
+            let timeout = (Err(LookupError::Timeout), CacheState::Miss);
+            assert_eq!(from(&resolver, "b.test").await, timeout);
         });
     }
 
