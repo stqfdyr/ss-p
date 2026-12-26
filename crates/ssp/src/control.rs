@@ -265,8 +265,8 @@ impl Control {
         };
         let mut answers = Vec::new();
         for family in families {
-            let cache = resolver.cached(&name, family.into());
-            let (addrs, error) = match resolver.lookup(&name, family.into()).await {
+            let (found, cache) = resolver.lookup_from(&name, family.into()).await;
+            let (addrs, error) = match found {
                 Ok(addrs) => (addrs.to_vec(), None),
                 Err(e) => (Vec::new(), Some(io::Error::from(e).to_string())),
             };

@@ -15,8 +15,8 @@
 //! A destination is routed when a session first sends to it: an address on
 //! the spot, a domain once looked up. Until then later datagrams to it wait
 //! in a short queue, and go out in order. The session remembers the outcome,
-//! but a failure that may pass, or a domain's address that has lost its route,
-//! only for `RETRY_AFTER`.
+//! but a domain's failure, or its address without a route, only for
+//! `RETRY_AFTER`.
 
 mod route;
 
@@ -45,8 +45,8 @@ use tokio::{
 use tracing::debug;
 
 use self::route::{
-    MEMO_TARGETS, Memo, Passed, Pending, Route, fits, has_failed, is_cached, recall, remember,
-    route_domain, route_ip,
+    Cached, MEMO_TARGETS, Memo, Passed, Pending, Route, fails_as_before, fits, has_failed, recall,
+    remember, route_cached, route_domain, route_ip, route_soon,
 };
 use crate::{
     conns::{Conn, Registration},
@@ -75,6 +75,9 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// packets to further destinations that would wait are dropped, as a
 /// congested network would, instead of queueing unbounded tasks.
 const MAX_PENDING_ROUTES: usize = 4;
+/// The same for destinations with an address in hand, which wait but a moment
+/// for a newer one; further ones do without.
+const MAX_PENDING_REFRESHES: usize = 64;
 /// Largest UDP payload over IPv4.
 const MAX_DATAGRAM: usize = 65_507;
 /// Client packets are read whole: this exceeds the largest UDP payload over
@@ -280,9 +283,10 @@ struct Session {
     listener: RefCell<Weak<UdpSocket>>,
     last_seen: Cell<Instant>,
     outbound: RefCell<Option<Outbound>>,
-    /// Destinations waiting on their route, at most `MAX_PENDING_ROUTES`.
+    /// Destinations waiting on their route, at most `MAX_PENDING_ROUTES` and
+    /// `MAX_PENDING_REFRESHES`.
     pending: RefCell<Vec<Rc<Pending>>>,
-    /// Latest routing outcomes, newest first, at most `MEMO_TARGETS` of a kind.
+    /// Latest routing outcomes, last used first, at most `MEMO_TARGETS` of a kind.
     memo: RefCell<Vec<Memo>>,
     _counted: Counted,
     created: Instant,
@@ -725,42 +729,53 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
         pending.enqueue(payload);
         return;
     }
+    let settled = |routed: &Result<Route, Passed>| {
+        let target = Target::Domain(host.into(), port);
+        session.settled(relay, target, routed, [payload]);
+    };
+    let in_hand = match route_cached(&relay.state.live(), host, port, relay.dual_stack) {
+        Some(Cached::Known(routed)) => {
+            let mut memo = session.memo.borrow_mut();
+            // Said and counted before: the cache holds it for longer.
+            if !fails_as_before(&mut memo, host, port, &routed, Instant::now()) {
+                drop(memo);
+                settled(&routed);
+            }
+            return;
+        }
+        Some(Cached::InHand(route)) => Some(route),
+        None => None,
+    };
     // Checked before the lookup starts: it runs in its own task, which
     // giving up the route would not cancel.
     let queued = &relay.queued;
     let again = has_failed(&session.memo.borrow(), host, port);
-    let full = no_room(session, queued, payload.len(), again);
-    let dropped = |reason| {
+    if let Some(reason) = no_room(session, queued, payload.len(), again, in_hand.is_some()) {
+        if let Some(route) = in_hand {
+            return settled(&Ok(route));
+        }
         debug!(
             id = session.id,
             target = %format_args!("{host}:{port}"),
             reason,
             "udp destination dropped"
         );
-    };
-    if let Some(reason) = full
-        && !is_cached(&relay.state.live(), host, relay.dual_stack)
-    {
-        dropped(reason);
         return;
     }
-    let pending = Rc::new(Pending::new(host, port, payload, Rc::clone(queued)));
+    let budget = Rc::clone(queued);
+    let pending = Rc::new(Pending::new(host, port, payload, budget, in_hand.is_some()));
     let mut settle = Box::pin(settle(
         Rc::clone(relay),
         Rc::downgrade(session),
         Rc::clone(&pending),
     ));
-    // Polled once in place: a cached name is settled now, and only one that
-    // waits takes up the room checked above.
+    // Polled once in place: one whose query failed or went unanswered a moment
+    // ago is settled now and takes no place.
     if settle
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_pending()
     {
-        if let Some(reason) = full {
-            dropped(reason);
-            return;
-        }
         pending.hold();
         session.pending.borrow_mut().push(pending);
         tokio::task::spawn_local(settle);
@@ -775,8 +790,16 @@ fn no_room(
     queued: &Cell<usize>,
     first: usize,
     again: bool,
+    in_hand: bool,
 ) -> Option<&'static str> {
-    if session.pending.borrow().len() >= MAX_PENDING_ROUTES - usize::from(again) {
+    let places = if in_hand {
+        MAX_PENDING_REFRESHES
+    } else {
+        MAX_PENDING_ROUTES
+    };
+    let pending = session.pending.borrow();
+    let taken = pending.iter().filter(|p| p.in_hand == in_hand);
+    if taken.count() >= places - usize::from(again) {
         Some("too many routes waiting")
     } else if !fits(queued, first) {
         Some("route queue full")
@@ -789,7 +812,13 @@ fn no_room(
 /// ended meanwhile is gone and sends nothing more.
 async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) {
     let (host, port) = (&pending.host, pending.port);
-    let routed = route_domain(&relay.state.live(), host, port, relay.dual_stack).await;
+    let (live, dual_stack) = (relay.state.live(), relay.dual_stack);
+    let routed = if pending.in_hand {
+        route_soon(&live, host, port, dual_stack).await
+    } else {
+        route_domain(&live, host, port, dual_stack).await
+    };
+    drop(live);
     let Some(session) = session.upgrade() else {
         return;
     };
@@ -801,9 +830,17 @@ async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) 
         .pending
         .borrow_mut()
         .retain(|p| !Rc::ptr_eq(p, &pending));
-    let target = Target::Domain(host.clone(), port);
     let queue = pending.queue.borrow();
     let waited = queue.packets.iter().map(|p| &**p);
+    if pending.in_hand && routed.as_ref().is_err_and(Passed::unanswered) {
+        // The address in hand is gone and the other family unanswered: a name
+        // to wait for like others, if there is a place.
+        for payload in waited {
+            look_up(&relay, &session, host, port, payload);
+        }
+        return;
+    }
+    let target = Target::Domain(host.clone(), port);
     session.settled(&relay, target, &routed, waited);
 }
 

@@ -248,13 +248,19 @@ fn open_udp_session(port: u16, session: u64) -> UdpSocket {
 /// The same to `target`.
 fn open_udp_session_to(target: &Address<'_>, port: u16, session: u64) -> UdpSocket {
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    send_udp(&client, target, port, session, 0);
+    client
+}
+
+/// Packet `id` of such a session.
+fn send_udp(client: &UdpSocket, target: &Address<'_>, port: u16, session: u64, id: u64) {
     let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
     let packet = seal_client_packet(
         &HeaderKey::new(&psk),
         &SessionKey::new(&psk, session),
         SeparateHeader {
             session_id: session,
-            packet_id: 0,
+            packet_id: id,
         },
         target,
         0,
@@ -262,7 +268,6 @@ fn open_udp_session_to(target: &Address<'_>, port: u16, session: u64) -> UdpSock
         now(),
     );
     client.send_to(&packet, ("127.0.0.1", port)).unwrap();
-    client
 }
 
 /// It reads the file again by the path it was given: its directory may have
@@ -840,6 +845,36 @@ fn unauthenticated_connections_make_way_where_the_count_is_wrong() {
         drop(quiet);
         server.terminate();
     }
+}
+
+/// Open sessions go by the cache: after a flush they look up again a name that
+/// had no address they may send to.
+#[test]
+fn a_flush_has_sessions_look_names_up_again() {
+    let dir = scratch("flush-sessions");
+    let file = dir.join("config.toml");
+    let port = free_port();
+    let config = config(port, "warn", "")
+        .replace("127.0.0.1:9", &dns_responder().to_string())
+        .replace("block_private = false", "block_private = true");
+    fs::write(&file, config).unwrap();
+    let path = file.to_str().unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let refused =
+        || json(&ssp(&["status", "-c", path, "--json"]))["udp"]["unreached"]["private"].clone();
+    let target = Address::Domain("a.test", 53);
+    let client = open_udp_session_to(&target, port, 1);
+    server.wait_until("the first lookup", || refused() == 1);
+    assert!(ssp(&["dns", "flush", "-c", path]).status.success());
+    let mut id = 0;
+    server.wait_until("the second lookup", || {
+        id += 1;
+        send_udp(&client, &target, port, 1, id);
+        refused() == 2
+    });
+    server.terminate();
 }
 
 /// A name's address is asked for from a socket too, and no connection comes in

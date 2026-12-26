@@ -1,7 +1,8 @@
 //! Outbound TCP: Happy Eyeballs (RFC 8305) over the resolver.
 //!
 //! Both families are looked up at once. Connecting starts as soon as the
-//! preferred family answers, or 50 ms after the other one did. Attempts
+//! preferred family answers, or 50 ms after the other one did; if that came
+//! from the cache, 50 ms after the preferred one was asked for. Attempts
 //! alternate families and start every `fallback_delay`, or at once when the
 //! previous attempt failed; the first connection wins and the rest are
 //! dropped. When none is made, the error is that of the last attempt to fail,
@@ -30,6 +31,7 @@ use crate::{
     config::Config,
     dns::{Addrs, LookupError, Resolver},
     outbound::is_forbidden,
+    proto::CacheState,
 };
 
 /// RFC 8305 Resolution Delay: wait this long for the preferred family once
@@ -51,10 +53,15 @@ where
     let (preferred, other) = config.dns.strategy.families();
     let block_private = config.outbound.block_private;
     let lookup = |family| async move {
-        resolver
-            .lookup(name, family)
-            .await
-            .and_then(|a| guard(block_private, a))
+        let in_hand = resolver.cached(name, family) != CacheState::Miss;
+        let found = resolver.lookup(name, family).await;
+        // An address in hand all along waits for the preferred family from when
+        // that was asked for, if only by another connection.
+        let asked = resolver.asked_at(name, preferred).filter(|_| in_hand);
+        (
+            found.and_then(|a| guard(block_private, a)),
+            asked.unwrap_or_else(Instant::now),
+        )
     };
     race(
         lookup(preferred),
@@ -89,6 +96,9 @@ pub(crate) async fn connect_one(addr: SocketAddr, limit: Duration) -> io::Result
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect {addr} timed out")))?
 }
 
+/// What a lookup came to, and since when the other may keep it waiting.
+type Found = (Result<Addrs, LookupError>, Instant);
+
 /// Runs the attempts [`Schedule`] calls for, generic over lookups and connects.
 async fn race<L1, L2, C, F, S>(
     preferred: L1,
@@ -98,8 +108,8 @@ async fn race<L1, L2, C, F, S>(
     connect: C,
 ) -> io::Result<S>
 where
-    L1: Future<Output = Result<Addrs, LookupError>>,
-    L2: Future<Output = Result<Addrs, LookupError>>,
+    L1: Future<Output = Found>,
+    L2: Future<Output = Found>,
     C: Fn(SocketAddr) -> F,
     F: Future<Output = io::Result<S>> + 'static,
     S: 'static,
@@ -128,11 +138,11 @@ where
             // In this order, so that the preferred family's query goes out
             // first (RFC 8305 section 3).
             biased;
-            result = &mut preferred, if schedule.looking[PREFERRED] => {
-                schedule.answered(PREFERRED, result, Instant::now());
+            found = &mut preferred, if schedule.looking[PREFERRED] => {
+                schedule.answered(PREFERRED, found);
             }
-            result = &mut other, if schedule.looking[OTHER] => {
-                schedule.answered(OTHER, result, Instant::now());
+            found = &mut other, if schedule.looking[OTHER] => {
+                schedule.answered(OTHER, found);
             }
             Some(joined) = attempts.join_next() => {
                 let (attempt, error) = match joined {
@@ -215,7 +225,7 @@ impl Schedule {
     }
 
     /// The lookup of `family` ended.
-    fn answered(&mut self, family: usize, result: Result<Addrs, LookupError>, now: Instant) {
+    fn answered(&mut self, family: usize, (result, at): Found) {
         self.looking[family] = false;
         let found = result.is_ok();
         match result {
@@ -226,9 +236,9 @@ impl Schedule {
             Err(e) => self.lookup_errors[family] = Some(e),
         }
         if !self.looking[PREFERRED] {
-            self.open_at = Some(now);
+            self.open_at = Some(at);
         } else if found {
-            self.open_at = Some(now + RESOLUTION_DELAY);
+            self.open_at = Some(at + RESOLUTION_DELAY);
         }
     }
 
@@ -321,9 +331,9 @@ mod tests {
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, n))
     }
 
-    async fn after(ms: u64, r: Result<Vec<IpAddr>, LookupError>) -> Result<Addrs, LookupError> {
+    async fn after(ms: u64, r: Result<Vec<IpAddr>, LookupError>) -> Found {
         sleep(Duration::from_millis(ms)).await;
-        r.map(Arc::from)
+        (r.map(Arc::from), Instant::now())
     }
 
     type Answer = (u64, Result<Vec<IpAddr>, LookupError>);

@@ -231,7 +231,7 @@ pub struct DnsAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FamilyAnswer {
     pub family: IpFamily,
-    /// What the cache held before the lookup.
+    /// Where the answer came from.
     pub cache: CacheState,
     pub addrs: Vec<IpAddr>,
     pub error: Option<String>,
@@ -241,8 +241,9 @@ pub struct FamilyAnswer {
 #[serde(rename_all = "lowercase")]
 pub enum CacheState {
     Fresh,
-    /// Expired but served while it refreshes.
+    /// Expired, but still good if refreshing it is slow or fails.
     Stale,
+    /// Not the cache.
     Miss,
 }
 

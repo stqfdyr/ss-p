@@ -129,7 +129,7 @@ pub struct DnsConfig {
     pub max_ttl: Span,
     /// Lifetime of a negative answer (also the cap when the server gives one).
     pub negative_ttl: Span,
-    /// How long past expiry an answer is still served while it refreshes; 0 disables.
+    /// How long past expiry an answer still serves when refreshing it is slow or fails; 0 disables.
     pub stale: Span,
     /// Cached names per address family.
     pub cache_size: usize,
