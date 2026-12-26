@@ -514,6 +514,8 @@ impl Running {
                 "stopping with connections still open"
             );
         }
+        // What the next `stats` line would have said.
+        self.state.stats.log_line();
     }
 }
 

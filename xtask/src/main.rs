@@ -32,8 +32,9 @@ cargo xtask <command>
                      rest take libFuzzer's hash names; the merge is staged in
                      fuzz/merging, on the same file system); needs cargo-fuzz and the
                      toolchain in FUZZ_TOOLCHAIN (default nightly)
-  interop DIR        run the interop example against ssserver and sslocal in DIR,
-                     including sslocal against the ssp binary
+  interop DIR [SSP]  run the interop example against ssserver and sslocal in DIR,
+                     including sslocal against the ssp binary SSP (default: one
+                     built here)
   help               this text
 ";
 
@@ -53,7 +54,7 @@ fn main() -> ExitCode {
     let result = match cmd {
         "ci" => ci(rest),
         "fuzz" => FuzzArgs::parse(rest).and_then(|args| fuzz(&args)),
-        "interop" => interop(rest.first().map(String::as_str)),
+        "interop" => interop(rest),
         "" | "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())
@@ -434,13 +435,25 @@ fn host_triple(toolchain: &str) -> Result<String, String> {
         .ok_or_else(|| "rustc -vV printed no host".to_owned())
 }
 
-fn interop(dir: Option<&str>) -> Result<(), String> {
-    let dir = dir.ok_or("interop: DIR holding ssserver and sslocal is required")?;
+fn interop(args: &[String]) -> Result<(), String> {
+    let (dir, given) = match args {
+        [dir] => (dir, None),
+        // As a path: a bare name would be looked up in PATH.
+        [dir, ssp] => {
+            let ssp = fs::canonicalize(ssp).map_err(|e| format!("interop: {ssp}: {e}"))?;
+            (dir, Some(ssp))
+        }
+        _ => return Err("interop: DIR holding ssserver and sslocal, then optionally SSP".into()),
+    };
     let profile = ["--profile", INTEROP_PROFILE, "--locked"];
-    run(Command::new("cargo")
-        .args(["build", "-p", "ssp"])
-        .args(profile))?;
-    let ssp = target_dir(None)?.join(INTEROP_PROFILE).join("ssp");
+    let ssp = if let Some(ssp) = given {
+        ssp
+    } else {
+        run(Command::new("cargo")
+            .args(["build", "-p", "ssp"])
+            .args(profile))?;
+        target_dir(None)?.join(INTEROP_PROFILE).join("ssp")
+    };
     run(Command::new("cargo")
         .args(["run", "-p", "ss2022", "--example", "interop"])
         .args(profile)
@@ -559,9 +572,35 @@ mod tests {
         assert!(peak.load(Ordering::SeqCst) > 1, "items ran one at a time");
     }
 
+    /// A new directory, gone when the test ends, failed or not.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = env::temp_dir().join(format!("xtask-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&*dir);
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
     #[test]
     fn adopting_a_merge_keeps_only_its_inputs() {
-        let dir = env::temp_dir().join(format!("xtask-adopt-{}", std::process::id()));
+        let dir = Scratch::new("adopt");
         let (corpus, merged) = (dir.join("t"), dir.join("merging").join("t"));
         for (path, names) in [(&corpus, &["a", "b", "c"][..]), (&merged, &["b", "d"])] {
             fs::create_dir_all(path).unwrap();
@@ -577,7 +616,6 @@ mod tests {
         left.sort();
         assert_eq!(left, ["b", "d", "e"]);
         assert!(!merged.exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A stand-in for a fuzz target's merge: `script` runs with libFuzzer's
@@ -606,8 +644,7 @@ mod tests {
 
     #[test]
     fn merges_keep_coverage_and_report_inputs_that_fail() {
-        let dir = env::temp_dir().join(format!("xtask-merge-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = Scratch::new("merge");
         let ab = &["a", "b"][..];
         let clean = r#"cp "$4/a" "$3/"; echo 'MERGE-OUTER: attempt 1'; echo 'MERGE-OUTER: successful in 1 attempt(s)'"#;
         assert_eq!(fake_merge(&dir, ab, clean).ok().unwrap(), "2 -> 1 inputs");
@@ -615,14 +652,14 @@ mod tests {
         assert!(!dir.join("merging").join("t").exists());
 
         // With no inputs libFuzzer exits 0 before the first attempt.
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&*dir);
         assert_eq!(
             fake_merge(&dir, &[], "exit 0").ok().unwrap(),
             "0 -> 0 inputs"
         );
 
         // libFuzzer restarted past a crashing input and still exited 0.
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&*dir);
         let restarted = r#"cp "$4/a" "$3/"; printf 'MERGE-OUTER: attempt %s\n' 1 2; echo 'MERGE-OUTER: successful in 2 attempt(s)'"#;
         assert!(matches!(
             fake_merge(&dir, ab, restarted),
@@ -631,27 +668,26 @@ mod tests {
         assert_eq!(names(&dir.join("t")).unwrap().len(), 2, "corpus kept");
 
         // A restart is still seen when the log is not UTF-8.
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&*dir);
         let binary_log = r"printf '\377'; printf 'MERGE-OUTER: attempt %s\n' 1 2";
         assert!(matches!(
             fake_merge(&dir, ab, binary_log),
             Err(MergeError::Finding(_))
         ));
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&*dir);
         let artifact = r#"p=${2#-artifact_prefix=}; echo x > "${p}crash-1"; echo 'MERGE-OUTER: successful in 1 attempt(s)'"#;
         assert!(matches!(
             fake_merge(&dir, ab, artifact),
             Err(MergeError::Finding(_))
         ));
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&*dir);
         assert!(matches!(
             fake_merge(&dir, ab, "exit 3"),
             Err(MergeError::Failed(_))
         ));
         assert_eq!(names(&dir.join("t")).unwrap().len(), 2, "corpus kept");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

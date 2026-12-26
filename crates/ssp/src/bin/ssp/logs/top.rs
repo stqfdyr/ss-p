@@ -16,14 +16,17 @@ struct Row {
     key: String,
     count: u64,
     failed: u64,
-    up: u64,
-    down: u64,
+    /// Bytes; none for UDP, whose records do not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    up: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    down: Option<u64>,
 }
 
 impl Row {
     /// Larger first; the second part breaks ties.
     fn rank(&self, sort: TopSort) -> (u64, u64) {
-        let bytes = self.up + self.down;
+        let bytes = self.up.unwrap_or(0) + self.down.unwrap_or(0);
         match sort {
             TopSort::Count => (self.count, bytes),
             TopSort::Bytes => (bytes, self.count),
@@ -68,8 +71,10 @@ pub(super) fn top(
         });
         row.count += 1;
         row.failed += u64::from(failed(&entry));
-        row.up += entry.number("up").unwrap_or(0);
-        row.down += entry.number("down").unwrap_or(0);
+        if !udp {
+            *row.up.get_or_insert(0) += entry.number("up").unwrap_or(0);
+            *row.down.get_or_insert(0) += entry.number("down").unwrap_or(0);
+        }
     })?;
     let mut rows: Vec<Row> = rows.into_values().collect();
     rows.sort_by(|a, b| {
@@ -87,7 +92,7 @@ pub(super) fn top(
             "{:<40} {:>8} {:>8} {:>10} {:>10}",
             "key", "count", "failed", "up", "down"
         )?;
-        let traffic = |n| if udp { "-".to_owned() } else { size(n) };
+        let traffic = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), size);
         for r in &report.rows {
             writeln!(
                 text,
@@ -126,8 +131,8 @@ mod tests {
             key: String::new(),
             count: 2,
             failed: 1,
-            up: 3,
-            down: 4,
+            up: Some(3),
+            down: Some(4),
         };
         assert_eq!(row.rank(TopSort::Count), (2, 7));
         assert_eq!(row.rank(TopSort::Bytes), (7, 2));

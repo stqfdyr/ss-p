@@ -235,8 +235,26 @@ impl Record<'_> {
 
     fn write_json(&self, w: &mut impl fmt::Write) -> fmt::Result {
         let line = serde_json::to_string(self).map_err(|_| fmt::Error)?;
-        writeln!(w, "{line}")
+        writeln!(w, "{}", visible_json(&line))
     }
+}
+
+/// `json` with the characters a terminal would hide or obey escaped, which
+/// JSON leaves as they are except for some control characters. It reads back
+/// the same.
+#[must_use]
+pub fn visible_json(json: &str) -> String {
+    let mut shown = String::with_capacity(json.len());
+    for c in json.chars() {
+        if hidden(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(shown, "\\u{unit:04x}");
+            }
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 impl Serialize for Record<'_> {
@@ -295,16 +313,17 @@ impl Visit for Fields {
     }
 }
 
-/// Characters a text line writes as escapes: control characters, which
-/// could end the line, and those a terminal shows as nothing or that
-/// reorder the text around them (zero-width, bidirectional and line or
-/// paragraph separators), which could make a line read as something else.
+/// Characters written as escapes, in text and in JSON: control characters,
+/// which could end the line, and those a terminal shows as nothing or as a
+/// blank or that reorder the text around them, which could make a line read
+/// as something else.
 fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            // Unicode format characters (Cf), line and paragraph
-            // separators, the grapheme joiner and the Hangul fillers.
+            // Unicode format characters (Cf), line and paragraph separators,
+            // variation selectors, the grapheme joiner, the blank Braille
+            // pattern, the Hangul fillers and the inherent Khmer vowels.
             '\u{00ad}'
                 | '\u{034f}'
                 | '\u{0600}'..='\u{0605}'
@@ -314,11 +333,14 @@ fn hidden(c: char) -> bool {
                 | '\u{0890}'..='\u{0891}'
                 | '\u{08e2}'
                 | '\u{115f}'..='\u{1160}'
-                | '\u{180e}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
                 | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
                 | '\u{ffa0}'
                 | '\u{fff9}'..='\u{fffb}'
@@ -328,6 +350,7 @@ fn hidden(c: char) -> bool {
                 | '\u{1bca0}'..='\u{1bca3}'
                 | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
         )
 }
 
@@ -539,6 +562,20 @@ mod tests {
              target=\"\\u{202e}moc.elpmaxe:443\" zero=\"a\\u{200b}b\\u{2028}\\u{7f}\\u{e0041}\" \
              name=例子.测试\n"
         );
+    }
+
+    #[test]
+    fn json_escapes_what_a_terminal_would_not_show() {
+        let text = "a\u{202e}b\u{e0100}c\u{fe0f}é";
+        let fields = Fields {
+            message: "tcp closed".to_owned(),
+            values: vec![("target", text.into())],
+        };
+        let line = record(&fields, true);
+        let escaped = ["a", "u202eb", "udb40", "udd00c", "ufe0fé"].join("\\");
+        assert!(line.contains(&escaped), "{line}");
+        let read: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(read["target"], text);
     }
 
     #[test]

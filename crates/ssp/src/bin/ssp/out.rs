@@ -135,6 +135,11 @@ pub(crate) fn join<T: fmt::Display>(items: impl IntoIterator<Item = T>, separato
     items.join(separator)
 }
 
+/// `text` for a terminal, each line [`logging::visible`].
+pub(crate) fn visible_lines(text: &str) -> String {
+    join(text.lines().map(logging::visible), "\n")
+}
+
 /// Bytes in the largest binary unit that keeps a whole part.
 pub(crate) fn size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -218,9 +223,9 @@ impl Out {
     ) -> Result<(), Failure> {
         let mut result = String::new();
         if self.json {
-            result =
+            let json =
                 serde_json::to_string(value).map_err(|e| format!("encoding the result: {e}"))?;
-            result.push('\n');
+            result = logging::visible_json(&json) + "\n";
         } else {
             text(value, &mut result).map_err(|e| format!("formatting the result: {e}"))?;
         }
@@ -245,7 +250,8 @@ impl Out {
         if self.json {
             error.insert("kind".to_owned(), kind.name().into());
             error.insert("message".to_owned(), message.trim_end().into());
-            print(&format!("{}\n", serde_json::json!({ "error": error })));
+            let json = serde_json::json!({ "error": error }).to_string();
+            print(&(logging::visible_json(&json) + "\n"));
         } else {
             let prefix = logging::error_prefix();
             // clap's messages say what they are.
@@ -254,7 +260,7 @@ impl Out {
                 Kind::Failed | Kind::Unreachable => format!("ssp: {message}"),
             };
             let mut stderr = std::io::stderr().lock();
-            for line in text.lines() {
+            for line in visible_lines(&text).lines() {
                 let _ = writeln!(stderr, "{prefix}{line}");
             }
         }

@@ -14,7 +14,7 @@ use tracing::{Level, info};
 use crate::{dns::LookupError, proto::Counts, target::unmap};
 
 /// Interval of the `stats` line.
-const STATS_INTERVAL: Duration = Duration::from_secs(600);
+pub const STATS_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Rejection lines logged per [`REJECT_WINDOW`], for TCP and for UDP each:
 /// spoofed UDP sources cannot crowd out the TCP lines.
@@ -79,6 +79,8 @@ reasons! {
     Timeout => "timeout",
     /// A configured limit was reached.
     Limit => "limit",
+    /// The system gave no random bytes for the session.
+    Random => "random",
 }
 
 impl From<ProtocolError> for Reject {
@@ -356,6 +358,24 @@ pub(crate) struct Stats {
     pub(crate) bytes_down: Cell<u64>,
     tcp_lines: RejectLines,
     udp_lines: RejectLines,
+    /// What the last `stats` line counted up to.
+    logged: Cell<Logged>,
+}
+
+/// When a `stats` line was logged, or the server started, and the totals then.
+#[derive(Debug, Clone, Copy)]
+struct Logged {
+    at: Instant,
+    totals: Totals,
+}
+
+impl Default for Logged {
+    fn default() -> Self {
+        Self {
+            at: Instant::now(),
+            totals: Totals::default(),
+        }
+    }
 }
 
 impl Stats {
@@ -402,51 +422,58 @@ impl Stats {
         }
     }
 
-    /// Logs a `stats` line every interval: what is open, what opened and how
-    /// much was relayed since the last line, how long destinations took to
-    /// connect to, what was rejected and what could not be reached. Quiet while
-    /// nothing is open and nothing happened.
+    /// Logs a `stats` line every interval.
     pub(crate) async fn log_lines(&self) {
-        let mut last = self.totals();
         loop {
             sleep(STATS_INTERVAL).await;
-            let totals = self.totals();
-            let period = totals.since(last);
-            last = totals;
-            let tcp_rejected = self.tcp_rejected.take_summary();
-            let udp_rejected = self.udp_rejected.take_summary();
-            let tcp_unreached = self.tcp_unreached.take_summary();
-            let udp_unreached = self.udp_unreached.take_summary();
-            let tcp_connect = self.tcp_connect.take_summary();
-            let (tcp_open, udp_open) = (self.tcp_open.get(), self.udp_sessions.get());
-            let idle = tcp_open == 0
-                && udp_open == 0
-                && period == Totals::default()
-                && tcp_rejected.is_none()
-                && udp_rejected.is_none()
-                && tcp_unreached.is_none()
-                && udp_unreached.is_none()
-                && tcp_connect.is_none();
-            if idle {
-                continue;
-            }
-            info!(
-                interval_s = STATS_INTERVAL.as_secs(),
-                tcp_open,
-                tcp_new = period.tcp,
-                udp_open,
-                udp_new = period.udp,
-                up = period.up,
-                down = period.down,
-                tcp_connect = tcp_connect.as_deref().unwrap_or("none"),
-                tcp_rejected = tcp_rejected.as_deref().unwrap_or("none"),
-                udp_rejected = udp_rejected.as_deref().unwrap_or("none"),
-                tcp_unreached = tcp_unreached.as_deref().unwrap_or("none"),
-                udp_unreached = udp_unreached.as_deref().unwrap_or("none"),
-                rss = rss_bytes(),
-                "stats"
-            );
+            self.log_line();
         }
+    }
+
+    /// Logs what is open, what opened and how much was relayed since the last
+    /// such line, how long destinations took to connect to, what was rejected
+    /// and what could not be reached; nothing while nothing is open and nothing
+    /// happened.
+    pub(crate) fn log_line(&self) {
+        let now = Logged {
+            at: Instant::now(),
+            totals: self.totals(),
+        };
+        let last = self.logged.replace(now);
+        let period = now.totals.since(last.totals);
+        let tcp_rejected = self.tcp_rejected.take_summary();
+        let udp_rejected = self.udp_rejected.take_summary();
+        let tcp_unreached = self.tcp_unreached.take_summary();
+        let udp_unreached = self.udp_unreached.take_summary();
+        let tcp_connect = self.tcp_connect.take_summary();
+        let (tcp_open, udp_open) = (self.tcp_open.get(), self.udp_sessions.get());
+        let idle = tcp_open == 0
+            && udp_open == 0
+            && period == Totals::default()
+            && tcp_rejected.is_none()
+            && udp_rejected.is_none()
+            && tcp_unreached.is_none()
+            && udp_unreached.is_none()
+            && tcp_connect.is_none();
+        if idle {
+            return;
+        }
+        info!(
+            interval_s = now.at.duration_since(last.at).as_secs(),
+            tcp_open,
+            tcp_new = period.tcp,
+            udp_open,
+            udp_new = period.udp,
+            up = period.up,
+            down = period.down,
+            tcp_connect = tcp_connect.as_deref().unwrap_or("none"),
+            tcp_rejected = tcp_rejected.as_deref().unwrap_or("none"),
+            udp_rejected = udp_rejected.as_deref().unwrap_or("none"),
+            tcp_unreached = tcp_unreached.as_deref().unwrap_or("none"),
+            udp_unreached = udp_unreached.as_deref().unwrap_or("none"),
+            rss = rss_bytes(),
+            "stats"
+        );
     }
 
     fn totals(&self) -> Totals {

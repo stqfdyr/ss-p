@@ -120,16 +120,20 @@ fn spawn_ssp(ssp: &Path, method: Method, psk: &str) -> Result<(Guard, SocketAddr
              # The echo servers are on loopback.\n[outbound]\nblock_private = false\n"
         ),
     )?;
-    let child = Command::new(ssp)
-        .args(["run", "-c"])
-        .arg(&config)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let guard = Guard(child);
-    wait_listening(server)?;
+    let start = || -> Result<Guard> {
+        let child = Command::new(ssp)
+            .args(["run", "-c"])
+            .arg(&config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let guard = Guard(child);
+        wait_listening(server)?;
+        Ok(guard)
+    };
+    let started = start();
     std::fs::remove_file(&config)?;
-    Ok((guard, server))
+    Ok((started?, server))
 }
 
 /// `sslocal` tunnels to the echo servers.

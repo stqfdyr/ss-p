@@ -373,7 +373,8 @@ fn runtime_commands_ask_the_running_server() {
     assert_eq!(count(&["--peer", "::ffff:127.0.0.1"]), 1);
     assert_eq!(count(&["--peer", "127.0.0.2"]), 0);
     assert_eq!(count(&["--target", "127.0.0.1:9"]), 1);
-    assert_eq!(count(&["--limit", "0"]), 0);
+    assert_eq!(count(&["--limit", "1"]), 1);
+    misused(&["conns", "--limit", "0", "-c", cfg], "non-zero");
     // A UDP session has no congestion control.
     assert_eq!(count(&["--cc", "reno"]), 0);
     misused(
@@ -447,6 +448,9 @@ fn sessions_open_at_shutdown_are_recorded_as_stopped() {
     let closed: Vec<_> = text.lines().filter(|l| l.contains("udp closed")).collect();
     assert_eq!(closed.len(), 1, "{text}");
     assert!(closed[0].contains("end=stopped"), "{}", closed[0]);
+    let stats: Vec<_> = text.lines().filter(|l| l.contains("INFO stats")).collect();
+    assert_eq!(stats.len(), 1, "{text}");
+    assert!(stats[0].contains(" udp_open=0 udp_new=1 "), "{}", stats[0]);
 }
 
 #[test]
@@ -971,7 +975,7 @@ fn run_serves_reloads_and_stops_on_sigterm() {
         .unwrap()
         .keys()
         .collect();
-    assert_eq!(reasons.len(), 10, "{status}");
+    assert_eq!(reasons.len(), 11, "{status}");
     assert!(!read(&log).contains("serving"), "info line at warn level");
 
     // A UDP session to list and close.

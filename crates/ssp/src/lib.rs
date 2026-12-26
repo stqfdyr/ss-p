@@ -33,3 +33,4 @@ pub use dns::check_nameservers;
 pub use outbound::is_forbidden;
 pub use reload::{ReloadError, Reloader, Reloads, reloader};
 pub use server::Listeners;
+pub use stats::STATS_INTERVAL;

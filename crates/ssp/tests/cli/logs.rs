@@ -612,6 +612,51 @@ fn log_stats_and_top_read_both_formats() {
 }
 
 #[test]
+fn log_stats_puts_a_line_in_the_row_it_mostly_covers() {
+    let dir = scratch("log-stats-rows");
+    let file = dir.join("ssp.log");
+    let line = |time, tcp_new| {
+        format!("2026-12-08T{time}Z INFO stats interval_s=600 tcp_open=0 tcp_new={tcp_new}\n")
+    };
+    let text = line("02:04:59", 1) + &line("02:05:00", 2) + &line("02:14:59", 4);
+    fs::write(&file, text).unwrap();
+    let rows = |range: &[&str]| -> Vec<(u64, u64)> {
+        let stats = analyse(&file, &[&["stats", "--every", "1h"], range].concat());
+        let rows = stats["rows"].as_array().unwrap().iter();
+        let number = |v: &serde_json::Value| v.as_u64().unwrap();
+        rows.map(|r| (number(&r["start"]), number(&r["tcp_new"])))
+            .collect()
+    };
+    let (one, two) = ((1_796_691_600, 1), (1_796_695_200, 6));
+    assert_eq!(rows(&[]), [one, two]);
+    assert_eq!(rows(&["--since", "2026-12-08T02:00"]), [two]);
+    assert_eq!(rows(&["--until", "2026-12-08T02:00"]), [one]);
+
+    let endless = format!("2026-12-08T02:00:00Z INFO stats interval_s={}\n", u64::MAX);
+    fs::write(&file, endless).unwrap();
+    assert_eq!(rows(&[]), [(0, 0)]);
+}
+
+#[test]
+fn results_and_errors_escape_what_a_terminal_would_not_show() {
+    let dir = scratch("log-json-hidden");
+    let file = dir.join("a\u{202e}b.log");
+    let path = file.to_str().unwrap();
+    fails(&["log", "conns", "--file", path], r"a\u{202e}b.log: ");
+    let conns = ["log", "conns", "--json", "--file", path];
+    let missing = ssp(&conns);
+    let escaped = ["a", "u202eb.log"].join("\\");
+    assert!(stdout(&missing).contains(&escaped), "{missing:?}");
+    let line = "INFO tcp closed id=1 target=\"c\u{202e}\u{9b}d:443\"\n";
+    fs::write(&file, line).unwrap();
+    let shown = ssp(&conns);
+    let escaped = ["c", "u202e", "u009bd:443"].join("\\");
+    assert!(stdout(&shown).contains(&escaped), "{shown:?}");
+    let target = &json(&shown)["records"][0]["target"];
+    assert_eq!(target, "c\u{202e}\u{9b}d:443");
+}
+
+#[test]
 fn log_conns_and_errors_read_both_formats() {
     let (_dir, file) = analysed("log-conns");
     for (args, want) in [
@@ -621,6 +666,7 @@ fn log_conns_and_errors_read_both_formats() {
         (&["--peer", "::ffff:192.0.2.7"], &[1, 2]),
         (&["--host", "EXAMPLE"], &[1]),
         (&["--host", "443"], &[]),
+        (&["--host", "example:443"], &[1]),
         (&["--end", "aborted,eof"], &[1, 3]),
         (&["--id", "3"], &[3]),
         (&["-n", "1"], &[3]),
@@ -702,6 +748,9 @@ fn log_conns_and_errors_read_both_formats() {
     misused(&["log", "conns", "--since", "2026-03-00T00:00"], "UTC time");
     misused(&["log", "conns", "--since", "yesterday"], "UTC time");
     misused(&["log", "conns", "--since", "-1h"], "UTC time");
+    for command in ["conns", "top", "rejects"] {
+        misused(&["log", command, "-n", "0"], "non-zero");
+    }
     misused(&["log", "top", "--udp", "--sort", "bytes"], "for TCP");
     misused(&["log", "top", "--udp", "--by", "end"], "for TCP");
     misused(&["log", "conns", "--udp", "--end", "eof"], "for TCP");
@@ -716,6 +765,8 @@ fn log_conns_and_errors_read_both_formats() {
             .any(|l| l.starts_with("dns.test ") && l.ends_with(" -          -")),
         "{udp}"
     );
+    let udp = analyse(&file, &["top", "--udp"]);
+    assert_eq!(udp["rows"][0].get("up"), None, "{udp}");
 }
 
 #[test]
@@ -755,6 +806,12 @@ fn log_analysis_reads_the_journal_through_journalctl() {
         assert!(out.status.success(), "{args:?}: {}", stderr(&out));
         json(&out)
     };
+    let without = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["log", "errors"])
+        .env("PATH", dir.join("empty"))
+        .output()
+        .unwrap();
+    assert!(stderr(&without).contains("--file"), "{without:?}");
     let conns = run(&[
         "log",
         "conns",
@@ -769,6 +826,12 @@ fn log_analysis_reads_the_journal_through_journalctl() {
     assert_eq!(
         read(&dir.join("args")),
         "--unit ssp-test --output json --all --no-pager --since=@1796691600\n"
+    );
+    // Late enough for the `stats` line whose time is before it.
+    run(&["log", "stats", "--until", "2026-12-08T01:00", "--json"]);
+    assert_eq!(
+        read(&dir.join("args")),
+        "--unit ssp --output json --all --no-pager --until=@1796692200\n"
     );
     let errors = run(&["log", "errors", "--json"]);
     assert_eq!(errors["problems"][0]["msg"], "bad \u{fffd}", "{errors}");

@@ -64,7 +64,7 @@ pub(super) fn conns(
             return;
         }
         seen += 1;
-        if !matches(&entry, filter, host.as_deref()) || limit == 0 {
+        if !matches(&entry, filter, host.as_deref()) {
             return;
         }
         if kept.len() == limit {
@@ -92,18 +92,28 @@ pub(super) fn conns(
 
 fn matches(entry: &Entry, filter: &RecordFilter, host: Option<&str>) -> bool {
     let has = |key, want: &str| entry.get(key) == Some(want);
-    host.is_none_or(|h| {
-        entry
-            .get("target")
-            .is_some_and(|t| host_of(t).to_ascii_lowercase().contains(h))
-    }) && filter.peer.is_none_or(|ip| {
-        entry
-            .get("peer")
-            .and_then(|p| host_of(p).parse::<IpAddr>().ok())
-            .is_some_and(|p| p.to_canonical() == ip.to_canonical())
-    }) && (filter.end.is_empty() || filter.end.iter().any(|end| has("end", end)))
+    host.is_none_or(|h| entry.get("target").is_some_and(|t| is_at(t, h)))
+        && filter.peer.is_none_or(|ip| {
+            entry
+                .get("peer")
+                .and_then(|p| host_of(p).parse::<IpAddr>().ok())
+                .is_some_and(|p| p.to_canonical() == ip.to_canonical())
+        })
+        && (filter.end.is_empty() || filter.end.iter().any(|end| has("end", end)))
         && (!filter.failed || failed(entry))
         && filter.id.is_none_or(|id| entry.number("id") == Some(id))
+}
+
+/// Whether the host of the destination `target` contains `host`, which is in
+/// lower case, or the part of it before a port, the port being the target's.
+/// Only brackets tell the port of an IPv6 address from its last group.
+fn is_at(target: &str, host: &str) -> bool {
+    let target = target.to_ascii_lowercase();
+    let (name, port) = target.rsplit_once(':').unwrap_or((&target, ""));
+    let with_port = host
+        .rsplit_once(':')
+        .filter(|(h, _)| !name.starts_with('[') || h.is_empty() || h.ends_with(']'));
+    name.contains(host) || with_port.is_some_and(|(h, p)| p == port && name.contains(h))
 }
 
 /// `time #id peer target -> remote connect ms end up/down duration`.
@@ -144,6 +154,32 @@ mod tests {
     use ssp::logging::read;
 
     use super::*;
+
+    #[test]
+    fn a_host_is_given_with_or_without_its_port() {
+        for (target, host, at) in [
+            ("a.Example.com:443", "example", true),
+            ("a.example.com:443", "example.com:443", true),
+            ("a.example.com:443", "example:443", true),
+            ("a.example.com:443", "example:8443", false),
+            ("a.example.com:443", "example.com:44", false),
+            ("a.example.com:443", ":443", true),
+            ("a.example.com:443", "443", false),
+            ("[2001:db8::1]:443", "2001:db8::1", true),
+            ("[2001:db8::1]:443", "[2001:db8::1]", true),
+            ("[2001:db8::1]:443", "[2001:db8::1]:443", true),
+            ("[2001:db8::1]:443", "[2001:db8::1]:44", false),
+            ("[2001:db8::1]:443", "[2001:db8::2]", false),
+            ("[2001:db8::12]:443", "[2001:db8::1]:443", false),
+            ("[2001:db8::12]:443", "2001:db8", true),
+            ("[2001:db8::1]:53", "2001:db8::53", false),
+            ("[2001:db8::1]:8000", "2001:8000", false),
+            ("[2001:db8::1]:443", "db8::1]:443", true),
+            ("[2001:db8::1]:443", ":443", true),
+        ] {
+            assert_eq!(is_at(target, host), at, "{target} {host}");
+        }
+    }
 
     #[test]
     fn what_a_client_sent_is_shown_escaped() {

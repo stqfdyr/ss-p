@@ -36,15 +36,15 @@ pub(crate) fn dispatch(out: Out, command: LogCommand) -> Result<(), Failure> {
             sort,
             udp,
             limit,
-        } => top::top(out, &source, by, sort, udp, limit),
+        } => top::top(out, &source, by, sort, udp, limit.get()),
         LogCommand::Conns {
             source,
             filter,
             udp,
             limit,
-        } => conns::conns(out, &source, &filter, udp, limit),
+        } => conns::conns(out, &source, &filter, udp, limit.get()),
         LogCommand::Errors { source } => errors::errors(out, &source),
-        LogCommand::Rejects { source, limit } => rejects::rejects(out, &source, limit),
+        LogCommand::Rejects { source, limit } => rejects::rejects(out, &source, limit.get()),
     }
 }
 

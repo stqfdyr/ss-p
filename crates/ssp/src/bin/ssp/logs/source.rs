@@ -8,18 +8,26 @@ use std::{
 
 use serde::Deserialize;
 use ssp::{
+    STATS_INTERVAL,
     config::LogLevel,
     logging::read::{self, Entry},
 };
 
+use super::STATS;
 use crate::{cli::LogSource, out::Failure};
 
 /// Calls `each` with every entry of the source within `--since` and
 /// `--until`, oldest first. With either given, an entry without a time
-/// is outside.
+/// is outside. A `stats` line has the middle of the time it covers for its
+/// time, so that it counts where most of that is.
 pub(super) fn entries(source: &LogSource, mut each: impl FnMut(Entry)) -> Result<(), Failure> {
     let ranged = source.since.is_some() || source.until.is_some();
-    let mut within = |entry: Entry| {
+    let mut within = |mut entry: Entry| {
+        if entry.msg == STATS {
+            let covers = entry.number("interval_s").unwrap_or(0);
+            let half = covers.saturating_mul(1_000_000) / 2;
+            entry.time = entry.time.map(|t| t.saturating_sub(half));
+        }
         let inside = entry.time.map_or(!ranged, |t| {
             source.since.is_none_or(|since| t >= since)
                 && source.until.is_none_or(|until| t < until)
@@ -80,7 +88,9 @@ fn journal(source: &LogSource, each: &mut impl FnMut(Entry)) -> io::Result<()> {
         command.arg(format!("--since=@{}", since / 1_000_000));
     }
     if let Some(until) = source.until {
-        command.arg(format!("--until=@{}", until.div_ceil(1_000_000)));
+        // A `stats` line is written half an interval after its time.
+        let last = until.div_ceil(1_000_000) + STATS_INTERVAL.as_secs();
+        command.arg(format!("--until=@{last}"));
     }
     // Its stderr goes to ours: unread, a full pipe would stall it, and its
     // notes (journals it may not open) are for the user.
