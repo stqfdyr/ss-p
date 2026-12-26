@@ -438,7 +438,11 @@ fn host_triple(toolchain: &str) -> Result<String, String> {
 fn interop(args: &[String]) -> Result<(), String> {
     let (dir, given) = match args {
         [dir] => (dir, None),
-        [dir, ssp] => (dir, Some(PathBuf::from(ssp))),
+        // As a path: a bare name would be looked up in PATH.
+        [dir, ssp] => {
+            let ssp = fs::canonicalize(ssp).map_err(|e| format!("interop: {ssp}: {e}"))?;
+            (dir, Some(ssp))
+        }
         _ => return Err("interop: DIR holding ssserver and sslocal, then optionally SSP".into()),
     };
     let profile = ["--profile", INTEROP_PROFILE, "--locked"];

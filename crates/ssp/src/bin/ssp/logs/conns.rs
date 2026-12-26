@@ -104,14 +104,16 @@ fn matches(entry: &Entry, filter: &RecordFilter, host: Option<&str>) -> bool {
         && filter.id.is_none_or(|id| entry.number("id") == Some(id))
 }
 
-/// Whether the destination `target` is at `host`, or at a host whose name
-/// holds it; `host` is in lower case, and may be as in the target: an IPv6
-/// address in brackets, or either with the port.
+/// Whether the host of the destination `target` contains `host`, which is in
+/// lower case, or the part of it before a port, the port being the target's.
 fn is_at(target: &str, host: &str) -> bool {
     let target = target.to_ascii_lowercase();
-    host_of(&target).contains(host)
-        || (host.starts_with('[') || host.contains(':')) && target.ends_with(host)
-        || host.ends_with(']') && target.starts_with(host)
+    let (name, port) = target.rsplit_once(':').unwrap_or((&target, ""));
+    // An IPv6 address without brackets has no port.
+    let with_port = host
+        .rsplit_once(':')
+        .filter(|(h, _)| !h.contains(':') || h.ends_with(']'));
+    name.contains(host) || with_port.is_some_and(|(h, p)| p == port && name.contains(h))
 }
 
 /// `time #id peer target -> remote connect ms end up/down duration`.
@@ -158,13 +160,19 @@ mod tests {
         for (target, host, at) in [
             ("a.Example.com:443", "example", true),
             ("a.example.com:443", "example.com:443", true),
+            ("a.example.com:443", "example:443", true),
+            ("a.example.com:443", "example:8443", false),
             ("a.example.com:443", "example.com:44", false),
+            ("a.example.com:443", ":443", true),
             ("a.example.com:443", "443", false),
             ("[2001:db8::1]:443", "2001:db8::1", true),
             ("[2001:db8::1]:443", "[2001:db8::1]", true),
             ("[2001:db8::1]:443", "[2001:db8::1]:443", true),
             ("[2001:db8::1]:443", "[2001:db8::1]:44", false),
             ("[2001:db8::1]:443", "[2001:db8::2]", false),
+            ("[2001:db8::12]:443", "[2001:db8::1]:443", false),
+            ("[2001:db8::12]:443", "2001:db8", true),
+            ("[2001:db8::1]:53", "2001:db8::53", false),
         ] {
             assert_eq!(is_at(target, host), at, "{target} {host}");
         }

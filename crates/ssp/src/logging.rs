@@ -233,21 +233,28 @@ impl Record<'_> {
         w.write_char('\n')
     }
 
-    /// JSON itself has only control characters escaped: other [`hidden`] ones
-    /// are too, for a line shown on a terminal as it is.
     fn write_json(&self, w: &mut impl fmt::Write) -> fmt::Result {
         let line = serde_json::to_string(self).map_err(|_| fmt::Error)?;
-        for c in line.chars() {
-            if hidden(c) {
-                for unit in c.encode_utf16(&mut [0; 2]) {
-                    write!(w, "\\u{unit:04x}")?;
-                }
-            } else {
-                w.write_char(c)?;
-            }
-        }
-        w.write_char('\n')
+        writeln!(w, "{}", visible_json(&line))
     }
+}
+
+/// `json` with the characters a terminal would hide or obey escaped, which
+/// JSON leaves as they are except for some control characters. It reads back
+/// the same.
+#[must_use]
+pub fn visible_json(json: &str) -> String {
+    let mut shown = String::with_capacity(json.len());
+    for c in json.chars() {
+        if hidden(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(shown, "\\u{unit:04x}");
+            }
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 impl Serialize for Record<'_> {

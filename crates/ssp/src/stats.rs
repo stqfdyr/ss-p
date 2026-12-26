@@ -14,7 +14,7 @@ use tracing::{Level, info};
 use crate::{dns::LookupError, proto::Counts, target::unmap};
 
 /// Interval of the `stats` line.
-const STATS_INTERVAL: Duration = Duration::from_secs(600);
+pub const STATS_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Rejection lines logged per [`REJECT_WINDOW`], for TCP and for UDP each:
 /// spoofed UDP sources cannot crowd out the TCP lines.

@@ -373,7 +373,8 @@ fn runtime_commands_ask_the_running_server() {
     assert_eq!(count(&["--peer", "::ffff:127.0.0.1"]), 1);
     assert_eq!(count(&["--peer", "127.0.0.2"]), 0);
     assert_eq!(count(&["--target", "127.0.0.1:9"]), 1);
-    assert_eq!(count(&["--limit", "0"]), 0);
+    assert_eq!(count(&["--limit", "1"]), 1);
+    misused(&["conns", "--limit", "0", "-c", cfg], "non-zero");
     // A UDP session has no congestion control.
     assert_eq!(count(&["--cc", "reno"]), 0);
     misused(

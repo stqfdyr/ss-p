@@ -220,7 +220,7 @@ pub(crate) struct ConnFilter {
     pub(crate) sort: Option<ConnOrder>,
     /// At most this many
     #[arg(long, value_name = "N")]
-    pub(crate) limit: Option<usize>,
+    pub(crate) limit: Option<NonZeroUsize>,
 }
 
 impl ConnFilter {
@@ -347,7 +347,7 @@ pub(crate) enum LogCommand {
     /// <0.3s is 0.1 s to 0.3 s, >2s is 2 s or more.
     ///
     /// A stats line covers the 10 minutes before it, or less when the server stops, and counts
-    /// whole in the row that has the middle of that time.
+    /// whole where the middle of that time is: in that row, and in or out of --since and --until.
     Stats {
         #[command(flatten)]
         source: LogSource,

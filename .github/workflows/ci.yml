@@ -105,7 +105,10 @@ jobs:
         run: rustup toolchain install
       - name: Install musl-tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends musl-tools
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Not for a release: release.yml publishes this binary, built from
+      # nothing but the tagged sources.
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ env.PROFILE }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -122,7 +125,7 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  # Against the binary the build above made: on pushes, the one that ships.
+  # Against the binary the build above made, which a release publishes.
   interop:
     name: Interop (shadowsocks-rust)
     needs: musl

@@ -218,9 +218,9 @@ impl Out {
     ) -> Result<(), Failure> {
         let mut result = String::new();
         if self.json {
-            result =
+            let json =
                 serde_json::to_string(value).map_err(|e| format!("encoding the result: {e}"))?;
-            result.push('\n');
+            result = logging::visible_json(&json) + "\n";
         } else {
             text(value, &mut result).map_err(|e| format!("formatting the result: {e}"))?;
         }
@@ -245,7 +245,8 @@ impl Out {
         if self.json {
             error.insert("kind".to_owned(), kind.name().into());
             error.insert("message".to_owned(), message.trim_end().into());
-            print(&format!("{}\n", serde_json::json!({ "error": error })));
+            let json = serde_json::json!({ "error": error }).to_string();
+            print(&(logging::visible_json(&json) + "\n"));
         } else {
             let prefix = logging::error_prefix();
             // clap's messages say what they are.

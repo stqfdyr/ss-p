@@ -115,7 +115,7 @@ pub(crate) fn conns(out: Out, args: &ControlArgs, filter: &ConnFilter) -> Result
         }
     }
     if let Some(limit) = filter.limit {
-        conns.truncate(limit);
+        conns.truncate(limit.get());
     }
     out.emit(&Conns { conns }, |c, text| {
         c.conns.iter().try_for_each(|c| conn_line(c, text))

@@ -95,9 +95,6 @@ pub(super) fn stats(out: Out, source: &LogSource, every: Duration) -> Result<(),
         let Some(time) = entry.time else {
             return;
         };
-        // A stats line goes where most of the time it covers is.
-        let covers = entry.number("interval_s").unwrap_or(0) * 1_000_000;
-        let time = time.saturating_sub(covers / 2);
         let start = u64::try_from(u128::from(time) / width * width / 1_000_000).unwrap_or(0);
         rows.entry(start)
             .or_insert_with(|| Bucket {
