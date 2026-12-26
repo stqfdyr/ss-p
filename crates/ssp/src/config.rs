@@ -16,6 +16,10 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use ss2022::{Method, Psk, PskError, leaving_no_copies};
 use ssp_dns::{CacheConfig, Family};
+use toml::{
+    Spanned,
+    de::{DeTable, DeValue},
+};
 use zeroize::Zeroizing;
 
 use crate::mask;
@@ -75,8 +79,38 @@ pub(crate) fn from_toml<T: de::DeserializeOwned>(text: &str) -> Result<T, TomlEr
     }
     // An error holds a copy of the text that nothing wipes. What is wrong with
     // the text is wrong with it blanked too, and is found there.
-    read::<T>(&mask::blanked(text))?;
+    let blanked = mask::blanked(text);
+    read::<T>(&blanked)?;
+    // Resolving escapes leaves parts of the string behind, and no key needs any.
+    if let Ok(table) = DeTable::parse(&blanked) {
+        let is_escaped_key = |at: &Range<usize>| {
+            let (given, blank) = (&text[at.clone()], &blanked[at.clone()]);
+            given.starts_with('"') && given.contains('\\') && given != blank
+        };
+        if let Some(at) = strings(table.get_ref()).into_iter().find(is_escaped_key) {
+            let why = "this may be a PSK; write it without backslashes";
+            return Err(TomlError::new(text, Some(at), why));
+        }
+    }
     read(text)
+}
+
+/// Where the names and the strings in `table` are.
+fn strings(table: &DeTable<'_>) -> Vec<Range<usize>> {
+    fn add(value: &Spanned<DeValue<'_>>, found: &mut Vec<Range<usize>>) {
+        match value.get_ref() {
+            DeValue::String(_) => found.push(value.span()),
+            DeValue::Array(values) => values.iter().for_each(|value| add(value, found)),
+            DeValue::Table(table) => found.extend(strings(table)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for (name, value) in table {
+        found.push(name.span());
+        add(value, &mut found);
+    }
+    found
 }
 
 fn invalid(message: impl Into<String>) -> ConfigError {
@@ -1206,6 +1240,36 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         assert!(!e.to_string().contains("longer than"), "{e}");
         assert!(!format!("{e:?}").contains("254"), "the bytes: {e:?}");
+    }
+
+    #[test]
+    fn a_key_with_escapes_is_refused_and_another_string_is_not() {
+        let refused = "this may be a PSK; write it without backslashes";
+        let full = r"\u0041".repeat(22) + "==";
+        for (text, at) in [
+            (format!("\na = \"{full}\""), Some("line 2, column 5")),
+            (
+                format!("a = [1, {{ b = \"{full}\" }}]"),
+                Some("line 1, column 15"),
+            ),
+            (format!("[a]\n\"{full}\" = 1"), Some("line 2, column 1")),
+            (
+                r#"a = "MDEyMzQ1\x4ejc4OWFiY2RlZg""#.to_owned(),
+                Some("line 1, column 5"),
+            ),
+            (r"a = 'MDEyMzQ1\x4ejc4OWFiY2RlZg'".to_owned(), None),
+            (
+                r#"a = "/srv/caf\xe9\"\n" # C:\Users\Me\LongEnoughToBeOne"#.to_owned(),
+                None,
+            ),
+            (format!("a = \"{PSK16}\""), None),
+        ] {
+            let read = from_toml::<toml::Table>(&text).map_err(|e| e.to_string());
+            match at {
+                Some(at) => assert_eq!(read.unwrap_err(), format!("{at}: {refused}")),
+                None => assert!(read.is_ok(), "{text}: {read:?}"),
+            }
+        }
     }
 
     #[test]

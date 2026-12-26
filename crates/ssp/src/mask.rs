@@ -108,29 +108,10 @@ pub(crate) fn blanked(text: &str) -> Zeroizing<String> {
         let (run, after) = rest.split_at(rest.find(|c| !of_key(c)).unwrap_or(rest.len()));
         let padding = after.len() - after.trim_start_matches('=').len();
         let padded = &rest[..run.len() + padding];
-        if (run.len() >= SHORTEST && is_mixed(run)) || has_key(padded) {
-            let hash = hash(padded);
-            let mut other = hash.chars().chain(repeat('_'));
-            for (at, part) in run.split_inclusive('\\').enumerate() {
-                // An escape stays one.
-                let escape = match part.as_bytes()[0] {
-                    _ if at == 0 => 0,
-                    b'x' => 3,
-                    b'u' => 5,
-                    b'U' => 9,
-                    _ => 1,
-                };
-                let (escape, part) = part.split_at(escape.min(part.len()));
-                blanked.push_str(escape);
-                blanked.extend(part.chars().map(|c| {
-                    let of_name = c.is_ascii_alphanumeric();
-                    if of_name {
-                        other.next().unwrap_or(c)
-                    } else {
-                        c
-                    }
-                }));
-            }
+        // Escapes are of either case.
+        let mixed = is_mixed(run) || run.contains('\\');
+        if (run.len() >= SHORTEST && mixed) || has_key(padded) {
+            blank(run, &hash(padded), &mut blanked);
         } else {
             blanked.push_str(run);
         }
@@ -139,6 +120,39 @@ pub(crate) fn blanked(text: &str) -> Zeroizing<String> {
         rest = next;
     }
     blanked
+}
+
+/// Adds `run` to `blanked`, its letters and digits replaced by `hash` and then
+/// underscores.
+fn blank(run: &str, hash: &str, blanked: &mut String) {
+    let mut other = hash.chars().chain(repeat('_'));
+    for (at, part) in run.split_inclusive('\\').enumerate() {
+        // An escape stays one.
+        let escape = match part.as_bytes()[0] {
+            _ if at == 0 => 0,
+            b'x' => 3,
+            b'u' => 5,
+            b'U' => 9,
+            _ => 1,
+        };
+        let (escape, part) = part.split_at(escape.min(part.len()));
+        let code = escape.get(1..).unwrap_or("").trim_start_matches('0');
+        if code.len() == 2 && code.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // For what may be a character of a key: for an underscore instead.
+            blanked.push_str(&escape[..escape.len() - 2]);
+            blanked.push_str("5f");
+        } else {
+            blanked.push_str(escape);
+        }
+        blanked.extend(part.chars().map(|c| {
+            let of_name = c.is_ascii_alphanumeric();
+            if of_name {
+                other.next().unwrap_or(c)
+            } else {
+                c
+            }
+        }));
+    }
 }
 
 /// Whether there is a PSK in `text`, with its padding or without.
@@ -281,9 +295,12 @@ mod tests {
                 r"Ab\/DEyMzQ1Njc4OWFiY2RlZg==",
                 r"##\/######_______________==",
             ),
-            (r"MDEy\u004dzQ1Njc4OWFi", r"####\u004d####_______"),
+            (r"MDEy\u004dzQ1Njc4OWFi", r"####\u005f####_______"),
             (r"MDEyMzQ1Njc4OWFi\U0000", r"########________\U0000"),
-            (r"MDEyMzQ1Njc4OWFi\x4dY2", r"########________\x4d__"),
+            (r"MDEyMzQ1Njc4OWFi\x4dY2", r"########________\x5f__"),
+            (r"\u004d\x44\U00000045", r"\u005f\x5f\U0000005f"),
+            // Not one of a key's characters, or cut short.
+            (r"MDEyMzQ1Njc4OWFi\ud800\u4", r"########________\ud800\u4"),
             (r"MDEyMzQ1Njc4OWFiY2\", r"########__________\"),
         ] {
             let hash = hash(text);

@@ -1069,11 +1069,18 @@ fn a_replaced_psk_does_not_stay_in_memory() {
 /// Nor does what a reload refused while it held the PSK, somewhere in it.
 #[test]
 fn a_refused_configuration_leaves_no_psk_in_memory() {
-    let mistakes: [fn(String) -> Vec<u8>; 9] = [
+    let mistakes: [fn(String) -> Vec<u8>; 10] = [
         |text| (text + "[tcp]\nidle_timeout =\n").into(),
         |text| (text + "[tcp]\nnone = 1\n").into(),
         |text| (text.replace("=\"", "\"") + "[tcp]\nnone = 1\n").into(),
         |text| (text.replace("=\"", "%3D\"") + "[tcp]\nnone = 1\n").into(),
+        |text| {
+            let (before, key) = text.split_once("psk = \"").unwrap();
+            let (key, after) = key.split_once('"').unwrap();
+            let key: Vec<_> = key.bytes().map(|b| format!("\\x{b:02x}")).collect();
+            let key = key.concat();
+            format!("{before}psk = \"{key}\"{after}").into()
+        },
         |text| [text.as_bytes(), b"# \xff\n"].concat(),
         |text| text.replace("psk = ", "psk_file = ").into(),
         |text| {
@@ -1095,7 +1102,7 @@ fn a_refused_configuration_leaves_no_psk_in_memory() {
         let file = dir.join("config.toml");
         let path = file.to_str().unwrap();
         let port = free_port();
-        let psks = [11, 22, 33, 44, 55, 66, 77, 88, 99, 111].map(|n| {
+        let psks = [11, 22, 33, 44, 55, 66, 77, 88, 99, 111, 122].map(|n| {
             let bytes = (1..=32_u8).map(|at| at.wrapping_mul(101) ^ n);
             let psk: Vec<_> = bytes.take(method.key_len()).collect();
             base64::engine::general_purpose::STANDARD.encode(psk)
