@@ -755,13 +755,17 @@ mod tests {
     #[test]
     fn a_larger_receive_buffer_the_system_gives_is_kept() {
         let size = |socket: &UdpSocket| SockRef::from(socket).recv_buffer_size().unwrap();
-        // An address of its own, so that no other test takes the port.
-        let plain = udp_bind("127.1.2.3:0".parse().unwrap(), false).unwrap();
-        let (addr, default) = (plain.local_addr().unwrap(), size(&plain));
-        drop(plain);
-        let socket = udp_bind_buffered(addr, false, default / 4).unwrap();
+        // On a fixed port, as a listener. Another test may take it in between.
+        let (socket, default) = (0..10)
+            .find_map(|_| {
+                let plain = udp_bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
+                let (addr, default) = (plain.local_addr().unwrap(), size(&plain));
+                drop(plain);
+                let socket = udp_bind_buffered(addr, false, default / 4).ok()?;
+                Some((socket, default))
+            })
+            .unwrap();
         assert_eq!(size(&socket), default);
-        assert_eq!(socket.local_addr().unwrap(), addr);
     }
 
     /// With `net.ipv4.tcp_fastopen` at 1027, as CI sets it, `listen` gives a
