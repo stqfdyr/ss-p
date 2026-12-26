@@ -335,10 +335,10 @@ fn a_probe_that_was_stopped_waits_on() {
     let dir = scratch("probe-stopped");
     let file = dir.join("config.toml");
     // Connections wait unaccepted, datagrams unread.
-    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = tcp.local_addr().unwrap();
-    let _udp = std::net::UdpSocket::bind(addr).unwrap();
-    fs::write(&file, config(addr.port(), "info", "")).unwrap();
+    let port = free_port();
+    let _tcp = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let _udp = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    fs::write(&file, config(port, "info", "")).unwrap();
     // TCP is probed first, then UDP.
     let out = stopped(
         &["probe", "--timeout", "2", "-c", file.to_str().unwrap()],

@@ -287,15 +287,9 @@ fn dns_responder_after(delay: Duration) -> SocketAddr {
         reply.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
         reply
     }
-    // Not on a `free_port`: children that other tests start may hold the sockets
-    // it probed with a moment longer, until they exec.
-    let (tcp, udp, addr) = loop {
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = tcp.local_addr().unwrap();
-        if let Ok(udp) = UdpSocket::bind(addr) {
-            break (tcp, udp, addr);
-        }
-    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
+    let udp = UdpSocket::bind(addr).unwrap();
+    let tcp = std::net::TcpListener::bind(addr).unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 512];
         while let Ok((n, from)) = udp.recv_from(&mut buf) {
