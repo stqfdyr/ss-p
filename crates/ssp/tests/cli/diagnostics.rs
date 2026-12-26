@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    PSK, Server, common::free_port, config, dns_responder, dns_responder_after, json, log_file,
+    PSK, Server, common::free_port, config, dns_responder, dns_responder_with, json, log_file,
     read, scratch, ssp, stderr, stdout,
 };
 
@@ -299,12 +299,20 @@ fn doctor_checks_who_can_open_the_psk() {
         ),
     )
     .unwrap();
-    let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
-    assert!(
-        report.to_string().contains("only while the unit runs"),
-        "{report}"
-    );
-    assert_eq!(check_status(&report, "psk").as_deref(), Some("skip"));
+    // Named itself, or by a link, a relative one too.
+    let up = "../".repeat(dir.canonicalize().unwrap().components().count() - 1);
+    let relative = format!("{up}{}", credential.trim_start_matches('/'));
+    std::os::unix::fs::symlink(credential, dir.join("psk")).unwrap();
+    std::os::unix::fs::symlink(relative, dir.join("up")).unwrap();
+    for (from, to) in [("", ""), (credential, "psk"), ("\"psk\"", "\"up\"")] {
+        fs::write(&file, read(&file).replace(from, to)).unwrap();
+        let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
+        assert!(
+            report.to_string().contains("only while the unit runs"),
+            "{report}"
+        );
+        assert_eq!(check_status(&report, "psk").as_deref(), Some("skip"));
+    }
 }
 
 /// `ssp` with `args`, stopped and continued as by Ctrl-Z and `fg` at these
@@ -349,32 +357,34 @@ fn a_probe_that_was_stopped_waits_on() {
     assert_eq!(text.matches("no reply within 2s").count(), 2, "{text}");
 }
 
-/// The time may be up by then.
+/// The time may be up by then, for a query without EDNS too.
 #[test]
 fn a_probe_reads_the_reply_that_came_while_it_was_stopped() {
     let dir = scratch("probe-late");
     let file = dir.join("config.toml");
     let cfg = file.to_str().unwrap();
-    let dns = dns_responder_after(Duration::from_millis(600)).to_string();
-    let text = config(free_port(), "info", "").replace("127.0.0.1:9", &dns);
-    fs::write(&file, text).unwrap();
+    fs::write(&file, config(free_port(), "info", "")).unwrap();
     let (log, _) = log_file(&dir);
     let mut server = Server::start(&file, &log, None);
     server.wait_until("the control socket", || dir.join("control.sock").exists());
-    let out = stopped(
-        &[
-            "probe",
-            "--udp",
-            "--timeout",
-            "1",
-            "--target",
-            &dns,
-            "-c",
-            cfg,
-        ],
-        &[(300, 1500)],
-    );
-    assert!(stdout(&out).contains("udp ok"), "{}", stdout(&out));
+    let probes = [("tcp", true), ("tcp", false), ("udp", true), ("udp", false)];
+    // All before the first is run: a process on its way to be another holds
+    // the ports found free for the rest.
+    let probes = probes.map(|(transport, edns)| {
+        let dns = dns_responder_with(Duration::from_millis(600), edns);
+        (transport, dns.to_string())
+    });
+    std::thread::scope(|scope| {
+        for (transport, dns) in &probes {
+            scope.spawn(move || {
+                let only = format!("--{transport}");
+                let args = ["probe", &only, "--timeout", "1", "--target", dns, "-c", cfg];
+                let said = stdout(&stopped(&args, &[(300, 1500)]));
+                assert!(said.contains(&format!("{transport} ok: ")), "{said}");
+                assert!(said.contains("192.0.2.1"), "{said}");
+            });
+        }
+    });
 }
 
 /// Its directory gone, the server cannot read its file again, whatever is now
@@ -396,13 +406,17 @@ fn doctor_tells_a_file_put_in_the_place_of_the_servers() {
             .current_dir(&home)
             .output()
             .unwrap();
-        check_status(&json(&out), "config in force")
+        let report = json(&out);
+        (check_status(&report, "config in force"), report.to_string())
     };
-    assert_eq!(doctor().as_deref(), Some("pass"));
+    assert_eq!(doctor().0.as_deref(), Some("pass"));
     fs::remove_dir_all(&home).unwrap();
     fs::create_dir(&home).unwrap();
     fs::write(&file, &text).unwrap();
-    assert_eq!(doctor().as_deref(), Some("warn"));
+    let (status, report) = doctor();
+    assert_eq!(status.as_deref(), Some("warn"));
+    let why = "the server runs config.toml of a directory that is gone";
+    assert!(report.contains(why), "{report}");
 }
 
 #[test]

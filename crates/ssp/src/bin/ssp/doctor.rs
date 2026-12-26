@@ -5,7 +5,7 @@ use std::{
     fmt::Write as _,
     io,
     os::unix::fs::MetadataExt as _,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 use serde::Serialize;
@@ -134,7 +134,7 @@ fn run(report: &mut Report, path: &Path, probe: bool) {
             Status::Warn,
             "control.socket is not set: status, reload and the runtime commands are unavailable",
         ),
-        Some(socket) => server(report, socket, path, &text, checked.file_psk()),
+        Some(socket) => server(report, socket, path, &text, &checked),
     }
     if probe {
         round_trips(report, &checked);
@@ -257,8 +257,8 @@ fn unread_psk(report: &mut Report, file: &Path, again: io::Result<String>) {
         ),
         Err(e)
             if e.kind() == io::ErrorKind::NotFound
-                && is_credential(file)
-                && file.parent().is_some_and(|dir| !dir.exists()) =>
+                && is_credential(&target(file))
+                && target(file).parent().is_some_and(|dir| !dir.exists()) =>
         {
             (
                 Status::Skip,
@@ -306,6 +306,25 @@ fn psk_mode(file: &Path, credential: bool, mode: u32) -> (Status, String) {
     (Status::Pass, detail)
 }
 
+/// The path `file` is a link to, over as many links as there are; `file` if it is
+/// none. What it leads to need not be there: the rest is resolved from where
+/// there is something.
+fn target(file: &Path) -> PathBuf {
+    let mut at = file.to_owned();
+    // As many as the kernel follows.
+    for _ in 0..40 {
+        let Ok(to) = std::fs::read_link(&at) else {
+            break;
+        };
+        at = at.parent().unwrap_or(&at).join(to);
+    }
+    let resolved = at.ancestors().find_map(|there| {
+        let rest = at.strip_prefix(there).ok()?;
+        Some(std::fs::canonicalize(there).ok()?.join(rest))
+    });
+    resolved.unwrap_or(at)
+}
+
 /// A systemd credential path (`/run/credentials/<unit>/<name>`, or through
 /// `/var/run`, the same directory): systemd gives it mode 0440 in a directory
 /// only the unit's user can enter, so its group bits say nothing.
@@ -319,9 +338,8 @@ fn is_credential(file: &Path) -> bool {
     matches!(parts[..], [Component::Normal(_), Component::Normal(_)])
 }
 
-/// The running server: alive, on this file, whose `psk_file` holds
-/// `file_psk`, DNS working.
-fn server(report: &mut Report, socket: &Path, path: &Path, text: &str, file_psk: Option<String>) {
+/// The running server: alive, on this file, `text` as `checked`, DNS working.
+fn server(report: &mut Report, socket: &Path, path: &Path, text: &str, checked: &Checked) {
     let status: ServerStatus = match client::request(socket, &Request::Status) {
         Ok(status) => status,
         Err(e) => {
@@ -345,15 +363,23 @@ fn server(report: &mut Report, socket: &Path, path: &Path, text: &str, file_psk:
         );
     }
     let same_file = status.config.as_ref().is_none_or(|running| {
-        // Relative when the server's directory is gone, and its file with it.
-        Path::new(running).is_absolute()
-            && std::fs::canonicalize(path).is_ok_and(|path| {
-                std::fs::canonicalize(running).is_ok_and(|running| running == path)
-            })
+        std::fs::canonicalize(path)
+            .is_ok_and(|path| std::fs::canonicalize(running).is_ok_and(|running| running == path))
     });
     let configured = log_level(report, socket);
-    if same_file {
-        config_in_force(report, socket, text, file_psk, configured);
+    if let Some(running) = &status.config
+        && Path::new(running).is_relative()
+    {
+        report.add(
+            "config in force",
+            Status::Warn,
+            format!(
+                "the server runs {running} of a directory that is gone, so a reload fails: \
+                 restart it"
+            ),
+        );
+    } else if same_file {
+        config_in_force(report, socket, text, checked, configured);
     } else {
         report.add(
             "config in force",
@@ -433,7 +459,7 @@ fn config_in_force(
     report: &mut Report,
     socket: &Path,
     text: &str,
-    file_psk: Option<String>,
+    checked: &Checked,
     levels: Option<LogLevels>,
 ) {
     let mut running = match client::request::<Effective>(socket, &Request::Config) {
@@ -444,7 +470,10 @@ fn config_in_force(
         }
     };
     let file = match keys::effective(text, false) {
-        Ok(file) => Effective { file_psk, ..file },
+        Ok(file) => Effective {
+            file_psk: checked.file_psk(),
+            ..file
+        },
         Err(e) => {
             report.add("config in force", Status::Fail, e.to_string());
             return;
@@ -466,7 +495,7 @@ fn config_in_force(
         report.add(
             "config in force",
             Status::Pass,
-            format!("the server runs this file as it is{}", key_caveat(&file)),
+            format!("the server runs this file as it is{}", key_caveat(checked)),
         );
     } else {
         let keys: Vec<&str> = changes.iter().map(|c| c.key.as_str()).collect();
@@ -483,16 +512,16 @@ fn config_in_force(
     }
 }
 
-/// What the values of `file`, the same as those in force, leave open about the
+/// What the values of a file, the same as those in force, leave open about the
 /// key.
-fn key_caveat(file: &Effective) -> &'static str {
-    let Some(psk_file) = file.config.get("psk_file").and_then(toml::Value::as_str) else {
+fn key_caveat(file: &Checked) -> &'static str {
+    let Some(psk_file) = &file.config.psk_file else {
         return "";
     };
-    if is_credential(Path::new(psk_file)) {
+    if is_credential(&target(psk_file)) {
         // A copy: what it was made from may have changed since.
         ", with the key systemd read when it started the service"
-    } else if file.file_psk.is_none() {
+    } else if file.key_unread.is_some() {
         ", unless psk_file holds another key now"
     } else {
         ""
@@ -535,19 +564,21 @@ mod tests {
 
     #[test]
     fn a_key_that_may_have_changed_is_said_to() {
-        let caveat = |text: &str, file_psk: Option<&str>| {
-            let values = keys::effective(text, false).unwrap();
-            key_caveat(&Effective {
-                file_psk: file_psk.map(str::to_owned),
-                ..values
+        let caveat = |psk: &str, read: bool| {
+            let text =
+                format!("listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\n{psk}\n");
+            let checked = Config::check(&text, Path::new("/nonexistent/config.toml")).unwrap();
+            key_caveat(&Checked {
+                key_unread: checked.key_unread.filter(|_| !read),
+                ..checked
             })
         };
-        assert_eq!(caveat("psk = \"x\"\n", None), "");
-        assert_eq!(caveat("psk_file = \"psk\"\n", Some("x")), "");
-        assert!(caveat("psk_file = \"psk\"\n", None).contains("unless"));
-        let credential = "psk_file = \"/run/credentials/ssp.service/psk\"\n";
-        for file_psk in [None, Some("x")] {
-            assert!(caveat(credential, file_psk).contains("systemd"));
+        assert_eq!(caveat("psk = \"AAAAAAAAAAAAAAAAAAAAAA==\"", true), "");
+        assert_eq!(caveat("psk_file = \"psk\"", true), "");
+        assert!(caveat("psk_file = \"psk\"", false).contains("unless"));
+        for read in [true, false] {
+            let credential = "psk_file = \"/run/credentials/ssp.service/psk\"";
+            assert!(caveat(credential, read).contains("systemd"));
         }
     }
 

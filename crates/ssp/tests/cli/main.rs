@@ -274,26 +274,31 @@ fn try_notification(socket: &std::os::unix::net::UnixDatagram) -> Option<String>
 /// A DNS server on 127.0.0.1, TCP and UDP on one port, answering every
 /// A query with 192.0.2.1.
 fn dns_responder() -> SocketAddr {
-    dns_responder_after(Duration::ZERO)
+    dns_responder_with(Duration::ZERO, true)
 }
 
-/// [`dns_responder`], its answers over UDP that much later.
-fn dns_responder_after(delay: Duration) -> SocketAddr {
-    fn answer(query: &[u8]) -> Vec<u8> {
+/// [`dns_responder`], its answers that much later, and without `edns` a format
+/// error for a query that has it.
+fn dns_responder_with(delay: Duration, edns: bool) -> SocketAddr {
+    let answer = move |query: &[u8]| {
+        std::thread::sleep(delay);
         // The question ends after the name's zero byte, type and class.
         let end = 12 + query[12..].iter().position(|&b| b == 0).unwrap() + 1 + 4;
         let mut reply = query[..end].to_vec();
+        if !edns && query[11] != 0 {
+            reply[2..12].copy_from_slice(&[0x81, 0x81, 0, 1, 0, 0, 0, 0, 0, 0]);
+            return reply;
+        }
         reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
         reply.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
         reply
-    }
+    };
     let addr = SocketAddr::from(([127, 0, 0, 1], common::free_port()));
     let udp = UdpSocket::bind(addr).unwrap();
     let tcp = std::net::TcpListener::bind(addr).unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 512];
         while let Ok((n, from)) = udp.recv_from(&mut buf) {
-            std::thread::sleep(delay);
             let _ = udp.send_to(&answer(&buf[..n]), from);
         }
     });
