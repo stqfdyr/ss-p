@@ -44,7 +44,7 @@ pub(crate) const UNCOUNTED_FILES: usize = 2 * dns::MAX_INFLIGHT + 64;
 /// authenticated, evictable at the connection limit or where descriptors run
 /// short of it.
 pub(crate) struct Relay {
-    state: Rc<State>,
+    pub(crate) state: Rc<State>,
     pending: Pending,
     /// Descriptors there are for connections and UDP sessions.
     pub(crate) open_files: Cell<usize>,
@@ -420,7 +420,7 @@ mod tests {
         );
         let config = Config::parse(&text, Path::new(".")).unwrap();
         let servers = dns::servers(&config.dns).unwrap();
-        let resolver = Rc::new(dns::Resolver::new(&config.dns, servers));
+        let resolver = Rc::new(dns::Resolver::new(&config.dns, servers, Weak::new()));
         let state = Rc::new(State::new(Rc::new(Live::new(config, resolver))));
         let relay = Rc::new(Relay::new(state));
         relay.open_files.set(open_files);

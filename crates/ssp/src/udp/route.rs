@@ -252,11 +252,6 @@ impl Passed {
         }
     }
 
-    /// Whether there was no socket to look the name up with.
-    pub(super) fn lacked_socket(&self) -> bool {
-        self.lookup == Some(LookupError::NoSocket)
-    }
-
     /// Whether a family went unanswered for now, whatever else was passed over.
     pub(super) fn unanswered(&self) -> bool {
         self.lookup.is_some_and(LookupError::is_transient)
@@ -484,7 +479,7 @@ pub(super) fn fits(queued: &Cell<usize>, bytes: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{path::Path, rc::Weak};
 
     use super::*;
     use crate::{config::Config, dns::Resolver, udp::host_is_dual_stack};
@@ -501,9 +496,6 @@ mod tests {
         assert_eq!(passed.why(), Unreachable::NoRoute);
         passed.lookup = Some(LookupError::Timeout);
         assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Timeout));
-        assert!(!passed.lacked_socket());
-        passed.lookup = Some(LookupError::NoSocket);
-        assert!(passed.lacked_socket());
         passed.forbidden = true;
         assert_eq!(passed.why(), Unreachable::Lookup(LookupError::Forbidden));
         let forbidden = Passed {
@@ -546,7 +538,7 @@ mod tests {
              psk = \"MDEyMzQ1Njc4OWFiY2RlZg==\"\n{extra}"
         );
         let config = Config::parse(&config, Path::new(".")).unwrap();
-        let resolver = Rc::new(Resolver::new(&config.dns, Vec::new()));
+        let resolver = Rc::new(Resolver::new(&config.dns, Vec::new(), Weak::new()));
         Live::new(config, resolver)
     }
 
