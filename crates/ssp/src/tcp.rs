@@ -571,7 +571,12 @@ mod tests {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 listener.local_addr().unwrap()
             };
-            let attempt = relay::attempt(Rc::clone(&relay), closed, Duration::from_secs(5));
+            let attempt = async {
+                let limit = Duration::from_secs(5);
+                relay::attempt(Rc::clone(&relay), closed, limit)
+                    .await?
+                    .await
+            };
             // Would let a second attempt through.
             let open = async { std::net::TcpListener::bind(closed).unwrap() };
             let (attempted, _open) = tokio::join!(attempt, open);

@@ -294,7 +294,8 @@ pub struct TcpConfig {
     /// How long a failed handshake is kept open, silently draining, before
     /// the RST (SIP022 3.1.4); measured from accept.
     pub reject_hold: Span,
-    /// Each connection attempt; a domain may get several (Happy Eyeballs).
+    /// How long an address has to answer, from its first attempt on; a domain
+    /// may have several (Happy Eyeballs).
     pub connect_timeout: Span,
     /// Happy Eyeballs: start the next address after this long without an
     /// answer; once each has had one, a second attempt to those still waiting
@@ -339,7 +340,7 @@ const KEEPALIVE_SECS: RangeInclusive<u64> = 1..=32_767;
 const KEEPALIVE_RETRIES: RangeInclusive<u32> = 1..=127;
 
 /// Two attempts to connect must not start closer together (RFC 8305
-/// section 5), unless the first sent nothing.
+/// section 5).
 pub(crate) const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
 
 impl TcpConfig {
