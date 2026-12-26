@@ -110,48 +110,82 @@ fn check_accepts_valid_files_and_rejects_invalid_ones() {
     fails(&["check", "-c", path], "parse");
 }
 
-/// With its padding or, as a copy that missed the end, without.
+/// As generated, cut short, or as an `ss://` link has it.
 #[test]
 fn a_psk_in_the_wrong_place_is_not_repeated() {
     let dir = scratch("misplaced");
     let file = dir.join("config.toml");
     let cfg = file.to_str().unwrap();
     let bare = PSK.trim_end_matches('=');
-    let silent = |args: &[&str]| {
-        let out = ssp(args);
-        let shown = stdout(&out) + &stderr(&out);
-        assert!(!shown.contains(bare), "{args:?}: {shown}");
-        assert!(shown.contains("<hidden sha256:"), "{args:?}: {shown}");
-    };
-    for key in [PSK, bare] {
-        // Neither a socket nor another file's name.
-        let text = config(free_port(), "info", "").replace("control.sock", key);
-        fs::write(&file, text).unwrap();
-        fs::write(dir.join(key), "").unwrap();
-        silent(&["run", "-c", cfg]);
-        silent(&["status", "-c", cfg]);
-        silent(&["reload", "-c", cfg, "--json"]);
-        silent(&["doctor", "--no-probe", "-c", cfg]);
+    // Base64 of the method and the key.
+    let user = "MjAyMi1ibGFrZTMtYWVzLTEyOC1nY206TURFeU16UTFOamM0T1dGaVkyUmxaZz09";
+    let link = format!("ss://{AES_128}:{bare}%3D%3D@192.0.2.1:8388");
+    let valid = config(free_port(), "info", "");
+    for key in [
+        PSK,
+        bare,
+        &bare[..20],
+        &link,
+        &format!("ss://{user}@192.0.2.1:8388"),
+    ] {
+        let shown = |args: &[&str]| {
+            let out = ssp(args);
+            let shown = stdout(&out) + &stderr(&out);
+            for part in [&bare[..12], &bare[8..20], &user[..12], &user[40..52]] {
+                assert!(!shown.contains(part), "{args:?}: {shown}");
+            }
+            shown
+        };
+        let hidden = |args: &[&str]| {
+            let shown = shown(args);
+            assert!(shown.contains("<hidden sha256:"), "{args:?}: {shown}");
+        };
+        let refused = |args: &[&str], why: &str| {
+            let shown = shown(args);
+            assert!(shown.contains(why), "{args:?}: {shown}");
+        };
 
-        let text = config(free_port(), "info", "").replace(
-            &format!("psk = \"{PSK}\""),
-            &format!("psk_file = \"{key}\""),
-        );
-        fs::write(&file, text).unwrap();
-        fs::remove_file(dir.join(key)).unwrap();
-        silent(&["check", "-c", cfg]);
-        fs::write(dir.join(key), PSK).unwrap();
-        silent(&["doctor", "--no-probe", "-c", cfg]);
-        silent(&["config", "show", "-c", cfg]);
+        fs::write(&file, valid.replace("control.sock", key)).unwrap();
+        let why = "control.socket takes a path, and this may be a PSK";
+        refused(&["run", "-c", cfg], why);
+        refused(&["status", "-c", cfg], why);
+        refused(&["reload", "-c", cfg, "--json"], why);
+        refused(&["doctor", "--no-probe", "-c", cfg], why);
+        hidden(&["config", "show", "-c", cfg]);
 
+        let psk_file = format!("psk_file = \"{key}\"");
+        fs::write(&file, valid.replace(&format!("psk = \"{PSK}\""), &psk_file)).unwrap();
+        let why = "psk_file takes a path, and this may be a PSK";
+        refused(&["check", "-c", cfg], why);
+        refused(&["doctor", "--no-probe", "-c", cfg], why);
+        hidden(&["config", "get", "psk_file", "-c", cfg]);
+
+        for (from, to) in [
+            (AES_128, key.to_owned()),
+            ("\"info\"", format!("\"{key}\"")),
+            ("[\"127.0.0.1:9\"]", format!("\"{key}\"")),
+            ("block_private", format!("\"{key}\"")),
+            ("[log]", format!("[tcp]\nidle_timeout = \"{key}\"\n[log]")),
+        ] {
+            fs::write(&file, valid.replace(from, &to)).unwrap();
+            hidden(&["check", "-c", cfg]);
+            hidden(&["config", "show", "-c", cfg, "--json"]);
+        }
+
+        fs::write(&file, &valid).unwrap();
         for args in [
             &["config", "get", key][..],
             &["config", "set", key, "1"],
-            &["config", "unset", key],
+            &["config", "set", "log.level", key],
         ] {
-            silent(&[args, &["-c", cfg]].concat());
-            silent(&[args, &["-c", cfg, "--json"]].concat());
+            hidden(&[args, &["-c", cfg]].concat());
+            hidden(&[args, &["-c", cfg, "--json"]].concat());
         }
+        shown(&["config", "unset", key, "-c", cfg]);
+        hidden(&[key]);
+        hidden(&["check", key]);
+        hidden(&["log", "level", key]);
+        hidden(&["check", "--json", key]);
     }
 }
 

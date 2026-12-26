@@ -4,13 +4,15 @@ use std::{fmt, str::FromStr, time::Duration};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+use crate::mask;
+
 /// A span of time, in whole numbers of each unit: `300ms`, `10s`, `1h30m`; a
 /// bare `0` is zero. At most `u64::MAX` nanoseconds (about 584 years), so
 /// adding one to an `Instant` cannot overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span(pub(super) Duration);
 
-/// Text that is no [`Span`].
+/// Text that is no [`Span`], a PSK in it masked.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("invalid duration {0:?}: write it as 300ms, 10s, 5m or 1h30m")]
 pub struct InvalidSpan(String);
@@ -45,7 +47,9 @@ impl FromStr for Span {
     type Err = InvalidSpan;
 
     fn from_str(s: &str) -> Result<Self, InvalidSpan> {
-        parse(s).map(Self).ok_or_else(|| InvalidSpan(s.to_owned()))
+        parse(s)
+            .map(Self)
+            .ok_or_else(|| InvalidSpan(mask::value(s)))
     }
 }
 

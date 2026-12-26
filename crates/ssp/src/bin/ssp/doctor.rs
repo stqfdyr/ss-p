@@ -59,7 +59,7 @@ impl Report {
         self.checks.push(Check {
             name: name.into(),
             status,
-            // A path in it may be a PSK, put there by mistake.
+            // The path given may be a PSK, put there by mistake.
             detail: mask::within(&detail.into()),
         });
     }

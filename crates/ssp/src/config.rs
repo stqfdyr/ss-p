@@ -41,7 +41,7 @@ pub struct TomlError(String);
 impl TomlError {
     /// For `message` about the bytes `span` of `text`.
     pub(crate) fn new(text: &str, span: Option<Range<usize>>, message: &str) -> Self {
-        let message = mask::within(message.trim_end());
+        let message = without_key(message.trim_end());
         let Some(before) = span.and_then(|span| text.get(..span.start)) else {
             return Self(message);
         };
@@ -49,6 +49,22 @@ impl TomlError {
         let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
         Self(format!("line {line}, column {column}: {message}"))
     }
+}
+
+/// `message` without the PSK: serde repeats a value or a name it refuses.
+fn without_key(message: &str) -> String {
+    for (open, close) in [
+        ("string \"", "\", expected "),
+        ("unknown field `", "`, expected "),
+        ("unknown variant `", "`, expected "),
+    ] {
+        if let Some((before, rest)) = message.split_once(open)
+            && let Some((given, after)) = rest.rsplit_once(close)
+        {
+            return format!("{before}{open}{}{close}{after}", mask::value(given));
+        }
+    }
+    mask::within(message)
 }
 
 pub(crate) fn from_toml<T: de::DeserializeOwned>(text: &str) -> Result<T, TomlError> {
@@ -552,6 +568,7 @@ impl RawControl {
                 "control.socket is empty; leave it out to have no control socket",
             ));
         }
+        check_path("control.socket", socket)?;
         if socket.len() > MAX_SOCKET_PATH {
             return Err(invalid(format!(
                 "control.socket must be at most {MAX_SOCKET_PATH} bytes long"
@@ -565,6 +582,17 @@ impl RawControl {
         }
         Ok(())
     }
+}
+
+/// Refuses a PSK given as the path at `key`, which messages would repeat, any
+/// text that may hold one included: `./` tells a relative path from those.
+fn check_path(key: &str, path: &str) -> Result<(), ConfigError> {
+    if mask::may_hold_key(path) {
+        return Err(invalid(format!(
+            "{key} takes a path, and this may be a PSK; write a relative path with ./ in front"
+        )));
+    }
+    Ok(())
 }
 
 /// Only the control section, for clients: they need not read the PSK.
@@ -637,10 +665,12 @@ impl Config {
     /// The file cannot be read or parsed, or names no control socket.
     pub fn control_socket(path: &Path) -> Result<PathBuf, ConfigError> {
         let raw: ControlOnly = from_toml(&read(path)?)?;
-        raw.control
+        let socket = raw
+            .control
             .socket
-            .map(|s| base_of(path).join(s))
-            .ok_or_else(|| invalid("control.socket is not set"))
+            .ok_or_else(|| invalid("control.socket is not set"))?;
+        check_path("control.socket", &socket)?;
+        Ok(base_of(path).join(socket))
     }
 
     /// Parses configuration text; a relative `psk_file` is resolved against `base`.
@@ -703,7 +733,7 @@ impl RawConfig {
         Method::from_name(&self.method).ok_or_else(|| {
             invalid(format!(
                 "method {:?}: use {}",
-                mask::within(&self.method),
+                mask::value(&self.method),
                 Method::ALL.map(Method::name).join(" or ")
             ))
         })
@@ -715,9 +745,10 @@ impl RawConfig {
         let encoded = match (&self.psk, &self.psk_file) {
             (Some(psk), None) => Cow::from(psk),
             (None, Some(file)) => {
+                check_path("psk_file", file)?;
                 let path = base.join(file);
                 let read = read_psk_file(&path).map_err(|source| ConfigError::Read {
-                    path: mask::within(&path.display().to_string()),
+                    path: path.display().to_string(),
                     source,
                 })?;
                 Cow::from(read)
@@ -955,7 +986,7 @@ mod tests {
             (format!("{START}method = \"{PSK16}\"\n"), "method \"<hidden"),
             (
                 format!("{START}method = \"2022-blake3-aes-128-gcm\"\npsk_file = \"{PSK16}\"\n"),
-                "read ./<hidden",
+                "psk_file takes a path",
             ),
         ] {
             let e = parse(&text).unwrap_err();

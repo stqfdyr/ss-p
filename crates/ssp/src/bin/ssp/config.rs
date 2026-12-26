@@ -174,7 +174,7 @@ fn edit(
     let reloaded = socket.map(|socket| client::request::<()>(&socket, &Request::Reload));
     let edited = Edited {
         path: path.to_string_lossy().into_owned(),
-        key: mask::within(key.as_str()),
+        key: mask::value(key.as_str()),
         edit,
         reload: reloaded.as_ref().map(Reloaded::new),
     };
@@ -338,7 +338,7 @@ impl Reloaded {
     fn new(outcome: &Result<(), client::Error>) -> Self {
         Self {
             ok: outcome.is_ok(),
-            error: outcome.as_ref().err().map(|e| mask::within(&e.to_string())),
+            error: outcome.as_ref().err().map(ToString::to_string),
         }
     }
 }

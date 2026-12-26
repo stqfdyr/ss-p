@@ -88,7 +88,7 @@ impl FromStr for KeyPath {
         if s.split('.').all(bare) {
             Ok(Self(s.to_owned()))
         } else {
-            Err(Error::Path(s.to_owned()))
+            Err(Error::Path(mask::value(s)))
         }
     }
 }
@@ -139,7 +139,7 @@ impl Effective {
 
 /// The values of configuration text. Unless `reveal`, these are masked, as
 /// each may be a PSK: `psk`, what is at a key the configuration does not have,
-/// and whatever would do as one.
+/// and whatever [may hold one](mask::may_hold_key).
 ///
 /// # Errors
 /// The text is not TOML.
@@ -171,14 +171,14 @@ fn masked(table: toml::Table, defaults: Option<&toml::Table>, prefix: &str) -> t
             toml::Value::String(text) => mask::psk(&text).into(),
             other => mask::psk(&other.to_string()).into(),
         };
-        (mask::within(&key), value)
+        (mask::value(&key), value)
     };
     table.into_iter().map(entry).collect()
 }
 
 fn masked_within(value: toml::Value) -> toml::Value {
     match value {
-        toml::Value::String(text) => mask::within(&text).into(),
+        toml::Value::String(text) => mask::value(&text).into(),
         toml::Value::Array(items) => {
             toml::Value::Array(items.into_iter().map(masked_within).collect())
         }
@@ -277,7 +277,7 @@ fn unknown(table: Option<&toml::Table>, prefix: &str, name: &str) -> Error {
         } else {
             prefix.to_owned()
         },
-        name: name.to_owned(),
+        name: mask::value(name),
         keys: if keys.is_empty() {
             "none".to_owned()
         } else {

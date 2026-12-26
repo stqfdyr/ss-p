@@ -25,7 +25,7 @@ use tracing::warn;
 use crate::{
     config::LogLevel,
     keys::{self, Effective},
-    logging, mask,
+    logging,
     proto::{
         Closed, Conns, DnsAnswer, DnsFlushed, FamilyAnswer, IpFamily, LogLevels, MAX_REQUEST,
         PROTOCOL, REQUEST_TIMEOUT, ReloadStatus, Request, Status, TcpStatus, Traffic, UdpStatus,
@@ -71,11 +71,8 @@ enum Refusal {
 /// # Errors
 /// The path is taken by something else, or bind failed.
 pub(crate) fn bind(path: &Path) -> io::Result<(SocketFile, std::os::unix::net::UnixListener)> {
-    let context = |e: io::Error| {
-        // What was put there may be the PSK.
-        let path = mask::within(&path.display().to_string());
-        io::Error::new(e.kind(), format!("control {path}: {e}"))
-    };
+    let context =
+        |e: io::Error| io::Error::new(e.kind(), format!("control {}: {e}", path.display()));
     // Of two servers that find the same file left behind, the second would
     // remove what the first has bound by then.
     let _lock = lock_directory_of(path);
