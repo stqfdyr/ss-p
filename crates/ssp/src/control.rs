@@ -456,10 +456,14 @@ fn parse(line: &[u8]) -> Result<Request, Refusal> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::{os::unix::fs::PermissionsExt as _, sync::Mutex};
 
     use super::*;
     use crate::scratch::Scratch;
+
+    /// Held to make a child, and by tests for which a socket they close must be
+    /// gone: until it execs, the child has the descriptors of the whole process.
+    static CHILD: Mutex<()> = Mutex::new(());
 
     fn scratch(name: &str) -> Scratch {
         Scratch::new(&format!("control-unit-{name}"))
@@ -538,6 +542,7 @@ mod tests {
     /// Of servers that start at once over a socket left behind, one gets it.
     #[test]
     fn one_server_takes_over_a_socket_left_behind() {
+        let _no_child = CHILD.lock().unwrap();
         let dir = scratch("race");
         let path = dir.join("control.sock");
         for round in 0..50 {
@@ -573,7 +578,9 @@ mod tests {
     fn bind_does_not_wait_for_a_writer_where_the_directory_should_be() {
         let dir = scratch("fifo");
         let fifo = dir.join("fifo");
+        let child = CHILD.lock().unwrap();
         let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        drop(child);
         assert!(made.unwrap().success());
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || tell.send(bind(&fifo.join("control.sock")).map(drop)));
@@ -608,6 +615,7 @@ mod tests {
 
     #[test]
     fn bind_leaves_another_kind_of_socket_alone() {
+        let _no_child = CHILD.lock().unwrap();
         let dir = scratch("datagram");
         let path = dir.join("control.sock");
         let theirs = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
@@ -620,6 +628,7 @@ mod tests {
 
     #[test]
     fn bind_replaces_a_socket_nobody_serves_and_refuses_a_served_one() {
+        let _no_child = CHILD.lock().unwrap();
         let dir = scratch("stale");
         let path = dir.join("control.sock");
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());

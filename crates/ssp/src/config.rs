@@ -861,6 +861,8 @@ pub fn read(path: &Path) -> Result<String, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd as _;
+
     use super::*;
     use crate::scratch::Scratch;
 
@@ -1067,14 +1069,12 @@ mod tests {
     fn a_psk_file_must_be_a_short_regular_file() {
         let dir = scratch("psk-kinds");
         let fifo = dir.join("fifo");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
-        assert!(made.success());
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let pipe = format!("/proc/self/fd/{}", reader.as_raw_fd());
+        std::os::unix::fs::symlink(pipe, &fifo).unwrap();
         let fifo_link = dir.join("fifo-link");
         std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
-        // Opening the FIFO would wait for a writer forever.
+        // Reading the FIFO would wait for its writer forever.
         for path in [
             fifo.as_path(),
             fifo_link.as_path(),

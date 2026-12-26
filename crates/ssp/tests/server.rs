@@ -13,6 +13,7 @@ mod common;
 use std::{
     cell::{Cell, RefCell},
     net::{Ipv6Addr, SocketAddr},
+    os::fd::AsRawFd as _,
     path::Path,
     rc::Rc,
     time::Duration,
@@ -1905,7 +1906,7 @@ fn reload_keeps_the_dns_cache_unless_dns_changes() {
     });
 }
 
-/// The path is a FIFO that nobody writes to: reading it never ends.
+/// The path is a pipe that nobody writes to: reading it never ends.
 #[test]
 fn a_reload_that_hangs_gives_way_to_the_next() {
     run_paused(async || {
@@ -1913,8 +1914,9 @@ fn a_reload_that_hangs_gives_way_to_the_next() {
         let server = start_with(dns, OPEN);
         let file = server.dir.join("config.toml");
         std::fs::remove_file(&file).unwrap();
-        let made = std::process::Command::new("mkfifo").arg(&file).status();
-        assert!(made.unwrap().success());
+        let (reader, writer) = std::io::pipe().unwrap();
+        let pipe = format!("/proc/self/fd/{}", reader.as_raw_fd());
+        std::os::unix::fs::symlink(pipe, &file).unwrap();
         for _ in 0..4 {
             let hanging = tokio::task::spawn_local({
                 let reloader = server.reloader.clone();
@@ -1935,11 +1937,9 @@ fn a_reload_that_hangs_gives_way_to_the_next() {
             "{refused}"
         );
 
-        // Lets the readers go, for which the runtime would wait at the end, those
-        // that have yet to open the file too.
-        let writer = std::fs::File::options().write(true).open(&file).unwrap();
-        std::fs::remove_file(&file).unwrap();
+        // Lets the readers go, for which the runtime would wait at the end.
         drop(writer);
+        std::fs::remove_file(&file).unwrap();
         let config = config_with(&["127.0.0.1:0"], dns, OPEN);
         while let Err(e) = server.reload(&config).await {
             assert!(e.contains("earlier ones"), "{e}");
