@@ -339,7 +339,7 @@ const KEEPALIVE_SECS: RangeInclusive<u64> = 1..=32_767;
 const KEEPALIVE_RETRIES: RangeInclusive<u32> = 1..=127;
 
 /// Two attempts to connect must not start closer together (RFC 8305
-/// section 5).
+/// section 5), unless the first sent nothing.
 pub(crate) const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
 
 impl TcpConfig {
