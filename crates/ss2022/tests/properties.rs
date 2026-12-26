@@ -1,6 +1,9 @@
 //! Property tests: round trips over arbitrary inputs, and no panics on arbitrary bytes.
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::{Duration, Instant},
+};
 
 use proptest::prelude::*;
 use ss2022::{
@@ -165,65 +168,115 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// SIP022 3.1.5: a salt stays until the wall clock has read more than 60
-    /// seconds past its arrival, however the clock steps in between. With a
-    /// clock that never steps back this holds every replay that could still
-    /// pass the timestamp check.
+    /// SIP022 3.1.5: a salt stays until both clocks have gone more than 60
+    /// seconds past its arrival, however the wall clock steps in between.
     #[test]
-    fn salt_pool_holds_salts_for_sixty_seconds_of_wall_clock(
-        steps in prop::collection::vec(-150i64..=150, 1..120),
+    fn salt_pool_holds_salts_for_sixty_seconds_of_both_clocks(
+        steps in prop::collection::vec((0u64..=90_000, -150i64..=150), 1..120),
     ) {
-        let mut now: i64 = 1_000_000;
-        let mut pool = SaltPool::new(usize::MAX, now.unsigned_abs());
-        // Salt, arrival, highest reading since.
-        let mut held: Vec<(Salt, i64, i64)> = Vec::new();
-        for (n, step) in steps.into_iter().enumerate() {
-            now += step;
-            let clock = now.unsigned_abs();
+        let mut pool = Timed::new();
+        // Salt, arrival, and the highest wall clock reading since.
+        let mut held: Vec<(Salt, Clocks, u64)> = Vec::new();
+        let mut now = START;
+        for (passed, step) in steps {
+            now.real += passed;
+            now.wall = now.wall.checked_add_signed(step).unwrap();
             for (salt, arrival, highest) in &mut held {
-                *highest = (*highest).max(now);
-                if *highest <= *arrival + 60 {
+                *highest = now.wall.max(*highest);
+                if *highest <= arrival.wall + 60 || now.real <= arrival.real + 60_000 {
                     prop_assert_eq!(
-                        pool.check_and_insert(salt, clock),
+                        pool.add(salt, now),
                         Err(ProtocolError::Replay),
-                        "salt from {} dropped at {}", arrival, now
+                        "salt from {:?} dropped at {:?}", arrival, now
                     );
                 }
             }
-            let mut bytes = [0u8; 16];
-            bytes[..8].copy_from_slice(&n.to_le_bytes());
-            let salt = Salt::new(&bytes);
-            prop_assert_eq!(pool.check_and_insert(&salt, clock), Ok(()));
-            held.push((salt, now, now));
+            held.push((pool.add_new(now), now, now.wall));
         }
     }
 
-    /// The consequence for replays, with a clock that only moves forward.
+    /// The consequence for replays: none passes the timestamp check and the
+    /// pool as long as the clock is not behind what it was when the request
+    /// came, whatever it read in between.
     #[test]
-    fn salt_pool_refuses_every_acceptable_replay_on_a_forward_clock(
-        steps in prop::collection::vec((0i64..=150, -30i64..=30), 1..120),
+    fn salt_pool_refuses_every_replay_unless_the_clock_falls_behind(
+        steps in prop::collection::vec(
+            (
+                0u64..=30_000,
+                // Often set right again.
+                prop_oneof![
+                    2 => Just(None),
+                    1 => Just(Some(0)),
+                    1 => (-200i64..=200).prop_map(Some),
+                ],
+                -30i64..=30,
+            ),
+            1..120,
+        ),
     ) {
-        let max_diff = i64::try_from(MAX_TIME_DIFF).unwrap();
-        let mut now: i64 = 1_000_000;
-        let mut pool = SaltPool::new(usize::MAX, now.unsigned_abs());
-        let mut accepted: Vec<(Salt, i64)> = Vec::new();
-        for (n, (step, skew)) in steps.into_iter().enumerate() {
-            now += step;
-            let clock = now.unsigned_abs();
-            for (salt, timestamp) in &accepted {
-                if (timestamp - now).abs() <= max_diff {
+        let mut pool = Timed::new();
+        // Salt, timestamp, and how far ahead the clock was.
+        let mut accepted: Vec<(Salt, u64, i64)> = Vec::new();
+        let (mut now, mut ahead) = (START, 0);
+        for (passed, set, skew) in steps {
+            now.real += passed;
+            ahead = set.unwrap_or(ahead);
+            now.wall = (START.wall + now.real / 1000).checked_add_signed(ahead).unwrap();
+            for (salt, timestamp, then) in &accepted {
+                if ahead >= *then && timestamp.abs_diff(now.wall) <= MAX_TIME_DIFF {
                     prop_assert_eq!(
-                        pool.check_and_insert(salt, clock),
+                        pool.add(salt, now),
                         Err(ProtocolError::Replay),
-                        "replay of a request stamped {} accepted at {}", timestamp, now
+                        "replay of a request stamped {} accepted at {:?}", timestamp, now
                     );
                 }
             }
-            let mut bytes = [0u8; 16];
-            bytes[..8].copy_from_slice(&n.to_le_bytes());
-            let salt = Salt::new(&bytes);
-            prop_assert_eq!(pool.check_and_insert(&salt, clock), Ok(()));
-            accepted.push((salt, now + skew));
+            let timestamp = now.wall.checked_add_signed(skew).unwrap();
+            accepted.push((pool.add_new(now), timestamp, ahead));
         }
+    }
+}
+
+/// What the wall clock reads, in seconds, and how many milliseconds have
+/// really passed.
+#[derive(Clone, Copy, Debug)]
+struct Clocks {
+    wall: u64,
+    real: u64,
+}
+
+const START: Clocks = Clocks {
+    wall: 1_000_000,
+    real: 0,
+};
+
+struct Timed {
+    pool: SaltPool,
+    start: Instant,
+    salts: u64,
+}
+
+impl Timed {
+    fn new() -> Self {
+        let start = Instant::now();
+        Self {
+            pool: SaltPool::new(usize::MAX, start),
+            start,
+            salts: 0,
+        }
+    }
+
+    fn add(&mut self, salt: &Salt, now: Clocks) -> Result<(), ProtocolError> {
+        let instant = self.start + Duration::from_millis(now.real);
+        self.pool.check_and_insert(salt, now.wall, instant)
+    }
+
+    fn add_new(&mut self, now: Clocks) -> Salt {
+        self.salts += 1;
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&self.salts.to_le_bytes());
+        let salt = Salt::new(&bytes);
+        assert_eq!(self.add(&salt, now), Ok(()));
+        salt
     }
 }

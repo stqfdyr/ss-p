@@ -388,7 +388,7 @@ fn spawn_our_server(psk: &Arc<Psk>) -> Result<SocketAddr> {
     let port = free_port()?;
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let udp = UdpSocket::bind(("127.0.0.1", port))?;
-    let pool = Arc::new(Mutex::new(SaltPool::new(1 << 16, now())));
+    let pool = Arc::new(Mutex::new(SaltPool::new(1 << 16, Instant::now())));
     let tcp_psk = Arc::clone(psk);
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -430,10 +430,13 @@ fn serve_tcp(psk: &Psk, pool: &Mutex<SaltPool>, mut client: TcpStream) -> Result
         // Readiness probes connect and close without sending.
         return Ok(());
     }
-    let head = RequestHead::open(psk, &mut fixed[..n], now())?;
-    pool.lock()
-        .map_err(|_| "pool poisoned")?
-        .check_and_insert(head.salt(), now())?;
+    let unix = now();
+    let head = RequestHead::open(psk, &mut fixed[..n], unix)?;
+    pool.lock().map_err(|_| "pool poisoned")?.check_and_insert(
+        head.salt(),
+        unix,
+        Instant::now(),
+    )?;
     let request_salt = *head.salt();
     let mut variable = vec![0u8; head.variable_chunk_len()];
     client.read_exact(&mut variable)?;

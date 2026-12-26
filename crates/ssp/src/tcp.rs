@@ -369,7 +369,7 @@ async fn handshake(
     state
         .salts
         .borrow_mut()
-        .check_and_insert(head.salt(), now)?;
+        .check_and_insert(head.salt(), now, Instant::now().into_std())?;
     let request_salt = *head.salt();
 
     let mut ahead = ReadAhead::new();

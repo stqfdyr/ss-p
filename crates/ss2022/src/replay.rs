@@ -1,68 +1,87 @@
 //! Replay protection: the TCP salt pool and the UDP packet ID window.
 
-use std::collections::HashSet;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use crate::{ProtocolError, Salt};
 
-/// How long a salt stays in one generation of the pool.
-const GENERATION_SECS: u64 = 60;
+/// How long a salt stays, by either clock. SIP022 3.1.5 asks for 60 seconds;
+/// timestamps and the wall clock are in whole seconds, which takes one more.
+const RETENTION: Duration = Duration::from_secs(61);
 
 /// Salts of authenticated requests, kept at least 60 seconds (SIP022 3.1.5).
 ///
-/// Two generations rotate every 60 seconds, so each salt lives 60 to 120
-/// seconds. Lookups are exact: no false positives, unlike a Bloom filter.
-/// Only salts whose fixed header authenticated may be inserted, so the pool
-/// cannot be filled without the PSK.
+/// Lookups are exact: no false positives, unlike a Bloom filter. Only salts
+/// whose fixed header authenticated may be inserted, so the pool cannot be
+/// filled without the PSK.
 ///
-/// `now` is the wall clock the timestamp check reads. A salt is dropped only
-/// once that clock has read more than 60 seconds past the salt's arrival, and a
-/// replay passes the timestamp check only within 60 seconds of the original's
-/// arrival, so a clock that never steps back lets no replay through. A
-/// backward step only delays rotation. A forward jump followed by a step back
-/// can make a dropped salt's request acceptable again; no bounded pool avoids
-/// that without refusing service after the step. A monotonic clock would be
-/// worse: any backward step would release salts whose requests are still
-/// acceptable.
+/// A salt is dropped once both the wall clock, which the timestamp check reads,
+/// and the monotonic one have moved [`RETENTION`] past its arrival. The first
+/// keeps it through a step back, for as long as its request is acceptable; the
+/// second through a clock that runs ahead for a while and is set right. A
+/// replay then takes a wall clock set back after that, to within 60 seconds of
+/// what it read at the arrival.
 #[derive(Debug)]
 pub struct SaltPool {
-    current: HashSet<Salt>,
-    previous: HashSet<Salt>,
-    generation_start: u64,
+    salts: HashMap<Salt, Arrival>,
+    /// When the expired were last dropped.
+    swept: Instant,
     capacity: usize,
 }
 
+/// When a salt came in, by both clocks.
+#[derive(Clone, Copy, Debug)]
+struct Arrival {
+    unix: u64,
+    at: Instant,
+}
+
+impl Arrival {
+    fn expired(self, unix: u64, now: Instant) -> bool {
+        unix.saturating_sub(self.unix) >= RETENTION.as_secs()
+            && now.duration_since(self.at) >= RETENTION
+    }
+}
+
 impl SaltPool {
-    /// `capacity` bounds the entries of both generations together.
     #[must_use]
-    pub fn new(capacity: usize, now: u64) -> Self {
+    pub fn new(capacity: usize, now: Instant) -> Self {
         Self {
-            current: HashSet::new(),
-            previous: HashSet::new(),
-            generation_start: now,
+            salts: HashMap::new(),
+            swept: now,
             capacity,
         }
     }
 
-    /// Records `salt` unless it was seen in the last 60 seconds.
+    /// Records `salt` unless the pool holds it. `unix` is the wall clock's
+    /// reading that the timestamp check used, and `now` was read after it: a
+    /// salt must not seem older than its request.
     ///
     /// # Errors
     /// [`ProtocolError::Replay`] for a repeated salt; [`ProtocolError::ReplayPoolFull`]
     /// when the pool is at capacity. Callers must reject the request in both cases:
     /// forgetting salts early would let replays through.
-    pub fn check_and_insert(&mut self, salt: &Salt, now: u64) -> Result<(), ProtocolError> {
-        self.rotate(now);
-        if self.current.contains(salt) || self.previous.contains(salt) {
+    pub fn check_and_insert(
+        &mut self,
+        salt: &Salt,
+        unix: u64,
+        now: Instant,
+    ) -> Result<(), ProtocolError> {
+        self.sweep(unix, now);
+        if self.salts.contains_key(salt) {
             return Err(ProtocolError::Replay);
         }
-        if self.len() >= self.capacity {
+        if self.salts.len() >= self.capacity {
             return Err(ProtocolError::ReplayPoolFull);
         }
-        self.current.insert(*salt);
+        self.salts.insert(*salt, Arrival { unix, at: now });
         Ok(())
     }
 
     /// Changes the bound. Below the current size, new salts are refused until
-    /// rotation frees room; nothing already held is forgotten early.
+    /// enough have expired; nothing already held is forgotten early.
     pub fn set_capacity(&mut self, capacity: usize) {
         self.capacity = capacity;
     }
@@ -70,27 +89,22 @@ impl SaltPool {
     /// Entries currently held.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.current.len() + self.previous.len()
+        self.salts.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.salts.is_empty()
     }
 
-    fn rotate(&mut self, now: u64) {
-        let age = now.saturating_sub(self.generation_start);
-        if age < GENERATION_SECS {
+    /// Drops the expired, going through all of them once per [`RETENTION`].
+    fn sweep(&mut self, unix: u64, now: Instant) {
+        if now.duration_since(self.swept) < RETENTION {
             return;
         }
-        if age >= 2 * GENERATION_SECS {
-            // Everything in both generations is older than 60 seconds.
-            self.previous.clear();
-            self.current.clear();
-        } else {
-            self.previous = std::mem::take(&mut self.current);
-        }
-        self.generation_start = now;
+        self.salts.retain(|_, arrival| !arrival.expired(unix, now));
+        self.salts.shrink_to_fit();
+        self.swept = now;
     }
 }
 
@@ -199,88 +213,109 @@ mod tests {
         Salt::new(&[n; 16])
     }
 
+    /// A pool, and when it was made.
+    struct Clocked {
+        pool: SaltPool,
+        start: Instant,
+    }
+
+    impl Clocked {
+        fn new(capacity: usize) -> Self {
+            let start = Instant::now();
+            Self {
+                pool: SaltPool::new(capacity, start),
+                start,
+            }
+        }
+
+        /// Salt `n` comes in when the wall clock reads `unix` seconds, and
+        /// `millis` have really passed.
+        fn add(&mut self, n: u8, unix: u64, millis: u64) -> Result<(), ProtocolError> {
+            let now = self.start + Duration::from_millis(millis);
+            self.pool.check_and_insert(&salt(n), unix, now)
+        }
+    }
+
+    const REPLAY: Result<(), ProtocolError> = Err(ProtocolError::Replay);
+    const FULL: Result<(), ProtocolError> = Err(ProtocolError::ReplayPoolFull);
+
     #[test]
-    fn salt_pool_rejects_repeats() {
-        let mut pool = SaltPool::new(100, 1000);
-        assert_eq!(pool.check_and_insert(&salt(1), 1000), Ok(()));
-        assert_eq!(
-            pool.check_and_insert(&salt(1), 1001),
-            Err(ProtocolError::Replay)
-        );
-        assert_eq!(pool.check_and_insert(&salt(2), 1001), Ok(()));
+    fn salts_live_sixty_one_seconds() {
+        let mut pool = Clocked::new(100);
+        assert_eq!(pool.add(1, 1000, 0), Ok(()));
+        assert_eq!(pool.add(1, 1001, 1_000), REPLAY);
+        assert_eq!(pool.add(2, 1001, 1_000), Ok(()));
+        // The last a request 30 seconds ahead is acceptable.
+        assert_eq!(pool.add(1, 1060, 60_999), REPLAY);
+        assert_eq!(pool.add(1, 1061, 61_000), Ok(()));
+        assert_eq!(pool.add(2, 1061, 61_999), REPLAY);
     }
 
     #[test]
-    fn salts_live_at_least_sixty_seconds() {
-        let mut pool = SaltPool::new(100, 0);
-        pool.check_and_insert(&salt(1), 59).unwrap();
-        // Rotation at 60 moves it to the previous generation; it is still held at 118.
-        pool.check_and_insert(&salt(2), 60).unwrap();
-        assert_eq!(
-            pool.check_and_insert(&salt(1), 118),
-            Err(ProtocolError::Replay)
-        );
-        // Rotation at 120 drops the generation that held it (inserted at 59).
-        pool.check_and_insert(&salt(3), 120).unwrap();
-        assert_eq!(pool.check_and_insert(&salt(1), 120), Ok(()));
+    fn expired_salts_make_room_once_a_minute() {
+        let mut pool = Clocked::new(100);
+        for n in 0..3 {
+            pool.add(n, 20 * u64::from(n), 20_000 * u64::from(n))
+                .unwrap();
+        }
+        pool.add(3, 61, 61_000).unwrap();
+        assert_eq!(pool.pool.len(), 3);
+        // All of them have, and the next look is due at 122.
+        pool.add(4, 121, 121_999).unwrap();
+        assert_eq!(pool.pool.len(), 4);
+        pool.add(5, 122, 122_000).unwrap();
+        assert_eq!(pool.pool.len(), 2);
+        pool.add(6, 500, 500_000).unwrap();
+        assert_eq!(pool.pool.len(), 1);
     }
 
     #[test]
-    fn long_idle_clears_everything() {
-        let mut pool = SaltPool::new(100, 0);
-        pool.check_and_insert(&salt(1), 0).unwrap();
-        pool.check_and_insert(&salt(2), 30).unwrap();
-        pool.check_and_insert(&salt(3), 200).unwrap();
-        assert_eq!(pool.len(), 1);
+    fn a_step_back_keeps_salts() {
+        let mut pool = Clocked::new(100);
+        pool.add(1, 1000, 0).unwrap();
+        assert_eq!(pool.add(1, 1000, 90_000), REPLAY);
+        // It holds up no others.
+        pool.add(2, 910, 90_000).unwrap();
+        pool.add(3, 975, 155_000).unwrap();
+        assert_eq!(pool.pool.len(), 2);
+        assert_eq!(pool.add(1, 1060, 240_000), REPLAY);
     }
 
     #[test]
-    fn clock_going_backwards_keeps_salts() {
-        let mut pool = SaltPool::new(100, 1000);
-        pool.check_and_insert(&salt(1), 1000).unwrap();
-        assert_eq!(
-            pool.check_and_insert(&salt(1), 900),
-            Err(ProtocolError::Replay)
-        );
+    fn a_clock_set_right_again_keeps_salts() {
+        let mut pool = Clocked::new(100);
+        pool.add(1, 1050, 50_000).unwrap();
+        // An hour ahead when the expired are dropped.
+        pool.add(2, 4661, 61_000).unwrap();
+        assert_eq!(pool.add(1, 1080, 80_000), REPLAY);
+        // One that came in meanwhile waits for the hour to pass.
+        assert_eq!(pool.add(2, 1130, 130_000), REPLAY);
+        assert_eq!(pool.add(2, 4691, 3_691_000), REPLAY);
+        assert_eq!(pool.add(2, 4760, 3_760_000), Ok(()));
     }
 
     #[test]
     fn full_pool_refuses_new_salts() {
-        let mut pool = SaltPool::new(2, 0);
-        pool.check_and_insert(&salt(1), 0).unwrap();
-        pool.check_and_insert(&salt(2), 0).unwrap();
-        assert_eq!(
-            pool.check_and_insert(&salt(3), 0),
-            Err(ProtocolError::ReplayPoolFull)
-        );
-        assert_eq!(
-            pool.check_and_insert(&salt(1), 0),
-            Err(ProtocolError::Replay)
-        );
+        let mut pool = Clocked::new(2);
+        pool.add(1, 0, 0).unwrap();
+        pool.add(2, 0, 0).unwrap();
+        assert_eq!(pool.add(3, 0, 0), FULL);
+        assert_eq!(pool.add(1, 0, 0), REPLAY);
     }
 
     #[test]
     fn capacity_changes_take_effect_without_forgetting() {
-        let mut pool = SaltPool::new(1, 0);
-        assert!(pool.is_empty());
-        pool.check_and_insert(&salt(1), 0).unwrap();
-        assert!(!pool.is_empty());
-        assert_eq!(
-            pool.check_and_insert(&salt(2), 0),
-            Err(ProtocolError::ReplayPoolFull)
-        );
-        pool.set_capacity(2);
-        pool.check_and_insert(&salt(2), 0).unwrap();
-        pool.set_capacity(1);
-        assert_eq!(pool.len(), 2);
-        assert_eq!(
-            pool.check_and_insert(&salt(1), 0),
-            Err(ProtocolError::Replay)
-        );
-        assert_eq!(
-            pool.check_and_insert(&salt(3), 0),
-            Err(ProtocolError::ReplayPoolFull)
-        );
+        let mut pool = Clocked::new(1);
+        assert!(pool.pool.is_empty());
+        pool.add(1, 0, 0).unwrap();
+        assert!(!pool.pool.is_empty());
+        assert_eq!(pool.add(2, 0, 0), FULL);
+        pool.pool.set_capacity(2);
+        pool.add(2, 0, 0).unwrap();
+        pool.pool.set_capacity(1);
+        assert_eq!(pool.pool.len(), 2);
+        assert_eq!(pool.add(1, 0, 0), REPLAY);
+        assert_eq!(pool.add(3, 0, 0), FULL);
     }
 
     /// The server's sequence: pre-check, then record; both must agree.

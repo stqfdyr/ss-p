@@ -3,12 +3,13 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Instant,
 };
 
 use ss2022::{replay::SaltPool, udp::HeaderKey};
 use ssp_net::TcpOptions;
 
-use crate::{config::Config, conns::Registry, dns::Resolver, stats::Stats, time::unix_time};
+use crate::{config::Config, conns::Registry, dns::Resolver, stats::Stats};
 
 /// The configuration in force, and what survives its reloads: counters,
 /// replay protection and connection IDs.
@@ -50,7 +51,7 @@ impl Live {
 
 impl State {
     pub(crate) fn new(live: Rc<Live>) -> Self {
-        let salts = SaltPool::new(live.config.limits.salt_pool, unix_time());
+        let salts = SaltPool::new(live.config.limits.salt_pool, Instant::now());
         Self {
             live: RefCell::new(live),
             stats: Stats::default(),

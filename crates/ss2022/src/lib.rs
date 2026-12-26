@@ -1,8 +1,8 @@
 //! Shadowsocks 2022 (SIP022) protocol core.
 //!
 //! Sans-IO: this crate never touches sockets, clocks or the system RNG. Callers
-//! pass the current Unix time and any random bytes (salts, session IDs) in, and
-//! all encryption and decryption happens in place in caller-owned buffers.
+//! pass the current time and any random bytes (salts, session IDs) in, and all
+//! encryption and decryption happens in place in caller-owned buffers.
 //!
 //! Only the required methods `2022-blake3-aes-128-gcm` and
 //! `2022-blake3-aes-256-gcm` are implemented.

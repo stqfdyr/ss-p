@@ -2,6 +2,8 @@
 
 #![expect(clippy::unwrap_used, reason = "a failure here fails the test")]
 
+use std::time::Instant;
+
 use ss2022::{
     Address, MAX_PADDING_LEN, Method, ProtocolError, Psk, Salt, TAG_LEN,
     client::{RequestSealer, open_response_head},
@@ -253,12 +255,13 @@ fn empty_header_is_refused_by_the_encoder() {
 fn salt_pool_rejects_replayed_request() {
     let method = Method::Aes128Gcm;
     let (head, _) = request_head(method, &Address::Domain("a.example", 80), 0, b"x", NOW);
-    let mut pool = SaltPool::new(16, NOW);
+    let now = Instant::now();
+    let mut pool = SaltPool::new(16, now);
     for expected in [Ok(()), Err(ProtocolError::Replay)] {
         let mut copy = head.clone();
         let request =
             RequestHead::open(&psk(method), &mut copy[..request_fixed_len(method)], NOW).unwrap();
-        assert_eq!(pool.check_and_insert(request.salt(), NOW), expected);
+        assert_eq!(pool.check_and_insert(request.salt(), NOW, now), expected);
     }
 }
 
