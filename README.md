@@ -9,7 +9,7 @@ Rust 实现的 Shadowsocks 2022（[SIP022](https://shadowsocks.org/doc/sip022.ht
 
 - 协议：`2022-blake3-aes-128-gcm` 与 `2022-blake3-aes-256-gcm`，支持 TCP 与 UDP；握手失败静默保持后 RST。
 - 出站：直连，Happy Eyeballs，默认拒绝非公网目的地址。
-- DNS：内置解析器与缓存，支持 stale 与负缓存。
+- DNS：内置解析器与缓存，支持 stale 与负缓存；不写 `dns.servers` 时用 `/etc/resolv.conf`（其中 `fe80::1%eth0` 这样按接口名写的服务器，非特权运行时要 Linux 5.7）。
 - 运维：热重载、状态与诊断命令、结构化日志与日志分析、systemd 沙箱单元。
 
 不计划支持：chacha20、SIP023 多用户、UDP over TCP、多路复用、规则分流、代理出站。

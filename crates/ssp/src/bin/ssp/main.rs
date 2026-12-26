@@ -128,7 +128,7 @@ fn check(out: Out, path: &Path) -> Result<(), Failure> {
     struct Checked {
         warnings: Vec<String>,
     }
-    let warnings = Vec::from_iter(config::control_taken(&config::load(path)?));
+    let warnings = config::host_warnings(&config::load(path)?);
     out.emit(&Checked { warnings }, |checked, text| {
         let prefix = logging::warning_prefix();
         for warning in &checked.warnings {

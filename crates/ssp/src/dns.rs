@@ -8,17 +8,20 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
+    os::fd::AsFd,
     rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
 use ssp_dns::{
-    Answer, Cache, Family, Lookup, MAX_QUERY_LEN, ResponseError, encode_query, parse_response,
+    Answer, Cache, Family, Lookup, MAX_QUERY_LEN, Nameserver, ResponseError, encode_query,
+    parse_response, without_edns,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
+    net::{TcpSocket, UdpSocket},
     sync::watch,
     time::{Instant, timeout_at},
 };
@@ -107,14 +110,14 @@ type Shared = Option<Result<Addrs, LookupError>>;
 type Key = (Box<str>, Family);
 
 pub(crate) struct Resolver {
-    servers: Box<[SocketAddr]>,
+    servers: Box<[Nameserver]>,
     timeout: Duration,
     cache: RefCell<Cache>,
     inflight: RefCell<HashMap<Key, watch::Receiver<Shared>>>,
 }
 
 impl Resolver {
-    pub(crate) fn new(config: &DnsConfig, servers: Vec<SocketAddr>) -> Self {
+    pub(crate) fn new(config: &DnsConfig, servers: Vec<Nameserver>) -> Self {
         Self {
             servers: servers.into(),
             timeout: config.timeout.get(),
@@ -123,7 +126,7 @@ impl Resolver {
         }
     }
 
-    pub(crate) fn servers(&self) -> &[SocketAddr] {
+    pub(crate) fn servers(&self) -> &[Nameserver] {
         &self.servers
     }
 
@@ -237,15 +240,17 @@ impl Resolver {
         random::fill(&mut id).map_err(|_| LookupError::Failed)?;
         let id = u16::from_ne_bytes(id);
         let len = encode_query(id, name, family, &mut message).ok_or(LookupError::NotFound)?;
-        let query = Query {
-            message: &message[..len],
+        let mut query = Query {
+            message,
+            len,
+            refused_by: Vec::new(),
             id,
             name,
             family,
         };
         let deadline = Instant::now() + self.timeout;
         let (mut timed_out, mut no_socket) = (false, false);
-        for &server in self
+        for server in self
             .servers
             .iter()
             .cycle()
@@ -276,60 +281,136 @@ impl Resolver {
 }
 
 /// The configured servers, or those of /etc/resolv.conf.
-pub(crate) fn servers(config: &DnsConfig) -> io::Result<Vec<SocketAddr>> {
+pub(crate) fn servers(config: &DnsConfig) -> io::Result<Vec<Nameserver>> {
+    let (servers, warnings) = listed(config);
+    for warning in warnings {
+        warn!("{warning}");
+    }
+    servers
+}
+
+/// What is wrong with the servers of /etc/resolv.conf, if `config` names none
+/// itself: a warning for each that is not asked, and why `ssp run` would fail.
+#[must_use]
+pub fn check_nameservers(config: &DnsConfig) -> (Vec<String>, Option<String>) {
+    let (servers, warnings) = listed(config);
+    (warnings, servers.err().map(|e| e.to_string()))
+}
+
+fn listed(config: &DnsConfig) -> (io::Result<Vec<Nameserver>>, Vec<String>) {
     if !config.servers.is_empty() {
-        return Ok(config.servers.iter().map(|s| s.0).collect());
+        let servers = config.servers.iter().map(|s| s.0.into()).collect();
+        return (Ok(servers), Vec::new());
     }
-    let text = std::fs::read_to_string(RESOLV_CONF)
-        .map_err(|e| io::Error::new(e.kind(), format!("{RESOLV_CONF}: {e}; set dns.servers")))?;
-    let found = ssp_dns::nameservers(&text);
-    for value in found.skipped {
-        warn!(
-            nameserver = value,
-            "{RESOLV_CONF}: skipped: scoped and link-local IPv6 servers are not supported; set dns.servers"
-        );
+    match std::fs::read(RESOLV_CONF) {
+        Ok(text) => listed_in(&String::from_utf8_lossy(&text)),
+        Err(e) => {
+            let e = io::Error::new(e.kind(), format!("{RESOLV_CONF}: {e}; set dns.servers"));
+            (Err(e), Vec::new())
+        }
     }
-    let servers: Vec<SocketAddr> = found
-        .servers
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, 53))
-        .collect();
-    if servers.is_empty() {
-        return Err(io::Error::new(
+}
+
+/// The servers of a resolv.conf, and a warning for each it lists that is not
+/// asked, or cannot be until its interface is there.
+fn listed_in(text: &str) -> (io::Result<Vec<Nameserver>>, Vec<String>) {
+    let found = ssp_dns::nameservers(text);
+    let mut warnings = Vec::new();
+    for (server, why) in found.skipped {
+        warnings.push(format!("{RESOLV_CONF}: {server} skipped: {why}"));
+    }
+    for server in &found.servers {
+        let link_local =
+            matches!(server.addr, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local());
+        if link_local && let Err(e) = udp_socket(server) {
+            warnings.push(format!("{RESOLV_CONF}: {server} is out of reach now: {e}"));
+        }
+    }
+    let servers = if found.servers.is_empty() {
+        Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no usable nameserver in {RESOLV_CONF}; set dns.servers"),
-        ));
+        ))
+    } else {
+        Ok(found.servers)
+    };
+    (servers, warnings)
+}
+
+/// A socket that sends to `server` and receives only from it.
+fn udp_socket(server: &Nameserver) -> io::Result<std::net::UdpSocket> {
+    let local: SocketAddr = if server.addr.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = std::net::UdpSocket::bind(local)?;
+    socket.connect(address(server, &socket)?)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// Where `socket` reaches `server`, tied to its interface if that is named; a
+/// number it cannot be tied to as a name is an index.
+fn address(server: &Nameserver, socket: &impl AsFd) -> io::Result<SocketAddr> {
+    let mut addr = server.addr;
+    if let (Some(name), SocketAddr::V6(v6)) = (&server.interface, &mut addr)
+        && let Err(e) = ssp_net::bind_to_interface(socket, name)
+    {
+        let digits = name.bytes().all(|b| b.is_ascii_digit());
+        let index = name.parse::<NonZeroU32>().ok().filter(|_| digits);
+        v6.set_scope_id(index.ok_or(e)?.get());
     }
-    Ok(servers)
+    Ok(addr)
 }
 
 /// A query as sent, and what its answer must match.
 struct Query<'a> {
-    message: &'a [u8],
+    message: [u8; MAX_QUERY_LEN],
+    /// How much of `message` is the query.
+    len: usize,
+    /// Servers that refused its OPT record: asked without for the rest of the
+    /// lookup.
+    refused_by: Vec<&'a Nameserver>,
     id: u16,
     name: &'a str,
     family: Family,
 }
 
-impl Query<'_> {
-    /// Asks one server: over UDP, then over TCP if the answer was cut short.
-    async fn ask(&self, server: SocketAddr) -> io::Result<Answer> {
-        match self.over_udp(server).await? {
-            Some(answer) => Ok(answer),
-            None => self.over_tcp(server).await,
+impl<'a> Query<'a> {
+    /// Asks one server, again without EDNS if it may not know that.
+    async fn ask(&mut self, server: &'a Nameserver) -> io::Result<Answer> {
+        if !self.refused_by.contains(&server) {
+            let answer = self.send(server, &self.message[..self.len]).await?;
+            if !answer.as_ref().is_err_and(|e| e.refuses_edns()) {
+                return answer.map_err(io::Error::other);
+            }
+            self.refused_by.push(server);
+        }
+        let (message, len) = without_edns(self.message, self.len);
+        let answer = self.send(server, &message[..len]).await?;
+        answer.map_err(io::Error::other)
+    }
+
+    /// Over UDP, then over TCP if the answer was cut short.
+    async fn send(
+        &self,
+        server: &Nameserver,
+        message: &[u8],
+    ) -> io::Result<Result<Answer, ResponseError>> {
+        match self.over_udp(server, message).await? {
+            Err(ResponseError::Truncated) => self.over_tcp(server, message).await,
+            answer => Ok(answer),
         }
     }
 
-    /// `None` when the answer did not fit.
-    async fn over_udp(&self, server: SocketAddr) -> io::Result<Option<Answer>> {
-        let local: SocketAddr = if server.is_ipv4() {
-            (Ipv4Addr::UNSPECIFIED, 0).into()
-        } else {
-            (Ipv6Addr::UNSPECIFIED, 0).into()
-        };
-        let socket = UdpSocket::bind(local).await?;
-        socket.connect(server).await?;
-        socket.send(self.message).await?;
+    async fn over_udp(
+        &self,
+        server: &Nameserver,
+        message: &[u8],
+    ) -> io::Result<Result<Answer, ResponseError>> {
+        let socket = UdpSocket::from_std(udp_socket(server)?)?;
+        socket.send(message).await?;
         // One byte over the limit tells a datagram that was cut short.
         let mut buf = [0u8; MAX_RESPONSE + 1];
         loop {
@@ -337,27 +418,35 @@ impl Query<'_> {
             match self.parse(&buf[..n]) {
                 // Stray or spoofed: keep listening until the attempt times out.
                 Err(ResponseError::Mismatch) => {}
-                _ if n > MAX_RESPONSE => return Ok(None),
-                Ok(answer) => return Ok(Some(answer)),
-                Err(ResponseError::Truncated) => return Ok(None),
-                Err(e) => return Err(io::Error::other(e)),
+                _ if n > MAX_RESPONSE => return Ok(Err(ResponseError::Truncated)),
+                answer => return Ok(answer),
             }
         }
     }
 
-    async fn over_tcp(&self, server: SocketAddr) -> io::Result<Answer> {
-        let mut stream = TcpStream::connect(server).await?;
-        let len = u16::try_from(self.message.len()).map_err(io::Error::other)?;
+    async fn over_tcp(
+        &self,
+        server: &Nameserver,
+        message: &[u8],
+    ) -> io::Result<Result<Answer, ResponseError>> {
+        let socket = if server.addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        let addr = address(server, &socket)?;
+        let mut stream = socket.connect(addr).await?;
+        let len = u16::try_from(message.len()).map_err(io::Error::other)?;
         // One write, so the prefix and the query share a segment; this path
         // already allocates for the answer.
         stream
-            .write_all(&[&len.to_be_bytes()[..], self.message].concat())
+            .write_all(&[&len.to_be_bytes()[..], message].concat())
             .await?;
         let mut len = [0u8; 2];
         stream.read_exact(&mut len).await?;
         let mut body = vec![0u8; usize::from(u16::from_be_bytes(len))];
         stream.read_exact(&mut body).await?;
-        self.parse(&body).map_err(io::Error::other)
+        Ok(self.parse(&body))
     }
 
     fn parse(&self, response: &[u8]) -> Result<Answer, ResponseError> {
@@ -370,9 +459,14 @@ fn now() -> std::time::Instant {
     Instant::now().into_std()
 }
 
-/// Lowercase without a trailing dot; `None` if too long.
+/// Lowercase without a trailing dot, or the brackets some clients leave
+/// around an IPv6 address, as in a URL (RFC 3986 3.2.2); `None` if too long.
 fn normalize<'a>(name: &str, buf: &'a mut [u8; 255]) -> Option<&'a str> {
-    let name = name.strip_suffix('.').unwrap_or(name);
+    let name = name
+        .strip_prefix('[')
+        .and_then(|name| name.strip_suffix(']'))
+        .filter(|name| name.parse::<Ipv6Addr>().is_ok())
+        .unwrap_or_else(|| name.strip_suffix('.').unwrap_or(name));
     let out = buf.get_mut(..name.len())?;
     out.copy_from_slice(name.as_bytes());
     out.make_ascii_lowercase();
@@ -419,8 +513,18 @@ mod tests {
         First(u32),
         /// SERVFAIL.
         Fail,
+        /// FORMERR to a query with an OPT record, with the question or without;
+        /// 192.0.2.7 to one without.
+        NoEdns { question: bool },
+        /// NOTIMP, to any query.
+        Refuse,
+        /// SERVFAIL to a query with an OPT record; 192.0.2.7 to one without.
+        FailsEdns,
         /// NOERROR without records.
         NoData,
+        /// Truncated over UDP; over TCP FORMERR to a query with an OPT record,
+        /// 192.0.2.7 to one without.
+        TcpNoEdns,
         /// Truncated over UDP; 192.0.2.7 over TCP.
         Truncated,
         /// 192.0.2.7 with trailing bytes to this length over UDP.
@@ -429,16 +533,26 @@ mod tests {
         Stray,
     }
 
-    /// The reply to `query` (header, question, OPT) with `flags` and, if
-    /// `a`, one A record for the question name.
+    /// The reply to `query` (header, question, perhaps OPT) with `flags` and,
+    /// if `a`, one A record for the question name.
     fn reply(query: &[u8], flags: u16, a: bool) -> Vec<u8> {
-        let question = &query[12..query.len() - 11];
+        let question = &query[12..query.len() - 11 * usize::from(query[11])];
         let mut out = query[..2].to_vec();
         out.extend_from_slice(&flags.to_be_bytes());
         out.extend_from_slice(&[0, 1, 0, u8::from(a), 0, 0, 0, 0]);
         out.extend_from_slice(question);
         if a {
             out.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+        }
+        out
+    }
+
+    /// FORMERR, with the question or the header alone.
+    fn no_edns(query: &[u8], question: bool) -> Vec<u8> {
+        let mut out = reply(query, 0x8181, false);
+        if !question {
+            out.truncate(12);
+            out[5] = 0;
         }
         out
     }
@@ -466,12 +580,13 @@ mod tests {
                     continue;
                 }
                 let mut out = match mode {
+                    Mode::NoEdns { question } if buf[11] == 1 => no_edns(&buf[..n], question),
+                    Mode::FailsEdns if buf[11] == 1 => reply(&buf[..n], 0x8182, false),
                     Mode::Fail => reply(&buf[..n], 0x8182, false),
+                    Mode::Refuse => reply(&buf[..n], 0x8184, false),
                     Mode::NoData => reply(&buf[..n], 0x8180, false),
-                    Mode::Truncated => reply(&buf[..n], 0x8380, false),
-                    Mode::First(_) | Mode::Padded(_) | Mode::Stray => {
-                        reply(&buf[..n], 0x8180, true)
-                    }
+                    Mode::Truncated | Mode::TcpNoEdns => reply(&buf[..n], 0x8380, false),
+                    _ => reply(&buf[..n], 0x8180, true),
                 };
                 if let Mode::Stray = mode {
                     let mut stray = out.clone();
@@ -493,7 +608,10 @@ mod tests {
                 stream.read_exact(&mut len).await.unwrap();
                 let mut query = vec![0u8; usize::from(u16::from_be_bytes(len))];
                 stream.read_exact(&mut query).await.unwrap();
-                let answer = reply(&query, 0x8180, true);
+                let answer = match mode {
+                    Mode::TcpNoEdns if query[11] == 1 => no_edns(&query, true),
+                    _ => reply(&query, 0x8180, true),
+                };
                 let mut framed = u16::try_from(answer.len()).unwrap().to_be_bytes().to_vec();
                 framed.extend_from_slice(&answer);
                 stream.write_all(&framed).await.unwrap();
@@ -515,7 +633,34 @@ mod tests {
     const HIT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
 
     fn resolver(servers: &[SocketAddr]) -> Rc<Resolver> {
-        Rc::new(Resolver::new(&DnsConfig::default(), servers.to_vec()))
+        let servers = servers.iter().map(|&addr| addr.into()).collect();
+        Rc::new(Resolver::new(&DnsConfig::default(), servers))
+    }
+
+    #[test]
+    fn what_is_wrong_with_resolv_conf_is_said() {
+        let (servers, warnings) =
+            listed_in("nameserver fe80::1\nnameserver fe80::2%no-such\nnameserver 2001:db8::1\n");
+        assert_eq!(
+            format!("{:?}", servers.unwrap()),
+            "[[fe80::2%no-such]:53, [2001:db8::1]:53]"
+        );
+        assert_eq!(
+            warnings,
+            [
+                "/etc/resolv.conf: fe80::1 skipped: a link-local server needs the interface it is on, as in fe80::1%eth0",
+                "/etc/resolv.conf: [fe80::2%no-such]:53 is out of reach now: No such device (os error 19)",
+            ]
+        );
+        let (servers, warnings) = listed_in(" nameserver 192.0.2.1\n");
+        assert_eq!(
+            servers.unwrap_err().to_string(),
+            "no usable nameserver in /etc/resolv.conf; set dns.servers"
+        );
+        assert_eq!(
+            warnings,
+            ["/etc/resolv.conf: 192.0.2.1 skipped: the line is indented"]
+        );
     }
 
     #[test]
@@ -540,6 +685,63 @@ mod tests {
                 assert_eq!(*addrs.unwrap(), [HIT]);
                 assert_eq!((udp.get(), tcp.get()), (1, tcp_queries), "{len}");
             });
+        }
+    }
+
+    /// One that does not know EDNS says so with FORMERR (RFC 6891 section 7),
+    /// often with nothing but the header.
+    #[test]
+    fn a_server_without_edns_is_asked_again_without() {
+        for question in [true, false] {
+            run(async || {
+                let (addr, udp, tcp) = server(Mode::NoEdns { question }).await;
+                let started = Instant::now();
+                let addrs = resolver(&[addr]).lookup("a.test", Family::V4).await;
+                assert_eq!(*addrs.unwrap(), [HIT]);
+                assert_eq!((udp.get(), tcp.get()), (2, 0));
+                assert!(started.elapsed() < Duration::from_secs(1));
+            });
+        }
+    }
+
+    #[test]
+    fn a_server_that_refuses_edns_over_tcp_is_asked_again_without() {
+        run(async || {
+            let (addr, udp, tcp) = server(Mode::TcpNoEdns).await;
+            let addrs = resolver(&[addr]).lookup("a.test", Family::V4).await;
+            assert_eq!(*addrs.unwrap(), [HIT]);
+            assert_eq!((udp.get(), tcp.get()), (2, 2));
+        });
+    }
+
+    /// Not twice in each round: the first refusal holds for the lookup. The
+    /// other server is still asked with EDNS: it would answer otherwise.
+    #[test]
+    fn a_server_that_refuses_either_way_is_asked_four_times() {
+        run(async || {
+            let (addr, udp, _) = server(Mode::Refuse).await;
+            let (other, other_udp, _) = server(Mode::FailsEdns).await;
+            let result = resolver(&[addr, other]).lookup("a.test", Family::V4).await;
+            assert_eq!(result, Err(LookupError::Failed));
+            assert_eq!((udp.get(), other_udp.get()), (4, 3));
+        });
+    }
+
+    #[test]
+    fn an_interface_is_named_or_numbered() {
+        let on = |interface: &str| {
+            let server = Nameserver {
+                addr: "[fe80::1]:53".parse().unwrap(),
+                interface: Some(interface.into()),
+            };
+            let socket = std::net::UdpSocket::bind("[::]:0").unwrap();
+            address(&server, &socket).map(|addr| addr.to_string()).ok()
+        };
+        // Tied by its name, the socket needs no index.
+        assert_eq!(on("lo").as_deref(), Some("[fe80::1]:53"));
+        assert_eq!(on("1").as_deref(), Some("[fe80::1%1]:53"));
+        for name in ["no-such", "0", "+1", "4294967296", ""] {
+            assert_eq!(on(name), None, "{name:?}");
         }
     }
 
@@ -681,14 +883,18 @@ mod tests {
                 ("192.0.2.1.", "192.0.2.1", Family::V4, Family::V6),
                 ("::ffff:192.0.2.1", "192.0.2.1", Family::V4, Family::V6),
                 ("2001:DB8::1", "2001:db8::1", Family::V6, Family::V4),
+                ("[2001:DB8::1]", "2001:db8::1", Family::V6, Family::V4),
+                ("[::ffff:192.0.2.1]", "192.0.2.1", Family::V4, Family::V6),
             ] {
                 let addrs = resolver.lookup(name, family).await.unwrap();
                 assert_eq!(*addrs, [ip.parse::<IpAddr>().unwrap()], "{name}");
                 let none = resolver.lookup(name, other).await;
                 assert_eq!(none, Err(LookupError::NotFound), "{name}");
             }
-            let queried = resolver.lookup("a.test", Family::V4).await;
-            assert_eq!(queried, Err(LookupError::Failed));
+            for name in ["a.test", "[192.0.2.1]", "[2001:db8::1", "2001:db8::1]"] {
+                let queried = resolver.lookup(name, Family::V4).await;
+                assert_eq!(queried, Err(LookupError::Failed), "{name}");
+            }
         });
     }
 }

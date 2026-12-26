@@ -291,8 +291,20 @@ fn validate(path: &Path, old: &str, new: &str, key: &KeyPath) -> Result<Vec<Stri
 
 /// What to say of a valid configuration.
 fn warnings(checked: config::Checked) -> Vec<String> {
-    let taken = control_taken(&checked.config);
-    checked.key_unread.into_iter().chain(taken).collect()
+    checked
+        .key_unread
+        .into_iter()
+        .chain(host_warnings(&checked.config))
+        .collect()
+}
+
+/// What `ssp run` would fail over or do without on this host, though the
+/// configuration is valid.
+pub(crate) fn host_warnings(config: &Config) -> Vec<String> {
+    let (mut warnings, fatal) = ssp::check_nameservers(&config.dns);
+    warnings.extend(fatal);
+    warnings.extend(control_taken(config));
+    warnings
 }
 
 /// Whether `ssp run` would fail over what stands where the control socket

@@ -17,7 +17,9 @@ use ss2022::{
     udp::{HeaderKey, SeparateHeader, SessionKey},
 };
 use ssp::{config::Config, random, time::unix_time};
-use ssp_dns::{Answer, Family, MAX_QUERY_LEN, ResponseError, encode_query, parse_response};
+use ssp_dns::{
+    Answer, Family, MAX_QUERY_LEN, ResponseError, encode_query, parse_response, without_edns,
+};
 
 use crate::{
     cli::ProbeArgs,
@@ -203,12 +205,31 @@ pub(crate) fn probe(psk: &Psk, options: &Options) -> Probed {
         server: options.server,
         target: options.target,
         name: options.name.clone(),
-        tcp: options.tcp.then(|| leg(tcp(psk, options))),
-        udp: options.udp.then(|| leg(udp(psk, options))),
+        tcp: options.tcp.then(|| {
+            leg(asked(options, |edns, deadline| {
+                tcp(psk, options, edns, deadline)
+            }))
+        }),
+        udp: options.udp.then(|| {
+            leg(asked(options, |edns, deadline| {
+                udp(psk, options, edns, deadline)
+            }))
+        }),
     }
 }
 
 type RoundTrip = Result<(Duration, Result<Answer, ResponseError>), String>;
+
+/// Asks with EDNS, and again without if the DNS server refuses that, as the
+/// server does for its own lookups. One deadline bounds both.
+fn asked(options: &Options, ask: impl Fn(bool, Instant) -> RoundTrip) -> RoundTrip {
+    let deadline = Instant::now() + options.timeout;
+    let first = ask(true, deadline)?;
+    if first.1.as_ref().is_err_and(|e| e.refuses_edns()) {
+        return ask(false, deadline).or(Ok(first));
+    }
+    Ok(first)
+}
 
 fn leg(result: RoundTrip) -> Leg {
     let (elapsed, answer) = match result {
@@ -241,13 +262,16 @@ fn leg(result: RoundTrip) -> Leg {
 }
 
 /// A query for `name` with a random ID.
-fn query(name: &str) -> Result<(u16, Vec<u8>), String> {
+fn query(name: &str, edns: bool) -> Result<(u16, Vec<u8>), String> {
     let mut id = [0u8; 2];
     random::fill(&mut id).map_err(|e| e.to_string())?;
     let id = u16::from_be_bytes(id);
     let mut buf = [0u8; MAX_QUERY_LEN];
-    let len = encode_query(id, name, Family::V4, &mut buf)
+    let mut len = encode_query(id, name, Family::V4, &mut buf)
         .ok_or_else(|| format!("{name:?} is not a host name"))?;
+    if !edns {
+        (buf, len) = without_edns(buf, len);
+    }
     Ok((id, buf[..len].to_vec()))
 }
 
@@ -282,11 +306,11 @@ fn timed_out(e: &io::Error) -> bool {
 }
 
 /// DNS over TCP inside one ss stream: the query rides in the request header.
-fn tcp(psk: &Psk, options: &Options) -> RoundTrip {
-    let (id, query) = query(&options.name)?;
+fn tcp(psk: &Psk, options: &Options, edns: bool, deadline: Instant) -> RoundTrip {
+    let (id, query) = query(&options.name, edns)?;
     let start = Instant::now();
-    let deadline = start + options.timeout;
-    let mut stream = TcpStream::connect_timeout(&options.server, options.timeout)
+    let mut stream = left(deadline)
+        .and_then(|left| TcpStream::connect_timeout(&options.server, left))
         .map_err(|e| format!("connect {}: {e}", options.server))?;
     let salt = random::salt(psk.method()).map_err(|e| e.to_string())?;
     let request = tcp_request(psk, salt, options.target, &query)?;
@@ -373,8 +397,8 @@ fn stopped_partway(e: &io::Error, options: &Options) -> String {
 
 /// One ss UDP packet each way. Packets that are not the answer, or not
 /// for this session, are passed over until the time is up.
-fn udp(psk: &Psk, options: &Options) -> RoundTrip {
-    let (id, query) = query(&options.name)?;
+fn udp(psk: &Psk, options: &Options, edns: bool, deadline: Instant) -> RoundTrip {
+    let (id, query) = query(&options.name, edns)?;
     let session = random::number().map_err(|e| e.to_string())?;
     let socket = udp_socket(options.server)
         .map_err(|e| format!("udp socket for {}: {e}", options.server))?;
@@ -392,7 +416,6 @@ fn udp(psk: &Psk, options: &Options) -> RoundTrip {
         unix_time(),
     );
     let start = Instant::now();
-    let deadline = start + options.timeout;
     socket
         .send(&packet)
         .map_err(|e| format!("send to {}: {e}", options.server))?;
@@ -438,6 +461,32 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn a_dns_server_that_refuses_edns_is_asked_without() {
+        let options = Options {
+            server: FALLBACK_TARGET,
+            target: FALLBACK_TARGET,
+            name: "a.test".to_owned(),
+            timeout: Duration::from_secs(5),
+            tcp: true,
+            udp: true,
+        };
+        let refused = || Ok((Duration::ZERO, Err(ResponseError::Rcode(1))));
+        let answered = || Ok((Duration::ZERO, Ok(Answer::Negative { ttl: None })));
+        let asked = |first: &dyn Fn() -> RoundTrip, second: &dyn Fn() -> RoundTrip| {
+            let started = std::cell::Cell::new(None);
+            asked(&options, |edns, deadline| {
+                assert_eq!(*started.get().get_or_insert(deadline), deadline);
+                started.set(Some(deadline));
+                if edns { first() } else { second() }
+            })
+        };
+        assert_eq!(asked(&refused, &answered), answered());
+        // The refusal says more than a retry that fails.
+        assert_eq!(asked(&refused, &|| Err("lost".to_owned())), refused());
+        assert_eq!(asked(&answered, &refused), answered());
+    }
 
     #[test]
     fn a_leg_is_summed_up_by_its_answer_or_its_failure() {

@@ -1,8 +1,9 @@
 //! Query encoding and response parsing for one question (A or AAAA, class
-//! IN, recursion desired, EDNS0 with a 1232-byte UDP payload).
+//! IN, recursion desired, EDNS0 with a 1232-byte UDP payload, or without for
+//! servers that refuse it).
 //!
-//! A response is accepted only if its ID, question and flags match the query;
-//! addresses count only along the CNAME chain from the queried name, so
+//! A response is accepted only if its ID, question and flags match the query,
+//! an error also if it has no question; addresses count only along the CNAME chain from the queried name, so
 //! records for unrelated names in the same message are ignored.
 
 use std::net::IpAddr;
@@ -27,10 +28,17 @@ const TYPE_SOA: u16 = 6;
 const TYPE_AAAA: u16 = 28;
 const TYPE_OPT: u16 = 41;
 const NOERROR: u16 = 0;
+const FORMERR: u16 = 1;
 const NXDOMAIN: u16 = 3;
+const NOTIMP: u16 = 4;
 const MAX_CNAME_HOPS: usize = 16;
 /// Pointers followed in one name: one before each label it has room for.
 const MAX_POINTERS: usize = MAX_WIRE_NAME / 2;
+/// Labels and pointers read in one message for the names compared. An answer
+/// of 4000 addresses, as many as fit, behind eight aliases stays within it when
+/// their name has up to five labels; long names read again for alias after
+/// alias could take tens of milliseconds without it.
+const MAX_NAME_STEPS: usize = 1 << 18;
 const FLAG_TC: u16 = 0x0200;
 
 /// Address family of a query.
@@ -77,6 +85,27 @@ pub enum ResponseError {
     Referral,
     #[error("malformed response")]
     Malformed,
+}
+
+impl ResponseError {
+    /// Whether this is how a server without EDNS answers (RFC 6891 section 7;
+    /// NOTIMP is from RFC 2671 5.3), which may answer the query
+    /// [`without_edns`]. So may one that knows EDNS and says so with an OPT
+    /// record in its FORMERR. RFC 2671 has SERVFAIL too, but that is mostly a
+    /// name whose own servers fail.
+    #[must_use]
+    pub fn refuses_edns(self) -> bool {
+        matches!(self, Self::Rcode(FORMERR | NOTIMP))
+    }
+}
+
+/// `query`, whose first `len` bytes [`encode_query`] wrote, without its OPT
+/// record, and its length then.
+#[must_use]
+pub fn without_edns(mut query: [u8; MAX_QUERY_LEN], len: usize) -> ([u8; MAX_QUERY_LEN], usize) {
+    // No additional records.
+    query[10..HEADER_LEN].fill(0);
+    (query, len - OPT_LEN)
 }
 
 /// Writes a query for `name` into `out` and returns its length. `None` if
@@ -136,21 +165,34 @@ pub fn parse_response(
     }
     let count = |i: usize| u16::from_be_bytes([header[i], header[i + 1]]);
     let (qd, an, ns, ar) = (count(4), count(6), count(8), count(10));
+    // Some servers send an error without the question, as a header alone whose
+    // counts may still be those of the query. NXDOMAIN is one of the errors
+    // then: nothing says which name it is about.
+    let rcode = flags & 0x000F;
+    if rcode != NOERROR && (qd == 0 || msg.len() == HEADER_LEN) {
+        return Err(ResponseError::Rcode(rcode));
+    }
     if qd != 1 {
         return Err(ResponseError::Mismatch);
     }
     let mut r = Reader {
         msg,
         at: HEADER_LEN,
+        name_steps: 0,
     };
     let name = r.question(name, family)?;
     if flags & FLAG_TC != 0 {
         return Err(ResponseError::Truncated);
     }
+    if !matches!(rcode, NOERROR | NXDOMAIN) {
+        // Nothing after the question matters, and what the counts of the query
+        // announce may not be there.
+        return Err(ResponseError::Rcode(rcode));
+    }
     let (addrs, ttl) = r.answers(an, name, family)?;
     let (negative, delegated) = r.authority(ns)?;
     let extended = r.extended_rcode(ar)?;
-    match u16::from(extended) << 4 | flags & 0x000F {
+    match u16::from(extended) << 4 | rcode {
         NOERROR if !addrs.is_empty() => Ok(Answer::Addresses { addrs, ttl }),
         NOERROR if delegated && negative.is_none() => Err(ResponseError::Referral),
         NOERROR | NXDOMAIN => Ok(Answer::Negative { ttl: negative }),
@@ -212,6 +254,8 @@ impl RecordHeader {
 struct Reader<'a> {
     msg: &'a [u8],
     at: usize,
+    /// Labels and pointers [`Reader::name`] has read.
+    name_steps: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -406,16 +450,21 @@ impl<'a> Reader<'a> {
 
     /// Reads a possibly compressed name into `out` for comparison. Every
     /// pointer must point before the one that led to it (RFC 1035 4.1.4
-    /// allows only prior names), and only [`MAX_POINTERS`] are followed, so
-    /// that a message full of them stays cheap. A name over 255 bytes in wire
-    /// form is rejected (RFC 1035 3.1), and so is a label containing a dot:
-    /// in dotted form it would alias another name.
+    /// allows only prior names). At most [`MAX_POINTERS`] are followed in one
+    /// name and [`MAX_NAME_STEPS`] taken in the whole message, so that none
+    /// is slow to read. A name over 255 bytes in wire form is rejected (RFC
+    /// 1035 3.1), and so is a label containing a dot: in dotted form it would
+    /// alias another name.
     fn name(&mut self, out: &mut NameBuf) -> Result<(), ResponseError> {
         out.len = 0;
         let mut pos = self.at;
         let mut limit = self.at;
         let mut pointers = 0;
         loop {
+            self.name_steps += 1;
+            if self.name_steps > MAX_NAME_STEPS {
+                return Err(ResponseError::Malformed);
+            }
             let len = *self.msg.get(pos).ok_or(ResponseError::Malformed)?;
             match len & 0xC0 {
                 0x00 if len == 0 => {
@@ -498,6 +547,74 @@ mod tests {
         out.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
         out.extend_from_slice(rdata);
         out
+    }
+
+    #[test]
+    fn a_query_goes_without_its_opt_record() {
+        let mut query = [0; MAX_QUERY_LEN];
+        let len = encode_query(7, "example.com", Family::V6, &mut query).unwrap();
+        let (plain, plain_len) = without_edns(query, len);
+        assert_eq!(plain_len, len - OPT_LEN);
+        // One question, no additional record; the rest as it was.
+        assert_eq!(plain[4..HEADER_LEN], [0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(plain[..4], query[..4]);
+        assert_eq!(plain[HEADER_LEN..plain_len], query[HEADER_LEN..plain_len]);
+    }
+
+    #[test]
+    fn formerr_and_notimp_refuse_edns() {
+        assert!(ResponseError::Rcode(1).refuses_edns());
+        assert!(ResponseError::Rcode(4).refuses_edns());
+        for other in [
+            ResponseError::Rcode(2),
+            ResponseError::Rcode(5),
+            ResponseError::Malformed,
+            ResponseError::Mismatch,
+        ] {
+            assert!(!other.refuses_edns(), "{other}");
+        }
+    }
+
+    /// The header alone or with the question, its counts cleared or left as in
+    /// the query, which announces an OPT record.
+    #[test]
+    fn an_error_needs_no_more_than_its_header() {
+        for rcode in [1, 2, 4, 5] {
+            let mut msg = response(7, "a.test", Family::V4, 0x8180 | rcode, &[], &[]);
+            let refused = Err(ResponseError::Rcode(rcode));
+            assert_eq!(parse_response(&msg, 7, "a.test", Family::V4), refused);
+            msg[11] = 1;
+            assert_eq!(parse_response(&msg, 7, "a.test", Family::V4), refused);
+            msg[2] |= 0x02;
+            assert_eq!(
+                parse_response(&msg, 7, "a.test", Family::V4),
+                Err(ResponseError::Truncated)
+            );
+            assert_eq!(
+                parse_response(&msg, 7, "b.test", Family::V4),
+                Err(ResponseError::Mismatch)
+            );
+            msg.truncate(HEADER_LEN);
+            assert_eq!(parse_response(&msg, 7, "a.test", Family::V4), refused);
+            msg[5] = 0;
+            assert_eq!(parse_response(&msg, 7, "a.test", Family::V4), refused);
+            assert_eq!(
+                parse_response(&msg, 8, "a.test", Family::V4),
+                Err(ResponseError::Mismatch)
+            );
+        }
+        // Not an error: an answer keeps to its question.
+        let mut msg = response(7, "a.test", Family::V4, 0x8180, &[], &[]);
+        msg.truncate(HEADER_LEN);
+        assert_eq!(
+            parse_response(&msg, 7, "a.test", Family::V4),
+            Err(ResponseError::Malformed)
+        );
+        msg[5] = 0;
+        assert_eq!(
+            parse_response(&msg, 7, "a.test", Family::V4),
+            Err(ResponseError::Mismatch)
+        );
     }
 
     /// Pointer to the question name.
@@ -1024,6 +1141,40 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn the_names_of_a_message_are_read_in_bounded_time() {
+        // `count` addresses of the last of `aliases` names, each owner a
+        // pointer; `label` leads every name.
+        let answer = |label: &[u8], aliases: u8, count: u16| {
+            let mut msg = vec![0, 7, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+            msg.extend_from_slice(&wire("www.example.com"));
+            msg.extend_from_slice(&[0, 1, 0, 1]);
+            // Where the owner of the next record is, after the 0xC0 bits.
+            let pointer = |at: usize| (0xC000 | u16::try_from(at).unwrap()).to_be_bytes();
+            let mut owner = pointer(HEADER_LEN);
+            for i in 0..aliases {
+                let name = [label, &[1, b'a' + i], &wire("cdn.test")[..]].concat();
+                msg.extend_from_slice(&rr(&owner, TYPE_CNAME, 60, &name));
+                owner = pointer(msg.len() - name.len());
+            }
+            for i in 0..count {
+                let ip = u32::from(i).to_be_bytes();
+                msg.extend_from_slice(&rr(&owner, TYPE_A, 60, &ip));
+            }
+            let records = u16::from(aliases) + count;
+            msg[6..8].copy_from_slice(&records.to_be_bytes());
+            assert!(u16::try_from(msg.len()).is_ok());
+            parse_response(&msg, 7, "www.example.com", Family::V4)
+        };
+        let Ok(Answer::Addresses { addrs, .. }) = answer(b"\x04edge", 8, 4000) else {
+            panic!("an answer of 4000 addresses is refused");
+        };
+        assert_eq!(addrs.len(), MAX_ADDRS);
+        // Names of over a hundred labels, all of them read for each alias.
+        let long = b"\x01x".repeat(110);
+        assert_eq!(answer(&long, 16, 3800), Err(ResponseError::Malformed));
     }
 
     #[test]

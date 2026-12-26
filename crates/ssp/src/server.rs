@@ -5,6 +5,7 @@ use std::{
     future::Future, io, net::SocketAddr, path::PathBuf, pin::pin, rc::Rc, sync::Arc, time::Duration,
 };
 
+use ssp_dns::Nameserver;
 use tokio::{
     net::{TcpListener, UdpSocket, UnixListener},
     task::JoinHandle,
@@ -519,7 +520,7 @@ impl Running {
 /// What a reload needs, gathered before anything changes.
 struct Prepared {
     config: Config,
-    servers: Vec<SocketAddr>,
+    servers: Vec<Nameserver>,
     /// Listeners for new addresses.
     tcp: Vec<(SocketAddr, Rc<TcpListener>)>,
     udp: Vec<(SocketAddr, Rc<UdpSocket>)>,
