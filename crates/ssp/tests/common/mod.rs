@@ -13,8 +13,9 @@ pub(crate) use scratch::Scratch;
 /// on to the socket, and so to the port, until it execs.
 pub(crate) fn free_port() -> u16 {
     static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    let mut given = GIVEN.lock().unwrap();
+    // Before the lock: a panic in there would fail every later test too.
     let taken = ports_in_use();
+    let mut given = GIVEN.lock().unwrap();
     for _ in 0..100 {
         // Below those Linux gives outgoing sockets, of which other tests open
         // thousands: one could take the port before the server binds it.
@@ -29,7 +30,8 @@ pub(crate) fn free_port() -> u16 {
     panic!("no port free for both TCP and UDP");
 }
 
-/// The local port of every TCP and UDP socket, whatever its address.
+/// The local port of every TCP and UDP socket, whatever its address, but for a
+/// TCP socket that is bound and neither listens nor connects: Linux lists none.
 fn ports_in_use() -> HashSet<u16> {
     let mut ports = HashSet::new();
     for table in ["tcp", "udp", "tcp6", "udp6"] {
