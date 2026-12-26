@@ -81,6 +81,7 @@ fn url_host(text: &str) -> Result<(String, String), String> {
         .and_then(|t| t.strip_suffix(']'))
         .unwrap_or(text);
     if let Ok(ip) = bare.parse::<std::net::Ipv6Addr>() {
+        check_dialed(ip.into())?;
         return Ok((ip.to_string(), format!("[{ip}]")));
     }
     let name = text.strip_suffix('.').unwrap_or(text);
@@ -94,10 +95,11 @@ fn url_host(text: &str) -> Result<(String, String), String> {
         }
     };
     if name.rsplit('.').next().is_some_and(numeric) {
-        return text
-            .parse::<std::net::Ipv4Addr>()
-            .map(|ip| (ip.to_string(), ip.to_string()))
-            .map_err(|_| format!("--host {text:?} is not a valid IPv4 address"));
+        let ip: std::net::Ipv4Addr = text
+            .parse()
+            .map_err(|_| format!("--host {text:?} is not a valid IPv4 address"))?;
+        check_dialed(ip.into())?;
+        return Ok((ip.to_string(), ip.to_string()));
     }
     let label = |l: &str| {
         (1..=63).contains(&l.len())
@@ -113,6 +115,18 @@ fn url_host(text: &str) -> Result<(String, String), String> {
             "--host {text:?} is neither an IP address nor a DNS name"
         ))
     }
+}
+
+/// Refuses an address no client can connect to.
+fn check_dialed(ip: std::net::IpAddr) -> Result<(), String> {
+    let fault = match ip.to_canonical() {
+        ip if ip.is_unspecified() => Some("stands for every address: give one of them"),
+        std::net::IpAddr::V6(v6) if v6.is_unicast_link_local() => {
+            Some("is link-local: a link cannot carry the interface it needs")
+        }
+        ip => ssp::config::unreachable(&std::net::SocketAddr::new(ip, 0)),
+    };
+    fault.map_or(Ok(()), |fault| Err(format!("--host {ip} {fault}")))
 }
 
 /// RFC 3986: everything but unreserved characters as `%XX`.
@@ -177,6 +191,26 @@ mod tests {
             &"a".repeat(64),
         ] {
             assert!(host(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn addresses_no_client_connects_to_are_refused() {
+        for (bad, fault) in [
+            ("0.0.0.0", "every address"),
+            ("::", "every address"),
+            ("[::ffff:0.0.0.0]", "every address"),
+            ("fe80::1", "link-local"),
+            ("224.0.0.1", "multicast"),
+            ("ff02::1", "multicast"),
+            ("::ffff:224.0.0.1", "multicast"),
+            ("255.255.255.255", "broadcast"),
+        ] {
+            let error = url_host(bad).unwrap_err();
+            assert!(error.contains(fault), "{bad}: {error}");
+        }
+        for good in ["127.0.0.1", "::1", "169.254.1.1", "10.0.0.1", "fd00::1"] {
+            assert!(url_host(good).is_ok(), "{good}");
         }
     }
 }
