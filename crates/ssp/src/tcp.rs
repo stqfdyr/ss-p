@@ -559,7 +559,8 @@ mod tests {
         });
     }
 
-    /// Only for want of a descriptor does anyone make way for an attempt.
+    /// Only for want of a descriptor does anyone make way for an attempt, and is
+    /// there another.
     #[test]
     fn an_attempt_without_a_route_evicts_nobody() {
         run(async || {
@@ -569,8 +570,12 @@ mod tests {
             // connect(2) itself fails: TCP has no way to a broadcast address.
             let nowhere = "255.255.255.255:9".parse().unwrap();
             let limit = Duration::from_secs(5);
-            let attempt = relay::attempt(Rc::clone(&relay), nowhere, limit).await;
-            assert!(attempt.is_err());
+            let attempted = tokio::select! {
+                biased;
+                attempted = relay::attempt(Rc::clone(&relay), nowhere, limit) => attempted,
+                () = std::future::ready(()) => panic!("yields to try again"),
+            };
+            assert!(attempted.is_err());
             assert_eq!(relay.pending.len(), 1);
         });
     }
