@@ -806,6 +806,12 @@ fn log_analysis_reads_the_journal_through_journalctl() {
         assert!(out.status.success(), "{args:?}: {}", stderr(&out));
         json(&out)
     };
+    let without = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["log", "errors"])
+        .env("PATH", dir.join("empty"))
+        .output()
+        .unwrap();
+    assert!(stderr(&without).contains("--file"), "{without:?}");
     let conns = run(&[
         "log",
         "conns",
