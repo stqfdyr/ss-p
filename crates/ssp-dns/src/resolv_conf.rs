@@ -2,7 +2,7 @@
 
 use std::{
     fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
 /// The C library uses the first three name servers listed (resolv.conf(5)).
@@ -36,7 +36,7 @@ pub fn nameservers(text: &str) -> Nameservers<'_> {
             _ if entry.len() < line.len() => out.skipped.push((value, Unusable::Indented)),
             Ok(server) => {
                 slots += 1;
-                if out.servers.iter().all(|s| s.addr != server.addr) {
+                if !out.servers.contains(&server) {
                     out.servers.push(server);
                 }
             }
@@ -57,14 +57,10 @@ fn parse(value: &str) -> Option<Result<Nameserver, Unusable>> {
         ip if ip.is_multicast() || ip == Ipv4Addr::BROADCAST => Err(Unusable::NotOneHost),
         IpAddr::V6(ip) if ip.is_unicast_link_local() => match scope {
             None | Some("") => Err(Unusable::Unscoped),
-            Some(scope) => {
-                let digits = scope.bytes().all(|b| b.is_ascii_digit());
-                let index = scope.parse().ok().filter(|_| digits).unwrap_or(0);
-                Ok(Nameserver {
-                    addr: SocketAddrV6::new(ip, PORT, 0, index).into(),
-                    interface: (index == 0).then(|| scope.into()),
-                })
-            }
+            Some(scope) => Ok(Nameserver {
+                addr: SocketAddr::new(ip.into(), PORT),
+                interface: Some(scope.into()),
+            }),
         },
         // Elsewhere a scope says nothing.
         ip => Ok(SocketAddr::new(ip, PORT).into()),
@@ -84,9 +80,9 @@ pub struct Nameservers<'a> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Nameserver {
     pub addr: SocketAddr,
-    /// The interface a link-local `addr` is on, unless given by its index,
-    /// which `addr` then has. The name is kept: an interface made anew under it
-    /// has another index.
+    /// The interface a link-local `addr` is on, by its name or its index, as
+    /// the file has it. An interface made anew under its name has another
+    /// index, so this is looked up only when the server is asked.
     pub interface: Option<Box<str>>,
 }
 
@@ -150,13 +146,8 @@ mod tests {
             servers(text),
             ["[fe80::1%eth0]:53", "[fe80::1%3]:53", "[2001:db8::3]:53"]
         );
-        // Not the number of an interface, so a name.
-        for scope in ["0", "+3", "4294967296"] {
-            let text = format!("nameserver fe80::1%{scope}\n");
-            let server = &nameservers(&text).servers[0];
-            assert_eq!(server.interface.as_deref(), Some(scope));
-            assert_eq!(server.addr.to_string(), "[fe80::1]:53");
-        }
+        let text = "nameserver fe80::1%eth0\nnameserver fe80::1%eth1\nnameserver fe80::1%eth0\n";
+        assert_eq!(servers(text), ["[fe80::1%eth0]:53", "[fe80::1%eth1]:53"]);
     }
 
     #[test]

@@ -367,15 +367,14 @@ pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
 }
 
 /// Ties `socket` to the interface called `name`, so that it can reach a
-/// link-local address without the index of its interface. Needs Linux 5.7 or
-/// `CAP_NET_RAW`.
+/// link-local address without the index of its interface.
 ///
 /// # Errors
-/// There is no such interface.
+/// There is no such interface, or, before Linux 5.7, no `CAP_NET_RAW`.
 pub fn bind_to_interface(socket: &impl AsFd, name: &str) -> io::Result<()> {
-    // The kernel would cut the name short there, and may find another
-    // interface by the rest.
-    if name.len() >= libc::IF_NAMESIZE || name.contains('\0') {
+    // The kernel would untie the socket for an empty name, and cut one short
+    // that is too long or has a NUL: the rest may name another interface.
+    if name.is_empty() || name.len() >= libc::IF_NAMESIZE || name.contains('\0') {
         return Err(io::Error::from_raw_os_error(libc::ENODEV));
     }
     SockRef::from(socket).bind_device(Some(name.as_bytes()))
@@ -461,7 +460,7 @@ mod tests {
     #[test]
     fn a_socket_is_tied_to_an_interface_by_its_whole_name() {
         let socket = UdpSocket::bind("[::]:0").unwrap();
-        for name in ["no-such", "lo\0x", "0123456789abcdef", "2", "0"] {
+        for name in ["", "no-such", "lo\0x", "0123456789abcdef", "2", "0"] {
             let e = bind_to_interface(&socket, name).unwrap_err();
             assert_eq!(e.raw_os_error(), Some(libc::ENODEV), "{name:?}");
         }

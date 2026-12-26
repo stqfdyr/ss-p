@@ -301,7 +301,8 @@ fn warnings(checked: config::Checked) -> Vec<String> {
 /// What `ssp run` would fail over or do without on this host, though the
 /// configuration is valid.
 pub(crate) fn host_warnings(config: &Config) -> Vec<String> {
-    let mut warnings = ssp::nameserver_warnings(&config.dns);
+    let (mut warnings, fatal) = ssp::check_nameservers(&config.dns);
+    warnings.extend(fatal);
     warnings.extend(control_taken(config));
     warnings
 }

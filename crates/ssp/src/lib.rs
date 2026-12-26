@@ -29,7 +29,7 @@ mod tcp;
 pub mod time;
 mod udp;
 
-pub use dns::nameserver_warnings;
+pub use dns::check_nameservers;
 pub use outbound::is_forbidden;
 pub use reload::{ReloadError, Reloader, Reloads, reloader};
 pub use server::Listeners;
