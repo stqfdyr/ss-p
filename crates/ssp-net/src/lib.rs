@@ -45,7 +45,8 @@ pub struct TcpOptions {
 /// Binds a TCP listener. An IPv6 address accepts IPv6 only; IPv4 needs a
 /// listener of its own.
 ///
-/// `fast_open` is the TCP Fast Open queue length; 0 leaves TFO off. The
+/// `fast_open` is the TCP Fast Open queue length; 0 turns TFO off, also where
+/// `net.ipv4.tcp_fastopen` has it on for every listener. To turn it on the
 /// kernel also needs `net.ipv4.tcp_fastopen` bit 2 for server-side TFO.
 ///
 /// # Errors
@@ -58,10 +59,10 @@ pub fn tcp_listener(addr: SocketAddr, fast_open: u32) -> io::Result<TcpListener>
     }
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
-    if fast_open > 0 {
-        set_fast_open(&socket, fast_open)?;
-    }
     socket.listen(BACKLOG)?;
+    // After `listen`, which gives a socket without a queue one if the sysctl
+    // says so.
+    set_fast_open(&socket, fast_open)?;
     Ok(socket.into())
 }
 
@@ -107,22 +108,44 @@ fn set_fast_open(socket: &impl AsFd, queue: u32) -> io::Result<()> {
     }
 }
 
+/// Receive buffer asked for on UDP sockets; the kernel grants no more than
+/// `net.core.rmem_max`, and doubles it for its own overhead. The default holds
+/// some 90 full datagrams, those of 2 ms at 600 Mbit/s: whenever the one
+/// thread is busy for longer, the rest are lost. The send buffer stays as it
+/// is: what a larger one queues takes its share of the link from TCP.
+const UDP_RECV_BUFFER: usize = 1 << 20;
+
 /// Binds a UDP listener. An IPv6 address receives IPv6 only, as
 /// [`tcp_listener`].
 ///
 /// # Errors
-/// Socket creation or bind failed.
+/// Socket creation, an option or bind failed.
 pub fn udp_listener(addr: SocketAddr) -> io::Result<UdpSocket> {
-    udp_bind(addr, true)
+    udp_bind_buffered(addr, true, UDP_RECV_BUFFER)
 }
 
 /// Binds an outbound UDP socket. An IPv6 address is dual-stack, so it
 /// also sends to IPv4 in IPv4-mapped form.
 ///
 /// # Errors
-/// Socket creation or bind failed.
+/// Socket creation, an option or bind failed.
 pub fn udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
-    udp_bind(addr, false)
+    udp_bind_buffered(addr, false, UDP_RECV_BUFFER)
+}
+
+/// As [`udp_bind`], with a receive buffer of `size` asked for, unless the
+/// socket gets a larger one unasked, `net.core.rmem_default` being raised.
+fn udp_bind_buffered(addr: SocketAddr, only_v6: bool, size: usize) -> io::Result<UdpSocket> {
+    let socket = udp_bind(addr, only_v6)?;
+    let unasked = SockRef::from(&socket).recv_buffer_size()?;
+    SockRef::from(&socket).set_recv_buffer_size(size)?;
+    if SockRef::from(&socket).recv_buffer_size()? >= unasked {
+        return Ok(socket);
+    }
+    // `net.core.rmem_max` keeps this one from asking for it back; a new socket
+    // has it.
+    drop(socket);
+    udp_bind(addr, only_v6)
 }
 
 fn udp_bind(addr: SocketAddr, only_v6: bool) -> io::Result<UdpSocket> {
@@ -165,7 +188,7 @@ pub fn has_route(addr: SocketAddr) -> bool {
         SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     };
     // Bound first: connecting an unbound socket fails for want of a port too.
-    match udp_socket(SocketAddr::new(any, 0)) {
+    match udp_bind(SocketAddr::new(any, 0), false) {
         Ok(socket) => socket.connect(addr).is_ok(),
         Err(e) => e.raw_os_error() != Some(libc::EAFNOSUPPORT),
     }
@@ -626,8 +649,14 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_state_is_readable() {
-        assert!(clock_synchronized().is_ok());
+    fn the_clock_state_is_the_kernels() {
+        // SAFETY: as in `clock_synchronized`.
+        let timex = unsafe {
+            let mut timex: libc::timex = std::mem::zeroed();
+            assert_ne!(libc::adjtimex(&raw mut timex), -1);
+            timex
+        };
+        assert_eq!(clock_synchronized().unwrap(), synchronized(timex.maxerror));
     }
 
     #[test]
@@ -709,19 +738,44 @@ mod tests {
     }
 
     #[test]
-    fn fast_open_is_set_only_when_asked() {
+    fn udp_sockets_get_the_receive_buffer_the_system_allows() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let size = |socket: &UdpSocket| SockRef::from(socket).recv_buffer_size().unwrap();
+        let plain = udp_bind(any, false).unwrap();
+        let default = size(&plain);
+        SockRef::from(&plain)
+            .set_recv_buffer_size(UDP_RECV_BUFFER)
+            .unwrap();
+        let granted = size(&plain).max(default);
+        for socket in [udp_listener(any).unwrap(), udp_socket(any).unwrap()] {
+            assert_eq!(size(&socket), granted);
+        }
+    }
+
+    #[test]
+    fn a_larger_receive_buffer_the_system_gives_is_kept() {
+        let size = |socket: &UdpSocket| SockRef::from(socket).recv_buffer_size().unwrap();
+        // On a fixed port, as a listener. Another test may take it in between.
+        let (socket, default) = (0..10)
+            .find_map(|_| {
+                let plain = udp_bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
+                let (addr, default) = (plain.local_addr().unwrap(), size(&plain));
+                drop(plain);
+                let socket = udp_bind_buffered(addr, false, default / 4).ok()?;
+                Some((socket, default))
+            })
+            .unwrap();
+        assert_eq!(size(&socket), default);
+    }
+
+    /// With `net.ipv4.tcp_fastopen` at 1027, as CI sets it, `listen` gives a
+    /// listener a queue unasked.
+    #[test]
+    fn a_listener_has_the_fast_open_queue_asked_for_and_no_other() {
         let on = tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap();
         assert_eq!(fast_open_queue(&on), 16);
         let off = tcp_listener("127.0.0.1:0".parse().unwrap(), 0).unwrap();
-        // Hosts whose sysctl enables server TFO without the option give
-        // every listener a queue.
-        let without_option = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_fastopen")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .is_some_and(|flags| flags & 0x402 == 0x402);
-        if !without_option {
-            assert_eq!(fast_open_queue(&off), 0);
-        }
+        assert_eq!(fast_open_queue(&off), 0);
         set_fast_open(&off, 8).unwrap();
         assert_eq!(fast_open_queue(&off), 8);
     }

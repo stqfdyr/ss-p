@@ -69,6 +69,8 @@ jobs:
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.154
+      # Fast Open on for every listener: a test checks that 0 turns it off.
+      - run: sudo sysctl -w net.ipv4.tcp_fastopen=1027
       - run: cargo xtask ci test
 
   deny:
