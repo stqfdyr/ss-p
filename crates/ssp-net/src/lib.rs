@@ -691,9 +691,22 @@ mod tests {
         assert!(set_attribute(&file, c"nowhere.a", b"").is_err());
     }
 
-    /// Has a socket receive nothing any more: a filter that keeps no byte of any
-    /// packet.
-    const DEAF: socket2::SockFilter = socket2::SockFilter::new(0x06, 0, 0, 0);
+    /// Has a socket drop packets with fewer than `hops` left (RFC 5082): with 255,
+    /// all of a peer that sends them with the usual 64.
+    fn set_least_hops(socket: &impl AsFd, hops: libc::c_int) {
+        // SAFETY: the fd is borrowed open for the call; the value points to a
+        // c_int on the stack, of the size given, which the kernel only reads.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_fd().as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MINTTL,
+                (&raw const hops).cast(),
+                C_INT_LEN,
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    }
 
     /// Where the system allows Fast Open on both ends, as CI does.
     #[test]
@@ -707,10 +720,10 @@ mod tests {
         let listener = tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap();
         listener.set_nonblocking(false).unwrap();
         let addr = listener.local_addr().unwrap().into();
-        let connect = |filter: &[socket2::SockFilter]| {
+        let connect = |deaf: bool| {
             let client = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-            if !filter.is_empty() {
-                client.attach_filter(filter).unwrap();
+            if deaf {
+                set_least_hops(&client, 255);
                 // Else it would wait for the end of the handshake.
                 client.set_nonblocking(true).unwrap();
             }
@@ -721,11 +734,11 @@ mod tests {
         };
         // The first brings the cookie with which the next carries data at once.
         // Deaf to the answer, that one does not finish its handshake.
-        drop(connect(&[]));
-        let (client, stream) = connect(&[DEAF]);
+        drop(connect(false));
+        let (client, stream) = connect(true);
         assert_eq!(tcp_state(&stream).unwrap(), TCP_SYN_RECV);
         assert_eq!(unacknowledged(&stream).unwrap(), 1);
-        client.detach_filter().unwrap();
+        set_least_hops(&client, 0);
         assert!(eventually(|| unacknowledged(&stream).unwrap() == 0));
         assert_ne!(tcp_state(&stream).unwrap(), TCP_SYN_RECV);
     }
