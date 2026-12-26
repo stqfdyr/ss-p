@@ -1,6 +1,22 @@
-//! The addresses `outbound.block_private` keeps clients from.
+//! What keeps clients from an address: `outbound.block_private`, or the want of
+//! a route.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
+
+use crate::stats::Unreached;
+
+/// Why sending or connecting to `addr` failed with `e`. An error that does not
+/// tell may have come of the want of a route (`EADDRNOTAVAIL`: IPv6 is turned
+/// off, or no local port is left), so that is checked.
+pub(crate) fn unreached(e: &io::Error, addr: SocketAddr) -> Unreached {
+    match e.into() {
+        Unreached::Other if !ssp_net::has_route(addr) => Unreached::NoRoute,
+        why => why,
+    }
+}
 
 /// Whether `block_private` refuses this address: every block the IANA
 /// special-purpose registries (RFC 6890) mark not globally reachable, as of
@@ -87,6 +103,21 @@ mod tests {
     use std::net::Ipv6Addr;
 
     use super::*;
+
+    #[test]
+    fn an_error_that_says_little_has_the_route_checked() {
+        use Unreached::{NoRoute, Other, Refused};
+        let why = |addr: &str| {
+            use io::ErrorKind::{AddrNotAvailable, ConnectionRefused, NetworkUnreachable};
+            [NetworkUnreachable, ConnectionRefused, AddrNotAvailable]
+                .map(|kind| unreached(&kind.into(), addr.parse().unwrap()))
+        };
+        assert_eq!(why("127.0.0.1:9"), [NoRoute, Refused, Other]);
+        // Only a socket set up for broadcasts may send there.
+        assert_eq!(why("255.255.255.255:9"), [NoRoute, Refused, NoRoute]);
+        // Link-local without its interface, or no IPv6 at all.
+        assert_eq!(why("[fe80::1]:9"), [NoRoute, Refused, NoRoute]);
+    }
 
     /// The first and the last address of a block, or the address itself.
     fn ends(block: &str) -> [IpAddr; 2] {

@@ -154,9 +154,10 @@ pub fn configure_tcp(stream: &impl AsFd, options: &TcpOptions) -> io::Result<()>
 
 /// Whether the host has a route to `addr`: connecting a UDP socket looks it
 /// up and sends nothing. True when it cannot tell, no socket or no local port
-/// being left: a socket opened earlier may still send. False for a link-local
-/// address without its interface, which TCP cannot connect to either; an
-/// unconnected socket would send to it through whichever the kernel picks.
+/// being left: a socket opened earlier may still send. False for a family that
+/// the kernel does not have, and for a link-local address without its
+/// interface, which TCP cannot connect to either; an unconnected socket would
+/// send to it through whichever the kernel picks.
 #[must_use]
 pub fn has_route(addr: SocketAddr) -> bool {
     let any: IpAddr = match addr {
@@ -166,7 +167,7 @@ pub fn has_route(addr: SocketAddr) -> bool {
     // Bound first: connecting an unbound socket fails for want of a port too.
     match udp_socket(SocketAddr::new(any, 0)) {
         Ok(socket) => socket.connect(addr).is_ok(),
-        Err(_) => true,
+        Err(e) => e.raw_os_error() != Some(libc::EAFNOSUPPORT),
     }
 }
 
@@ -806,8 +807,11 @@ mod tests {
         assert!(has_route(target.local_addr().unwrap()));
         let nothing = target.recv(&mut [0; 1]).unwrap_err();
         assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);
-        if udp_socket("[::]:0".parse().unwrap()).is_err() {
-            return; // No IPv6 on this host.
+        if let Err(e) = udp_socket("[::]:0".parse().unwrap()) {
+            // No IPv6 on this host.
+            assert_eq!(e.raw_os_error(), Some(libc::EAFNOSUPPORT));
+            assert!(!has_route("[::1]:53".parse().unwrap()));
+            return;
         }
         assert!(has_route("[::ffff:127.0.0.1]:53".parse().unwrap()));
         // Link-local without its interface: refused on every host.

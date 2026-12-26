@@ -6,9 +6,10 @@
 //! alternate families and start every `fallback_delay`, or sooner when one
 //! fails, but at least [`MIN_ATTEMPT_DELAY`] apart; the first connection wins
 //! and the rest are dropped. One that cannot even send a SYN, for want of a
-//! route perhaps, does not count: the next address follows at once. When no
-//! connection is made, the error is that of the last attempt to fail, or, with
-//! no address to attempt, the lookups' more telling one.
+//! route perhaps, does not count: the next address follows at once.
+//!
+//! When no connection is made, the error is that of the last attempt to fail,
+//! unless that only lacked a route, or of the lookups: see [`reason`].
 //!
 //! Once every address in hand has had a first attempt, each one still waiting
 //! gets a second, oldest first, each `fallback_delay` after the attempt
@@ -41,8 +42,9 @@ use tokio::{
 use crate::{
     config::{Config, MIN_ATTEMPT_DELAY},
     dns::{Addrs, LookupError, Resolver},
-    outbound::is_forbidden,
+    outbound::{is_forbidden, unreached},
     proto::CacheState,
+    stats::Unreached,
 };
 
 /// RFC 8305 Resolution Delay: wait this long for the preferred family once
@@ -66,14 +68,14 @@ where
     let block_private = config.outbound.block_private;
     let lookup = |family| async move {
         let in_hand = resolver.cached(name, family) != CacheState::Miss;
-        let found = resolver.lookup(name, family).await;
+        let (addrs, error) = match resolver.lookup(name, family).await {
+            Ok(addrs) => guard(block_private, addrs),
+            Err(e) => (Addrs::default(), Some(e)),
+        };
         // An address in hand all along waits for the preferred family from when
         // that was asked for, if only by another connection.
         let asked = resolver.asked_at(name, preferred).filter(|_| in_hand);
-        (
-            found.and_then(|a| guard(block_private, a)),
-            asked.unwrap_or_else(Instant::now),
-        )
+        (addrs, error, asked.unwrap_or_else(Instant::now))
     };
     race(
         lookup(preferred),
@@ -85,21 +87,18 @@ where
     .await
 }
 
-/// Drops forbidden addresses when the guard is on; an empty result is an error.
-fn guard(block_private: bool, addrs: Addrs) -> Result<Addrs, LookupError> {
+/// Drops forbidden addresses when the guard is on; the error is that there were
+/// any.
+fn guard(block_private: bool, addrs: Addrs) -> (Addrs, Option<LookupError>) {
     if !block_private || !addrs.iter().any(|ip| is_forbidden(*ip)) {
-        return Ok(addrs);
+        return (addrs, None);
     }
-    let kept: Addrs = addrs
+    let kept = addrs
         .iter()
         .copied()
         .filter(|ip| !is_forbidden(*ip))
         .collect();
-    if kept.is_empty() {
-        Err(LookupError::Forbidden)
-    } else {
-        Ok(kept)
-    }
+    (kept, Some(LookupError::Forbidden))
 }
 
 /// Begins an attempt to connect to `addr`, failing if that sends no SYN. What it
@@ -127,8 +126,9 @@ pub(crate) async fn begin(
     }
 }
 
-/// What a lookup came to, and since when the other may keep it waiting.
-type Found = (Result<Addrs, LookupError>, Instant);
+/// What a lookup came to: the addresses, what else there is to say, and since
+/// when the other lookup may keep it waiting.
+type Found = (Addrs, Option<LookupError>, Instant);
 
 /// Runs the attempts [`Schedule`] calls for, generic over lookups and connects.
 async fn race<L1, L2, B, C, S>(
@@ -155,7 +155,7 @@ where
     });
     let mut beginning = JoinSet::new();
     let mut open = JoinSet::new();
-    let mut connect_error = None;
+    let mut failures = Vec::new();
     loop {
         let until = match schedule.next(Instant::now()) {
             Step::Start(attempt) => {
@@ -166,7 +166,7 @@ where
                 continue;
             }
             Step::Wait(until) => until,
-            Step::GiveUp(e) => return Err(connect_error.unwrap_or_else(|| e.into())),
+            Step::GiveUp(lookup) => return Err(reason(failures, lookup)),
         };
         tokio::select! {
             // In this order, so that the preferred family's query goes out
@@ -185,14 +185,14 @@ where
                 }
                 (attempt, Err(e), at) => {
                     schedule.not_sent(attempt, at);
-                    connect_error = Some(e);
+                    failures.push(Failure::before_syn(attempt.addr, e));
                 }
             },
             Some(joined) = open.join_next() => match finished(joined) {
                 (_, Ok(stream)) => return Ok(stream),
                 (attempt, Err(e)) => {
                     schedule.failed(attempt);
-                    connect_error = Some(e);
+                    failures.push(Failure::after_syn(attempt.addr, e));
                 }
             },
             () = sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => {}
@@ -206,6 +206,54 @@ fn finished<T>(joined: Result<T, JoinError>) -> T {
     joined.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
+/// An attempt that failed.
+pub(crate) struct Failure {
+    addr: SocketAddr,
+    /// Whether its SYN went out.
+    sent: bool,
+    error: io::Error,
+}
+
+impl Failure {
+    pub(crate) const fn before_syn(addr: SocketAddr, error: io::Error) -> Self {
+        let sent = false;
+        Self { addr, sent, error }
+    }
+
+    const fn after_syn(addr: SocketAddr, error: io::Error) -> Self {
+        let sent = true;
+        Self { addr, sent, error }
+    }
+}
+
+/// The error to report where the attempts all failed, as `failures` has it in
+/// that order, and the lookups' error is `lookup`. In this order, and of equals
+/// the last: an attempt's failure that is not for want of a route; a router's
+/// word that there is none, which still tells of an address that was found; then,
+/// as for UDP, a lookup that went wrong; that the host has no route, perhaps to
+/// the whole family; that there is no address.
+pub(crate) fn reason(failures: Vec<Failure>, lookup: LookupError) -> io::Error {
+    const HERE: u8 = 0;
+    const BEYOND: u8 = 1;
+    const OTHERWISE: u8 = 2;
+    let ranked = failures.into_iter().map(|Failure { addr, sent, error }| {
+        let rank = match unreached(&error, addr) {
+            Unreached::NoRoute if sent => BEYOND,
+            Unreached::NoRoute => HERE,
+            _ => OTHERWISE,
+        };
+        (rank, error)
+    });
+    match ranked.max_by_key(|&(rank, _)| rank) {
+        // Whichever error the system had for it.
+        Some((HERE, e)) if lookup == LookupError::NotFound => {
+            io::Error::new(io::ErrorKind::NetworkUnreachable, e)
+        }
+        Some((HERE, _)) | None => lookup.into(),
+        Some((_, e)) => e,
+    }
+}
+
 /// Index of a family in [`Schedule`].
 const PREFERRED: usize = 0;
 const OTHER: usize = 1;
@@ -217,7 +265,7 @@ struct Schedule {
     fallback_delay: Duration,
     /// Per family: whether its lookup is still out.
     looking: [bool; 2],
-    /// Per family: why its lookup failed.
+    /// Per family: why its lookup gave no address, or fewer than there are.
     lookup_errors: [Option<LookupError>; 2],
     /// Per family: addresses without an attempt yet.
     queues: [VecDeque<SocketAddr>; 2],
@@ -256,7 +304,7 @@ enum Step {
     /// Nothing before this time, or, without one, before something happens.
     Wait(Option<Instant>),
     /// No address is left and no lookup is out. The error is the lookups',
-    /// for when no attempt was made.
+    /// for when no attempt has a better one.
     GiveUp(LookupError),
 }
 
@@ -280,19 +328,14 @@ impl Schedule {
     }
 
     /// The lookup of `family` ended.
-    fn answered(&mut self, family: usize, (result, at): Found) {
+    fn answered(&mut self, family: usize, (addrs, error, at): Found) {
         self.looking[family] = false;
-        let found = result.is_ok();
-        match result {
-            Ok(addrs) => {
-                let port = self.port;
-                self.queues[family].extend(addrs.iter().map(|&ip| SocketAddr::new(ip, port)));
-            }
-            Err(e) => self.lookup_errors[family] = Some(e),
-        }
+        self.lookup_errors[family] = error;
+        let port = self.port;
+        self.queues[family].extend(addrs.iter().map(|&ip| SocketAddr::new(ip, port)));
         if !self.looking[PREFERRED] {
             self.open_at = Some(at);
-        } else if found {
+        } else if !addrs.is_empty() {
             self.open_at = Some(at + RESOLUTION_DELAY);
         }
     }
@@ -392,7 +435,6 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
-        sync::Arc,
     };
 
     use tokio::time::sleep;
@@ -409,7 +451,11 @@ mod tests {
 
     async fn after(ms: u64, r: Result<Vec<IpAddr>, LookupError>) -> Found {
         sleep(Duration::from_millis(ms)).await;
-        (r.map(Arc::from), Instant::now())
+        let (addrs, error) = match r {
+            Ok(addrs) => (addrs.into(), None),
+            Err(e) => (Addrs::default(), Some(e)),
+        };
+        (addrs, error, Instant::now())
     }
 
     type Answer = (u64, Result<Vec<IpAddr>, LookupError>);
@@ -455,7 +501,7 @@ mod tests {
                         if ok(addr.ip()) {
                             Ok(addr.ip())
                         } else {
-                            Err(io::Error::other("refused"))
+                            Err(io::ErrorKind::ConnectionRefused.into())
                         }
                     })
                 }
@@ -556,7 +602,7 @@ mod tests {
             |_| 1,
             |_| false,
         ));
-        assert_eq!(won.unwrap_err().to_string(), "refused");
+        assert_eq!(won.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
         assert_eq!(order.len(), 2);
     }
 
@@ -579,7 +625,7 @@ mod tests {
         }
         // IPv4 is refused at 60 ms, long before the AAAA lookup ends.
         let refused = kind((200, Err(NotFound)), (0, Ok(vec![v4(1)])));
-        assert_eq!(refused, io::ErrorKind::Other);
+        assert_eq!(refused, io::ErrorKind::ConnectionRefused);
     }
 
     /// The first attempt to each address loses its SYN: it would connect
@@ -700,7 +746,7 @@ mod tests {
             |_, _| 1,
             |_| false,
         ));
-        assert_eq!(won.unwrap_err().to_string(), "refused");
+        assert_eq!(won.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
         assert_eq!(order, [v6(1), v4(1)]);
     }
 
@@ -746,7 +792,7 @@ mod tests {
                     sent.borrow_mut().push(Instant::now());
                     Ok(async move {
                         sleep(Duration::from_millis(reply_ms)).await;
-                        Err::<(), _>(io::Error::other("refused"))
+                        Err::<(), _>(io::ErrorKind::ConnectionRefused.into())
                     })
                 }
             };
@@ -823,6 +869,133 @@ mod tests {
     }
 
     #[test]
+    fn a_family_the_host_lacks_hides_no_other_error() {
+        use LookupError::{NotFound, Timeout};
+        let kind = |v6_addrs: Vec<IpAddr>, v4_answer, v4_ms: fn(IpAddr) -> u64| {
+            let (won, _) = local(run((0, Ok(v6_addrs)), (0, v4_answer), v4_ms, |_| false));
+            won.unwrap_err().kind()
+        };
+        // Only IPv4 has a route. It refuses, before or after the last of IPv6.
+        let refuses: fn(IpAddr) -> u64 = |ip| if ip == v4(1) { 5 } else { 0 };
+        for v6_addrs in [vec![v6(1)], vec![v6(1), v6(2)]] {
+            assert_eq!(
+                kind(v6_addrs, Ok(vec![v4(1)]), refuses),
+                io::ErrorKind::ConnectionRefused
+            );
+        }
+        // Its addresses are not known, or there are none.
+        assert_eq!(
+            kind(vec![v6(1)], Err(Timeout), |_| 0),
+            io::ErrorKind::TimedOut
+        );
+        let none = kind(vec![v6(1)], Err(NotFound), |_| 0);
+        assert_eq!(none, io::ErrorKind::NetworkUnreachable);
+    }
+
+    type Failed = (
+        fn(SocketAddr, io::Error) -> Failure,
+        &'static str,
+        io::ErrorKind,
+    );
+
+    /// What `reason` makes of `failures`, each error naming its address.
+    fn told(failures: &[Failed], lookup: LookupError) -> (Unreached, String) {
+        let failures = failures.iter().map(|&(failure, addr, kind)| {
+            let e = io::Error::new(kind, format!("{kind:?} {addr}"));
+            failure(addr.parse().unwrap(), e)
+        });
+        let e = reason(failures.collect(), lookup);
+        (Unreached::from(&e), e.to_string())
+    }
+
+    #[test]
+    fn the_failure_that_explains_the_most_is_told() {
+        use LookupError::{Forbidden, NotFound, Timeout};
+        use io::ErrorKind::{AddrNotAvailable, ConnectionRefused, HostUnreachable};
+
+        let refused: Failed = (Failure::after_syn, "127.0.0.1:9", ConnectionRefused);
+        let gone: Failed = (Failure::after_syn, "127.0.0.2:9", HostUnreachable);
+        // The same error for want of a port, and from a family turned off.
+        let no_port: Failed = (Failure::before_syn, "127.0.0.1:9", AddrNotAvailable);
+        let off: Failed = (Failure::before_syn, "255.255.255.255:9", AddrNotAvailable);
+
+        for (failures, lookup, why, text) in [
+            (
+                [refused, gone],
+                Forbidden,
+                Unreached::Refused,
+                "ConnectionRefused 127.0.0.1:9",
+            ),
+            (
+                [refused, no_port],
+                NotFound,
+                Unreached::Other,
+                "AddrNotAvailable 127.0.0.1:9",
+            ),
+            (
+                [no_port, off],
+                Timeout,
+                Unreached::Other,
+                "AddrNotAvailable 127.0.0.1:9",
+            ),
+            (
+                [gone, off],
+                Timeout,
+                Unreached::NoRoute,
+                "HostUnreachable 127.0.0.2:9",
+            ),
+            ([off, off], Timeout, Unreached::Dns, "dns timed out"),
+            (
+                [off, off],
+                NotFound,
+                Unreached::NoRoute,
+                "AddrNotAvailable 255.255.255.255:9",
+            ),
+        ] {
+            assert_eq!(told(&failures, lookup), (why, text.to_owned()));
+        }
+        assert_eq!(
+            told(&[off, no_port], Timeout),
+            told(&[no_port, off], Timeout)
+        );
+        assert_eq!(
+            told(&[gone, refused], Timeout),
+            told(&[refused, gone], Timeout)
+        );
+        assert_eq!(told(&[], NotFound).0, Unreached::NoAddress);
+    }
+
+    #[test]
+    fn a_host_that_cannot_be_reached_is_told_before_a_failed_lookup() {
+        let lost = local(race(
+            after(0, Ok(vec![v4(1)])),
+            Some(after(0, Err(LookupError::Timeout))),
+            1,
+            Duration::from_millis(100),
+            |_| async { Ok(async { Err::<(), io::Error>(io::ErrorKind::HostUnreachable.into()) }) },
+        ));
+        assert_eq!(lost.unwrap_err().kind(), io::ErrorKind::HostUnreachable);
+    }
+
+    #[test]
+    fn private_addresses_dropped_are_told_before_a_missing_route() {
+        let now = Instant::now();
+        let mut schedule = Schedule::new(1, Duration::from_millis(100), false);
+        let mixed = ["10.0.0.1", "1.1.1.1"].map(|ip| ip.parse().unwrap());
+        let (addrs, error) = guard(true, mixed.into());
+        schedule.answered(PREFERRED, (addrs, error, now));
+        let Step::Start(attempt) = schedule.next(now) else {
+            panic!("no attempt");
+        };
+        assert_eq!(attempt.addr, "1.1.1.1:1".parse().unwrap());
+        schedule.not_sent(attempt, now);
+        let Step::GiveUp(lookup) = schedule.next(now) else {
+            panic!("more to do");
+        };
+        assert_eq!(lookup, LookupError::Forbidden);
+    }
+
+    #[test]
     fn an_address_that_has_failed_hurries_no_other() {
         // v6(1) is refused after 150 ms, twice: at 150 ms and, its second
         // attempt, at 250 ms. v4(1), found at 240 ms, hangs.
@@ -854,7 +1027,7 @@ mod tests {
                 move |_, before| if before == 0 { first } else { 5000 },
                 |_| false,
             );
-            assert_eq!(won.unwrap_err().to_string(), "refused");
+            assert_eq!(won.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
             (order.len(), took.as_millis())
         };
         // Refused after its second attempt began, and just as it was due.
@@ -868,7 +1041,7 @@ mod tests {
     fn a_failed_second_attempt_leaves_the_first_one_open() {
         let now = Instant::now();
         let mut schedule = Schedule::new(1, Duration::from_millis(100), false);
-        schedule.answered(PREFERRED, (Ok([v6(1)].into()), now));
+        schedule.answered(PREFERRED, ([v6(1)].into(), None, now));
         let mut start = |at| match schedule.next(at) {
             Step::Start(attempt) => {
                 schedule.sent(attempt, at);
@@ -908,11 +1081,19 @@ mod tests {
     fn guard_keeps_public_addresses() {
         let mixed: Addrs = ["10.0.0.1".parse().unwrap(), "1.1.1.1".parse().unwrap()].into();
         assert_eq!(
-            &*guard(true, mixed.clone()).unwrap(),
-            &["1.1.1.1".parse::<IpAddr>().unwrap()]
+            guard(true, mixed.clone()),
+            (
+                ["1.1.1.1".parse().unwrap()].into(),
+                Some(LookupError::Forbidden)
+            )
         );
-        assert_eq!(guard(false, mixed.clone()).unwrap().len(), 2);
+        assert_eq!(guard(false, mixed.clone()), (mixed, None));
+        let public: Addrs = ["1.1.1.1".parse().unwrap()].into();
+        assert_eq!(guard(true, public.clone()), (public, None));
         let private: Addrs = ["10.0.0.1".parse().unwrap()].into();
-        assert_eq!(guard(true, private).unwrap_err(), LookupError::Forbidden);
+        assert_eq!(
+            guard(true, private),
+            (Addrs::default(), Some(LookupError::Forbidden))
+        );
     }
 }

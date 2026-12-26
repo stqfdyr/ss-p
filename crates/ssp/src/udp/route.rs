@@ -243,6 +243,7 @@ impl Passed {
         self.lookup = Some(self.lookup.map_or(e, |first| first.more_telling(e)));
     }
 
+    /// In the same order as for TCP (`dial::reason`).
     pub(super) const fn why(&self) -> Unreachable {
         match self.lookup {
             _ if self.forbidden => Unreachable::Lookup(LookupError::Forbidden),
@@ -301,7 +302,8 @@ impl Memo {
         };
         match sent {
             Err(e) if e.kind() != io::ErrorKind::WouldBlock => {
-                lost_route(&e, route.addr) && *self.until.get_or_insert(now + RETRY_AFTER) <= now
+                outbound::unreached(&e, route.addr) == Unreached::NoRoute
+                    && *self.until.get_or_insert(now + RETRY_AFTER) <= now
             }
             _ => {
                 self.until = None;
@@ -309,15 +311,6 @@ impl Memo {
                 false
             }
         }
-    }
-}
-
-/// Whether sending to `addr` failed for want of a route. Some errors say so;
-/// others may come of it too (IPv6 turned off, a `prohibit` route).
-fn lost_route(e: &io::Error, addr: SocketAddr) -> bool {
-    match Unreached::from(e) {
-        Unreached::NoRoute => true,
-        _ => !ssp_net::has_route(addr),
     }
 }
 
@@ -874,20 +867,6 @@ mod tests {
         let mut ip = outcome(Target::Ip("192.0.2.1:53".parse().unwrap()));
         assert!(!ip.is_given_up(lost(), now));
         assert!(!ip.is_given_up(lost(), later));
-    }
-
-    #[test]
-    fn an_error_that_says_little_has_the_route_checked() {
-        let lost = |addr: &str| {
-            use io::ErrorKind::{AddrNotAvailable, NetworkUnreachable};
-            [NetworkUnreachable, AddrNotAvailable]
-                .map(|kind| lost_route(&kind.into(), addr.parse().unwrap()))
-        };
-        assert_eq!(lost("127.0.0.1:9"), [true, false]);
-        // Without IPv6 there is no asking about its routes.
-        if host_is_dual_stack() {
-            assert_eq!(lost("[fe80::1]:9"), [true, true]);
-        }
     }
 
     #[test]

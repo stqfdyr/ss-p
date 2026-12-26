@@ -118,8 +118,8 @@ reasons! {
     Refused => "refused",
     /// The network or the host is unreachable from here.
     NoRoute => "no_route",
-    /// Includes errors with several causes: `EADDRNOTAVAIL` is IPv6 switched
-    /// off or no local port left, `EACCES` a prohibited route or a firewall.
+    /// No local port or descriptor left, a firewall, or a connection reset
+    /// before it was made, among others.
     Other => "other",
 }
 
