@@ -125,6 +125,11 @@ jobs:
           path: target/x86_64-unknown-linux-musl/${{ env.PROFILE }}/ssp
           retention-days: 14
           if-no-files-found: error
+      # How much of the stack holds copies of a key depends on the optimizer.
+      # After the upload: building tests builds the binary again, with the
+      # features they need.
+      - name: Look for keys left in memory
+        run: cargo test --profile "$PROFILE" --locked --target x86_64-unknown-linux-musl -p ssp --test cli in_memory
 
   # Against the binary the build above made, which a release publishes.
   interop:

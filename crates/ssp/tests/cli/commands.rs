@@ -148,6 +148,11 @@ fn errors_name_their_kind() {
         let err = stderr(&out);
         assert!(err.contains(missing) && err.contains("SSP_CONFIG"), "{err}");
     }
+    let report = stdout(&ssp(&["doctor", "--no-probe", "-c", missing]));
+    assert!(
+        report.contains(missing) && report.contains("SSP_CONFIG"),
+        "{report}"
+    );
     // An empty SSP_CONFIG is unset; an empty -c is a usage error.
     for args in [&["check"][..], &["status"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_ssp"))

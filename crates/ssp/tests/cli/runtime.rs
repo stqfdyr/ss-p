@@ -4,6 +4,7 @@ use std::{
     fs,
     io::{ErrorKind, Read as _, Write as _},
     net::{TcpListener, TcpStream, UdpSocket},
+    os::unix::fs::FileExt as _,
     path::Path,
     process::Command,
     sync::{
@@ -13,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::Engine as _;
 use ss2022::{
     Address, Method, Psk, Salt,
     client::{RequestSealer, seal_client_packet},
@@ -535,11 +537,10 @@ impl Peers {
 
 /// A connection through the server at `port` to `target`, both ends of it.
 /// `id` makes its salt.
-fn open_connection(port: u16, id: u8, target: &TcpListener) -> [TcpStream; 2] {
-    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
+fn open_connection(port: u16, psk: &Psk, id: u8, target: &TcpListener) -> [TcpStream; 2] {
     let addr = Address::Ip(target.local_addr().unwrap());
     let mut request = Vec::new();
-    RequestSealer::new(&psk, Salt::new(&[id; 16]))
+    RequestSealer::new(psk, Salt::new(&[id; 32][..psk.method().salt_len()]))
         .seal_head(&addr, 0, b"x", now(), &mut request)
         .unwrap();
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -593,6 +594,7 @@ fn unauthenticated_connections_make_way_when_descriptors_run_out() {
     let path = file.to_str().unwrap();
     let dns = dns_responder().to_string();
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
     // Over TCP and UDP: descriptors are left for the destinations of both.
     // A reload finds fewer when it adds addresses or the limit is lower now.
     for (limit, users, protocol, reload) in [
@@ -607,7 +609,7 @@ fn unauthenticated_connections_make_way_when_descriptors_run_out() {
         let mut server = Server::start_with_open_files(&file, &log, limit, limit);
         server.wait_until("the control socket", || dir.join("control.sock").exists());
         let users: Vec<_> = (0..users)
-            .map(|id| open_connection(port, id, &target))
+            .map(|id| open_connection(port, &psk, id, &target))
             .collect();
         if let Some((added, limit)) = reload {
             limit_open_files(&server, limit, limit);
@@ -978,6 +980,181 @@ fn a_reload_says_when_open_files_fall_short_of_what_it_changed() {
         assert_eq!(text.matches("limit=256 needed=").count(), 1, "{text}");
     }
     server.terminate();
+}
+
+/// How often `needle` is in the memory process `pid` can write to.
+fn copies_in_memory(pid: u32, needle: &[u8]) -> usize {
+    // A mapping gone since it was listed cannot be read, nor what was in it that
+    // is still there: then all over.
+    let counted = (0..100).find_map(|_| count_in_memory(pid, needle).ok());
+    counted.expect("mappings that stay for as long as it takes to read them")
+}
+
+fn count_in_memory(pid: u32, needle: &[u8]) -> std::io::Result<usize> {
+    let memory = fs::File::open(format!("/proc/{pid}/mem"))?;
+    let mut found = 0;
+    for map in read(Path::new(&format!("/proc/{pid}/maps"))).lines() {
+        let mut fields = map.split_whitespace();
+        let (range, permissions) = (fields.next().unwrap(), fields.next().unwrap());
+        if !permissions.starts_with("rw") {
+            continue;
+        }
+        let (start, end) = range.split_once('-').unwrap();
+        let [start, end] = [start, end].map(|at| u64::from_str_radix(at, 16).unwrap());
+        let mut bytes = vec![0; usize::try_from(end - start).unwrap()];
+        memory.read_exact_at(&mut bytes, start)?;
+        found += bytes.windows(needle.len()).filter(|w| *w == needle).count();
+    }
+    Ok(found)
+}
+
+/// A PSK is changed because the old one may be known: what is left of it in
+/// memory would open the traffic recorded before.
+#[test]
+fn a_replaced_psk_does_not_stay_in_memory() {
+    let psks = [
+        *b"\xf1\xe2\xd3\xc4\xb5\xa6\x97\x88yjK<-\x1e\x0f\x0aU\xf3\x8d@\x99\x0c\xe1n5\xb7{\xd2(\x86O\x1a",
+        *b"\x0b\xad\xca\xfe\x124Vx\x90\xab\xcd\xefU\xaaw\xee\x81\x1d\xf4c/\xda2\x9eP\xc6\x17k\xe8:\x95\x04",
+    ];
+    let dns = dns_responder().to_string();
+    for method in Method::ALL {
+        let psks = psks.each_ref().map(|psk| &psk[..method.key_len()]);
+        let texts = psks.map(|psk| base64::engine::general_purpose::STANDARD.encode(psk));
+        let dir = scratch(&format!("replaced-psk-{}", method.key_len()));
+        let file = dir.join("config.toml");
+        let path = file.to_str().unwrap();
+        let port = free_port();
+        let with = |psk: &str| {
+            let text = config(port, "warn", "").replace(PSK, psk);
+            text.replace(Method::Aes128Gcm.name(), method.name())
+        };
+        fs::write(&file, with(&texts[0])).unwrap();
+        let (log, _) = log_file(&dir);
+        let mut server = Server::start(&file, &log, None);
+        server.wait_until("the control socket", || dir.join("control.sock").exists());
+        let probe = || {
+            let out = ssp(&["probe", "-c", path, "--target", &dns]);
+            assert!(out.status.success(), "{}", stdout(&out));
+        };
+        let show = || {
+            let out = ssp(&["config", "show", "--live", "-c", path]);
+            assert!(out.status.success(), "{}", stderr(&out));
+        };
+        probe();
+        show();
+        let held = |at: usize| {
+            let raw = copies_in_memory(server.id(), psks[at]);
+            (raw, copies_in_memory(server.id(), texts[at].as_bytes()))
+        };
+        // The configuration in force holds both forms.
+        let (raw, text) = held(0);
+        assert!(raw > 0 && text > 0, "{raw} {text}");
+        fs::write(&file, with(&texts[1])).unwrap();
+        assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+        // At once: what runs next may use the stack where copies were left.
+        assert_eq!(held(0), (0, 0), "{method}");
+        probe();
+        show();
+        assert_eq!(held(0), (0, 0), "{method}");
+        server.terminate();
+    }
+}
+
+/// Nor does what a reload refused while it held the PSK, somewhere in it.
+#[test]
+fn a_refused_configuration_leaves_no_psk_in_memory() {
+    let mistakes: [fn(String) -> Vec<u8>; 10] = [
+        |text| (text + "[tcp]\nidle_timeout =\n").into(),
+        |text| (text + "[tcp]\nnone = 1\n").into(),
+        |text| (text.replace("=\"", "\"") + "[tcp]\nnone = 1\n").into(),
+        |text| (text.replace("=\"", "%3D\"") + "[tcp]\nnone = 1\n").into(),
+        |text| {
+            let (before, key) = text.split_once("psk = \"").unwrap();
+            let (key, after) = key.split_once('"').unwrap();
+            let key: Vec<_> = key.bytes().map(|b| format!("\\x{b:02x}")).collect();
+            let key = key.concat();
+            format!("{before}psk = \"{key}\"{after}").into()
+        },
+        |text| [text.as_bytes(), b"# \xff\n"].concat(),
+        |text| text.replace("psk = ", "psk_file = ").into(),
+        |text| {
+            let text = text.replace("=\"", "%3D\"");
+            text.replace("psk = ", "psk_file = ").into()
+        },
+        |text| {
+            let text = text.replace("==\"", "\"").replace("=\"", "\"");
+            text.replace("psk = ", "psk_file = ").into()
+        },
+        |text| {
+            let text = text.replace("method = ", "is = ");
+            let text = text.replace("psk = ", "method = ");
+            text.replace("is = ", "psk = ").into()
+        },
+    ];
+    for method in Method::ALL {
+        let dir = scratch(&format!("refused-psk-{}", method.key_len()));
+        let file = dir.join("config.toml");
+        let path = file.to_str().unwrap();
+        let port = free_port();
+        let psks = [11, 22, 33, 44, 55, 66, 77, 88, 99, 111, 122].map(|n| {
+            let bytes = (1..=32_u8).map(|at| at.wrapping_mul(101) ^ n);
+            let psk: Vec<_> = bytes.take(method.key_len()).collect();
+            base64::engine::general_purpose::STANDARD.encode(psk)
+        });
+        let with = |psk: &str| {
+            let text = config(port, "warn", "").replace(PSK, psk);
+            text.replace(Method::Aes128Gcm.name(), method.name())
+        };
+        fs::write(&file, with(&psks[0])).unwrap();
+        let (log, _) = log_file(&dir);
+        let mut server = Server::start(&file, &log, None);
+        server.wait_until("the control socket", || dir.join("control.sock").exists());
+        for (at, mistake) in mistakes.iter().enumerate() {
+            fs::write(&file, mistake(with(&psks[at]))).unwrap();
+            let refused = ssp(&["reload", "-c", path]);
+            assert!(!refused.status.success(), "{at}");
+            let old = psks[at].trim_end_matches('=').as_bytes();
+            // The configuration in force holds one.
+            assert_eq!(copies_in_memory(server.id(), old), 1, "{method}: {at}");
+            fs::write(&file, with(&psks[at + 1])).unwrap();
+            assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+            assert_eq!(copies_in_memory(server.id(), old), 0, "{method}: {at}");
+        }
+        server.terminate();
+    }
+}
+
+/// Its subkeys would open what was recorded of a connection long closed.
+#[test]
+fn a_closed_connection_leaves_no_subkey_in_memory() {
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    for method in Method::ALL {
+        let dir = scratch(&format!("closed-subkeys-{}", method.key_len()));
+        let file = dir.join("config.toml");
+        let port = free_port();
+        let psk = Psk::new(method, &[0x5a; 32][..method.key_len()]).unwrap();
+        let text = base64::engine::general_purpose::STANDARD.encode(psk.as_bytes());
+        let text = config(port, "warn", "").replace(PSK, &text);
+        let text = text.replace(Method::Aes128Gcm.name(), method.name());
+        fs::write(&file, text).unwrap();
+        let (log, _) = log_file(&dir);
+        let mut server = Server::start(&file, &log, None);
+        server.wait_until("the control socket", || dir.join("control.sock").exists());
+        let [mut stream, mut upstream] = open_connection(port, &psk, 7, &target);
+        upstream.write_all(b"x").unwrap();
+        let mut salts = [vec![7; method.salt_len()], vec![0; method.salt_len()]];
+        stream.read_exact(&mut salts[1]).unwrap();
+        let subkeys = salts.map(|salt| {
+            let material = [psk.as_bytes(), &salt].concat();
+            blake3::derive_key("shadowsocks 2022 session subkey", &material)
+        });
+        let pid = server.id();
+        let held = || subkeys.map(|key| copies_in_memory(pid, &key[..method.key_len()]));
+        assert!(held().iter().all(|copies| *copies > 0), "{:?}", held());
+        drop((stream, upstream));
+        server.wait_until("the subkeys to go", || held() == [0, 0]);
+        server.terminate();
+    }
 }
 
 #[test]

@@ -12,6 +12,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::{
     config::{LogLevel, Span, TomlError, from_toml},
@@ -175,7 +176,7 @@ fn masked_value(value: toml::Value, default: Option<&toml::Value>, path: &str) -
             masked(inner, default.and_then(toml::Value::as_table), path).into()
         }
         value if path != "psk" && fits(&value, default, path) => masked_within(value),
-        toml::Value::String(text) => mask::psk(&text).into(),
+        toml::Value::String(text) => mask::psk(&Zeroizing::new(text)).into(),
         other => mask::psk(&other.to_string()).into(),
     }
 }

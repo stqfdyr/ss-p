@@ -3,18 +3,24 @@
 mod span;
 
 use std::{
-    borrow::Cow,
+    ffi::OsStr,
     fmt,
     io::{self, Read as _},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     ops::{Range, RangeInclusive},
+    os::unix::ffi::{OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use ss2022::{Method, Psk, PskError};
+use ss2022::{Method, Psk, PskError, leaving_no_copies};
 use ssp_dns::{CacheConfig, Family};
+use toml::{
+    Spanned,
+    de::{DeTable, DeValue},
+};
+use zeroize::Zeroizing;
 
 use crate::mask;
 
@@ -68,7 +74,43 @@ fn without_key(message: &str) -> String {
 }
 
 pub(crate) fn from_toml<T: de::DeserializeOwned>(text: &str) -> Result<T, TomlError> {
-    toml::from_str(text).map_err(|e| TomlError::new(text, e.span(), e.message()))
+    fn read<T: de::DeserializeOwned>(text: &str) -> Result<T, TomlError> {
+        toml::from_str(text).map_err(|e| TomlError::new(text, e.span(), e.message()))
+    }
+    // An error holds a copy of the text that nothing wipes. What is wrong with
+    // the text is wrong with it blanked too, and is found there.
+    let blanked = mask::blanked(text);
+    read::<T>(&blanked)?;
+    // Resolving escapes leaves parts of the string behind, and no key needs any.
+    if let Ok(table) = DeTable::parse(&blanked) {
+        let is_escaped_key = |at: &Range<usize>| {
+            let (given, blank) = (&text[at.clone()], &blanked[at.clone()]);
+            given.starts_with('"') && given.contains('\\') && given != blank
+        };
+        if let Some(at) = strings(table.get_ref()).into_iter().find(is_escaped_key) {
+            let why = "this may be a PSK; write it without backslashes";
+            return Err(TomlError::new(text, Some(at), why));
+        }
+    }
+    read(text)
+}
+
+/// Where the names and the strings in `table` are.
+fn strings(table: &DeTable<'_>) -> Vec<Range<usize>> {
+    fn add(value: &Spanned<DeValue<'_>>, found: &mut Vec<Range<usize>>) {
+        match value.get_ref() {
+            DeValue::String(_) => found.push(value.span()),
+            DeValue::Array(values) => values.iter().for_each(|value| add(value, found)),
+            DeValue::Table(table) => found.extend(strings(table)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for (name, value) in table {
+        found.push(name.span());
+        add(value, &mut found);
+    }
+    found
 }
 
 fn invalid(message: impl Into<String>) -> ConfigError {
@@ -540,9 +582,10 @@ impl fmt::Display for LogLevel {
 struct RawConfig {
     #[serde(deserialize_with = "socket_addresses")]
     listen: Vec<SocketAddr>,
-    method: String,
-    psk: Option<String>,
-    psk_file: Option<String>,
+    // A PSK may be at any of these, if by mistake.
+    method: Zeroizing<String>,
+    psk: Option<Zeroizing<String>>,
+    psk_file: Option<Zeroizing<String>>,
     #[serde(default)]
     tcp: TcpConfig,
     #[serde(default)]
@@ -562,7 +605,8 @@ struct RawConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawControl {
-    socket: Option<String>,
+    /// Wiped as it may be a PSK, put here by mistake.
+    socket: Option<Zeroizing<String>>,
 }
 
 /// Longest path of a Unix socket on Linux: `sun_path` less its final NUL.
@@ -599,7 +643,7 @@ impl RawControl {
     /// by that name, and messages would repeat it. `./` tells a relative path
     /// from those.
     fn not_a_key(&self) -> Result<(), ConfigError> {
-        if self.socket.as_deref().is_some_and(mask::may_hold_key) {
+        if self.socket.as_ref().is_some_and(|s| mask::may_hold_key(s)) {
             return Err(invalid(
                 "control.socket takes a path, and this may be a PSK; write a relative path with ./ in front",
             ));
@@ -644,8 +688,8 @@ pub(crate) fn defaults() -> Result<toml::Table, toml::ser::Error> {
 }
 
 /// Configuration text. `Debug` gives only its length: an inline PSK is
-/// part of it.
-pub struct Text(Box<str>);
+/// part of it. Wiped on drop for the same reason.
+pub struct Text(Zeroizing<String>);
 
 impl Text {
     #[must_use]
@@ -666,8 +710,7 @@ impl Config {
     /// # Errors
     /// The file or the PSK file cannot be read, or the content is invalid.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = read(path)?;
-        let mut config = Self::parse(&text, base_of(path))?;
+        let mut config = Self::parse(&read(path)?, base_of(path))?;
         config.source = Some(path.to_owned());
         Ok(config)
     }
@@ -681,7 +724,7 @@ impl Config {
         raw.control.not_a_key()?;
         raw.control
             .socket
-            .map(|s| base_of(path).join(s))
+            .map(|s| base_of(path).join(&*s))
             .ok_or_else(|| invalid("control.socket is not set"))
     }
 
@@ -736,6 +779,10 @@ impl Checked {
 
 impl RawConfig {
     fn parse(text: &str) -> Result<Self, ConfigError> {
+        // Or what is written could not be read again.
+        if text.len() > MAX_CONFIG_FILE {
+            return Err(invalid(format!("longer than {MAX_CONFIG_FILE} bytes")));
+        }
         let raw: Self = from_toml(text)?;
         check_listen(&raw.listen)?;
         Ok(raw)
@@ -753,11 +800,20 @@ impl RawConfig {
     /// The key, from the text or from the file it names.
     fn psk(&self, base: &Path) -> Result<Psk, ConfigError> {
         let method = self.method()?;
+        let read;
         let encoded = match (&self.psk, &self.psk_file) {
-            (Some(psk), None) => Cow::from(psk),
+            (Some(psk), None) => psk,
             (None, Some(file)) => {
-                let path = base.join(file);
-                let read = read_psk_file(&path).map_err(|source| match source.kind() {
+                if mask::is_key(file) {
+                    return Err(invalid(
+                        "psk_file takes a path, and this is a PSK; if it is a path, write it with ./ in front",
+                    ));
+                }
+                // It may still hold a PSK, cut short or encoded.
+                let path = Zeroizing::new(base.join(&**file).into_os_string().into_vec());
+                let path = Path::new(OsStr::from_bytes(&path));
+                let found = leaving_no_copies(|| read_psk_file(path));
+                read = found.map_err(|source| match source.kind() {
                     // A PSK is no file's name.
                     io::ErrorKind::NotFound
                     | io::ErrorKind::NotADirectory
@@ -771,7 +827,7 @@ impl RawConfig {
                         source,
                     },
                 })?;
-                Cow::from(read)
+                &read
             }
             _ => return Err(invalid("set exactly one of psk and psk_file")),
         };
@@ -794,16 +850,16 @@ impl RawConfig {
         Ok(Config {
             listen: self.listen,
             psk,
-            psk_file: self.psk_file.map(|file| base.join(file)),
+            psk_file: self.psk_file.map(|file| base.join(&*file)),
             tcp: self.tcp,
             udp: self.udp,
             limits: self.limits,
             log: self.log,
             dns: self.dns,
             outbound: self.outbound,
-            control: self.control.socket.map(|s| base.join(s)),
+            control: self.control.socket.map(|s| base.join(&*s)),
             source: None,
-            text: Text(text.into()),
+            text: Text(text.to_owned().into()),
         })
     }
 }
@@ -892,36 +948,48 @@ const MAX_PSK_FILE: usize = 4096;
 /// # Errors
 /// The file cannot be read, is not a regular file, is longer than 4 KiB, or
 /// is not valid UTF-8.
-pub fn read_psk_file(path: &Path) -> io::Result<String> {
+pub fn read_psk_file(path: &Path) -> io::Result<Zeroizing<String>> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_PSK_FILE as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_PSK_FILE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("longer than {MAX_PSK_FILE} bytes"),
-        ));
-    }
-    // The whole error would hold the bytes.
-    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))
+    read_text(path, MAX_PSK_FILE)
 }
 
-/// Reads the text of a configuration file.
+/// Longest configuration file, far more than one has.
+const MAX_CONFIG_FILE: usize = 256 * 1024;
+
+/// Reads the text of a configuration file, which may hold a PSK.
 ///
 /// # Errors
-/// The file cannot be read, or is not valid UTF-8.
-pub fn read(path: &Path) -> Result<String, ConfigError> {
-    std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+/// The file cannot be read, is longer than 256 KiB, or is not valid UTF-8.
+pub fn read(path: &Path) -> Result<Zeroizing<String>, ConfigError> {
+    read_text(path, MAX_CONFIG_FILE).map_err(|source| ConfigError::Read {
         path: path.display().to_string(),
         source,
     })
+}
+
+/// The text at `path`, at most `max` bytes, leaving no copy of it behind.
+fn read_text(path: &Path, max: usize) -> io::Result<Zeroizing<String>> {
+    // Large enough from the start: growing it would leave parts behind.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(max + 1));
+    std::fs::File::open(path)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("longer than {max} bytes"),
+        ));
+    }
+    // Not `String::from_utf8`: its error would hold the bytes.
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => Ok(Zeroizing::new(text.to_owned())),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+    }
 }
 
 #[cfg(test)]
@@ -1011,7 +1079,7 @@ mod tests {
             ),
             (
                 format!("{START}method = \"2022-blake3-aes-128-gcm\"\npsk_file = \"{PSK16}\"\n"),
-                "psk_file: no such file",
+                "psk_file takes a path, and this is a PSK",
             ),
         ] {
             let e = parse(&text).unwrap_err();
@@ -1172,6 +1240,56 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         assert!(!e.to_string().contains("longer than"), "{e}");
         assert!(!format!("{e:?}").contains("254"), "the bytes: {e:?}");
+    }
+
+    #[test]
+    fn a_key_with_escapes_is_refused_and_another_string_is_not() {
+        let refused = "this may be a PSK; write it without backslashes";
+        let full = r"\u0041".repeat(22) + "==";
+        for (text, at) in [
+            (format!("\na = \"{full}\""), Some("line 2, column 5")),
+            (
+                format!("a = [1, {{ b = \"{full}\" }}]"),
+                Some("line 1, column 15"),
+            ),
+            (format!("[a]\n\"{full}\" = 1"), Some("line 2, column 1")),
+            (
+                r#"a = "MDEyMzQ1\x4ejc4OWFiY2RlZg""#.to_owned(),
+                Some("line 1, column 5"),
+            ),
+            (r"a = 'MDEyMzQ1\x4ejc4OWFiY2RlZg'".to_owned(), None),
+            (
+                r#"a = "/srv/caf\xe9\"\n" # C:\Users\Me\LongEnoughToBeOne"#.to_owned(),
+                None,
+            ),
+            (format!("a = \"{PSK16}\""), None),
+        ] {
+            let read = from_toml::<toml::Table>(&text).map_err(|e| e.to_string());
+            match at {
+                Some(at) => assert_eq!(read.unwrap_err(), format!("{at}: {refused}")),
+                None => assert!(read.is_ok(), "{text}: {read:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_configuration_file_is_read_up_to_its_limit() {
+        let dir = scratch("long-config");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, vec![b'#'; MAX_CONFIG_FILE]).unwrap();
+        assert_eq!(read(&path).unwrap().len(), MAX_CONFIG_FILE);
+        std::fs::write(&path, vec![b'#'; MAX_CONFIG_FILE + 1]).unwrap();
+        let e = read(&path).unwrap_err().to_string();
+        assert!(e.ends_with("longer than 262144 bytes"), "{e}");
+        let text = |filler| {
+            format!(
+                "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk = \"{PSK16}\"\n#"
+            ) + &"#".repeat(filler)
+        };
+        let room = MAX_CONFIG_FILE - text(0).len();
+        parse(&text(room)).unwrap();
+        let e = parse(&text(room + 1)).unwrap_err().to_string();
+        assert_eq!(e, "longer than 262144 bytes");
     }
 
     #[test]

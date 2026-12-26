@@ -92,15 +92,10 @@ pub(crate) fn doctor(out: Out, path: &Path, probe: bool) -> Result<(), Failure> 
 }
 
 fn run(report: &mut Report, path: &Path, probe: bool) {
-    let text = match std::fs::read_to_string(path) {
+    let text = match config::read(path) {
         Ok(text) => text,
         Err(e) => {
-            let hint = crate::config::hint(&e);
-            report.add(
-                "config",
-                Status::Fail,
-                format!("{}: {e}{hint}", path.display()),
-            );
+            report.add("config", Status::Fail, crate::config::explained(path, &e));
             return;
         }
     };
@@ -208,7 +203,7 @@ fn psk(report: &mut Report, checked: &Checked, path: &Path) {
     match &checked.config.psk_file {
         None => inline_psk(report, path),
         Some(file) if checked.key_unread.is_some() => {
-            unread_psk(report, file, config::read_psk_file(file));
+            unread_psk(report, file, config::read_psk_file(file).map(drop));
         }
         Some(file) => {
             let credential = std::fs::canonicalize(file).is_ok_and(|p| is_credential(&p));
@@ -249,7 +244,7 @@ fn inline_psk(report: &mut Report, path: &Path) {
 /// A lack of permission may be this process's alone, and systemd credentials
 /// exist only while the unit runs; anything else stops the server from loading
 /// the file too.
-fn unread_psk(report: &mut Report, file: &Path, again: io::Result<String>) {
+fn unread_psk(report: &mut Report, file: &Path, again: io::Result<()>) {
     let (status, hint) = match again {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => (
             Status::Warn,
@@ -266,7 +261,7 @@ fn unread_psk(report: &mut Report, file: &Path, again: io::Result<String>) {
             )
         }
         Err(e) => (Status::Fail, e.to_string()),
-        Ok(_) => (
+        Ok(()) => (
             Status::Fail,
             "unreadable when the configuration was checked".to_owned(),
         ),

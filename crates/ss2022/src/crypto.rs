@@ -1,5 +1,7 @@
 //! Thin wrappers over ring's AES-GCM and the `aes` block cipher.
 
+use std::sync::LazyLock;
+
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use zeroize::Zeroizing;
@@ -8,17 +10,41 @@ use crate::{Method, ProtocolError, Psk, TAG_LEN};
 
 const SESSION_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
 
+/// Ready for the key material: taking in the context costs as much as that.
+static SUBKEY_HASHER: LazyLock<blake3::Hasher> =
+    LazyLock::new(|| blake3::Hasher::new_derive_key(SESSION_SUBKEY_CONTEXT));
+
 /// `blake3::derive_key(context, psk || salt)`, truncated to the key length
 /// (SIP022 2.2). For UDP the salt is the 8-byte session ID.
 fn derive_subkey(psk: &Psk, salt: &[u8]) -> Zeroizing<[u8; 32]> {
-    let key = psk.as_bytes();
-    let mut material = Zeroizing::new([0u8; 64]);
-    material[..key.len()].copy_from_slice(key);
-    material[key.len()..key.len() + salt.len()].copy_from_slice(salt);
-    Zeroizing::new(blake3::derive_key(
-        SESSION_SUBKEY_CONTEXT,
-        &material[..key.len() + salt.len()],
-    ))
+    let mut hasher = SUBKEY_HASHER.clone();
+    hasher.update(psk.as_bytes()).update(salt);
+    Zeroizing::new(hasher.finalize().into())
+}
+
+/// Runs `f`, then overwrites the stack it used: BLAKE3, SHA-256 and the AES key
+/// schedules do not wipe their copies of a key there.
+pub fn leaving_no_copies<T>(f: impl FnOnce() -> T) -> T {
+    // `f` takes up to 7 KiB, and over 16 where it is not optimized. No more
+    // than needed: every UDP packet pays for it, forged ones too.
+    const LEN: usize = if cfg!(debug_assertions) { 32 } else { 12 } * 1024;
+    then_overwriting::<LEN, _>(f)
+}
+
+/// Runs `f`, then overwrites `LEN` bytes of the stack from where it began.
+fn then_overwriting<const LEN: usize, T>(f: impl FnOnce() -> T) -> T {
+    // Not inlined, both have their frames in the same place.
+    #[inline(never)]
+    fn apart<T>(f: impl FnOnce() -> T) -> T {
+        f()
+    }
+    #[inline(never)]
+    fn overwrite<const LEN: usize>() {
+        std::hint::black_box(&mut [0u8; LEN]);
+    }
+    let result = apart(f);
+    overwrite::<LEN>();
+    result
 }
 
 fn aead_key(method: Method, key: &[u8]) -> LessSafeKey {
@@ -30,10 +56,32 @@ fn aead_key(method: Method, key: &[u8]) -> LessSafeKey {
     LessSafeKey::new(UnboundKey::new(algorithm, key).expect("key length matches the method"))
 }
 
-fn subkey(psk: &Psk, salt: &[u8]) -> LessSafeKey {
-    let method = psk.method();
-    let derived = derive_subkey(psk, salt);
-    aead_key(method, &derived[..method.key_len()])
+/// A session's own key. Boxed, as in [`Psk`], and overwritten on drop, which
+/// ring does not do.
+struct Subkey(Box<LessSafeKey>);
+
+impl Subkey {
+    fn derive(psk: &Psk, salt: &[u8]) -> Self {
+        leaving_no_copies(|| {
+            let method = psk.method();
+            let derived = derive_subkey(psk, salt);
+            Self(Box::new(aead_key(method, &derived[..method.key_len()])))
+        })
+    }
+
+    fn wipe(&mut self) {
+        static ZEROS: LazyLock<LessSafeKey> =
+            LazyLock::new(|| aead_key(Method::Aes256Gcm, &[0; 32]));
+        (*self.0).clone_from(&ZEROS);
+        // Or the write is dropped, as nothing reads it.
+        std::hint::black_box(&mut *self.0);
+    }
+}
+
+impl Drop for Subkey {
+    fn drop(&mut self) {
+        self.wipe();
+    }
 }
 
 /// Splits `buf` into body and tag space and seals the body in place.
@@ -55,14 +103,14 @@ fn open_with(key: &LessSafeKey, nonce: [u8; 12], buf: &mut [u8]) -> Result<usize
 /// One direction of a TCP stream: session subkey plus the u96 little-endian
 /// nonce counter, incremented after every chunk (SIP022 3.1.1).
 pub(crate) struct StreamCipher {
-    key: LessSafeKey,
+    key: Subkey,
     counter: u64,
 }
 
 impl StreamCipher {
     pub(crate) fn new(psk: &Psk, salt: &[u8]) -> Self {
         Self {
-            key: subkey(psk, salt),
+            key: Subkey::derive(psk, salt),
             counter: 0,
         }
     }
@@ -81,14 +129,14 @@ impl StreamCipher {
     /// Seals `buf[..len - TAG_LEN]` and writes the tag into the last `TAG_LEN` bytes.
     pub(crate) fn seal(&mut self, buf: &mut [u8]) -> Result<(), ProtocolError> {
         let nonce = self.next_nonce()?;
-        seal_with(&self.key, nonce, buf);
+        seal_with(&self.key.0, nonce, buf);
         Ok(())
     }
 
     /// Opens `buf` (ciphertext followed by tag) in place; returns the plaintext length.
     pub(crate) fn open(&mut self, buf: &mut [u8]) -> Result<usize, ProtocolError> {
         let nonce = self.next_nonce()?;
-        open_with(&self.key, nonce, buf)
+        open_with(&self.key.0, nonce, buf)
     }
 }
 
@@ -101,56 +149,63 @@ impl std::fmt::Debug for StreamCipher {
 }
 
 /// AES block cipher keyed with the PSK, for the 16-byte UDP separate header
-/// (SIP022 3.2.1). Key schedule is computed once.
+/// (SIP022 3.2.1). Key schedule is computed once. Boxed, as in [`Psk`]: the
+/// first round key is the PSK.
 pub(crate) enum HeaderCipher {
-    Aes128(aes::Aes128),
-    Aes256(aes::Aes256),
+    Aes128(Box<aes::Aes128>),
+    Aes256(Box<aes::Aes256>),
 }
 
 impl HeaderCipher {
     pub(crate) fn new(psk: &Psk) -> Self {
         let key = psk.as_bytes();
         // Psk guarantees the key length of its method.
-        match psk.method() {
+        leaving_no_copies(|| match psk.method() {
             Method::Aes128Gcm => {
-                Self::Aes128(aes::Aes128::new_from_slice(key).expect("16-byte key"))
+                let cipher = aes::Aes128::new_from_slice(key).expect("16-byte key");
+                Self::Aes128(Box::new(cipher))
             }
             Method::Aes256Gcm => {
-                Self::Aes256(aes::Aes256::new_from_slice(key).expect("32-byte key"))
+                let cipher = aes::Aes256::new_from_slice(key).expect("32-byte key");
+                Self::Aes256(Box::new(cipher))
             }
-        }
+        })
     }
 
+    /// The stack that one block may take, where the compiler may put round keys,
+    /// the first of which are the PSK.
+    const STACK: usize = if cfg!(debug_assertions) { 32 } else { 2 } * 1024;
+
     pub(crate) fn encrypt(&self, block: &mut [u8; 16]) {
-        match self {
+        then_overwriting::<{ Self::STACK }, _>(|| match self {
             Self::Aes128(c) => c.encrypt_block(block.into()),
             Self::Aes256(c) => c.encrypt_block(block.into()),
-        }
+        });
     }
 
     pub(crate) fn decrypt(&self, block: &mut [u8; 16]) {
-        match self {
+        then_overwriting::<{ Self::STACK }, _>(|| match self {
             Self::Aes128(c) => c.decrypt_block(block.into()),
             Self::Aes256(c) => c.decrypt_block(block.into()),
-        }
+        });
     }
 }
 
 /// Per-session AEAD for UDP bodies; the nonce is bytes 4..16 of the plaintext
 /// separate header (SIP022 3.2.1).
 pub(crate) struct PacketCipher {
-    key: LessSafeKey,
+    key: Subkey,
 }
 
 impl PacketCipher {
     pub(crate) fn new(psk: &Psk, session_id: u64) -> Self {
         Self {
-            key: subkey(psk, &session_id.to_be_bytes()),
+            key: Subkey::derive(psk, &session_id.to_be_bytes()),
         }
     }
 
     pub(crate) fn seal(&self, separate_header: &[u8; 16], buf: &mut [u8]) {
-        seal_with(&self.key, nonce_of(separate_header), buf);
+        seal_with(&self.key.0, nonce_of(separate_header), buf);
     }
 
     pub(crate) fn open(
@@ -158,7 +213,7 @@ impl PacketCipher {
         separate_header: &[u8; 16],
         buf: &mut [u8],
     ) -> Result<usize, ProtocolError> {
-        open_with(&self.key, nonce_of(separate_header), buf)
+        open_with(&self.key.0, nonce_of(separate_header), buf)
     }
 }
 
@@ -185,6 +240,22 @@ mod tests {
         material.extend_from_slice(&salt);
         let expected = blake3::derive_key(SESSION_SUBKEY_CONTEXT, &material);
         assert_eq!(*derive_subkey(&psk, &salt), expected);
+    }
+
+    #[test]
+    fn a_wiped_subkey_is_gone() {
+        for method in Method::ALL {
+            let mut key = Subkey::derive(&psk(method), &[7; 16]);
+            let sealed = |key: &LessSafeKey| {
+                let mut buf = [0u8; 16 + TAG_LEN];
+                seal_with(key, [0; 12], &mut buf);
+                buf
+            };
+            let zeros = sealed(&aead_key(Method::Aes256Gcm, &[0; 32]));
+            assert_ne!(sealed(&key.0), zeros);
+            key.wipe();
+            assert_eq!(sealed(&key.0), zeros);
+        }
     }
 
     #[test]

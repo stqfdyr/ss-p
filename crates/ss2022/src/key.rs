@@ -65,7 +65,8 @@ pub enum PskError {
 #[derive(Clone)]
 pub struct Psk {
     method: Method,
-    bytes: Zeroizing<[u8; 32]>,
+    /// Boxed: moving it would leave copies behind that nothing wipes.
+    bytes: Box<Zeroizing<[u8; 32]>>,
 }
 
 impl ZeroizeOnDrop for Psk {}
@@ -81,7 +82,7 @@ impl Psk {
                 actual: key.len(),
             });
         }
-        let mut bytes = Zeroizing::new([0u8; 32]);
+        let mut bytes = Box::new(Zeroizing::new([0u8; 32]));
         bytes[..key.len()].copy_from_slice(key);
         Ok(Self { method, bytes })
     }
@@ -214,7 +215,7 @@ mod tests {
         // Compile-time guard: fails to build if `bytes` loses its wiping wrapper.
         fn wiped_on_drop<T: ZeroizeOnDrop>(_: &T) {}
         let psk = Psk::new(Method::Aes128Gcm, &[7; 16]).unwrap();
-        wiped_on_drop(&psk.bytes);
+        wiped_on_drop(&*psk.bytes);
     }
 
     #[test]
