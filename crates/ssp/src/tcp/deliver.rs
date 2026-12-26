@@ -31,11 +31,15 @@ pub(super) const PATIENCE: u32 = 10;
 /// less while nothing changes.
 const DELIVERY_CHECK: Duration = Duration::from_millis(50);
 
-/// How long a client may go on sending after it was sent the whole response, while
-/// it may have yet to read it: on a reset, which answers all that comes after the
-/// close, a system may drop what it acknowledged and the application has yet to
-/// read (RFC 9293 3.10.7.4).
-const LINGER: Duration = Duration::from_secs(2);
+/// How long a client gets to read what it was sent last, unless it ends the
+/// connection before: on a reset, a system may drop what it acknowledged and the
+/// application has yet to read (RFC 9293 3.10.7.4). A destination gets none: one
+/// whose client went away in the middle of a download would send on for nobody.
+pub(super) const LINGER: Duration = Duration::from_secs(2);
+
+/// How many bytes to drop at most of what a destination sends on for nobody. It
+/// may not read the rest of the upload before it has sent all it has.
+pub(super) const DROPPED: u64 = 16 << 20;
 
 /// How long a connection of which one direction has ended may be idle: the
 /// general limit still applies, whichever is shorter.
@@ -54,24 +58,23 @@ pub(super) fn delivery_limit(tcp: &TcpConfig) -> Duration {
 
 /// Closes each of the `sockets` of a relay that was cut short once its peer has
 /// acknowledged all that was written to it, or no longer keeps at it. Nothing
-/// tells what the application has read; a client that was `answered` gets time for
-/// it.
-pub(super) async fn deliver([client, remote]: [TcpStream; 2], answered: bool, limit: Duration) {
-    let linger = if answered { LINGER } else { Duration::ZERO };
+/// tells what the application has read; a client still `reading` gets time for it.
+pub(super) async fn deliver([client, remote]: [TcpStream; 2], reading: bool, limit: Duration) {
+    let linger = if reading { LINGER } else { Duration::ZERO };
     tokio::join!(
-        deliver_to(client, limit, linger),
-        deliver_to(remote, limit, Duration::ZERO)
+        deliver_to(client, u64::MAX, limit, linger),
+        deliver_to(remote, DROPPED, limit, Duration::ZERO)
     );
 }
 
-/// What the peer sends meanwhile is dropped: it may not read before it has sent
-/// all it has. It may go on for `linger` after it has taken all.
-async fn deliver_to(mut socket: TcpStream, limit: Duration, linger: Duration) {
+/// What the peer sends meanwhile is dropped, `most` bytes of it: it may not read
+/// before it has sent all it has. It may go on for `linger` after it has taken all.
+async fn deliver_to(mut socket: TcpStream, most: u64, limit: Duration, linger: Duration) {
     let (read, write) = socket.split();
     let held = || ssp_net::unacknowledged(write.as_ref()).unwrap_or(0);
     let ended = Notify::new();
     let drained = async {
-        discard(read).await;
+        discard(read.take(most)).await;
         ended.notify_one();
         std::future::pending::<()>().await;
     };

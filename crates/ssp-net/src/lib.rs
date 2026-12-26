@@ -492,6 +492,7 @@ pub fn unix_served(path: &Path) -> io::Result<bool> {
 /// (`include/net/tcp_states.h`).
 const TCP_SYN_RECV: u8 = 3;
 const TCP_CLOSE: u8 = 7;
+const TCP_CLOSE_WAIT: u8 = 8;
 
 /// How many bytes written to a TCP socket its peer has yet to acknowledge. The
 /// kernel tells no count until a handshake that carried data (TCP Fast Open) is
@@ -513,6 +514,15 @@ pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
         return Err(io::Error::last_os_error());
     }
     usize::try_from(queued).map_err(io::Error::other)
+}
+
+/// Whether the peer of a TCP socket that has yet to end its own side has ended
+/// what it sends, read or not. Nothing tells once the connection is gone.
+///
+/// # Errors
+/// The kernel does not tell the state.
+pub fn peer_has_ended(stream: &impl AsFd) -> io::Result<bool> {
+    Ok(tcp_state(stream)? == TCP_CLOSE_WAIT)
 }
 
 fn tcp_state(stream: &impl AsFd) -> io::Result<u8> {
@@ -628,6 +638,22 @@ mod tests {
         set_linger_zero(&peer).unwrap();
         drop(peer);
         assert!(eventually(|| unacknowledged(&stream).is_err()));
+    }
+
+    #[test]
+    fn the_end_of_a_peer_shows_before_it_is_read() {
+        use std::io::Write as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(b"unread").unwrap();
+        assert!(!peer_has_ended(&stream).unwrap());
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(eventually(|| peer_has_ended(&stream).unwrap()));
+        set_linger_zero(&peer).unwrap();
+        drop(peer);
+        assert!(eventually(|| !peer_has_ended(&stream).unwrap()));
     }
 
     /// Whether `done` holds within some seconds.

@@ -321,12 +321,12 @@ async fn serve(
                 Err(Cut {
                     error,
                     sockets,
-                    answered,
+                    reading,
                 }) => {
                     debug!(id, error = %error, "tcp cut short");
                     record.end = End::Error(error);
                     if let Some(sockets) = sockets {
-                        deliver(sockets, answered, limit).await;
+                        deliver(sockets, reading, limit).await;
                     }
                 }
             }

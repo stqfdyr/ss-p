@@ -29,6 +29,9 @@ pub(super) struct TcpConn {
     target: OnceCell<Target>,
     pub(super) up: Cell<u64>,
     pub(super) down: Cell<u64>,
+    /// What broke one direction while the other went on. However the relay ended
+    /// after that, this is what ended it.
+    pub(super) broken: OnceCell<io::Error>,
     /// Set right after the connection's task is spawned.
     pub(super) task: OnceCell<AbortHandle>,
 }
@@ -43,6 +46,7 @@ impl TcpConn {
             target: OnceCell::new(),
             up: Cell::new(0),
             down: Cell::new(0),
+            broken: OnceCell::new(),
             task: OnceCell::new(),
         }
     }
@@ -120,8 +124,8 @@ pub(super) enum End {
     /// Both directions finished.
     Eof,
     /// No traffic for `idle_timeout`, or for `half_close_timeout` after
-    /// one direction finished; for ten times that where a peer has yet to
-    /// take what was sent to it.
+    /// one direction finished or the client was gone; for ten times that where
+    /// a peer has yet to take what was sent to it.
     Idle,
     /// The destination could not be reached: its lookup or every connect
     /// attempt failed.
@@ -152,6 +156,10 @@ impl End {
 impl Drop for Record<'_> {
     fn drop(&mut self) {
         let conn = self.conn;
+        let (end, error) = match conn.broken.get() {
+            Some(e) => ("error", Some(e)),
+            None => (self.end.name(), self.end.error()),
+        };
         access!(
             id = conn.id,
             peer = %unmap(conn.peer),
@@ -161,8 +169,8 @@ impl Drop for Record<'_> {
             up = conn.up.get(),
             down = conn.down.get(),
             duration_ms = logging::millis(conn.started.elapsed()),
-            end = self.end.name(),
-            error = self.end.error().map(display),
+            end,
+            error = error.map(display),
             "tcp closed"
         );
     }
