@@ -6,9 +6,12 @@
 //! alternate families and start every `fallback_delay`, or sooner when one
 //! fails, but at least [`MIN_ATTEMPT_DELAY`] apart; the first connection wins
 //! and the rest are dropped. One that cannot even send a SYN, for want of a
-//! route perhaps, does not count: the next address follows at once. When no
-//! connection is made, the error is that of the last attempt to fail, or, with
-//! no address to attempt, the lookups' more telling one.
+//! route perhaps, does not count: the next address follows at once.
+//!
+//! When no connection is made, the error is that of the last attempt to fail,
+//! or, with no address to attempt, the lookups' more telling one. An attempt
+//! that sent no SYN may only show that the host lacks a family: see
+//! [`Failures`].
 //!
 //! Once every address in hand has had a first attempt, each one still waiting
 //! gets a second, oldest first, each `fallback_delay` after the attempt
@@ -155,7 +158,7 @@ where
     });
     let mut beginning = JoinSet::new();
     let mut open = JoinSet::new();
-    let mut connect_error = None;
+    let mut failures = Failures::default();
     loop {
         let until = match schedule.next(Instant::now()) {
             Step::Start(attempt) => {
@@ -166,7 +169,7 @@ where
                 continue;
             }
             Step::Wait(until) => until,
-            Step::GiveUp(e) => return Err(connect_error.unwrap_or_else(|| e.into())),
+            Step::GiveUp(lookup) => return Err(failures.reason(lookup)),
         };
         tokio::select! {
             // In this order, so that the preferred family's query goes out
@@ -185,14 +188,14 @@ where
                 }
                 (attempt, Err(e), at) => {
                     schedule.not_sent(attempt, at);
-                    connect_error = Some(e);
+                    failures.not_sent(e);
                 }
             },
             Some(joined) = open.join_next() => match finished(joined) {
                 (_, Ok(stream)) => return Ok(stream),
                 (attempt, Err(e)) => {
                     schedule.failed(attempt);
-                    connect_error = Some(e);
+                    failures.last = Some(e);
                 }
             },
             () = sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => {}
@@ -204,6 +207,32 @@ where
 /// panicked; a release build has aborted by now.
 fn finished<T>(joined: Result<T, JoinError>) -> T {
     joined.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+/// Why attempts failed.
+#[derive(Default)]
+struct Failures {
+    /// The last to fail after its SYN, or for want of a socket to send it from.
+    last: Option<io::Error>,
+    /// The last to send none for another reason, usually that the host does not
+    /// have the family.
+    unsent: Option<io::Error>,
+}
+
+impl Failures {
+    fn not_sent(&mut self, e: io::Error) {
+        if ssp_net::out_of_sockets(&e) {
+            self.last = Some(e);
+        } else {
+            self.unsent = Some(e);
+        }
+    }
+
+    /// The one to report, or `lookup`, the lookups' error, where that tells more.
+    fn reason(self, lookup: LookupError) -> io::Error {
+        let unsent = self.unsent.filter(|_| lookup == LookupError::NotFound);
+        self.last.or(unsent).unwrap_or_else(|| lookup.into())
+    }
 }
 
 /// Index of a family in [`Schedule`].
@@ -256,7 +285,7 @@ enum Step {
     /// Nothing before this time, or, without one, before something happens.
     Wait(Option<Instant>),
     /// No address is left and no lookup is out. The error is the lookups',
-    /// for when no attempt was made.
+    /// for when no attempt has a better one.
     GiveUp(LookupError),
 }
 
@@ -820,6 +849,45 @@ mod tests {
         assert_eq!(won.unwrap(), v4(1));
         assert_eq!(order, [v6(1), v4(1), v6(1), v4(1)]);
         assert_eq!(took, Duration::from_millis(305));
+    }
+
+    #[test]
+    fn a_family_the_host_lacks_hides_no_other_error() {
+        use LookupError::{NotFound, Timeout};
+        let kind = |v6_addrs: Vec<IpAddr>, v4_answer, v4_ms: fn(IpAddr) -> u64| {
+            let (won, _) = local(run((0, Ok(v6_addrs)), (0, v4_answer), v4_ms, |_| false));
+            won.unwrap_err().kind()
+        };
+        // Only IPv4 has a route. It refuses, before or after the last of IPv6.
+        let refuses: fn(IpAddr) -> u64 = |ip| if ip == v4(1) { 5 } else { 0 };
+        for v6_addrs in [vec![v6(1)], vec![v6(1), v6(2)]] {
+            assert_eq!(
+                kind(v6_addrs, Ok(vec![v4(1)]), refuses),
+                io::ErrorKind::Other
+            );
+        }
+        // Its addresses are not known, or there are none.
+        assert_eq!(
+            kind(vec![v6(1)], Err(Timeout), |_| 0),
+            io::ErrorKind::TimedOut
+        );
+        let none = kind(vec![v6(1)], Err(NotFound), |_| 0);
+        assert_eq!(none, io::ErrorKind::NetworkUnreachable);
+    }
+
+    #[test]
+    fn a_shortage_of_sockets_is_told() {
+        const EMFILE: i32 = 24;
+        const EADDRNOTAVAIL: i32 = 99;
+        // The host has IPv6 disabled and no descriptor for IPv4.
+        for errnos in [[EMFILE, EADDRNOTAVAIL], [EADDRNOTAVAIL, EMFILE]] {
+            let mut failures = Failures::default();
+            for errno in errnos {
+                failures.not_sent(io::Error::from_raw_os_error(errno));
+            }
+            let reason = failures.reason(LookupError::Timeout);
+            assert_eq!(reason.raw_os_error(), Some(EMFILE));
+        }
     }
 
     #[test]
