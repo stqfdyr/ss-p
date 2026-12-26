@@ -130,7 +130,7 @@ fn check(out: Out, path: &Path) -> Result<(), Failure> {
     }
     let warnings = config::host_warnings(&config::load(path)?);
     out.emit(&Checked { warnings }, |checked, text| {
-        let prefix = logging::warning_prefix();
+        let prefix = logging::warning_prefix(std::io::stdout());
         for warning in &checked.warnings {
             writeln!(text, "{prefix}warning: {warning}")?;
         }

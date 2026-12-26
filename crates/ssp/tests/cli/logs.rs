@@ -898,4 +898,18 @@ fn under_journald_lines_carry_their_priority() {
             "{stream}: {text}"
         );
     }
+
+    // A warning beside a link, which stays free of prefixes.
+    fs::write(&file, config(8388, "info", "")).unwrap();
+    fs::write(&log, "").unwrap();
+    let link = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["share", "-c", file.to_str().unwrap()])
+        .args(["--host", "2001:db8::1", "--reveal"])
+        .env("JOURNAL_STREAM", &stream)
+        .stderr(fs::File::options().append(true).open(&log).unwrap())
+        .output()
+        .unwrap();
+    assert!(stdout(&link).starts_with("ss://"), "{}", stdout(&link));
+    let text = read(&log);
+    assert!(text.starts_with("<4>warning: no listen address"), "{text}");
 }
