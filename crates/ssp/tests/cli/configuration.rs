@@ -125,6 +125,7 @@ fn a_psk_in_the_wrong_place_is_not_repeated() {
         PSK,
         bare,
         &bare[..20],
+        &bare[..16],
         &link,
         &format!("ss://{user}@192.0.2.1:8388"),
     ] {
@@ -164,6 +165,7 @@ fn a_psk_in_the_wrong_place_is_not_repeated() {
 
         fs::write(&file, valid.replace(AES_128, key)).unwrap();
         refused(&["check", "-c", cfg], "method: use 2022-");
+        hidden(&["check", "-c", cfg]);
         hidden(&["config", "show", "-c", cfg]);
 
         for (from, to) in [
@@ -191,6 +193,14 @@ fn a_psk_in_the_wrong_place_is_not_repeated() {
             hidden(&["config", "get", &path, "-c", cfg]);
             hidden(&["config", "set", &path, "1", "-c", cfg]);
         }
+        // Where no path was given on the command line.
+        let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+            .arg("check")
+            .env("SSP_CONFIG", key)
+            .output()
+            .unwrap();
+        let said = stderr(&out);
+        assert!(said.contains("read <hidden sha256:"), "{said}");
         hidden(&[key]);
         hidden(&["check", key]);
         hidden(&["log", "level", key]);
@@ -211,8 +221,11 @@ fn a_psk_in_the_wrong_place_is_not_repeated() {
             hidden(&["share", "-c", cfg, "--host", key]);
         }
     }
-    let name = ["probe", "-c", cfg, "--name", bare];
-    assert!(!stdout(&ssp(&name)).contains(bare));
+    for key in [bare, &bare[..16]] {
+        let said = stdout(&ssp(&["probe", "-c", cfg, "--name", key]));
+        assert!(said.contains("DNS query for <hidden sha256:"), "{said}");
+        assert!(!said.contains(&bare[..12]), "{said}");
+    }
 }
 
 /// What may be a PSK by its looks is a path where there is such a file.
@@ -229,6 +242,23 @@ fn a_file_there_is_may_have_any_name() {
     fs::create_dir(dir.join("keys")).unwrap();
     fs::write(dir.join(name), PSK).unwrap();
     assert_eq!(stdout(&ssp(&["check", "-c", cfg])), "ok\n");
+    let shown = stdout(&ssp(&["config", "show", "-c", cfg]));
+    assert!(shown.contains(&psk_file), "{shown}");
+    for args in [&["get", "psk_file"][..], &["set", "psk_file", name]] {
+        let shown = stdout(&ssp(&[&["config"], args, &["-c", cfg]].concat()));
+        assert!(shown.contains(name), "{shown}");
+    }
+    fails(
+        &[
+            "config",
+            "set",
+            "method",
+            "2022-Blake3-AES-128-GCM",
+            "-c",
+            cfg,
+        ],
+        ", not \"2022-Blake3-AES-128-GCM\"",
+    );
     // Nor is it hidden from a message.
     let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
         .args(["check", "-c", name])
@@ -240,6 +270,10 @@ fn a_file_there_is_may_have_any_name() {
         &["config", "set", "tcp.keepaliveInterval", "10s", "-c", cfg],
         "unknown field `keepaliveInterval`, expected one of ",
     );
+    for key in ["tcp.keepaliveInterval", "TCP.Keepalive_Interval"] {
+        let unset = stdout(&ssp(&["config", "unset", key, "-c", cfg]));
+        assert_eq!(unset, format!("{key} is not in the file\n"));
+    }
 }
 
 #[test]

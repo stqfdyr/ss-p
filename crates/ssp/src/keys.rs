@@ -8,6 +8,7 @@ mod document;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    path::Path,
     str::FromStr,
 };
 
@@ -139,15 +140,16 @@ impl Effective {
 
 /// The values of configuration text. Unless `reveal`, these are masked, as
 /// each may be a PSK: `psk`, what is at a key the configuration does not have,
-/// and whatever [may hold one](mask::may_hold_key).
+/// and whatever [may hold one](mask::may_hold_key), but for a `psk_file` there
+/// is, a relative one in `base`.
 ///
 /// # Errors
 /// The text is not TOML.
-pub fn effective(text: &str, reveal: bool) -> Result<Effective, Error> {
+pub fn effective(text: &str, base: &Path, reveal: bool) -> Result<Effective, Error> {
     let mut config: toml::Table = from_toml(text)?;
     let default = crate::config::defaults()?;
     if !reveal {
-        config = masked(config, Some(&default), "");
+        config = masked(config, Some(&default), "", base);
     }
     let mut defaults = Vec::new();
     fill(&mut config, default, "", &mut defaults);
@@ -159,20 +161,35 @@ pub fn effective(text: &str, reveal: bool) -> Result<Effective, Error> {
 }
 
 /// `table`, at `prefix`, with its PSK masked, wherever that was put.
-fn masked(table: toml::Table, defaults: Option<&toml::Table>, prefix: &str) -> toml::Table {
+fn masked(
+    table: toml::Table,
+    defaults: Option<&toml::Table>,
+    prefix: &str,
+    base: &Path,
+) -> toml::Table {
     let entry = |(key, value): (String, toml::Value)| {
         let path = under(prefix, &key);
         let default = defaults.and_then(|table| table.get(&key));
-        (mask::value(&key), masked_value(value, default, &path))
+        (mask::value(&key), masked_value(value, default, &path, base))
     };
     table.into_iter().map(entry).collect()
 }
 
 /// `value`, at `path`, with its PSK masked.
-fn masked_value(value: toml::Value, default: Option<&toml::Value>, path: &str) -> toml::Value {
+fn masked_value(
+    value: toml::Value,
+    default: Option<&toml::Value>,
+    path: &str,
+    base: &Path,
+) -> toml::Value {
     match value {
         toml::Value::Table(inner) => {
-            masked(inner, default.and_then(toml::Value::as_table), path).into()
+            masked(inner, default.and_then(toml::Value::as_table), path, base).into()
+        }
+        toml::Value::String(file)
+            if path == "psk_file" && mask::may_hold_key(&file) && mask::is_file(&file, base) =>
+        {
+            file.into()
         }
         value if path != "psk" && fits(&value, default, path) => masked_within(value),
         toml::Value::String(text) => mask::psk(&text).into(),
@@ -369,7 +386,7 @@ mod tests {
 
     #[test]
     fn effective_fills_defaults_and_masks_the_psk() {
-        let values = effective(MINIMAL, false).unwrap();
+        let values = effective(MINIMAL, Path::new("."), false).unwrap();
         assert_eq!(
             values.config["psk"].as_str(),
             Some(mask::psk("AAAAAAAAAAAAAAAAAAAAAA==").as_str())
@@ -409,15 +426,15 @@ mod tests {
             ["log.access", "log.format"]
         );
         assert_eq!(overlaid.defaults.len(), values.defaults.len() - 2);
-        let revealed = effective(MINIMAL, true).unwrap();
+        let revealed = effective(MINIMAL, Path::new("."), true).unwrap();
         assert_eq!(
             revealed.config["psk"].as_str(),
             Some("AAAAAAAAAAAAAAAAAAAAAA==")
         );
         // Sections set to something else are left for validation to refuse.
-        let odd = effective("tcp = 1\n", true).unwrap();
+        let odd = effective("tcp = 1\n", Path::new("."), true).unwrap();
         assert_eq!(odd.config["tcp"].as_integer(), Some(1));
-        assert!(effective("a = ", false).is_err());
+        assert!(effective("a = ", Path::new("."), false).is_err());
     }
 
     /// The defaults and `NO_DEFAULT` say what a key is, so together they name
@@ -472,7 +489,7 @@ mod tests {
             ("[[listen]]\npsk = \"SECRET\"\n", "listen"),
             ("listen = [[\"SECRET\"]]\n", "listen"),
         ] {
-            let shown = effective(text, false).unwrap().config;
+            let shown = effective(text, Path::new("."), false).unwrap().config;
             let value = get(&shown, &key(path)).unwrap().as_str().unwrap();
             assert!(value.starts_with("<hidden sha256:"), "{shown}");
             assert!(!shown.to_string().contains("SECRET"), "{shown}");
@@ -488,12 +505,15 @@ mod tests {
             format!("\"control.socket\" = \"{psk}\"\n"),
             format!("\"{psk}\" = 1\n"),
         ] {
-            let shown = effective(&text, false).unwrap().config.to_string();
+            let shown = effective(&text, Path::new("."), false)
+                .unwrap()
+                .config
+                .to_string();
             assert!(shown.contains(&mask::psk(psk)), "{shown}");
             assert!(!shown.contains(psk), "{shown}");
         }
         let plain = "psk_file = \"/k\"\n[control]\nsocket = \"/s\"\n[dns]\nservers = [\"::1\"]\n";
-        let shown = effective(plain, false).unwrap().config;
+        let shown = effective(plain, Path::new("."), false).unwrap().config;
         assert_eq!(shown["psk_file"].as_str(), Some("/k"));
         assert_eq!(shown["control"]["socket"].as_str(), Some("/s"));
         assert!(shown["dns"]["servers"].is_array());
@@ -503,6 +523,7 @@ mod tests {
     fn lookups_say_what_is_there_instead() {
         let values = effective(
             &format!("{MINIMAL}[dns]\nservers = [\"192.0.2.1\"]\n"),
+            Path::new("."),
             false,
         )
         .unwrap()

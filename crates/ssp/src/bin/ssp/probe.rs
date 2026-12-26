@@ -204,7 +204,12 @@ pub(crate) fn probe(psk: &Psk, options: &Options) -> Probed {
     Probed {
         server: options.server,
         target: options.target,
-        name: mask::within(&options.name),
+        // A key has no dot.
+        name: if options.name.contains('.') {
+            mask::within(&options.name)
+        } else {
+            mask::value(&options.name)
+        },
         tcp: options.tcp.then(|| {
             leg(asked(options, |edns, deadline| {
                 tcp(psk, options, edns, deadline)

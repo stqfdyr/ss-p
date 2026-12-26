@@ -2,11 +2,15 @@
 
 use std::{
     fmt::Write as _,
+    io,
     net::{IpAddr, SocketAddr},
+    path::Path,
 };
 
 use base64::Engine as _;
 use ss2022::{Method, Psk};
+
+use crate::config;
 
 /// A PSK as it is shown: the first 32 bits of the SHA-256 of its text,
 /// enough to tell two keys apart and nothing more.
@@ -28,10 +32,10 @@ pub fn key(key: &Psk) -> String {
     psk(&base64::engine::general_purpose::STANDARD.encode(key.as_bytes()))
 }
 
-/// The least characters of a key worth hiding; the shortest key has 22 before
-/// its padding. No name in the configuration is as long in the wrong case
-/// (`keepaliveInterval`), so a misspelled one is shown.
-const SHORTEST: usize = 18;
+/// The least characters of a key that are hidden. The shortest key has 22 before
+/// its padding, and the 6 missing from 16 are guessed in 2^32 tries. Much that
+/// is no key has fewer.
+const SHORTEST: usize = 16;
 
 /// `text`, the whole of a value, a name or an argument, shown as by [`psk`]
 /// if it [may hold one](may_hold_key).
@@ -46,22 +50,57 @@ pub fn value(text: &str) -> String {
 
 /// Whether `text`, put where something else belongs, may hold a PSK in any
 /// form: cut short, percent-encoded or in an `ss://` link, say. All mix small
-/// letters and capitals (but for one 16-byte key in 50,000), and little that
-/// belongs in a configuration does: addresses, and paths, which are told by
-/// their start. One key in 64 starts as a path does, and is then told from one
-/// by its padding alone.
+/// letters and capitals (but for one 16-byte key in 50,000) without a dot
+/// between, and little that belongs in a configuration does: addresses, names
+/// in the wrong case, and paths, which are told by their start. One key in 64
+/// starts as a path does, and is then told from one by its padding alone.
 #[must_use]
 pub fn may_hold_key(text: &str) -> bool {
     let path = ["/", "./", "../"]
         .iter()
         .any(|start| text.starts_with(start));
     let address = text.parse::<SocketAddr>().is_ok() || text.parse::<IpAddr>().is_ok();
-    let mixed = text.bytes().any(|b| b.is_ascii_lowercase())
-        && text.bytes().any(|b| b.is_ascii_uppercase());
+    let mixed = |part: &str| {
+        part.bytes().any(|b| b.is_ascii_lowercase()) && part.bytes().any(|b| b.is_ascii_uppercase())
+    };
     let padded = Method::ALL
         .into_iter()
         .any(|method| find(text, method).is_some());
-    padded || (mixed && text.len() >= SHORTEST && !path && !address)
+    let cut = || {
+        text.split('.')
+            .any(|part| part.len() >= SHORTEST && mixed(part) && !is_name(part))
+    };
+    padded || (!path && !address && cut())
+}
+
+/// Whether `text` is a key, a section or a method, in any case and with any
+/// separators: `keepaliveInterval`.
+fn is_name(text: &str) -> bool {
+    let bare = |name: &str| {
+        let kept = name.chars().filter(|c| !matches!(c, '_' | '-'));
+        kept.map(|c| c.to_ascii_lowercase()).collect::<String>()
+    };
+    let text = bare(text);
+    let sections = config::defaults().unwrap_or_default();
+    let keys = sections.values().filter_map(toml::Value::as_table);
+    keys.flat_map(toml::Table::keys)
+        .chain(sections.keys())
+        .map(String::as_str)
+        .chain(Method::ALL.map(Method::name))
+        .any(|name| bare(name) == text)
+}
+
+/// Whether `text` is the path of a file, a relative one from `base`, and so no
+/// PSK by mistake. One behind a directory this process may not enter counts, but
+/// if that is `base`, nothing is known of `text`.
+#[must_use]
+pub fn is_file(text: &str, base: &Path) -> bool {
+    match std::fs::metadata(base.join(text)) {
+        Ok(_) => true,
+        Err(e) => {
+            e.kind() == io::ErrorKind::PermissionDenied && std::fs::metadata(base.join(".")).is_ok()
+        }
+    }
 }
 
 /// `text`, a message that may repeat a PSK, with every one in it shown as by
@@ -183,6 +222,16 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_told_from_a_key_by_being_there() {
+        let base = Path::new("/proc/self");
+        assert!(is_file("status", base) && is_file("fd/..", base));
+        assert!(is_file("/proc/self/status", Path::new("/nonexistent")));
+        for none in [PSK16, "status/x", "a\0b", &"x".repeat(300)] {
+            assert!(!is_file(none, base), "{none}");
+        }
+    }
+
+    #[test]
     fn what_belongs_in_a_configuration_is_shown() {
         for plain in [
             "",
@@ -190,7 +239,11 @@ mod tests {
             "2022-BLAKE3-AES-128-GCM",
             "keepalive_interval",
             "keepaliveInterval",
+            "Keepalive_Interval",
+            "TCP.KeepaliveInterval",
+            "2022-Blake3-AES-128-GCM",
             "ServerKey.txt",
+            "keys/ServerKey.txt",
             "keys/server-one.key",
             "/home/User/ServerKey.txt",
             // Read as base64, as long as a key without its padding.
@@ -203,8 +256,11 @@ mod tests {
         ] {
             assert_eq!(value(plain), plain);
         }
-        assert_eq!(value("keys/ServerKey.txt"), psk("keys/ServerKey.txt"));
-        assert_eq!(value(&PSK32[..18]), psk(&PSK32[..18]));
+        for hidden in ["keys/ServerKeyOne.txt", &PSK32[..16], "KeepaliveIntervals"] {
+            assert_eq!(value(hidden), psk(hidden));
+            let path = format!("tcp.{hidden}");
+            assert_eq!(value(&path), psk(&path));
+        }
         assert!(may_hold_key(&format!("/etc/ssp/{PSK16}")));
     }
 }

@@ -732,8 +732,9 @@ impl RawConfig {
     fn method(&self) -> Result<Method, ConfigError> {
         Method::from_name(&self.method).ok_or_else(|| {
             invalid(format!(
-                "method: use {}",
-                Method::ALL.map(Method::name).join(" or ")
+                "method: use {}, not {:?}",
+                Method::ALL.map(Method::name).join(" or "),
+                mask::value(&self.method)
             ))
         })
     }
@@ -745,19 +746,16 @@ impl RawConfig {
             (Some(psk), None) => Cow::from(psk),
             (None, Some(file)) => {
                 let path = base.join(file);
-                let read = read_psk_file(&path).map_err(|source| match source.kind() {
-                    // A PSK is no file's name.
-                    io::ErrorKind::NotFound
-                    | io::ErrorKind::NotADirectory
-                    | io::ErrorKind::InvalidFilename
-                        if mask::may_hold_key(file) =>
-                    {
-                        invalid("psk_file: no such file; not repeated here, as it may be a PSK")
+                let read = read_psk_file(&path).map_err(|source| {
+                    if mask::may_hold_key(file) && !mask::is_file(file, base) {
+                        return invalid(
+                            "psk_file: no such file; not repeated here, as it may be a PSK",
+                        );
                     }
-                    _ => ConfigError::Read {
+                    ConfigError::Read {
                         path: path.display().to_string(),
                         source,
-                    },
+                    }
                 })?;
                 Cow::from(read)
             }
@@ -867,7 +865,9 @@ pub(crate) fn clash(a: SocketAddr, b: SocketAddr) -> Option<(SocketAddr, SocketA
     }
 }
 
-fn base_of(path: &Path) -> &Path {
+/// Where a relative path in the configuration file at `path` starts.
+#[must_use]
+pub fn base_of(path: &Path) -> &Path {
     path.parent().unwrap_or_else(|| Path::new("."))
 }
 
@@ -947,7 +947,7 @@ mod tests {
                 format!("{e} {e:?}"),
                 format!(
                     "{0} {0:?}",
-                    crate::keys::effective(&text, false).unwrap_err()
+                    crate::keys::effective(&text, Path::new("."), false).unwrap_err()
                 ),
                 format!("{0} {0:?}", crate::keys::unset(&text, &key).unwrap_err()),
             ] {
@@ -1027,7 +1027,7 @@ mod tests {
         let length = format!("Text({} bytes)", config.text.as_str().len());
         assert!(debug.contains(&length), "{debug}");
         assert_eq!(
-            crate::keys::effective(config.text.as_str(), false)
+            crate::keys::effective(config.text.as_str(), Path::new("."), false)
                 .unwrap()
                 .defaults,
             Vec::<String>::new()
