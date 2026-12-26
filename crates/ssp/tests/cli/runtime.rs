@@ -1056,6 +1056,53 @@ fn a_replaced_psk_does_not_stay_in_memory() {
     }
 }
 
+/// Nor does what a reload refused while it held the PSK, somewhere in it.
+#[test]
+fn a_refused_configuration_leaves_no_psk_in_memory() {
+    let mistakes: [fn(String) -> Vec<u8>; 5] = [
+        |text| (text + "[tcp]\nidle_timeout =\n").into(),
+        |text| (text + "[tcp]\nnone = 1\n").into(),
+        |text| [text.as_bytes(), b"# \xff\n"].concat(),
+        |text| text.replace("psk = ", "psk_file = ").into(),
+        |text| {
+            let text = text.replace("method = ", "is = ");
+            let text = text.replace("psk = ", "method = ");
+            text.replace("is = ", "psk = ").into()
+        },
+    ];
+    for method in Method::ALL {
+        let dir = scratch(&format!("refused-psk-{}", method.key_len()));
+        let file = dir.join("config.toml");
+        let path = file.to_str().unwrap();
+        let port = free_port();
+        let psks = [11, 22, 33, 44, 55, 66].map(|n| {
+            let bytes = (1..=32_u8).map(|at| at.wrapping_mul(101) ^ n);
+            let psk: Vec<_> = bytes.take(method.key_len()).collect();
+            base64::engine::general_purpose::STANDARD.encode(psk)
+        });
+        let with = |psk: &str| {
+            let text = config(port, "warn", "").replace(PSK, psk);
+            text.replace(Method::Aes128Gcm.name(), method.name())
+        };
+        fs::write(&file, with(&psks[0])).unwrap();
+        let (log, _) = log_file(&dir);
+        let mut server = Server::start(&file, &log, None);
+        server.wait_until("the control socket", || dir.join("control.sock").exists());
+        for (at, mistake) in mistakes.iter().enumerate() {
+            fs::write(&file, mistake(with(&psks[at]))).unwrap();
+            let refused = ssp(&["reload", "-c", path]);
+            assert!(!refused.status.success(), "{at}");
+            let old = psks[at].as_bytes();
+            // The configuration in force holds one.
+            assert_eq!(copies_in_memory(server.id(), old), 1, "{method}: {at}");
+            fs::write(&file, with(&psks[at + 1])).unwrap();
+            assert_eq!(stdout(&ssp(&["reload", "-c", path])), "reloaded\n");
+            assert_eq!(copies_in_memory(server.id(), old), 0, "{method}: {at}");
+        }
+        server.terminate();
+    }
+}
+
 #[test]
 fn run_serves_reloads_and_stops_on_sigterm() {
     let dir = scratch("run");

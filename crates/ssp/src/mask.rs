@@ -74,35 +74,60 @@ pub fn within(text: &str) -> String {
     let mut shown = text.to_owned();
     for method in Method::ALL {
         while let Some(found) = find(&shown, method).or_else(|| find_unpadded(&shown, method)) {
-            shown = shown.replace(&found, &psk(&found));
+            shown = shown.replace(found, &psk(found));
         }
     }
     shown
 }
 
+/// Whether `text` is a PSK as generated, and nothing else.
+pub(crate) fn is_key(text: &str) -> bool {
+    Method::ALL
+        .into_iter()
+        .any(|method| Psk::from_base64(method, text).is_ok())
+}
+
+/// `text` with as many asterisks for every PSK in it, as generated: to look for
+/// what is wrong with a configuration where no copy of a key is left behind.
+pub(crate) fn blanked(text: &str) -> Zeroizing<String> {
+    let mut blanked = Zeroizing::new(text.to_owned());
+    for (at, key) in Method::ALL.into_iter().flat_map(|m| keys(text, m)) {
+        // Not where a longer run ends in one: that may be a TOML escape.
+        let before = text.as_bytes()[..at].last();
+        if !before.is_some_and(|b| b.is_ascii_alphanumeric() || b"+/\\".contains(b)) {
+            blanked.replace_range(at..at + key.len(), &"*".repeat(key.len()));
+        }
+    }
+    blanked
+}
+
 /// The first PSK for `method` in `text`.
-fn find(text: &str, method: Method) -> Option<String> {
+fn find(text: &str, method: Method) -> Option<&str> {
+    keys(text, method).next().map(|(_, key)| key)
+}
+
+/// Every PSK for `method` in `text`, and where it starts.
+fn keys(text: &str, method: Method) -> impl Iterator<Item = (usize, &str)> {
     let len = method.key_len().div_ceil(3) * 4;
     text.as_bytes()
         .windows(len)
+        .enumerate()
         // Both key lengths need padding, which most text has none of.
-        .filter(|window| window.ends_with(b"="))
-        .filter_map(|window| std::str::from_utf8(window).ok())
-        .find(|window| Psk::from_base64(method, window).is_ok())
-        .map(str::to_owned)
+        .filter(|(_, window)| window.ends_with(b"="))
+        .filter_map(|(at, window)| Some((at, std::str::from_utf8(window).ok()?)))
+        .filter(move |(_, window)| Psk::from_base64(method, window).is_ok())
 }
 
 /// The first PSK for `method` in `text` that lacks its padding, as a copy
 /// that missed the end does, with nothing else of base64 next to it. One that
 /// starts with `/` or has no capitals is taken for a path.
-fn find_unpadded(text: &str, method: Method) -> Option<String> {
+fn find_unpadded(text: &str, method: Method) -> Option<&str> {
     let len = (method.key_len() * 4).div_ceil(3);
     let padding = "=".repeat(len.next_multiple_of(4) - len);
     text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/'))
         .filter(|run| run.len() == len && !run.starts_with('/'))
         .filter(|run| run.bytes().any(|b| b.is_ascii_uppercase()))
         .find(|run| Psk::from_base64(method, &format!("{run}{padding}")).is_ok())
-        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -181,6 +206,30 @@ mod tests {
                     may_hold_key(form) || form.starts_with('/') || small,
                     "{form}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_blanked_text_has_no_key_and_everything_else_in_place() {
+        for key in [PSK16, PSK32] {
+            let blank = "*".repeat(key.len());
+            for (before, after) in [
+                ("", ""),
+                ("psk = \"", "\"\n[tcp]\n"),
+                ("psk=", " # é"),
+                ("ss://m:", "@192.0.2.1:1"),
+            ] {
+                let text = format!("{before}{key}{after}{before}{key}");
+                let expected = format!("{before}{blank}{after}{before}{blank}");
+                assert_eq!(*blanked(&text), expected);
+            }
+            // The end of a longer run, or of an escape.
+            for text in [
+                format!("x{key}"),
+                format!("\"\\u004{}\"", &format!("d{}", &key[1..])),
+            ] {
+                assert_eq!(*blanked(&text), text);
             }
         }
     }

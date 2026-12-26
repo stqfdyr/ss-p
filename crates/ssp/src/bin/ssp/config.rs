@@ -15,6 +15,7 @@ use ssp::{
     mask,
     proto::Request,
 };
+use zeroize::Zeroizing;
 
 use crate::{
     cli::{ConfigCommand, ControlArgs},
@@ -216,7 +217,7 @@ fn rewrite(path: &Path, key: &KeyPath, value: Option<&str>) -> Result<Edit, Fail
         }
         None => (keys::unset(&old, key).map_err(|e| at(path, e))?, None),
     };
-    let Some(new) = new.filter(|new| *new != old) else {
+    let Some(new) = new.filter(|new| *new != *old) else {
         return Ok(Edit {
             value,
             changed: false,
@@ -416,7 +417,7 @@ fn parse_key(key: &str) -> Result<KeyPath, Failure> {
         .map_err(|e: keys::Error| Failure::usage(e.to_string()))
 }
 
-fn read(path: &Path) -> Result<String, Failure> {
+fn read(path: &Path) -> Result<Zeroizing<String>, Failure> {
     config::read(path).map_err(|e| failure(path, &e))
 }
 

@@ -68,7 +68,13 @@ fn without_key(message: &str) -> String {
 }
 
 pub(crate) fn from_toml<T: de::DeserializeOwned>(text: &str) -> Result<T, TomlError> {
-    toml::from_str(text).map_err(|e| TomlError::new(text, e.span(), e.message()))
+    fn read<T: de::DeserializeOwned>(text: &str) -> Result<T, TomlError> {
+        toml::from_str(text).map_err(|e| TomlError::new(text, e.span(), e.message()))
+    }
+    // An error holds a copy of the text that nothing wipes. What is wrong with
+    // the text is wrong with it blanked too, and is found there.
+    read::<T>(&mask::blanked(text))?;
+    read(text)
 }
 
 fn invalid(message: impl Into<String>) -> ConfigError {
@@ -540,9 +546,10 @@ impl fmt::Display for LogLevel {
 struct RawConfig {
     #[serde(deserialize_with = "socket_addresses")]
     listen: Vec<SocketAddr>,
-    method: String,
+    // A PSK may be at any of these, if by mistake.
+    method: Zeroizing<String>,
     psk: Option<Zeroizing<String>>,
-    psk_file: Option<String>,
+    psk_file: Option<Zeroizing<String>>,
     #[serde(default)]
     tcp: TcpConfig,
     #[serde(default)]
@@ -562,7 +569,8 @@ struct RawConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawControl {
-    socket: Option<String>,
+    /// Wiped as it may be a PSK, put here by mistake.
+    socket: Option<Zeroizing<String>>,
 }
 
 /// Longest path of a Unix socket on Linux: `sun_path` less its final NUL.
@@ -599,7 +607,7 @@ impl RawControl {
     /// by that name, and messages would repeat it. `./` tells a relative path
     /// from those.
     fn not_a_key(&self) -> Result<(), ConfigError> {
-        if self.socket.as_deref().is_some_and(mask::may_hold_key) {
+        if self.socket.as_ref().is_some_and(|s| mask::may_hold_key(s)) {
             return Err(invalid(
                 "control.socket takes a path, and this may be a PSK; write a relative path with ./ in front",
             ));
@@ -666,8 +674,7 @@ impl Config {
     /// # Errors
     /// The file or the PSK file cannot be read, or the content is invalid.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = Zeroizing::new(read(path)?);
-        let mut config = Self::parse(&text, base_of(path))?;
+        let mut config = Self::parse(&read(path)?, base_of(path))?;
         config.source = Some(path.to_owned());
         Ok(config)
     }
@@ -681,7 +688,7 @@ impl Config {
         raw.control.not_a_key()?;
         raw.control
             .socket
-            .map(|s| base_of(path).join(s))
+            .map(|s| base_of(path).join(&*s))
             .ok_or_else(|| invalid("control.socket is not set"))
     }
 
@@ -757,7 +764,11 @@ impl RawConfig {
         let encoded = match (&self.psk, &self.psk_file) {
             (Some(psk), None) => psk,
             (None, Some(file)) => {
-                let path = base.join(file);
+                // Asked for a file of that name, the system would keep a copy.
+                if mask::is_key(file) {
+                    return Err(invalid("psk_file: this is a PSK, not the name of a file"));
+                }
+                let path = base.join(&**file);
                 read = read_psk_file(&path).map_err(|source| match source.kind() {
                     // A PSK is no file's name.
                     io::ErrorKind::NotFound
@@ -795,14 +806,14 @@ impl RawConfig {
         Ok(Config {
             listen: self.listen,
             psk,
-            psk_file: self.psk_file.map(|file| base.join(file)),
+            psk_file: self.psk_file.map(|file| base.join(&*file)),
             tcp: self.tcp,
             udp: self.udp,
             limits: self.limits,
             log: self.log,
             dns: self.dns,
             outbound: self.outbound,
-            control: self.control.socket.map(|s| base.join(s)),
+            control: self.control.socket.map(|s| base.join(&*s)),
             source: None,
             text: Text(text.to_owned().into()),
         })
@@ -901,7 +912,7 @@ pub fn read_psk_file(path: &Path) -> io::Result<Zeroizing<String>> {
         ));
     }
     // Large enough from the start: growing it would leave parts behind.
-    let mut bytes = Vec::with_capacity(MAX_PSK_FILE + 1);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PSK_FILE + 1));
     std::fs::File::open(path)?
         .take(MAX_PSK_FILE as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -911,18 +922,28 @@ pub fn read_psk_file(path: &Path) -> io::Result<Zeroizing<String>> {
             format!("longer than {MAX_PSK_FILE} bytes"),
         ));
     }
-    // The whole error would hold the bytes.
-    String::from_utf8(bytes)
-        .map(Zeroizing::new)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))
+    to_text(&bytes)
 }
 
-/// Reads the text of a configuration file.
+/// `bytes` as text. Not `String::from_utf8`: its error would hold them.
+fn to_text(bytes: &[u8]) -> io::Result<Zeroizing<String>> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(Zeroizing::new(text.to_owned())),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+    }
+}
+
+/// Reads the text of a configuration file, which may hold a PSK.
 ///
 /// # Errors
 /// The file cannot be read, or is not valid UTF-8.
-pub fn read(path: &Path) -> Result<String, ConfigError> {
-    std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+pub fn read(path: &Path) -> Result<Zeroizing<String>, ConfigError> {
+    let text = || {
+        let mut bytes = Zeroizing::new(Vec::new());
+        std::fs::File::open(path)?.read_to_end(&mut bytes)?;
+        to_text(&bytes)
+    };
+    text().map_err(|source| ConfigError::Read {
         path: path.display().to_string(),
         source,
     })
@@ -1015,7 +1036,7 @@ mod tests {
             ),
             (
                 format!("{START}method = \"2022-blake3-aes-128-gcm\"\npsk_file = \"{PSK16}\"\n"),
-                "psk_file: no such file",
+                "psk_file: this is a PSK",
             ),
         ] {
             let e = parse(&text).unwrap_err();
