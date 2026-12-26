@@ -15,32 +15,32 @@ use crate::{
     out::{Failure, Out},
 };
 
+#[derive(Serialize)]
+struct Shared {
+    url: String,
+    method: &'static str,
+    host: String,
+    port: u16,
+    tag: Option<String>,
+    /// The link holds the real PSK.
+    revealed: bool,
+    warnings: Vec<String>,
+}
+
 /// `ssp share`: `ss://method:psk@host:port#tag`. For 2022 methods SIP002
 /// requires the user info percent-encoded, not base64. Without `reveal` the
 /// PSK is shown masked, and the link is for reading, not importing.
 pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
-    #[derive(Serialize)]
-    struct Shared {
-        url: String,
-        method: &'static str,
-        host: String,
-        port: u16,
-        tag: Option<String>,
-        /// The link holds the real PSK.
-        revealed: bool,
-        warnings: Vec<String>,
-    }
     let config = crate::config::load(&options.config.config)?;
     // The address clients use is not knowable from here (NAT, DNS names,
     // several listeners), so it is always given.
     let (host, in_url) = url_host(&options.host).map_err(Failure::usage)?;
-    let (listen, warning) = listener_for(&host, &config.listen)?;
-    let port = options.port.unwrap_or(listen.port());
-    if port == 0 {
-        return Err(Failure::usage(format!(
-            "listen {listen} has no fixed port: give --port"
-        )));
-    }
+    let port = options
+        .port
+        .or_else(|| common_port(&config.listen))
+        .ok_or_else(|| {
+            Failure::usage("the listen addresses do not share one fixed port: give --port")
+        })?;
     let method = config.psk.method().name();
     let psk = base64::engine::general_purpose::STANDARD.encode(config.psk.as_bytes());
     let secret = if options.reveal {
@@ -53,6 +53,12 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         url.push('#');
         url.push_str(&percent_encode(tag));
     }
+    let mut warnings = Vec::new();
+    if !config.listen.iter().any(|l| takes(l, &host, port)) {
+        warnings.push(format!(
+            "no listen address takes connections to {in_url}:{port}: clients get through only if something forwards them"
+        ));
+    }
     let shared = Shared {
         url,
         method,
@@ -60,7 +66,7 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         port,
         tag: options.tag,
         revealed: options.reveal,
-        warnings: warning.into_iter().collect(),
+        warnings,
     };
     // Not on stdout: what reads the link there takes all of it.
     if !out.json {
@@ -82,43 +88,33 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
     })
 }
 
-/// The listen address whose port the link gets, and a warning when none takes
-/// connections to `host`.
-fn listener_for(
-    host: &str,
-    listen: &[SocketAddr],
-) -> Result<(SocketAddr, Option<String>), Failure> {
-    // A loopback address serves this host only: it comes last.
-    let default = *listen
-        .iter()
-        .find(|l| !l.ip().is_loopback())
-        .or(listen.first())
-        .ok_or_else(|| Failure::failed("no listen address"))?;
-    // What a name resolves to is not known here.
-    let Ok(ip) = host.parse::<IpAddr>() else {
-        return Ok((default, None));
+/// The port every listen address has: with several to choose from, only the
+/// operator knows which one clients of the host reach.
+fn common_port(listen: &[SocketAddr]) -> Option<u16> {
+    let port = listen.first()?.port();
+    (port != 0 && listen.iter().all(|l| l.port() == port)).then_some(port)
+}
+
+/// Whether `listen` takes connections to `host` at `port`, as far as can be told
+/// from here: behind NAT `host` is not an address of this host, and what a name
+/// resolves to is not looked up.
+fn takes(listen: &SocketAddr, host: &str, port: u16) -> bool {
+    let at = listen.ip();
+    let reached = match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        // An IPv6 listener takes no IPv4 connections.
+        Ok(ip) if at.is_ipv4() != ip.is_ipv4() => false,
+        Ok(ip) => at.is_unspecified() || at == ip || !(at.is_loopback() || ip.is_loopback()),
+        Err(_) => !at.is_loopback() || is_localhost(host),
     };
-    let ip = ip.to_canonical();
-    // An IPv6 listener takes no IPv4 connections. Behind NAT `ip` is not an
-    // address of this host, so any of its family but loopback may be meant.
-    let takes = |l: &&SocketAddr| {
-        let at = l.ip();
-        at.is_ipv4() == ip.is_ipv4()
-            && (at.is_unspecified() || at.is_loopback() == ip.is_loopback())
-    };
-    // The one bound to `ip`, else to every address, else the first.
-    let reached = listen
-        .iter()
-        .filter(takes)
-        .min_by_key(|l| (l.ip() != ip, !l.ip().is_unspecified()));
-    if let Some(&reached) = reached {
-        return Ok((reached, None));
-    }
-    let family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
-    let warning = format!(
-        "no listen address takes {family} connections to {host}: clients reach it only if something forwards them to ssp"
-    );
-    Ok((default, Some(warning)))
+    // Port 0 is one picked at start.
+    reached && [port, 0].contains(&listen.port())
+}
+
+/// RFC 6761: names under `localhost` are loopback addresses.
+fn is_localhost(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let last = name.rsplit('.').next().unwrap_or(name);
+    last.eq_ignore_ascii_case("localhost")
 }
 
 /// `text` as given, brackets dropped, and as the URL's host: an IP
@@ -196,40 +192,47 @@ mod tests {
     }
 
     #[test]
-    fn the_port_is_that_of_the_listener_clients_reach() {
-        let port = |listen: &[&str], host| {
+    fn the_port_defaults_to_the_one_all_listeners_have() {
+        let port = |listen: &[&str]| {
             let listen: Vec<SocketAddr> = listen.iter().map(|l| l.parse().unwrap()).collect();
-            let (reached, warning) = listener_for(host, &listen).unwrap();
-            (reached.port(), warning.is_some())
+            common_port(&listen)
         };
-        let mixed = ["127.0.0.1:1", "[::1]:2", "[::]:3", "192.0.2.7:4"];
-        for (listen, host, expected) in [
-            // Of the host's family, not loopback.
-            (&mixed[..], "203.0.113.5", (4, false)),
-            (&mixed, "::ffff:203.0.113.5", (4, false)),
-            (&mixed, "2001:db8::1", (3, false)),
-            (&mixed, "vpn.example", (3, false)),
-            (&mixed, "127.0.0.1", (1, false)),
-            // The host's own, then every address, then the first.
-            (
-                &["192.0.2.7:1", "0.0.0.0:2", "192.0.2.8:3"],
-                "192.0.2.8",
-                (3, false),
-            ),
-            (
-                &["192.0.2.7:1", "0.0.0.0:2", "192.0.2.8:3"],
-                "192.0.2.9",
-                (2, false),
-            ),
-            (&["192.0.2.7:1", "192.0.2.8:2"], "192.0.2.9", (1, false)),
-            // None takes the connections.
-            (&["127.0.0.1:1", "[::]:2"], "203.0.113.5", (2, true)),
-            (&["127.0.0.1:1"], "203.0.113.5", (1, true)),
-            (&["192.0.2.7:1"], "127.0.0.1", (1, true)),
-            (&["0.0.0.0:1"], "2001:db8::1", (1, true)),
-            (&["127.0.0.1:1"], "vpn.example", (1, false)),
+        assert_eq!(port(&["[::]:8388"]), Some(8388));
+        assert_eq!(port(&["[::]:8388", "0.0.0.0:8388"]), Some(8388));
+        assert_eq!(port(&["[::]:8388", "0.0.0.0:8389"]), None);
+        assert_eq!(port(&["[::]:0"]), None);
+        assert_eq!(port(&["[::]:0", "0.0.0.0:0"]), None);
+    }
+
+    #[test]
+    fn listeners_take_their_family_and_port() {
+        for (listen, host, taken) in [
+            ("0.0.0.0:1", "203.0.113.5", true),
+            ("0.0.0.0:1", "127.0.0.1", true),
+            ("0.0.0.0:1", "::ffff:203.0.113.5", true),
+            ("0.0.0.0:1", "2001:db8::1", false),
+            ("[::]:1", "2001:db8::1", true),
+            ("[::]:1", "203.0.113.5", false),
+            ("[::]:1", "::ffff:203.0.113.5", false),
+            // Behind NAT.
+            ("192.0.2.7:1", "203.0.113.5", true),
+            ("192.0.2.7:1", "127.0.0.1", false),
+            ("127.0.0.1:1", "203.0.113.5", false),
+            ("127.0.0.1:1", "127.0.0.1", true),
+            ("127.0.0.2:1", "127.0.0.1", false),
+            ("192.0.2.7:1", "vpn.example", true),
+            ("127.0.0.1:1", "vpn.example", false),
+            ("127.0.0.1:1", "localhost", true),
+            ("[::1]:1", "a.LocalHost.", true),
+            ("127.0.0.1:1", "localhost.example", false),
+            ("0.0.0.0:2", "203.0.113.5", false),
+            ("0.0.0.0:0", "203.0.113.5", true),
         ] {
-            assert_eq!(port(listen, host), expected, "{listen:?} {host}");
+            assert_eq!(
+                takes(&listen.parse().unwrap(), host, 1),
+                taken,
+                "{listen} {host}"
+            );
         }
     }
 

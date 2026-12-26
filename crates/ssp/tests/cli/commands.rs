@@ -239,19 +239,19 @@ fn share_prints_a_sip002_link() {
     let cfg = file.to_str().unwrap();
     fs::write(&file, config(8388, "info", "")).unwrap();
     misused(&["share", "-c", cfg], "--host");
-    // For a name, the port defaults to the first listener's.
+    // Which of two ports clients reach is not for ssp to say.
     fs::write(
         &file,
         config(8388, "info", "").replace("\"127.0.0.1:8388\"", "\"[::]:8389\", \"192.0.2.7:8390\""),
     )
     .unwrap();
-    let listened = stdout(&ssp(&["share", "-c", cfg, "--host", "vpn.example"]));
-    assert!(listened.contains("@vpn.example:8389"), "{listened}");
-    // For an address, one that takes connections to it.
-    let reached = ssp(&["share", "-c", cfg, "--host", "203.0.113.5"]);
-    assert_eq!(stderr(&reached), "");
-    let reached = stdout(&reached);
-    assert!(reached.contains("@203.0.113.5:8390\n"), "{reached}");
+    let mut args = vec!["share", "-c", cfg, "--host", "203.0.113.5"];
+    misused(&args, "give --port");
+    args.extend(["--port", "8390"]);
+    let given = ssp(&args);
+    assert_eq!(stderr(&given), "");
+    let given = stdout(&given);
+    assert!(given.contains("@203.0.113.5:8390\n"), "{given}");
     fs::write(&file, config(0, "info", "")).unwrap();
     misused(
         &["share", "-c", cfg, "--host", "vpn.example"],
@@ -319,11 +319,15 @@ fn share_prints_a_sip002_link() {
         format!("ss://{AES_128}:MDEyMzQ1Njc4OWFiY2RlZg%3D%3D@[2001:db8::1]:443#a%20b")
     );
     assert_eq!(shared["revealed"], true);
-    // The one listener is IPv4.
-    let warning = "no listen address takes IPv6 connections to 2001:db8::1: clients reach it only if something forwards them to ssp";
-    assert_eq!(shared["warnings"], serde_json::json!([warning]));
+    // The one listener is on IPv4 loopback.
+    let warning = |port: u16| {
+        format!(
+            "no listen address takes connections to [2001:db8::1]:{port}: clients get through only if something forwards them"
+        )
+    };
+    assert_eq!(shared["warnings"], serde_json::json!([warning(443)]));
     let args = ["share", "-c", cfg, "--host", "2001:db8::1", "--reveal"];
     let warned = ssp(&args);
-    assert_eq!(stderr(&warned), format!("warning: {warning}\n"));
+    assert_eq!(stderr(&warned), format!("warning: {}\n", warning(8388)));
     assert_eq!(stdout(&warned).lines().count(), 1);
 }
