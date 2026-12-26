@@ -2018,7 +2018,7 @@ fn udp_records_say_why_a_session_ended() {
 }
 
 #[test]
-fn stats_lines_tell_how_long_destinations_took_to_reach() {
+fn stats_lines_tell_which_destinations_were_reached() {
     let (written, _default) = Captured::start(Level::INFO);
     run_paused(async || {
         let server = start_with(NO_DNS.parse().unwrap(), OPEN);
@@ -2027,12 +2027,20 @@ fn stats_lines_tell_how_long_destinations_took_to_reach() {
             let outcome = tcp_outcome(server.tcp, &echo, salt, b"hi").await;
             assert_eq!(outcome.as_deref(), Ok(&b"hi"[..]));
         }
+        // Link-local without its interface: an invalid argument to connect(2).
+        let nowhere = Address::Ip("[fe80::1]:9".parse().unwrap());
+        let outcome = tcp_outcome(server.tcp, &nowhere, 98, b"hi").await;
+        assert_eq!(outcome, Err(std::io::ErrorKind::UnexpectedEof));
         tokio::time::sleep(Duration::from_secs(601)).await;
         let lines = written.lines(" stats ");
         assert_eq!(lines.len(), 1, "{lines:?}");
         // The clock is paused: no time passes while connecting.
         assert!(lines[0].contains("tcp_connect=\"<0.1s=2\""), "{}", lines[0]);
-        assert!(lines[0].contains("tcp_unreached=\"none\""), "{}", lines[0]);
+        assert!(
+            lines[0].contains("tcp_unreached=\"no_route=1\""),
+            "{}",
+            lines[0]
+        );
     });
 }
 

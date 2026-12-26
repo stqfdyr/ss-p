@@ -807,8 +807,11 @@ mod tests {
         assert!(has_route(target.local_addr().unwrap()));
         let nothing = target.recv(&mut [0; 1]).unwrap_err();
         assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);
-        if udp_socket("[::]:0".parse().unwrap()).is_err() {
-            return; // No IPv6 on this host.
+        if let Err(e) = udp_socket("[::]:0".parse().unwrap()) {
+            // No IPv6 on this host.
+            assert_eq!(e.raw_os_error(), Some(libc::EAFNOSUPPORT));
+            assert!(!has_route("[::1]:53".parse().unwrap()));
+            return;
         }
         assert!(has_route("[::ffff:127.0.0.1]:53".parse().unwrap()));
         // Link-local without its interface: refused on every host.

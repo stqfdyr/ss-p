@@ -9,11 +9,12 @@ use std::{
 use crate::stats::Unreached;
 
 /// Whether `e`, from sending or connecting to `addr`, came of the want of a
-/// route. Some errors say so; others may come of it too (IPv6 turned off, a
-/// `prohibit` route).
+/// route. Some errors tell; others may come of it or not (`EADDRNOTAVAIL`: IPv6
+/// is turned off, or no local port is left).
 pub(crate) fn lacks_route(e: &io::Error, addr: SocketAddr) -> bool {
     match Unreached::from(e) {
         Unreached::NoRoute => true,
+        Unreached::Refused | Unreached::Timeout => false,
         _ => !ssp_net::has_route(addr),
     }
 }
@@ -107,13 +108,15 @@ mod tests {
     #[test]
     fn an_error_that_says_little_has_the_route_checked() {
         let lacks = |addr: &str| {
-            use io::ErrorKind::{AddrNotAvailable, NetworkUnreachable};
-            [NetworkUnreachable, AddrNotAvailable]
+            use io::ErrorKind::{AddrNotAvailable, ConnectionRefused, NetworkUnreachable};
+            [NetworkUnreachable, ConnectionRefused, AddrNotAvailable]
                 .map(|kind| lacks_route(&kind.into(), addr.parse().unwrap()))
         };
-        assert_eq!(lacks("127.0.0.1:9"), [true, false]);
+        assert_eq!(lacks("127.0.0.1:9"), [true, false, false]);
         // Only a socket set up for broadcasts may send there.
-        assert_eq!(lacks("255.255.255.255:9"), [true, true]);
+        assert_eq!(lacks("255.255.255.255:9"), [true, false, true]);
+        // Link-local without its interface, or no IPv6 at all.
+        assert_eq!(lacks("[fe80::1]:9"), [true, false, true]);
     }
 
     /// The first and the last address of a block, or the address itself.

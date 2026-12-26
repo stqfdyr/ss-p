@@ -243,7 +243,7 @@ impl Passed {
         self.lookup = Some(self.lookup.map_or(e, |first| first.more_telling(e)));
     }
 
-    /// In the same order as for TCP (`Failures::reason` in `dial`).
+    /// In the same order as for TCP (`dial::reason`).
     pub(super) const fn why(&self) -> Unreachable {
         match self.lookup {
             _ if self.forbidden => Unreachable::Lookup(LookupError::Forbidden),

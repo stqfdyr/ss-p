@@ -443,7 +443,10 @@ async fn connect(shared: &Rc<Relay>, live: &Live, target: &Target) -> io::Result
             if live.config.outbound.block_private && outbound::is_forbidden(addr.ip()) {
                 return Err(LookupError::Forbidden.into());
             }
-            attempt(Rc::clone(shared), *addr, limit).await?.await
+            let begun = attempt(Rc::clone(shared), *addr, limit).await;
+            begun
+                .map_err(|e| dial::reason(vec![(*addr, e)], LookupError::NotFound))?
+                .await
         }
         Target::Domain(host, port) => {
             let open = Rc::default();
