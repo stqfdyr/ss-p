@@ -135,7 +135,7 @@ fn remove_first(table: &mut Table, name: &str) -> bool {
         return remove_first(parts, &first);
     }
     match table.get_mut(name) {
-        Some(Item::ArrayOfTables(sections)) if sections.len() > 1 => {
+        Some(Item::ArrayOfTables(sections)) => {
             sections.remove(0);
             true
         }
@@ -153,12 +153,21 @@ fn first_part<'a>(table: &'a mut Table, name: &str) -> Option<(&'a mut Table, St
     };
     let dotted = parts.is_dotted();
     let apart = |item: &Item| match item {
-        Item::Table(inner) => dotted || !inner.is_dotted(),
+        Item::Table(inner) => dotted || !inner.is_dotted() || has_sections(inner),
         Item::ArrayOfTables(_) => true,
         _ => dotted,
     };
     let first = parts.iter().find(|(_, item)| apart(item))?.0.to_owned();
     Some((parts, first))
+}
+
+/// Whether `table`, written key by key, has sections too.
+fn has_sections(table: &Table) -> bool {
+    table.iter().any(|(_, item)| match item {
+        Item::Table(inner) => !inner.is_dotted() || has_sections(inner),
+        Item::ArrayOfTables(_) => true,
+        _ => false,
+    })
 }
 
 // An inline table over several lines (TOML 1.1) keeps its layout, in which its
@@ -800,6 +809,20 @@ mod tests {
             let [text, left] = [text, left].map(|text| text.replace('\n', "\r\n"));
             assert_eq!(without(&text, name), left, "{text}");
         }
+    }
+
+    /// Its key by key part in `[a]` would take `[a.b.c]`, above it, along.
+    #[test]
+    fn a_section_before_the_one_that_adds_to_its_table_goes_first() {
+        for first in ["[a.b.c]", "[[a.b.c]]", "[[a.c]]"] {
+            let rest = "d = 1\n\n# notes\n\n[a]\nb.e = 1\n\n# more\n\n[f]\ng = 1\n";
+            let left = unset(&format!("{first}\n{rest}"), &key("a")).unwrap();
+            assert_eq!(left.unwrap(), "\n# notes\n\n# more\n\n[f]\ng = 1\n");
+        }
+        // With no section to go first, what is in `[a]` goes with it.
+        let text = "[a]\n# within\n\nb.e = 1\n[f]\ng = 1\n";
+        let left = unset(text, &key("a")).unwrap().unwrap();
+        assert_eq!(left, "[f]\ng = 1\n");
     }
 
     #[test]

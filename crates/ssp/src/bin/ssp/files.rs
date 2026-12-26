@@ -79,6 +79,12 @@ fn fill(mut file: &File, old: &File, contents: &[u8]) -> io::Result<()> {
     fchown(file, Some(owner), Some(group))
         .or_else(|_| fchown(file, None, Some(group)))
         .map_err(|e| io::Error::new(e.kind(), format!("keeping group {group}: {e}")))?;
+    // While its owner may write to the file: the target may be read-only.
+    for name in ssp_net::user_attributes(old)? {
+        if let Some(value) = ssp_net::attribute(old, &name)? {
+            ssp_net::set_attribute(&file, &name, &value)?;
+        }
+    }
     // A list the directory gave the new file goes. With one of its own, the
     // group's bits of the mode are the most the list may grant: on their own
     // they could open the file to a group the list keeps out.
@@ -86,11 +92,6 @@ fn fill(mut file: &File, old: &File, contents: &[u8]) -> io::Result<()> {
     if acl.is_none() {
         // After the chown, which may clear bits of the mode.
         file.set_permissions(like.permissions())?;
-    }
-    for name in ssp_net::user_attributes(old)? {
-        if let Some(value) = ssp_net::attribute(old, &name)? {
-            ssp_net::set_attribute(&file, &name, &value)?;
-        }
     }
     file.write_all(contents)?;
     file.sync_all()
@@ -140,6 +141,24 @@ mod tests {
         assert_eq!(ssp_net::acl(&file).unwrap(), Some(acl));
         let mode = file.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
+    }
+
+    /// Setting an attribute takes write permission, which root alone does
+    /// without.
+    #[test]
+    fn a_read_only_file_keeps_its_attributes() {
+        let dir = Scratch::new("read-only");
+        let path = dir.join("file");
+        fs::write(&path, "one").unwrap();
+        let file = File::open(&path).unwrap();
+        ssp_net::set_attribute(&file, c"user.origin", b"here").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        replace_file(&path, Stamp::of(&path), b"two").unwrap();
+        let file = File::open(&path).unwrap();
+        let origin = ssp_net::attribute(&file, c"user.origin").unwrap();
+        assert_eq!(origin.as_deref(), Some(&b"here"[..]));
+        let mode = file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o400);
     }
 
     #[test]

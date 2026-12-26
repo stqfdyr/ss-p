@@ -43,7 +43,7 @@ fn fake_control(socket: &Path, second: Option<&'static str>) -> std::thread::Joi
         };
         let (stream, _) = listener.accept().unwrap();
         let ids = request(&stream)["ids"].clone();
-        let reply = serde_json::json!({"v": 3, "ok": {"closed": ids, "unknown": []}});
+        let reply = serde_json::json!({"v": 4, "ok": {"closed": ids, "unknown": []}});
         let reply = format!("{reply}\n");
         if let Some(answer) = second {
             (&stream).write_all(reply.as_bytes()).unwrap();
@@ -148,7 +148,7 @@ fn conns_close_names_what_earlier_batches_did() {
     server.join().unwrap();
 
     // The second batch was refused: not done.
-    let (out, server) = run(Some("{\"v\":3,\"error\":\"bad request\"}\n"));
+    let (out, server) = run(Some("{\"v\":4,\"error\":\"bad request\"}\n"));
     let error = &json(&out)["error"];
     assert_eq!(out.status.code(), Some(1), "{error}");
     assert_eq!(error["unconfirmed"], serde_json::json!([]), "{error}");
@@ -267,6 +267,36 @@ fn open_udp_session_to(target: &Address<'_>, port: u16, session: u64) -> UdpSock
 
 // One server walked through every runtime command: starting one per
 // command would cost more than the length.
+/// It reads the file again by the path it was given: its directory may have
+/// moved since, or have a parent closed to it.
+#[test]
+fn a_server_given_a_relative_path_reloads_by_it() {
+    let dir = scratch("relative");
+    let (before, after) = (dir.join("before"), dir.join("after"));
+    fs::create_dir(&before).unwrap();
+    fs::write(before.join("config.toml"), config(free_port(), "info", "")).unwrap();
+    let (log, _) = log_file(&dir);
+    let child = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["run", "-c", "config.toml"])
+        .current_dir(&before)
+        .env_remove("JOURNAL_STREAM")
+        .env_remove("NOTIFY_SOCKET")
+        .stderr(fs::File::options().append(true).open(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut server = Server { child, log };
+    server.wait_until("the control socket", || {
+        before.join("control.sock").exists()
+    });
+    fs::rename(&before, &after).unwrap();
+    let file = after.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let out = ssp(&["reload", "-c", cfg]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let status = json(&ssp(&["status", "-c", cfg, "--json"]));
+    assert_eq!(status["config"], cfg);
+}
+
 #[test]
 fn runtime_commands_ask_the_running_server() {
     let dir = scratch("runtime");

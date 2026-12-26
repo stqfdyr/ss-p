@@ -44,18 +44,23 @@ pub fn value(text: &str) -> String {
 }
 
 /// Whether `text`, put where something else belongs, may hold a PSK in any
-/// form: cut short, percent-encoded or in an `ss://` link, say. All have
-/// capitals (but for one 16-byte key in 100,000), and little that belongs in a
-/// configuration does: addresses, and paths, which are told by their start (as
-/// is one key in 64 that is cut short).
+/// form: cut short, percent-encoded or in an `ss://` link, say. All mix small
+/// letters and capitals (but for one 16-byte key in 50,000), and little that
+/// belongs in a configuration does: addresses, and paths, which are told by
+/// their start. One key in 64 starts as a path does, and is then told from one
+/// by its padding alone.
 #[must_use]
 pub fn may_hold_key(text: &str) -> bool {
     let path = ["/", "./", "../"]
         .iter()
         .any(|start| text.starts_with(start));
     let address = text.parse::<SocketAddr>().is_ok() || text.parse::<IpAddr>().is_ok();
-    let mixed = text.len() >= SHORTEST && text.bytes().any(|b| b.is_ascii_uppercase());
-    (mixed && !path && !address) || within(text) != text
+    let mixed = text.bytes().any(|b| b.is_ascii_lowercase())
+        && text.bytes().any(|b| b.is_ascii_uppercase());
+    let padded = Method::ALL
+        .into_iter()
+        .any(|method| find(text, method).is_some());
+    padded || (mixed && text.len() >= SHORTEST && !path && !address)
 }
 
 /// `text`, a message that may repeat a PSK, with every one in it shown as by
@@ -84,13 +89,14 @@ fn find(text: &str, method: Method) -> Option<String> {
 }
 
 /// The first PSK for `method` in `text` that lacks its padding, as a copy
-/// that missed the end does, with nothing else of base64 next to it. One
-/// without capitals is taken for a path.
+/// that missed the end does, with nothing else of base64 next to it. One that
+/// starts with `/` or has no capitals is taken for a path.
 fn find_unpadded(text: &str, method: Method) -> Option<String> {
     let len = (method.key_len() * 4).div_ceil(3);
     let padding = "=".repeat(len.next_multiple_of(4) - len);
     text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/'))
-        .filter(|run| run.len() == len && run.bytes().any(|b| b.is_ascii_uppercase()))
+        .filter(|run| run.len() == len && !run.starts_with('/'))
+        .filter(|run| run.bytes().any(|b| b.is_ascii_uppercase()))
         .find(|run| Psk::from_base64(method, &format!("{run}{padding}")).is_ok())
         .map(str::to_owned)
 }
@@ -130,6 +136,8 @@ mod tests {
             &PSK16[1..22],
             // As long as a key without its padding, and decodes as one.
             "/etc/shadowsocks/sspsg",
+            "/home/Alice/config/shadowsocks/server1/psk0",
+            "etc/shadowsocks/sspsgg",
             "/etc/shadowsocks/config/psk",
             // Longer than a key, on either side.
             &format!("x{}", &PSK16[..22]),
@@ -150,7 +158,9 @@ mod tests {
             let key = base64.encode(&bytes.as_ref()[..method.key_len()]);
             let bare = key.trim_end_matches('=');
             assert_eq!(within(&key), psk(&key));
-            assert_eq!(within(bare), psk(bare));
+            if !bare.starts_with('/') {
+                assert_eq!(within(bare), psk(bare));
+            }
             let encoded = key.replace('+', "%2B").replace('/', "%2F");
             let encoded = encoded.replace('=', "%3D");
             let user = format!("{}:{key}", method.name());
@@ -162,8 +172,11 @@ mod tests {
                 &format!("ss://{}@192.0.2.1:8388", base64.encode(&user)),
                 &base64.encode(&user),
             ] {
-                let known = form.starts_with('/') || !form.bytes().any(|b| b.is_ascii_uppercase());
-                assert!(may_hold_key(form) || known, "{form}");
+                let small = form.bytes().all(|b| !b.is_ascii_uppercase());
+                assert!(
+                    may_hold_key(form) || form.starts_with('/') || small,
+                    "{form}"
+                );
             }
         }
     }
@@ -173,14 +186,18 @@ mod tests {
         for plain in [
             "",
             "2022-blake3-chacha20-poly1305",
+            "2022-BLAKE3-AES-128-GCM",
             "keepalive_interval",
             "ServerKey.txt",
             "keys/server-one.key",
             "/home/User/ServerKey.txt",
+            // Read as base64, as long as a key without its padding.
+            "/home/Alice/config/shadowsocks/server1/psk0",
+            "/srv/my_ConfigDirectoryForSspA",
             "./keys/ServerKey.txt",
             "../keys/ServerKey.txt",
-            "[2001:DB8::ABCD]:8388",
-            "2001:DB8:0:0:1::ABCD",
+            "[2001:Db8::ABCD]:8388",
+            "2001:Db8:0:0:1::ABCD",
         ] {
             assert_eq!(value(plain), plain);
         }

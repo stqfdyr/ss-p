@@ -213,7 +213,10 @@ impl Control {
             started_at: unix_time().saturating_sub(uptime_secs),
             uptime_secs,
             rss_bytes: stats::rss_bytes(),
-            config: live.config.source.as_ref().map(|p| p.display().to_string()),
+            config: live.config.source.as_ref().map(|path| {
+                let absolute = std::path::absolute(path);
+                absolute.as_ref().unwrap_or(path).display().to_string()
+            }),
             reloads: self.reloads.borrow().clone(),
             log_level: self.log_level.get(),
             limits: live.config.limits.clone(),

@@ -1,6 +1,6 @@
 //! Control protocol, version [`PROTOCOL`]: one JSON request per connection,
-//! `{"v":3,"op":"status"}`, answered by one JSON reply, `{"v":3,"ok":…}` or
-//! `{"v":3,"error":"…"}`. Client and server are the same binary, so a version
+//! `{"v":4,"op":"status"}`, answered by one JSON reply, `{"v":4,"ok":…}` or
+//! `{"v":4,"error":"…"}`. Client and server are the same binary, so a version
 //! mismatch is reported rather than bridged.
 
 use std::{
@@ -16,7 +16,7 @@ use ssp_dns::Family;
 use crate::config::{Limits, LogLevel};
 
 /// Bumped on any change a client of another version would misread.
-pub(crate) const PROTOCOL: u32 = 3;
+pub(crate) const PROTOCOL: u32 = 4;
 
 /// Longest request accepted, newline included.
 pub(crate) const MAX_REQUEST: usize = 4096;
@@ -68,8 +68,8 @@ pub struct Status {
     pub uptime_secs: u64,
     /// Resident memory, from /proc.
     pub rss_bytes: Option<u64>,
-    /// The file the configuration in force was read from; lossy, so that
-    /// a path not in UTF-8 still encodes.
+    /// The file the configuration in force was read from, its path absolute;
+    /// lossy, so that a path not in UTF-8 still encodes.
     pub config: Option<String>,
     pub reloads: ReloadStatus,
     /// In force: the configured one, or one set by `ssp log level` since.

@@ -2184,10 +2184,10 @@ async fn refuses_other_requests(socket: &Path) {
     for line in [
         "status\n",
         "{\"v\":1,\"op\":\"status\"}\n",
-        "{\"v\":3,\"op\":\"restart\"}\n",
+        "{\"v\":4,\"op\":\"restart\"}\n",
     ] {
         let reply = control_line(socket, line.to_owned()).await;
-        assert_eq!(reply["v"], 3, "{reply}");
+        assert_eq!(reply["v"], 4, "{reply}");
         assert!(reply["error"].is_string(), "{line}: {reply}");
     }
     let reply = control_line(socket, "{\"v\":1.0,\"op\":\"status\"}\n".to_owned()).await;
@@ -2196,16 +2196,16 @@ async fn refuses_other_requests(socket: &Path) {
     // A repeated ID counts once; what follows the newline is ignored.
     let reply = control_line(
         socket,
-        "{\"v\":3,\"op\":\"close\",\"ids\":[7,7]}\nrest".to_owned(),
+        "{\"v\":4,\"op\":\"close\",\"ids\":[7,7]}\nrest".to_owned(),
     )
     .await;
     assert_eq!(reply["ok"]["unknown"], serde_json::json!([7]), "{reply}");
     // A request may end at EOF instead of a newline, and may fill the
     // buffer exactly.
-    let status = control_line(socket, "{\"v\":3,\"op\":\"status\"}".to_owned()).await;
+    let status = control_line(socket, "{\"v\":4,\"op\":\"status\"}".to_owned()).await;
     assert!(status["ok"]["tcp"].is_object(), "{status}");
     let padded = |len: usize| {
-        let line = "{\"v\":3,\"op\":\"status\",\"x\":\"\"}\n";
+        let line = "{\"v\":4,\"op\":\"status\",\"x\":\"\"}\n";
         line.replace("\"\"}", &format!("\"{}\"}}", "x".repeat(len - line.len())))
     };
     let full = padded(4096);
