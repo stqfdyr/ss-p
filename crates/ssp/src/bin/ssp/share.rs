@@ -8,7 +8,7 @@ use std::{
 
 use base64::Engine as _;
 use serde::Serialize;
-use ssp::mask;
+use ssp::{logging, mask};
 
 use crate::{
     cli::ShareArgs,
@@ -28,7 +28,7 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         tag: Option<String>,
         /// The link holds the real PSK.
         revealed: bool,
-        warning: Option<String>,
+        warnings: Vec<String>,
     }
     let config = crate::config::load(&options.config.config)?;
     // The address clients use is not knowable from here (NAT, DNS names,
@@ -60,11 +60,15 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
         port,
         tag: options.tag,
         revealed: options.reveal,
-        warning,
+        warnings: warning.into_iter().collect(),
     };
     // Not on stdout: what reads the link there takes all of it.
-    if let Some(warning) = shared.warning.as_ref().filter(|_| !out.json) {
-        let _ = writeln!(std::io::stderr(), "warning: {warning}");
+    if !out.json {
+        let mut stderr = std::io::stderr();
+        let prefix = logging::warning_prefix(&stderr);
+        for warning in &shared.warnings {
+            let _ = writeln!(stderr, "{prefix}warning: {warning}");
+        }
     }
     out.emit(&shared, |s, text| {
         writeln!(text, "{}", s.url)?;
@@ -78,32 +82,43 @@ pub(crate) fn share(out: Out, options: ShareArgs) -> Result<(), Failure> {
     })
 }
 
-/// The listen address a client of `host` reaches: the first, for an IP
-/// address the first of its family; and what to say when there is none.
+/// The listen address whose port the link gets, and a warning when none takes
+/// connections to `host`.
 fn listener_for(
     host: &str,
     listen: &[SocketAddr],
 ) -> Result<(SocketAddr, Option<String>), Failure> {
-    let first = *listen
-        .first()
+    // A loopback address serves this host only: it comes last.
+    let default = *listen
+        .iter()
+        .find(|l| !l.ip().is_loopback())
+        .or(listen.first())
         .ok_or_else(|| Failure::failed("no listen address"))?;
+    // What a name resolves to is not known here.
     let Ok(ip) = host.parse::<IpAddr>() else {
-        return Ok((first, None));
+        return Ok((default, None));
     };
-    // An IPv6 listener takes no IPv4 connections.
-    let is_ipv4 = ip.to_canonical().is_ipv4();
-    if let Some(&reached) = listen.iter().find(|l| l.is_ipv4() == is_ipv4) {
+    let ip = ip.to_canonical();
+    // An IPv6 listener takes no IPv4 connections. Behind NAT `ip` is not an
+    // address of this host, so any of its family but loopback may be meant.
+    let takes = |l: &&SocketAddr| {
+        let at = l.ip();
+        at.is_ipv4() == ip.is_ipv4()
+            && (at.is_unspecified() || at.is_loopback() == ip.is_loopback())
+    };
+    // The one bound to `ip`, else to every address, else the first.
+    let reached = listen
+        .iter()
+        .filter(takes)
+        .min_by_key(|l| (l.ip() != ip, !l.ip().is_unspecified()));
+    if let Some(&reached) = reached {
         return Ok((reached, None));
     }
-    let (asked, there) = if is_ipv4 {
-        ("IPv4", "IPv6")
-    } else {
-        ("IPv6", "IPv4")
-    };
+    let family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
     let warning = format!(
-        "every listen address is {there}: clients reach {host} only if something forwards {asked} to it"
+        "no listen address takes {family} connections to {host}: clients reach it only if something forwards them to ssp"
     );
-    Ok((first, Some(warning)))
+    Ok((default, Some(warning)))
 }
 
 /// `text` as given, brackets dropped, and as the URL's host: an IP
@@ -178,6 +193,44 @@ mod tests {
             "2022-blake3-aes-256-gcm"
         );
         assert_eq!(percent_encode("a b~é"), "a%20b~%C3%A9");
+    }
+
+    #[test]
+    fn the_port_is_that_of_the_listener_clients_reach() {
+        let port = |listen: &[&str], host| {
+            let listen: Vec<SocketAddr> = listen.iter().map(|l| l.parse().unwrap()).collect();
+            let (reached, warning) = listener_for(host, &listen).unwrap();
+            (reached.port(), warning.is_some())
+        };
+        let mixed = ["127.0.0.1:1", "[::1]:2", "[::]:3", "192.0.2.7:4"];
+        for (listen, host, expected) in [
+            // Of the host's family, not loopback.
+            (&mixed[..], "203.0.113.5", (4, false)),
+            (&mixed, "::ffff:203.0.113.5", (4, false)),
+            (&mixed, "2001:db8::1", (3, false)),
+            (&mixed, "vpn.example", (3, false)),
+            (&mixed, "127.0.0.1", (1, false)),
+            // The host's own, then every address, then the first.
+            (
+                &["192.0.2.7:1", "0.0.0.0:2", "192.0.2.8:3"],
+                "192.0.2.8",
+                (3, false),
+            ),
+            (
+                &["192.0.2.7:1", "0.0.0.0:2", "192.0.2.8:3"],
+                "192.0.2.9",
+                (2, false),
+            ),
+            (&["192.0.2.7:1", "192.0.2.8:2"], "192.0.2.9", (1, false)),
+            // None takes the connections.
+            (&["127.0.0.1:1", "[::]:2"], "203.0.113.5", (2, true)),
+            (&["127.0.0.1:1"], "203.0.113.5", (1, true)),
+            (&["192.0.2.7:1"], "127.0.0.1", (1, true)),
+            (&["0.0.0.0:1"], "2001:db8::1", (1, true)),
+            (&["127.0.0.1:1"], "vpn.example", (1, false)),
+        ] {
+            assert_eq!(port(listen, host), expected, "{listen:?} {host}");
+        }
     }
 
     #[test]

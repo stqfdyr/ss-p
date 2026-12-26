@@ -132,10 +132,10 @@ pub fn error_prefix() -> &'static str {
     prefix(std::io::stderr(), Level::ERROR)
 }
 
-/// The same for a warning written to stdout.
+/// The same for a warning written to `stream`.
 #[must_use]
-pub fn warning_prefix() -> &'static str {
-    prefix(std::io::stdout(), Level::WARN)
+pub fn warning_prefix(stream: impl AsFd) -> &'static str {
+    prefix(stream, Level::WARN)
 }
 
 fn prefix(stream: impl AsFd, level: Level) -> &'static str {

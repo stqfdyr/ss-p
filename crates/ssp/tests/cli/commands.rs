@@ -239,7 +239,7 @@ fn share_prints_a_sip002_link() {
     let cfg = file.to_str().unwrap();
     fs::write(&file, config(8388, "info", "")).unwrap();
     misused(&["share", "-c", cfg], "--host");
-    // The port defaults to the first listener's, whatever its address.
+    // For a name, the port defaults to the first listener's.
     fs::write(
         &file,
         config(8388, "info", "").replace("\"127.0.0.1:8388\"", "\"[::]:8389\", \"192.0.2.7:8390\""),
@@ -247,16 +247,11 @@ fn share_prints_a_sip002_link() {
     .unwrap();
     let listened = stdout(&ssp(&["share", "-c", cfg, "--host", "vpn.example"]));
     assert!(listened.contains("@vpn.example:8389"), "{listened}");
-    // For an address, the first of its family.
-    for (host, at) in [
-        ("203.0.113.5", "@203.0.113.5:8390"),
-        ("::ffff:203.0.113.5", ":8390"),
-        ("2001:db8::1", "@[2001:db8::1]:8389"),
-    ] {
-        let out = ssp(&["share", "-c", cfg, "--host", host]);
-        assert_eq!(stderr(&out), "");
-        assert!(stdout(&out).lines().next().unwrap().ends_with(at), "{host}");
-    }
+    // For an address, one that takes connections to it.
+    let reached = ssp(&["share", "-c", cfg, "--host", "203.0.113.5"]);
+    assert_eq!(stderr(&reached), "");
+    let reached = stdout(&reached);
+    assert!(reached.contains("@203.0.113.5:8390\n"), "{reached}");
     fs::write(&file, config(0, "info", "")).unwrap();
     misused(
         &["share", "-c", cfg, "--host", "vpn.example"],
@@ -325,8 +320,8 @@ fn share_prints_a_sip002_link() {
     );
     assert_eq!(shared["revealed"], true);
     // The one listener is IPv4.
-    let warning = "every listen address is IPv4: clients reach 2001:db8::1 only if something forwards IPv6 to it";
-    assert_eq!(shared["warning"], warning);
+    let warning = "no listen address takes IPv6 connections to 2001:db8::1: clients reach it only if something forwards them to ssp";
+    assert_eq!(shared["warnings"], serde_json::json!([warning]));
     let args = ["share", "-c", cfg, "--host", "2001:db8::1", "--reveal"];
     let warned = ssp(&args);
     assert_eq!(stderr(&warned), format!("warning: {warning}\n"));
