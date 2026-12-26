@@ -311,7 +311,9 @@ pub struct TcpConfig {
     /// reads slowly may let its system announce room no more often.
     pub idle_timeout: Span,
     /// Idle limit once one direction has closed, ten times as long in the same
-    /// case; `idle_timeout` still applies if it is shorter, or if this is 0.
+    /// case; `idle_timeout` still applies if it is shorter, or if this is 0. The
+    /// same holds once a write to a peer has failed, or an upload that waits has
+    /// lost its client: then 60 s if both are 0.
     pub half_close_timeout: Span,
     /// TCP Fast Open queue on listeners; 0 disables.
     pub fast_open: u32,

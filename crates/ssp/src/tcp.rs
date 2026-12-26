@@ -322,7 +322,7 @@ async fn serve(
                     debug!(id, error = %error, "tcp cut short");
                     record.end = End::Error(error);
                     if let Some(sockets) = sockets {
-                        deliver(sockets, limit).await;
+                        deliver(sockets, conn.down.get() > 0, limit).await;
                     }
                 }
             }

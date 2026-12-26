@@ -22,13 +22,14 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, tcp::WriteHalf},
     sync::Notify,
-    time::{Instant, sleep_until},
+    time::{Instant, sleep, sleep_until},
 };
+use tracing::debug;
 
 use super::{
     Relay,
     conn::{End, Record, TcpConn},
-    deliver::{PATIENCE, PROGRESS_CHECK, half_closed_limit},
+    deliver::{DROPPED, PATIENCE, PROGRESS_CHECK, delivery_limit, discard, half_closed_limit},
 };
 use crate::{
     config::TcpConfig,
@@ -71,6 +72,10 @@ pub(super) struct Upload {
     pub(super) reader: ChunkReader,
 }
 
+/// How often to look whether a peer is still there while what it sent waits for
+/// the other to take it: nothing reads from it then.
+const PEER_CHECK: Duration = Duration::from_secs(10);
+
 /// A relay that failed. Where it had both its sockets, their peers have yet to
 /// take what was written to them.
 pub(super) struct Cut {
@@ -97,10 +102,6 @@ pub(super) async fn relay(
     accepted: Accepted,
     record: &mut Record<'_>,
 ) -> Result<End, Cut> {
-    let Accepted {
-        upload,
-        request_salt,
-    } = accepted;
     let state = &shared.state;
     let dialing = Instant::now();
     let connected = connect(shared, &live, target).await;
@@ -124,7 +125,7 @@ pub(super) async fn relay(
     let _ = ssp_net::set_linger_zero(&remote);
     let flow = Flow::new(&state.stats, record.conn);
     let psk = &live.config.psk;
-    let mut sealer = ResponseSealer::new(psk, random::salt(psk.method())?, request_salt);
+    let mut sealer = ResponseSealer::new(psk, random::salt(psk.method())?, accepted.request_salt);
     let mut down_buf = vec![0u8; response_fixed_len(psk.method()) + MAX_CHUNK_PAYLOAD + TAG_LEN];
     let tcp = live.config.tcp.clone();
     drop(live);
@@ -134,24 +135,28 @@ pub(super) async fn relay(
     let [to_client, to_remote] = [client_write, remote_write].map(Outlet::new);
     let held = || [&to_client, &to_remote].map(Outlet::held);
     let up = async {
-        pump_up(&flow, upload, &mut client_read, &to_remote).await?;
-        to_remote.finish()
+        let pumped = pump_up(&flow, accepted.upload, &mut client_read, &to_remote).await;
+        flow.end(pumped, &mut client_read, &to_remote, &to_client)
+            .await
     };
     let down = async {
-        pump_down(
+        let pumped = pump_down(
             &flow,
             &mut sealer,
             &mut down_buf,
             &mut remote_read,
             &to_client,
         )
-        .await?;
-        to_client.finish()
+        .await;
+        let rest = (&mut remote_read).take(DROPPED);
+        flow.end(pumped, rest, &to_client, &to_remote).await
     };
     let ended = tokio::select! {
         result = async { tokio::try_join!(up, down) } => result.map(|_| End::Eof),
         // Nothing on its way still moves.
-        () = flow.idle(&tcp, held) => Ok(End::Idle),
+        () = flow.idle(&tcp, held, abandoned(&to_client, &to_remote)) => {
+            Ok(to_client.broken().map_or(End::Idle, End::Error))
+        }
     };
     ended.map_err(|error| Cut {
         error,
@@ -170,6 +175,8 @@ struct Flow<'a> {
     /// Told of each write, which the kernel may take a while to deliver.
     wrote: Notify,
     half_closed: Notify,
+    /// Told when a write failed because its peer is gone.
+    gone: Notify,
 }
 
 impl<'a> Flow<'a> {
@@ -180,6 +187,7 @@ impl<'a> Flow<'a> {
             activity: Cell::new(Instant::now()),
             wrote: Notify::new(),
             half_closed: Notify::new(),
+            gone: Notify::new(),
         }
     }
 
@@ -213,15 +221,68 @@ impl<'a> Flow<'a> {
         self.half_closed.notify_one();
     }
 
+    /// Ends the direction that `pumped` what came `from` one peer `to` the other;
+    /// `back` is the outlet to the first.
+    ///
+    /// Where a write failed because its peer is gone, what that one sent before is
+    /// still there to be read: this waits for the other direction, which gets
+    /// through it and then fails for both.
+    async fn end(
+        &self,
+        pumped: io::Result<()>,
+        from: impl AsyncRead + Unpin,
+        to: &Outlet<'_>,
+        back: &Outlet<'_>,
+    ) -> io::Result<()> {
+        if let Some(kind) = back.failed.get() {
+            // The write that failed took the socket's error, and without it a
+            // connection that broke reads like one that ended. The kernel calls
+            // a reset a broken pipe where the end had come before.
+            let ended = kind == io::ErrorKind::BrokenPipe || back.ended.get();
+            if pumped.is_ok() && ended {
+                to.finish().await?;
+            }
+            return Err(kind.into());
+        }
+        let Err(error) = pumped else {
+            to.finish().await?;
+            self.finished();
+            return Ok(());
+        };
+        if to.failed.get().is_none() || !to.is_gone() || back.finished.get() {
+            return Err(error);
+        }
+        debug!(id = self.conn.id, error = %error, "tcp peer gone");
+        let _ = self.conn.broken.set(error);
+        self.gone.notify_one();
+        let _ = discard(from).await;
+        std::future::pending().await
+    }
+
     /// Resolves when the connection has been idle too long: `idle_timeout`
     /// while both directions are open; [`half_closed_limit`] from the moment
-    /// one ends.
-    async fn idle(&self, tcp: &TcpConfig, held: impl Fn() -> [usize; 2]) {
+    /// one ends; [`delivery_limit`] from when a peer is gone or the connection
+    /// `abandoned`.
+    async fn idle(
+        &self,
+        tcp: &TcpConfig,
+        held: impl Fn() -> [usize; 2],
+        abandoned: impl Future<Output = ()>,
+    ) {
+        let whole = async {
+            tokio::select! {
+                () = self.expiry(tcp.idle_timeout.nonzero(), &held) => return,
+                () = self.half_closed.notified() => {}
+            }
+            self.expiry(half_closed_limit(tcp), &held).await;
+        };
         tokio::select! {
-            () = self.expiry(tcp.idle_timeout.nonzero(), &held) => return,
-            () = self.half_closed.notified() => {}
+            () = whole => return,
+            () = self.gone.notified() => {}
+            () = abandoned => {}
         }
-        self.expiry(half_closed_limit(tcp), &held).await;
+        self.activity.set(Instant::now());
+        self.expiry(Some(delivery_limit(tcp)), &held).await;
     }
 
     /// Resolves once `limit` has passed without activity, or [`PATIENCE`]
@@ -262,22 +323,71 @@ impl<'a> Flow<'a> {
 
 /// The writing half of a socket, shared by the relay direction that writes to
 /// it and the idle clock.
-struct Outlet<'a>(RefCell<WriteHalf<'a>>);
+struct Outlet<'a> {
+    half: RefCell<WriteHalf<'a>>,
+    finished: Cell<bool>,
+    /// Whether the peer was seen to have ended what it sends.
+    ended: Cell<bool>,
+    /// What a write failed with.
+    failed: Cell<Option<io::ErrorKind>>,
+    /// Whether a write waits for room, and told when one begins to.
+    waiting: Cell<bool>,
+    waits: Notify,
+}
 
 impl<'a> Outlet<'a> {
     fn new(half: WriteHalf<'a>) -> Self {
-        Self(RefCell::new(half))
+        Self {
+            half: RefCell::new(half),
+            finished: Cell::new(false),
+            ended: Cell::new(false),
+            failed: Cell::new(None),
+            waiting: Cell::new(false),
+            waits: Notify::new(),
+        }
     }
 
     /// All has been written: closing the socket lets the kernel deliver it.
-    fn finish(&self) -> io::Result<()> {
-        ssp_net::clear_linger(self.0.borrow().as_ref())
+    async fn finish(&self) -> io::Result<()> {
+        let mut to = self;
+        to.shutdown().await?;
+        ssp_net::clear_linger(self.half.borrow().as_ref())?;
+        self.finished.set(true);
+        Ok(())
+    }
+
+    fn is_gone(&self) -> bool {
+        ssp_net::unacknowledged(self.half.borrow().as_ref()).is_err()
     }
 
     /// Bytes written that the peer has yet to acknowledge; none for one that is
     /// gone.
     fn held(&self) -> usize {
-        ssp_net::unacknowledged(self.0.borrow().as_ref()).unwrap_or(0)
+        ssp_net::unacknowledged(self.half.borrow().as_ref()).unwrap_or(0)
+    }
+
+    /// What broke the connection before all was sent, unless a call was told.
+    fn broken(&self) -> Option<io::Error> {
+        let error = self.half.borrow().as_ref().take_error().ok().flatten();
+        error.filter(|_| !self.finished.get())
+    }
+
+    /// Watches the peer of `source` while a write of what it sent waits here, and
+    /// nothing reads from it. Resolves some time after it is gone; one that was
+    /// sent all may go.
+    async fn watch(&self, source: &Outlet<'_>) {
+        loop {
+            self.waits.notified().await;
+            while self.waiting.get() && !source.finished.get() {
+                if source.is_gone() {
+                    return;
+                }
+                if ssp_net::peer_has_ended(source.half.borrow().as_ref()).is_ok_and(|ended| ended) {
+                    source.ended.set(true);
+                }
+                sleep(PEER_CHECK).await;
+            }
+        }
     }
 }
 
@@ -287,15 +397,37 @@ impl AsyncWrite for &Outlet<'_> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.0.borrow_mut()).poll_write(cx, buf)
+        let written = Pin::new(&mut *self.half.borrow_mut()).poll_write(cx, buf);
+        let waited = self.waiting.replace(written.is_pending());
+        if written.is_pending() && !waited {
+            self.waits.notify_one();
+        }
+        if let Poll::Ready(Err(e)) = &written {
+            self.failed.set(Some(e.kind()));
+        }
+        written
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0.borrow_mut()).poll_flush(cx)
+        Pin::new(&mut *self.half.borrow_mut()).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0.borrow_mut()).poll_shutdown(cx)
+        Pin::new(&mut *self.half.borrow_mut()).poll_shutdown(cx)
+    }
+}
+
+/// Resolves some time after the client is gone while its upload waits for the
+/// destination. What a destination that is gone has left is still for the client,
+/// however slowly it reads.
+async fn abandoned(to_client: &Outlet<'_>, to_remote: &Outlet<'_>) {
+    let left_by_remote = async {
+        to_client.watch(to_remote).await;
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        () = to_remote.watch(to_client) => {}
+        () = left_by_remote => {}
     }
 }
 
@@ -323,8 +455,6 @@ async fn pump_up(
             if !reader.at_boundary() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            to.shutdown().await?;
-            flow.finished();
             return Ok(());
         }
         let chunk = ahead.take(need);
@@ -355,8 +485,6 @@ async fn pump_down(
             .read(&mut buf[prefix..prefix + MAX_CHUNK_PAYLOAD])
             .await?;
         if n == 0 {
-            to.shutdown().await?;
-            flow.finished();
             return Ok(());
         }
         let frame = &mut buf[..prefix + n + TAG_LEN];
@@ -544,7 +672,9 @@ mod tests {
         client::RequestSealer,
         tcp::{ChunkSealer, RequestHead, request_fixed_len},
     };
-    use tokio::io::ReadBuf;
+    use tokio::{io::ReadBuf, net::TcpListener, time::timeout};
+
+    use std::future::pending;
 
     use super::*;
 
@@ -693,10 +823,14 @@ mod tests {
         runtime.block_on(async {
             let started = Instant::now();
             let flow = Flow::new(&stats, &conn);
-            flow.idle(&tcp, || {
-                looks.set(looks.get() + 1);
-                [0; 2]
-            })
+            flow.idle(
+                &tcp,
+                || {
+                    looks.set(looks.get() + 1);
+                    [0; 2]
+                },
+                pending(),
+            )
             .await;
             assert_eq!(started.elapsed(), Duration::from_secs(300));
         });
@@ -728,7 +862,7 @@ mod tests {
                 [left, 0]
             };
             tokio::select! {
-                () = flow.idle(&tcp, held) => {}
+                () = flow.idle(&tcp, held, pending()) => {}
                 () = async {
                     sleep_until(started + Duration::from_secs(10)).await;
                     flow.down(48);
@@ -757,7 +891,7 @@ mod tests {
             let started = Instant::now();
             let taken = Duration::from_millis(100);
             let held = || [usize::from(started.elapsed() < taken), 0];
-            Flow::new(&stats, &conn).idle(&tcp, held).await;
+            Flow::new(&stats, &conn).idle(&tcp, held, pending()).await;
             assert_eq!(started.elapsed().as_millis(), 1500);
         });
     }
@@ -783,7 +917,7 @@ mod tests {
                     let taken = rate * usize::try_from(since.elapsed().as_millis()).unwrap() / 1000;
                     [0, bytes.saturating_sub(taken)]
                 };
-                Flow::new(&stats, &conn).idle(&tcp, held).await;
+                Flow::new(&stats, &conn).idle(&tcp, held, pending()).await;
                 since.elapsed().as_secs()
             })
         };
@@ -794,6 +928,126 @@ mod tests {
         // Shorter than the checks are apart.
         assert_eq!(idle_after("1s", 20_000, 1_000), 21);
         assert_eq!(idle_after("1s", 0, 0), 1);
+    }
+
+    #[test]
+    fn a_relay_that_lost_a_peer_has_a_limit_where_none_is_set() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let tcp = TcpConfig {
+            idle_timeout: "0".parse().unwrap(),
+            half_close_timeout: "0".parse().unwrap(),
+            ..TcpConfig::default()
+        };
+        let (conn, stats) = (test_conn(), Stats::default());
+        // How long it goes on once `lose` was told of the loss at 10 s.
+        let goes_on = |held: usize, lose: &dyn Fn(&Flow<'_>, &Notify)| {
+            runtime.block_on(async {
+                let (flow, abandoned) = (Flow::new(&stats, &conn), Notify::new());
+                let started = Instant::now();
+                let idle = flow.idle(&tcp, || [0, held], abandoned.notified());
+                let lost = async {
+                    sleep(Duration::from_secs(10)).await;
+                    lose(&flow, &abandoned);
+                    pending::<()>().await;
+                };
+                let ended = async {
+                    tokio::select! {
+                        () = idle => {}
+                        () = lost => {}
+                    }
+                };
+                let ended = timeout(Duration::from_secs(3600), ended).await;
+                ended.is_ok().then(|| started.elapsed().as_secs())
+            })
+        };
+        assert_eq!(goes_on(0, &|_, _| {}), None);
+        assert_eq!(goes_on(0, &|flow, _| flow.finished()), None);
+        assert_eq!(goes_on(0, &|flow, _| flow.gone.notify_one()), Some(70));
+        assert_eq!(goes_on(0, &|_, lost| lost.notify_one()), Some(70));
+        assert_eq!(goes_on(1, &|_, lost| lost.notify_one()), Some(610));
+    }
+
+    const SOON: Duration = Duration::from_millis(100);
+
+    /// Runs `test` with the outlets to a client and to a destination that reads
+    /// nothing, with an upload waiting for it, and the client's end.
+    fn with_a_waiting_upload(test: impl AsyncFnOnce(&Outlet<'_>, &Outlet<'_>, TcpStream)) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let (client_end, _) = listener.accept().await.unwrap();
+            let mut remote = TcpStream::connect(addr).await.unwrap();
+            let _remote_end = listener.accept().await.unwrap();
+            let to_client = Outlet::new(client.split().1);
+            let to_remote = Outlet::new(remote.split().1);
+            while timeout(SOON, (&to_remote).write(&[0; 16_384]))
+                .await
+                .is_ok()
+            {}
+            test(&to_client, &to_remote, client_end).await;
+        });
+    }
+
+    /// A peer that ended what it sends had sent all of it, even if the
+    /// connection broke later in a way that does not tell.
+    #[test]
+    fn the_end_of_a_peer_counts_after_it_vanished() {
+        for ends in [true, false] {
+            with_a_waiting_upload(async |to_client, to_remote, mut client_end| {
+                if ends {
+                    client_end.shutdown().await.unwrap();
+                }
+                sleep(SOON).await;
+                let watched = timeout(SOON, abandoned(to_client, to_remote));
+                assert!(watched.await.is_err());
+
+                to_client.failed.set(Some(io::ErrorKind::TimedOut));
+                let (conn, stats) = (test_conn(), Stats::default());
+                let flow = Flow::new(&stats, &conn);
+                let end = flow.end(Ok(()), tokio::io::empty(), to_remote, to_client);
+                assert_eq!(end.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                assert_eq!(to_remote.finished.get(), ends);
+            });
+        }
+    }
+
+    #[test]
+    fn a_direction_that_failed_to_read_does_not_wait_for_the_other() {
+        with_a_waiting_upload(async |to_client, to_remote, client_end| {
+            ssp_net::set_linger_zero(&client_end).unwrap();
+            drop(client_end);
+            sleep(SOON).await;
+            assert!(to_client.is_gone());
+            let (conn, stats) = (test_conn(), Stats::default());
+            let flow = Flow::new(&stats, &conn);
+            let failed = Err(io::ErrorKind::InvalidData.into());
+            let end = flow.end(failed, tokio::io::empty(), to_client, to_remote);
+            let error = timeout(SOON, end).await.unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        });
+    }
+
+    #[test]
+    fn a_client_that_was_sent_all_may_go_before_its_upload_is_taken() {
+        for answered in [true, false] {
+            with_a_waiting_upload(async |to_client, to_remote, client_end| {
+                to_client.finished.set(answered);
+                ssp_net::set_linger_zero(&client_end).unwrap();
+                drop(client_end);
+                sleep(SOON).await;
+                let gone = timeout(SOON, abandoned(to_client, to_remote)).await;
+                assert_eq!(gone.is_err(), answered);
+            });
+        }
     }
 
     /// Always has room, and unlike tokio's own never makes a writer yield.

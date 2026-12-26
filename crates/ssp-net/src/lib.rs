@@ -27,6 +27,8 @@ const BACKLOG: i32 = 1024;
 /// The size of a `c_int` option value, as `setsockopt` and `getsockopt` take it.
 #[expect(clippy::cast_possible_truncation, reason = "a c_int is 4 bytes")]
 const C_INT_LEN: libc::socklen_t = size_of::<libc::c_int>() as libc::socklen_t;
+#[expect(clippy::cast_possible_truncation, reason = "some hundred bytes")]
+const TCP_INFO_LEN: libc::socklen_t = size_of::<libc::tcp_info>() as libc::socklen_t;
 /// The longest congestion control name, NUL padding included (`TCP_CA_NAME_MAX`).
 const CA_NAME_MAX: usize = 16;
 
@@ -492,6 +494,7 @@ pub fn unix_served(path: &Path) -> io::Result<bool> {
 /// (`include/net/tcp_states.h`).
 const TCP_SYN_RECV: u8 = 3;
 const TCP_CLOSE: u8 = 7;
+const TCP_CLOSE_WAIT: u8 = 8;
 
 /// How many bytes written to a TCP socket its peer has yet to acknowledge. The
 /// kernel tells no count until a handshake that carried data (TCP Fast Open) is
@@ -500,7 +503,7 @@ const TCP_CLOSE: u8 = 7;
 /// # Errors
 /// The connection is gone: the kernel would go on giving the last count.
 pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
-    match tcp_state(stream)? {
+    match tcp_info(stream)?.tcpi_state {
         TCP_SYN_RECV => return Ok(1),
         TCP_CLOSE => return Err(io::ErrorKind::NotConnected.into()),
         _ => {}
@@ -515,25 +518,46 @@ pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
     usize::try_from(queued).map_err(io::Error::other)
 }
 
-fn tcp_state(stream: &impl AsFd) -> io::Result<u8> {
-    // The first field of `tcp_info`; the kernel gives as much as is asked for.
-    let mut state = 0u8;
-    let mut len: libc::socklen_t = 1;
+/// Whether the peer of a TCP socket that has yet to end its own side has ended
+/// what it sends, read or not. Nothing tells once the connection is gone.
+///
+/// # Errors
+/// The kernel does not tell the state.
+pub fn peer_has_ended(stream: &impl AsFd) -> io::Result<bool> {
+    Ok(tcp_info(stream)?.tcpi_state == TCP_CLOSE_WAIT)
+}
+
+/// How long nothing has come from the peer of a TCP socket, data or
+/// acknowledgement.
+///
+/// # Errors
+/// `stream` is not a TCP socket.
+pub fn silent_for(stream: &impl AsFd) -> io::Result<Duration> {
+    let info = tcp_info(stream)?;
+    // Data alone may leave the time of the last acknowledgement as it was.
+    let last = info.tcpi_last_data_recv.min(info.tcpi_last_ack_recv);
+    Ok(Duration::from_millis(last.into()))
+}
+
+fn tcp_info(stream: &impl AsFd) -> io::Result<libc::tcp_info> {
+    // SAFETY: all its fields are integers, for which zero is a value.
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = TCP_INFO_LEN;
     // SAFETY: the fd is open for the borrow, and TCP_INFO writes at most `len`
-    // bytes, one, through the pointer; both outlive the call.
+    // bytes, the size of `info`, through the pointer; both outlive the call.
     let rc = unsafe {
         libc::getsockopt(
             stream.as_fd().as_raw_fd(),
             libc::IPPROTO_TCP,
             libc::TCP_INFO,
-            (&raw mut state).cast(),
+            (&raw mut info).cast(),
             &raw mut len,
         )
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(state)
+    Ok(info)
 }
 
 /// Ties `socket` to the interface called `name`, so that it can reach a
@@ -569,6 +593,7 @@ pub fn clear_linger(stream: &impl AsFd) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::time::Instant;
 
     use super::*;
@@ -628,6 +653,41 @@ mod tests {
         set_linger_zero(&peer).unwrap();
         drop(peer);
         assert!(eventually(|| unacknowledged(&stream).is_err()));
+    }
+
+    #[test]
+    fn the_end_of_a_peer_shows_before_it_is_read() {
+        use std::io::Write as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(b"unread").unwrap();
+        assert!(!peer_has_ended(&stream).unwrap());
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(eventually(|| peer_has_ended(&stream).unwrap()));
+        set_linger_zero(&peer).unwrap();
+        drop(peer);
+        assert!(eventually(|| !peer_has_ended(&stream).unwrap()));
+    }
+
+    #[test]
+    fn a_peer_is_silent_from_its_last_segment_on() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        for data in [true, false] {
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(silent_for(&stream).unwrap() >= Duration::from_millis(250));
+            if data {
+                peer.write_all(b"data").unwrap();
+            } else {
+                stream.write_all(b"to acknowledge").unwrap();
+            }
+            assert!(eventually(
+                || silent_for(&stream).unwrap() < Duration::from_millis(100)
+            ));
+        }
     }
 
     /// Whether `done` holds within some seconds.
@@ -741,11 +801,11 @@ mod tests {
         // Deaf to the answer, that one does not finish its handshake.
         drop(connect(false));
         let (client, stream) = connect(true);
-        assert_eq!(tcp_state(&stream).unwrap(), TCP_SYN_RECV);
+        assert_eq!(tcp_info(&stream).unwrap().tcpi_state, TCP_SYN_RECV);
         assert_eq!(unacknowledged(&stream).unwrap(), 1);
         set_least_hops(&client, 0);
         assert!(eventually(|| unacknowledged(&stream).unwrap() == 0));
-        assert_ne!(tcp_state(&stream).unwrap(), TCP_SYN_RECV);
+        assert_ne!(tcp_info(&stream).unwrap().tcpi_state, TCP_SYN_RECV);
     }
 
     #[test]
