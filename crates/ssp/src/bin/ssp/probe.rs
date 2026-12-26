@@ -3,6 +3,7 @@
 //! out, all in one round trip.
 
 use std::{
+    cell::Cell,
     fmt::Write as _,
     io::{self, Read as _, Write as _},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket},
@@ -11,7 +12,7 @@ use std::{
 
 use serde::Serialize;
 use ss2022::{
-    Address, Psk, Salt, TAG_LEN,
+    Address, ProtocolError, Psk, Salt, TAG_LEN,
     client::{RequestSealer, open_response_head, open_server_packet, seal_client_packet},
     tcp::{Chunk, response_fixed_len},
     udp::{HeaderKey, SeparateHeader, SessionKey},
@@ -221,12 +222,16 @@ pub(crate) fn probe(psk: &Psk, options: &Options) -> Probed {
 type RoundTrip = Result<(Duration, Result<Answer, ResponseError>), String>;
 
 /// Asks with EDNS, and again without if the DNS server refuses that, as the
-/// server does for its own lookups. One deadline bounds both.
-fn asked(options: &Options, ask: impl Fn(bool, Instant) -> RoundTrip) -> RoundTrip {
-    let deadline = Instant::now() + options.timeout;
-    let first = ask(true, deadline)?;
+/// server does for its own lookups. One deadline bounds both, unless the probe
+/// was stopped: that took of its time.
+fn asked(options: &Options, ask: impl Fn(bool, &Deadline) -> RoundTrip) -> RoundTrip {
+    let mut deadline = Deadline::after(options.timeout);
+    let first = ask(true, &deadline)?;
     if first.1.as_ref().is_err_and(|e| e.refuses_edns()) {
-        return ask(false, deadline).or(Ok(first));
+        if deadline.stopped.get() {
+            deadline = Deadline::after(options.timeout);
+        }
+        return ask(false, &deadline).or(Ok(first));
     }
     Ok(first)
 }
@@ -285,15 +290,55 @@ fn no_reply(options: &Options) -> String {
     )
 }
 
-/// The time left until `deadline`, as an error once there is none. One
-/// deadline bounds a whole leg: each call on its socket gets only what is
-/// left, so a reply trickling in cannot stretch it.
-fn left(deadline: Instant) -> io::Result<Duration> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        Err(io::ErrorKind::TimedOut.into())
-    } else {
-        Ok(left)
+/// What bounds a whole leg: each call on its socket gets only the time left, so
+/// a reply trickling in cannot stretch it.
+#[derive(Debug)]
+struct Deadline {
+    at: Cell<Instant>,
+    /// Whether the process was stopped for a while (SIGSTOP, Ctrl-Z).
+    stopped: Cell<bool>,
+}
+
+impl Deadline {
+    /// Least time to read a reply in once the process goes on.
+    const AFTER_A_STOP: Duration = Duration::from_millis(100);
+
+    fn after(timeout: Duration) -> Self {
+        Self {
+            at: Cell::new(Instant::now() + timeout),
+            stopped: Cell::new(false),
+        }
+    }
+
+    /// The time left, as an error once there is none.
+    fn left(&self) -> io::Result<Duration> {
+        let left = self.at.get().saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(left)
+        }
+    }
+
+    /// Takes note of a read that was interrupted, as one with a timeout is
+    /// when the process goes on after a stop: a reply may have come meanwhile.
+    fn interrupted(&self) {
+        self.stopped.set(true);
+        let least = Instant::now() + Self::AFTER_A_STOP;
+        self.at.set(self.at.get().max(least));
+    }
+}
+
+/// Why a reply was not taken. A stale one is from the server all the same.
+fn refused(e: &ProtocolError) -> String {
+    match e {
+        ProtocolError::Timestamp(off) => format!(
+            "the server answered, but its timestamp is {} s {} this clock: \
+             the clocks differ, or the probe was stopped that long",
+            off.unsigned_abs(),
+            if *off < 0 { "behind" } else { "ahead of" }
+        ),
+        e => format!("the reply did not authenticate: {e}"),
     }
 }
 
@@ -306,23 +351,25 @@ fn timed_out(e: &io::Error) -> bool {
 }
 
 /// DNS over TCP inside one ss stream: the query rides in the request header.
-fn tcp(psk: &Psk, options: &Options, edns: bool, deadline: Instant) -> RoundTrip {
+fn tcp(psk: &Psk, options: &Options, edns: bool, deadline: &Deadline) -> RoundTrip {
     let (id, query) = query(&options.name, edns)?;
     let start = Instant::now();
-    let mut stream = left(deadline)
+    let mut stream = deadline
+        .left()
         .and_then(|left| TcpStream::connect_timeout(&options.server, left))
         .map_err(|e| format!("connect {}: {e}", options.server))?;
     let salt = random::salt(psk.method()).map_err(|e| e.to_string())?;
     let request = tcp_request(psk, salt, options.target, &query)?;
-    left(deadline)
+    deadline
+        .left()
         .and_then(|left| stream.set_write_timeout(Some(left)))
         .and_then(|()| stream.write_all(&request))
         .map_err(|e| format!("send: {e}"))?;
 
     let mut head = vec![0u8; response_fixed_len(psk.method())];
     read_exact(&mut stream, &mut head, deadline).map_err(|e| no_head(&e, options))?;
-    let unauthentic = |e| format!("the reply did not authenticate: {e}");
-    let mut reader = open_response_head(psk, &mut head, &salt, unix_time()).map_err(unauthentic)?;
+    let mut reader =
+        open_response_head(psk, &mut head, &salt, unix_time()).map_err(|e| refused(&e))?;
     let mut message = Vec::new();
     let mut buf = vec![0u8; 0xFFFF + TAG_LEN];
     loop {
@@ -335,7 +382,7 @@ fn tcp(psk: &Psk, options: &Options, edns: bool, deadline: Instant) -> RoundTrip
         }
         let chunk = &mut buf[..reader.needed()];
         read_exact(&mut stream, chunk, deadline).map_err(|e| stopped_partway(&e, options))?;
-        if let Chunk::Payload(plain) = reader.open(chunk).map_err(unauthentic)? {
+        if let Chunk::Payload(plain) = reader.open(chunk).map_err(|e| refused(&e))? {
             message.extend_from_slice(plain);
         }
     }
@@ -353,14 +400,14 @@ fn tcp_request(psk: &Psk, salt: Salt, target: SocketAddr, query: &[u8]) -> Resul
     Ok(request)
 }
 
-fn read_exact(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+fn read_exact(stream: &mut TcpStream, buf: &mut [u8], deadline: &Deadline) -> io::Result<()> {
     let mut filled = 0;
     while filled < buf.len() {
-        stream.set_read_timeout(Some(left(deadline)?))?;
+        stream.set_read_timeout(Some(deadline.left()?))?;
         match stream.read(&mut buf[filled..]) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => deadline.interrupted(),
             Err(e) => return Err(e),
         }
     }
@@ -395,12 +442,9 @@ fn stopped_partway(e: &io::Error, options: &Options) -> String {
     }
 }
 
-/// Least time to read a reply in once the probe, stopped for a while, goes on.
-const AFTER_A_STOP: Duration = Duration::from_millis(100);
-
 /// One ss UDP packet each way. Packets that are not the answer, or not
 /// for this session, are passed over until the time is up.
-fn udp(psk: &Psk, options: &Options, edns: bool, mut deadline: Instant) -> RoundTrip {
+fn udp(psk: &Psk, options: &Options, edns: bool, deadline: &Deadline) -> RoundTrip {
     let (id, query) = query(&options.name, edns)?;
     let session = random::number().map_err(|e| e.to_string())?;
     let socket = udp_socket(options.server)
@@ -424,14 +468,14 @@ fn udp(psk: &Psk, options: &Options, edns: bool, mut deadline: Instant) -> Round
         .map_err(|e| format!("send to {}: {e}", options.server))?;
     let mut buf = vec![0u8; 0xFFFF];
     loop {
-        let received = left(deadline)
+        let received = deadline
+            .left()
             .and_then(|left| socket.set_read_timeout(Some(left)))
             .and_then(|()| socket.recv(&mut buf));
         let n = match received {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                // Stopped and continued: a reply may have come meanwhile.
-                deadline = deadline.max(Instant::now() + AFTER_A_STOP);
+                deadline.interrupted();
                 continue;
             }
             Err(e) if timed_out(&e) => return Err(no_reply(options)),
@@ -443,8 +487,10 @@ fn udp(psk: &Psk, options: &Options, edns: bool, mut deadline: Instant) -> Round
             }
             Err(e) => return Err(e.to_string()),
         };
-        let Ok(packet) = open_server_packet(&key, psk, &mut buf[..n], unix_time()) else {
-            continue;
+        let packet = match open_server_packet(&key, psk, &mut buf[..n], unix_time()) {
+            Ok(packet) => packet,
+            Err(e @ ProtocolError::Timestamp(_)) => return Err(refused(&e)),
+            Err(_) => continue,
         };
         if packet.client_session_id != session {
             continue;
@@ -471,6 +517,11 @@ fn udp_socket(server: SocketAddr) -> io::Result<UdpSocket> {
 mod tests {
     use std::path::Path;
 
+    use ss2022::{
+        Method,
+        udp::{ServerPacketHeader, open_separate_header, seal_server_packet, server_prefix_len},
+    };
+
     use super::*;
 
     #[test]
@@ -486,10 +537,11 @@ mod tests {
         let refused = || Ok((Duration::ZERO, Err(ResponseError::Rcode(1))));
         let answered = || Ok((Duration::ZERO, Ok(Answer::Negative { ttl: None })));
         let asked = |first: &dyn Fn() -> RoundTrip, second: &dyn Fn() -> RoundTrip| {
-            let started = std::cell::Cell::new(None);
+            let started = Cell::new(None);
             asked(&options, |edns, deadline| {
-                assert_eq!(*started.get().get_or_insert(deadline), deadline);
-                started.set(Some(deadline));
+                let at = deadline.at.get();
+                assert_eq!(*started.get().get_or_insert(at), at);
+                started.set(Some(at));
                 if edns { first() } else { second() }
             })
         };
@@ -497,6 +549,47 @@ mod tests {
         // The refusal says more than a retry that fails.
         assert_eq!(asked(&refused, &|| Err("lost".to_owned())), refused());
         assert_eq!(asked(&answered, &refused), answered());
+    }
+
+    /// It is in the kernel's queue when the probe goes on after a long stop.
+    #[test]
+    fn a_stale_reply_is_not_taken_for_none() {
+        let psk = Psk::from_base64(Method::Aes128Gcm, "AAAAAAAAAAAAAAAAAAAAAA==").unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let options = Options {
+            server: server.local_addr().unwrap(),
+            target: FALLBACK_TARGET,
+            name: "a.test".to_owned(),
+            timeout: Duration::from_secs(5),
+            tcp: false,
+            udp: true,
+        };
+        let key = HeaderKey::new(&psk);
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut buf = [0u8; 512];
+                let (n, from) = server.recv_from(&mut buf).unwrap();
+                let asked = open_separate_header(&key, &mut buf[..n]).unwrap();
+                let header = ServerPacketHeader {
+                    separate: SeparateHeader {
+                        session_id: 1,
+                        packet_id: 0,
+                    },
+                    client_session_id: asked.session_id,
+                    source: options.target,
+                    padding_len: 0,
+                };
+                let mut reply = vec![0u8; server_prefix_len(options.target, 0) + TAG_LEN];
+                let session = SessionKey::new(&psk, 1);
+                seal_server_packet(&key, &session, &header, unix_time() - 40, &mut reply);
+                server.send_to(&reply, from).unwrap();
+            });
+            udp(&psk, &options, true, &Deadline::after(options.timeout)).unwrap_err()
+        });
+        assert!(error.starts_with("the server answered, but"), "{error}");
+        assert!(error.contains(" s behind this clock"), "{error}");
+        let e = refused(&ProtocolError::Auth);
+        assert_eq!(e, "the reply did not authenticate: authentication failed");
     }
 
     #[test]
