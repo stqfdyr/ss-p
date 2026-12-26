@@ -30,10 +30,11 @@ pub(super) const PATIENCE: u32 = 10;
 /// less while nothing changes.
 const DELIVERY_CHECK: Duration = Duration::from_millis(50);
 
-/// How long a client gets to read what it has acknowledged: on a reset, a system
-/// may drop what the application has yet to read (RFC 9293 3.10.7.4), and nothing
-/// tells how much that is. A destination gets none: one whose client went away in
-/// the middle of a download would send on for nobody.
+/// How long a client gets, from when it was last heard of, to read what it has
+/// acknowledged: on a reset, a system may drop what the application has yet to
+/// read (RFC 9293 3.10.7.4), and nothing tells how much that is. A destination
+/// gets none: one whose client went away in the middle of a download would send on
+/// for nobody.
 const LINGER: Duration = Duration::from_secs(2);
 
 /// How many bytes to drop at most of what a destination sends on for nobody, while
@@ -75,7 +76,8 @@ async fn deliver_to(mut socket: TcpStream, most: u64, limit: Duration, linger: D
     let delivered = async {
         taken(limit, || held().unwrap_or(0)).await;
         if held().is_ok() {
-            sleep(linger).await;
+            let silent = ssp_net::silent_for(write.as_ref()).unwrap_or_default();
+            sleep(linger.saturating_sub(silent)).await;
         }
     };
     let gone = async {

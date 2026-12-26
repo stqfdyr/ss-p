@@ -1129,40 +1129,59 @@ fn a_half_closed_client_is_not_reset_right_after_a_cut_response() {
     });
 }
 
-/// The target answers and closes. What the client sends after that meets a reset,
-/// which only the end of the upload can tell of; a reset that lost nothing is
-/// none of its concern.
+/// A target may close once it has answered, and a TLS client says goodbye after
+/// that, which meets a reset. Nobody misses it.
 #[test]
-fn a_relay_is_recorded_as_failed_if_its_target_dropped_the_end_of_an_upload() {
-    for (salt, last, end) in [(69, &[&b"the end"[..]][..], "error"), (70, &[], "eof")] {
-        let (written, _default) = Captured::start(Level::DEBUG);
-        run(async || {
-            let server = start();
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let target = listener.local_addr().unwrap();
-            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
-            let first = request(target, salt, b"x", &[]).len();
-            let wire = request(target, salt, b"x", last);
-            stream.write_all(&wire[..first]).await.unwrap();
-            let (mut accepted, _) = listener.accept().await.unwrap();
-            accepted.read_exact(&mut [0u8; 1]).await.unwrap();
-            accepted.write_all(b"no").await.unwrap();
-            accepted.shutdown().await.unwrap();
-            assert_eq!(read_response(&mut stream, salt, 2).await, b"no");
-            if last.is_empty() {
-                ssp_net::set_linger_zero(&accepted).unwrap();
-            }
-            drop(accepted);
-            stream.write_all(&wire[first..]).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            stream.shutdown().await.unwrap();
-            while written.lines("tcp closed").is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let closed = written.lines("tcp closed");
-            assert!(closed[0].contains(&format!("end=\"{end}\"")), "{closed:?}");
-        });
-    }
+fn a_relay_did_not_fail_because_its_target_closed_first() {
+    let (written, _default) = Captured::start(Level::DEBUG);
+    run(async || {
+        let server = start();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        let first = request(target, 69, b"x", &[]).len();
+        let wire = request(target, 69, b"x", &[b"goodbye"]);
+        stream.write_all(&wire[..first]).await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+        accepted.write_all(b"no").await.unwrap();
+        drop(accepted);
+        assert_eq!(read_response(&mut stream, 69, 2).await, b"no");
+        stream.write_all(&wire[first..]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stream.shutdown().await.unwrap();
+        while written.lines("tcp closed").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let closed = written.lines("tcp closed");
+        assert!(closed[0].contains("end=\"eof\""), "{closed:?}");
+    });
+}
+
+/// A client that has long had its response may be about to send again: better
+/// that it sees the reset before.
+#[test]
+fn a_client_that_was_silent_sees_a_cut_at_once() {
+    run(async || {
+        let server = start();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(target, 70, b"x", &[]))
+            .await
+            .unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+        accepted.write_all(b"no").await.unwrap();
+        assert_eq!(read_response(&mut stream, 70, 2).await, b"no");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        ssp_net::set_linger_zero(&accepted).unwrap();
+        drop(accepted);
+        let read = timeout(Duration::from_secs(1), stream.read(&mut [0u8; 1])).await;
+        let error = read.expect("still open").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    });
 }
 
 /// The target may have to send all it has before it reads the rest of the
@@ -1211,6 +1230,7 @@ fn a_relay_whose_client_is_gone_ends_though_its_target_reads_nothing() {
         }
         let closed = written.lines("tcp closed");
         assert!(closed[0].contains("end=\"error\""), "{closed:?}");
+        assert!(closed[0].contains("reset by peer"), "{closed:?}");
     });
 }
 

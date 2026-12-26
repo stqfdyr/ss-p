@@ -154,7 +154,9 @@ pub(super) async fn relay(
     let ended = tokio::select! {
         result = async { tokio::try_join!(up, down) } => result.map(|_| End::Eof),
         // Nothing on its way still moves.
-        () = flow.idle(&tcp, held, abandoned(&to_client, &to_remote)) => Ok(End::Idle),
+        () = flow.idle(&tcp, held, abandoned(&to_client, &to_remote)) => {
+            Ok(to_client.broken().map_or(End::Idle, End::Error))
+        }
     };
     ended.map_err(|error| Cut {
         error,
@@ -219,12 +221,6 @@ impl<'a> Flow<'a> {
         self.half_closed.notify_one();
     }
 
-    /// A peer is gone: from now on this is what ended the relay.
-    fn broke(&self, error: io::Error) {
-        debug!(id = self.conn.id, error = %error, "tcp peer gone");
-        let _ = self.conn.broken.set(error);
-    }
-
     /// Ends the direction that `pumped` what came `from` one peer `to` the other;
     /// `back` is the outlet to the first.
     ///
@@ -244,18 +240,20 @@ impl<'a> Flow<'a> {
             // a reset a broken pipe where the end had come before.
             let ended = kind == io::ErrorKind::BrokenPipe || back.ended.get();
             if pumped.is_ok() && ended {
-                to.finish()?;
+                to.finish().await?;
             }
             return Err(kind.into());
         }
-        let Err(error) = pumped.and_then(|()| to.finish()) else {
+        let Err(error) = pumped else {
+            to.finish().await?;
             self.finished();
             return Ok(());
         };
         if to.failed.get().is_none() || !to.is_gone() || back.finished.get() {
             return Err(error);
         }
-        self.broke(error);
+        debug!(id = self.conn.id, error = %error, "tcp peer gone");
+        let _ = self.conn.broken.set(error);
         self.gone.notify_one();
         let _ = discard(from).await;
         std::future::pending().await
@@ -269,7 +267,7 @@ impl<'a> Flow<'a> {
         &self,
         tcp: &TcpConfig,
         held: impl Fn() -> [usize; 2],
-        abandoned: impl Future<Output = io::Error>,
+        abandoned: impl Future<Output = ()>,
     ) {
         let whole = async {
             tokio::select! {
@@ -281,7 +279,7 @@ impl<'a> Flow<'a> {
         tokio::select! {
             () = whole => return,
             () = self.gone.notified() => {}
-            error = abandoned => self.broke(error),
+            () = abandoned => {}
         }
         self.activity.set(Instant::now());
         self.expiry(Some(delivery_limit(tcp)), &held).await;
@@ -330,7 +328,7 @@ struct Outlet<'a> {
     finished: Cell<bool>,
     /// Whether the peer was seen to have ended what it sends.
     ended: Cell<bool>,
-    /// What a write or the end failed with.
+    /// What a write failed with.
     failed: Cell<Option<io::ErrorKind>>,
     /// Whether a write waits for room, and told when one begins to.
     waiting: Cell<bool>,
@@ -350,10 +348,10 @@ impl<'a> Outlet<'a> {
     }
 
     /// All has been written: closing the socket lets the kernel deliver it.
-    fn finish(&self) -> io::Result<()> {
-        let half = self.half.borrow();
-        ssp_net::finish_sending(half.as_ref()).inspect_err(|e| self.failed.set(Some(e.kind())))?;
-        ssp_net::clear_linger(half.as_ref())?;
+    async fn finish(&self) -> io::Result<()> {
+        let mut to = self;
+        to.shutdown().await?;
+        ssp_net::clear_linger(self.half.borrow().as_ref())?;
         self.finished.set(true);
         Ok(())
     }
@@ -368,15 +366,21 @@ impl<'a> Outlet<'a> {
         ssp_net::unacknowledged(self.half.borrow().as_ref()).unwrap_or(0)
     }
 
+    /// What broke the connection before all was sent, unless a call was told.
+    fn broken(&self) -> Option<io::Error> {
+        let error = self.half.borrow().as_ref().take_error().ok().flatten();
+        error.filter(|_| !self.finished.get())
+    }
+
     /// Watches the peer of `source` while a write of what it sent waits here, and
     /// nothing reads from it. Resolves some time after it is gone; one that was
     /// sent all may go.
-    async fn watch(&self, source: &Outlet<'_>) -> io::Error {
+    async fn watch(&self, source: &Outlet<'_>) {
         loop {
             self.waits.notified().await;
             while self.waiting.get() && !source.finished.get() {
-                if let Err(e) = ssp_net::unacknowledged(source.half.borrow().as_ref()) {
-                    return e;
+                if source.is_gone() {
+                    return;
                 }
                 if ssp_net::peer_has_ended(source.half.borrow().as_ref()).is_ok_and(|ended| ended) {
                     source.ended.set(true);
@@ -416,14 +420,14 @@ impl AsyncWrite for &Outlet<'_> {
 /// Resolves some time after the client is gone while its upload waits for the
 /// destination. What a destination that is gone has left is still for the client,
 /// however slowly it reads.
-async fn abandoned(to_client: &Outlet<'_>, to_remote: &Outlet<'_>) -> io::Error {
+async fn abandoned(to_client: &Outlet<'_>, to_remote: &Outlet<'_>) {
     let left_by_remote = async {
         to_client.watch(to_remote).await;
-        std::future::pending().await
+        std::future::pending::<()>().await;
     };
     tokio::select! {
-        error = to_remote.watch(to_client) => error,
-        error = left_by_remote => error,
+        () = to_remote.watch(to_client) => {}
+        () = left_by_remote => {}
     }
 }
 
@@ -944,11 +948,7 @@ mod tests {
             runtime.block_on(async {
                 let (flow, abandoned) = (Flow::new(&stats, &conn), Notify::new());
                 let started = Instant::now();
-                let abandoned_at = async {
-                    abandoned.notified().await;
-                    io::ErrorKind::NotConnected.into()
-                };
-                let idle = flow.idle(&tcp, || [0, held], abandoned_at);
+                let idle = flow.idle(&tcp, || [0, held], abandoned.notified());
                 let lost = async {
                     sleep(Duration::from_secs(10)).await;
                     lose(&flow, &abandoned);
@@ -967,9 +967,7 @@ mod tests {
         assert_eq!(goes_on(0, &|_, _| {}), None);
         assert_eq!(goes_on(0, &|flow, _| flow.finished()), None);
         assert_eq!(goes_on(0, &|flow, _| flow.gone.notify_one()), Some(70));
-        assert!(conn.broken.get().is_none());
         assert_eq!(goes_on(0, &|_, lost| lost.notify_one()), Some(70));
-        assert!(conn.broken.get().is_some());
         assert_eq!(goes_on(1, &|_, lost| lost.notify_one()), Some(610));
     }
 
