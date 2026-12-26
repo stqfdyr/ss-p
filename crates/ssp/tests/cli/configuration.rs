@@ -187,6 +187,10 @@ fn a_psk_in_the_wrong_place_is_not_repeated() {
             hidden(&[args, &["-c", cfg, "--json"]].concat());
         }
         shown(&["config", "unset", key, "-c", cfg]);
+        for path in [format!("tcp.{key}"), format!("{key}.x")] {
+            hidden(&["config", "get", &path, "-c", cfg]);
+            hidden(&["config", "set", &path, "1", "-c", cfg]);
+        }
         hidden(&[key]);
         hidden(&["check", key]);
         hidden(&["log", "level", key]);

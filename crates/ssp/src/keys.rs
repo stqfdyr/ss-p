@@ -281,7 +281,8 @@ fn unknown(table: Option<&toml::Table>, prefix: &str, name: &str) -> Error {
         } else {
             prefix.to_owned()
         },
-        name: name.to_owned(),
+        // Part of an argument, which is masked only where it is repeated whole.
+        name: mask::value(name),
         keys: if keys.is_empty() {
             "none".to_owned()
         } else {
