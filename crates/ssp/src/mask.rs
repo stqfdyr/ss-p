@@ -2,7 +2,7 @@
 
 use std::{
     fmt::Write as _,
-    iter::repeat_n,
+    iter::repeat,
     net::{IpAddr, SocketAddr},
 };
 
@@ -97,24 +97,40 @@ pub(crate) fn is_key(text: &str) -> bool {
 
 /// `text` with other letters and digits in whatever may be a PSK: to look for what
 /// is wrong with a configuration where no copy of a key is left behind. Nothing
-/// moves, what differs goes on differing, and the last eight are of the hash that
+/// moves, what differs goes on differing, and the first eight are of the hash that
 /// [`psk`] shows.
 pub(crate) fn blanked(text: &str) -> Zeroizing<String> {
-    let of_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '%');
+    // Also what a key in a link or a path has, or one with escapes.
+    let of_key = |c: char| c.is_ascii_alphanumeric() || "+/-_%\\".contains(c);
     let mut blanked = Zeroizing::new(String::with_capacity(text.len()));
     let mut rest = text;
     while !rest.is_empty() {
         let (run, after) = rest.split_at(rest.find(|c| !of_key(c)).unwrap_or(rest.len()));
-        // After a backslash it starts with an escape.
-        if run.len() >= SHORTEST && is_mixed(run) && !blanked.ends_with('\\') {
-            let padding = after.len() - after.trim_start_matches('=').len();
-            let hash = hash(&rest[..run.len() + padding]);
-            let count = run.bytes().filter(u8::is_ascii_alphanumeric).count();
-            let mut other = repeat_n('_', count.saturating_sub(hash.len())).chain(hash.chars());
-            blanked.extend(run.chars().map(|c| match c {
-                '+' | '/' | '%' => c,
-                _ => other.next().unwrap_or('_'),
-            }));
+        let padding = after.len() - after.trim_start_matches('=').len();
+        let padded = &rest[..run.len() + padding];
+        if (run.len() >= SHORTEST && is_mixed(run)) || has_key(padded) {
+            let hash = hash(padded);
+            let mut other = hash.chars().chain(repeat('_'));
+            for (at, part) in run.split_inclusive('\\').enumerate() {
+                // An escape stays one.
+                let escape = match part.as_bytes()[0] {
+                    _ if at == 0 => 0,
+                    b'x' => 3,
+                    b'u' => 5,
+                    b'U' => 9,
+                    _ => 1,
+                };
+                let (escape, part) = part.split_at(escape.min(part.len()));
+                blanked.push_str(escape);
+                blanked.extend(part.chars().map(|c| {
+                    let of_name = c.is_ascii_alphanumeric();
+                    if of_name {
+                        other.next().unwrap_or(c)
+                    } else {
+                        c
+                    }
+                }));
+            }
         } else {
             blanked.push_str(run);
         }
@@ -123,6 +139,13 @@ pub(crate) fn blanked(text: &str) -> Zeroizing<String> {
         rest = next;
     }
     blanked
+}
+
+/// Whether there is a PSK in `text`, with its padding or without.
+fn has_key(text: &str) -> bool {
+    Method::ALL
+        .into_iter()
+        .any(|method| find(text, method).is_some() || find_unpadded(text, method).is_some())
 }
 
 /// The first PSK for `method` in `text`.
@@ -233,10 +256,11 @@ mod tests {
 
     #[test]
     fn a_blanked_text_has_no_key_and_everything_else_in_place() {
-        for key in [PSK16, PSK32] {
+        let one_case = "A".repeat(22) + "==";
+        for key in [PSK16, PSK32, &one_case] {
             for key in [key, key.trim_end_matches('=')] {
                 let run = key.trim_end_matches('=').len();
-                let blank = "_".repeat(run - 8) + &hash(key) + &key[run..];
+                let blank = hash(key) + &"_".repeat(run - 8) + &key[run..];
                 for (before, after) in [
                     ("", ""),
                     ("psk = \"", "\"\n[tcp]"),
@@ -249,11 +273,27 @@ mod tests {
                 }
             }
         }
-        // What is no letter or digit stays: TOML may care.
-        let encoded = "/etc/MDEyMzQ1+Njc4%3D";
-        let hash = hash(encoded);
-        let expected = format!("/___/______{}+{}%{}", &hash[..2], &hash[2..6], &hash[6..]);
-        assert_eq!(*blanked(encoded), expected);
+        // What is no letter or digit stays, and so do escapes: TOML may care.
+        for (text, expected) in [
+            ("/etc/MDEyMzQ1+Njc4%3D", "/###/#####___+____%__"),
+            ("MDEyMzQ1-jc4OWFiY2_lZg", "########-_____________"),
+            (
+                r"Ab\/DEyMzQ1Njc4OWFiY2RlZg==",
+                r"##\/######_______________==",
+            ),
+            (r"MDEy\u004dzQ1Njc4OWFi", r"####\u004d####_______"),
+            (r"MDEyMzQ1Njc4OWFi\U0000", r"########________\U0000"),
+            (r"MDEyMzQ1Njc4OWFi\x4dY2", r"########________\x4d__"),
+            (r"MDEyMzQ1Njc4OWFiY2\", r"########__________\"),
+        ] {
+            let hash = hash(text);
+            let mut hash = hash.chars();
+            let filled = expected.chars().map(|c| match c {
+                '#' => hash.next().unwrap(),
+                _ => c,
+            });
+            assert_eq!(*blanked(text), filled.collect::<String>());
+        }
         // Two of a length are still two.
         assert_ne!(*blanked(PSK16), *blanked("MDEyMzQ1Njc4OWFiY2RlZw=="));
         for text in [
@@ -261,8 +301,6 @@ mod tests {
             "keepaliveInterval = 1",
             "2022-blake3-aes-128-gcm",
             "123456789012345678901234567890",
-            // It starts with an escape.
-            &format!("\\{PSK16}"),
         ] {
             assert_eq!(*blanked(text), text);
         }

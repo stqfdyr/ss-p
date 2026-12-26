@@ -3,16 +3,18 @@
 mod span;
 
 use std::{
+    ffi::OsStr,
     fmt,
     io::{self, Read as _},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     ops::{Range, RangeInclusive},
+    os::unix::ffi::{OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use ss2022::{Method, Psk, PskError};
+use ss2022::{Method, Psk, PskError, leaving_no_copies};
 use ssp_dns::{CacheConfig, Family};
 use zeroize::Zeroizing;
 
@@ -743,6 +745,10 @@ impl Checked {
 
 impl RawConfig {
     fn parse(text: &str) -> Result<Self, ConfigError> {
+        // Or what is written could not be read again.
+        if text.len() > MAX_CONFIG_FILE {
+            return Err(invalid(format!("longer than {MAX_CONFIG_FILE} bytes")));
+        }
         let raw: Self = from_toml(text)?;
         check_listen(&raw.listen)?;
         Ok(raw)
@@ -764,14 +770,16 @@ impl RawConfig {
         let encoded = match (&self.psk, &self.psk_file) {
             (Some(psk), None) => psk,
             (None, Some(file)) => {
-                // Asked for a file of that name, the system would keep a copy.
                 if mask::is_key(file) {
                     return Err(invalid(
                         "psk_file takes a path, and this is a PSK; if it is a path, write it with ./ in front",
                     ));
                 }
-                let path = base.join(&**file);
-                read = read_psk_file(&path).map_err(|source| match source.kind() {
+                // It may still hold a PSK, cut short or encoded.
+                let path = Zeroizing::new(base.join(&**file).into_os_string().into_vec());
+                let path = Path::new(OsStr::from_bytes(&path));
+                let found = leaving_no_copies(|| read_psk_file(path));
+                read = found.map_err(|source| match source.kind() {
                     // A PSK is no file's name.
                     io::ErrorKind::NotFound
                     | io::ErrorKind::NotADirectory
@@ -1209,6 +1217,15 @@ mod tests {
         std::fs::write(&path, vec![b'#'; MAX_CONFIG_FILE + 1]).unwrap();
         let e = read(&path).unwrap_err().to_string();
         assert!(e.ends_with("longer than 262144 bytes"), "{e}");
+        let text = |filler| {
+            format!(
+                "listen = [\"[::]:8388\"]\nmethod = \"2022-blake3-aes-128-gcm\"\npsk = \"{PSK16}\"\n#"
+            ) + &"#".repeat(filler)
+        };
+        let room = MAX_CONFIG_FILE - text(0).len();
+        parse(&text(room)).unwrap();
+        let e = parse(&text(room + 1)).unwrap_err().to_string();
+        assert_eq!(e, "longer than 262144 bytes");
     }
 
     #[test]
