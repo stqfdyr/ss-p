@@ -299,9 +299,12 @@ fn doctor_checks_who_can_open_the_psk() {
         ),
     )
     .unwrap();
-    // Named itself, or by a link.
+    // Named itself, or by a link, a relative one too.
+    let up = "../".repeat(dir.canonicalize().unwrap().components().count() - 1);
+    let relative = format!("{up}{}", credential.trim_start_matches('/'));
     std::os::unix::fs::symlink(credential, dir.join("psk")).unwrap();
-    for (from, to) in [("", ""), (credential, "psk")] {
+    std::os::unix::fs::symlink(relative, dir.join("up")).unwrap();
+    for (from, to) in [("", ""), (credential, "psk"), ("\"psk\"", "\"up\"")] {
         fs::write(&file, read(&file).replace(from, to)).unwrap();
         let report = json(&ssp(&["doctor", "-c", cfg, "--no-probe", "--json"]));
         assert!(

@@ -307,7 +307,8 @@ fn psk_mode(file: &Path, credential: bool, mode: u32) -> (Status, String) {
 }
 
 /// The path `file` is a link to, over as many links as there are; `file` if it is
-/// none. What it leads to need not be there.
+/// none. What it leads to need not be there: the rest is resolved from where
+/// there is something.
 fn target(file: &Path) -> PathBuf {
     let mut at = file.to_owned();
     // As many as the kernel follows.
@@ -317,7 +318,11 @@ fn target(file: &Path) -> PathBuf {
         };
         at = at.parent().unwrap_or(&at).join(to);
     }
-    at
+    let resolved = at.ancestors().find_map(|there| {
+        let rest = at.strip_prefix(there).ok()?;
+        Some(std::fs::canonicalize(there).ok()?.join(rest))
+    });
+    resolved.unwrap_or(at)
 }
 
 /// A systemd credential path (`/run/credentials/<unit>/<name>`, or through

@@ -225,11 +225,11 @@ type RoundTrip = Result<(Duration, Result<Answer, ResponseError>), String>;
 /// server does for its own lookups. One deadline bounds both, unless the probe
 /// was stopped: that took of its time.
 fn asked(options: &Options, ask: impl Fn(bool, &Deadline) -> RoundTrip) -> RoundTrip {
-    let mut deadline = Deadline::after(options.timeout);
+    let deadline = Deadline::after(options.timeout);
     let first = ask(true, &deadline)?;
     if first.1.as_ref().is_err_and(|e| e.refuses_edns()) {
         if deadline.stopped.get() {
-            deadline = Deadline::after(options.timeout);
+            deadline.restart();
         }
         return ask(false, &deadline).or(Ok(first));
     }
@@ -294,6 +294,7 @@ fn no_reply(options: &Options) -> String {
 /// a reply trickling in cannot stretch it.
 #[derive(Debug)]
 struct Deadline {
+    timeout: Duration,
     at: Cell<Instant>,
     /// Whether the process was stopped for a while (SIGSTOP, Ctrl-Z).
     stopped: Cell<bool>,
@@ -305,9 +306,15 @@ impl Deadline {
 
     fn after(timeout: Duration) -> Self {
         Self {
+            timeout,
             at: Cell::new(Instant::now() + timeout),
             stopped: Cell::new(false),
         }
+    }
+
+    /// Gives the whole time again.
+    fn restart(&self) {
+        self.at.set(Instant::now() + self.timeout);
     }
 
     /// The time left, as an error once there is none.
@@ -326,6 +333,27 @@ impl Deadline {
         self.stopped.set(true);
         let least = Instant::now() + Self::AFTER_A_STOP;
         self.at.set(self.at.get().max(least));
+    }
+
+    /// What `connect` gives within the time left. One that took longer than it
+    /// was allowed was stopped meanwhile: connected or not, what follows has
+    /// the whole time again.
+    fn connect<T>(&self, connect: impl Fn(Duration) -> io::Result<T>) -> io::Result<T> {
+        loop {
+            let (left, start) = (self.left()?, Instant::now());
+            let connected = connect(left);
+            let again = match &connected {
+                Ok(_) if start.elapsed() >= left => false,
+                // Later than a busy machine is.
+                Err(e) if timed_out(e) && start.elapsed() > left + Self::AFTER_A_STOP => true,
+                _ => return connected,
+            };
+            self.stopped.set(true);
+            self.restart();
+            if !again {
+                return connected;
+            }
+        }
     }
 }
 
@@ -355,8 +383,7 @@ fn tcp(psk: &Psk, options: &Options, edns: bool, deadline: &Deadline) -> RoundTr
     let (id, query) = query(&options.name, edns)?;
     let start = Instant::now();
     let mut stream = deadline
-        .left()
-        .and_then(|left| TcpStream::connect_timeout(&options.server, left))
+        .connect(|left| TcpStream::connect_timeout(&options.server, left))
         .map_err(|e| format!("connect {}: {e}", options.server))?;
     let salt = random::salt(psk.method()).map_err(|e| e.to_string())?;
     let request = tcp_request(psk, salt, options.target, &query)?;
@@ -549,6 +576,40 @@ mod tests {
         // The refusal says more than a retry that fails.
         assert_eq!(asked(&refused, &|| Err("lost".to_owned())), refused());
         assert_eq!(asked(&answered, &refused), answered());
+    }
+
+    #[test]
+    fn a_stop_while_connecting_takes_no_time() {
+        let second = Duration::from_secs(1);
+        // Whether the first try connects, how long it takes, and how many
+        // there are.
+        for (connects, took, tries) in [
+            (true, 0, 1),
+            (true, 1200, 1),
+            (false, 0, 1),
+            (false, 1200, 2),
+        ] {
+            let case = format!("{connects} {took}");
+            let deadline = Deadline::after(second);
+            let tried = Cell::new(0);
+            let connected = deadline.connect(|left| {
+                tried.set(tried.get() + 1);
+                assert!(left > second / 2, "{case}: {left:?}");
+                if tried.get() > 1 {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(took));
+                if connects {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::TimedOut.into())
+                }
+            });
+            assert_eq!(tried.get(), tries, "{case}");
+            assert_eq!(connected.is_ok(), connects || tries == 2, "{case}");
+            assert_eq!(deadline.stopped.get(), took > 0, "{case}");
+            assert!(deadline.left().unwrap() > second / 2, "{case}");
+        }
     }
 
     /// It is in the kernel's queue when the probe goes on after a long stop.
