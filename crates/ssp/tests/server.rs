@@ -1243,6 +1243,29 @@ fn udp_names_whose_address_is_gone_wait_like_others() {
     });
 }
 
+/// Nor does it hold on to a refusal: a reload may have allowed the address. It
+/// says so once as long as that stands.
+#[test]
+fn udp_reaches_an_address_once_a_reload_allows_it() {
+    let (written, _default) = Captured::start(Level::DEBUG);
+    run_paused(async || {
+        let listen = format!("127.0.0.1:{}", free_port());
+        let config = |extra| config_with(&[&listen], NO_DNS.parse().unwrap(), extra);
+        let server = start_config(&config(""));
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for id in 0..5 {
+            let packet = client_packet(84, id, echo, b"x");
+            assert!(!answered(&socket, server.udp, &packet).await);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        let routed = written.lines("udp routed");
+        assert_eq!(routed.len(), 1, "{routed:?}");
+        server.reload(&config(OPEN)).await.unwrap();
+        assert!(answered(&socket, server.udp, &client_packet(84, 5, echo, b"x")).await);
+    });
+}
+
 /// A session goes by what the cache says of a name without an address, for as
 /// long as that holds, and says so once.
 #[test]

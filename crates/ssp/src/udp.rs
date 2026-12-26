@@ -15,7 +15,7 @@
 //! A destination is routed when a session first sends to it: an address on
 //! the spot, a domain once looked up. Until then later datagrams to it wait
 //! in a short queue, and go out in order. The session remembers the outcome,
-//! but a domain's failure, or its address without a route, only for
+//! but a failure, or a domain's address without a route, only for
 //! `RETRY_AFTER`.
 
 mod route;
@@ -45,8 +45,8 @@ use tokio::{
 use tracing::debug;
 
 use self::route::{
-    Cached, MEMO_TARGETS, Memo, Passed, Pending, Route, fails_as_before, fits, has_failed, recall,
-    remember, route_cached, route_domain, route_ip, route_soon,
+    Cached, Domain, MEMO_TARGETS, Memo, Passed, Pending, Route, address_of, fails_as_before, fits,
+    has_failed, recall, remember, route_cached, route_domain, route_ip, route_soon,
 };
 use crate::{
     conns::{Conn, Registration},
@@ -425,6 +425,21 @@ impl Session {
         }
     }
 
+    /// The same for an outcome that took no waiting. A failure that is still the
+    /// same has been logged and counted.
+    fn settled_at_once(
+        self: &Rc<Self>,
+        relay: &Rc<Relay>,
+        target: &Address<'_>,
+        routed: &Result<Route, Passed>,
+        payload: &[u8],
+    ) {
+        let again = fails_as_before(&mut self.memo.borrow_mut(), target, routed, Instant::now());
+        if !again {
+            self.settled(relay, target.into(), routed, [payload]);
+        }
+    }
+
     /// Sends the datagrams that waited for a route. If any fails, the
     /// destination counts as unreached once, as when routing fails; a full
     /// send buffer says nothing about the destination.
@@ -709,9 +724,8 @@ fn forward(
     }
     match *target {
         Address::Ip(addr) => {
-            let addr = unmap(addr);
-            let routed = route_ip(&relay.state.live(), addr, relay.dual_stack);
-            session.settled(relay, Target::Ip(addr), &routed, [payload]);
+            let routed = route_ip(&relay.state.live(), unmap(addr), relay.dual_stack);
+            session.settled_at_once(relay, target, &routed, payload);
         }
         Address::Domain(host, port) => look_up(relay, session, host, port, payload),
     }
@@ -730,19 +744,13 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
         return;
     }
     let settled = |routed: &Result<Route, Passed>| {
-        let target = Target::Domain(host.into(), port);
-        session.settled(relay, target, routed, [payload]);
+        session.settled_at_once(relay, &Address::Domain(host, port), routed, payload);
     };
-    let in_hand = match route_cached(&relay.state.live(), host, port, relay.dual_stack) {
-        Some(Cached::Known(routed)) => {
-            let mut memo = session.memo.borrow_mut();
-            // Said and counted before: the cache holds it for longer.
-            if !fails_as_before(&mut memo, host, port, &routed, Instant::now()) {
-                drop(memo);
-                settled(&routed);
-            }
-            return;
-        }
+    // Its address, if it has one, was given up.
+    let lost = address_of(&session.memo.borrow(), host, port);
+    let domain = Domain { host, port, lost };
+    let in_hand = match route_cached(&relay.state.live(), domain, relay.dual_stack) {
+        Some(Cached::Known(routed)) => return settled(&routed),
         Some(Cached::InHand(route)) => Some(route),
         None => None,
     };
@@ -768,6 +776,7 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
         Rc::clone(relay),
         Rc::downgrade(session),
         Rc::clone(&pending),
+        lost,
     ));
     // Polled once in place: one whose query failed or went unanswered a moment
     // ago is settled now and takes no place.
@@ -810,13 +819,19 @@ fn no_room(
 
 /// Looks up a new destination and sends what queued for it. A session that
 /// ended meanwhile is gone and sends nothing more.
-async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) {
+async fn settle(
+    relay: Rc<Relay>,
+    session: Weak<Session>,
+    pending: Rc<Pending>,
+    lost: Option<SocketAddr>,
+) {
     let (host, port) = (&pending.host, pending.port);
+    let domain = Domain { host, port, lost };
     let (live, dual_stack) = (relay.state.live(), relay.dual_stack);
     let routed = if pending.in_hand {
-        route_soon(&live, host, port, dual_stack).await
+        route_soon(&live, domain, dual_stack).await
     } else {
-        route_domain(&live, host, port, dual_stack).await
+        route_domain(&live, domain, dual_stack).await
     };
     drop(live);
     let Some(session) = session.upgrade() else {

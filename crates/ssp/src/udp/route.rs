@@ -34,12 +34,13 @@ const MAX_QUEUED_BYTES: usize = 16 * 1024;
 /// otherwise route every packet anew, a cache lookup for a domain; a longer
 /// list makes each miss scan further.
 pub(super) const MEMO_TARGETS: usize = 8;
-/// How long a domain's failure is remembered, and its address may go without a
+/// How long a failure is remembered, and a domain's address may go without a
 /// route. Forgotten at once, every datagram to a name that keeps failing would
 /// go through a lookup again, or take back its place among
 /// `MAX_PENDING_ROUTES` as soon as it left it; remembered for long, the name
-/// would stay unreachable after DNS or the network has recovered. That a name
-/// has no address is for the resolver to remember for longer.
+/// would stay unreachable after DNS or the network has recovered, and an
+/// address refused before a reload that allows it. That a name has no address
+/// is for the resolver to remember for longer.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// Datagram bytes held across all sessions for routes that wait, first
 /// packets included. Beyond it such destinations and later datagrams are
@@ -88,6 +89,15 @@ pub(super) fn route_ip(live: &Live, addr: SocketAddr, dual_stack: bool) -> Resul
     Ok(Route::new(live, addr))
 }
 
+/// A domain to route.
+#[derive(Clone, Copy)]
+pub(super) struct Domain<'a> {
+    pub(super) host: &'a str,
+    pub(super) port: u16,
+    /// The address it had that lost its route.
+    pub(super) lost: Option<SocketAddr>,
+}
+
 /// The route to a domain's first usable address, family by family in the
 /// order `dns.strategy` gives. Hosts often have IPv6 without a route to the
 /// internet, and nothing but the route tells: UDP has no connection attempt
@@ -97,12 +107,11 @@ pub(super) fn route_ip(live: &Live, addr: SocketAddr, dual_stack: bool) -> Resul
 /// not.
 pub(super) async fn route_domain(
     live: &Live,
-    host: &str,
-    port: u16,
+    domain: Domain<'_>,
     dual_stack: bool,
 ) -> Result<Route, Passed> {
-    let lookup = async |family| live.resolver.lookup(host, family).await;
-    route_by(live, port, dual_stack, lookup).await
+    let lookup = async |family| live.resolver.lookup(domain.host, family).await;
+    route_by(live, domain, dual_stack, lookup).await
 }
 
 /// The same for a domain with an address in hand, waiting only a moment for a
@@ -112,17 +121,16 @@ pub(super) async fn route_domain(
 /// still have one.
 pub(super) async fn route_soon(
     live: &Live,
-    host: &str,
-    port: u16,
+    domain: Domain<'_>,
     dual_stack: bool,
 ) -> Result<Route, Passed> {
-    let lookup = async |family| live.resolver.lookup_soon(host, family).await;
-    route_by(live, port, dual_stack, lookup).await
+    let lookup = async |family| live.resolver.lookup_soon(domain.host, family).await;
+    route_by(live, domain, dual_stack, lookup).await
 }
 
 async fn route_by(
     live: &Live,
-    port: u16,
+    domain: Domain<'_>,
     dual_stack: bool,
     lookup: impl AsyncFn(Family) -> Result<Addrs, LookupError>,
 ) -> Result<Route, Passed> {
@@ -130,7 +138,7 @@ async fn route_by(
     for family in udp_families(live.config.dns.strategy, dual_stack) {
         match lookup(family).await {
             Ok(addrs) => {
-                if let Some(route) = first_usable(live, &addrs, port, &mut passed) {
+                if let Some(route) = first_usable(live, &addrs, domain, &mut passed) {
                     return Ok(route);
                 }
             }
@@ -151,18 +159,18 @@ pub(super) enum Cached {
 
 /// The route from the cache alone, without waiting; `None` if that takes a
 /// lookup. What has expired is asked for again.
-pub(super) fn route_cached(live: &Live, host: &str, port: u16, dual_stack: bool) -> Option<Cached> {
+pub(super) fn route_cached(live: &Live, domain: Domain<'_>, dual_stack: bool) -> Option<Cached> {
     let mut passed = Passed::default();
     let mut known = true;
     for family in udp_families(live.config.dns.strategy, dual_stack) {
-        let held = live.resolver.lookup_now(host, family);
+        let held = live.resolver.lookup_now(domain.host, family);
         match &held {
             Lookup::Fresh(addrs) if addrs.is_empty() => passed.lookup_failed(LookupError::NotFound),
             Lookup::Fresh(_) => {}
             Lookup::Stale(_) | Lookup::Miss => known = false,
         }
         if let Lookup::Fresh(addrs) | Lookup::Stale(addrs) = held
-            && let Some(route) = first_usable(live, &addrs, port, &mut passed)
+            && let Some(route) = first_usable(live, &addrs, domain, &mut passed)
         {
             return Some(if known {
                 Cached::Known(Ok(route))
@@ -176,18 +184,29 @@ pub(super) fn route_cached(live: &Live, host: &str, port: u16, dual_stack: bool)
 
 /// The route to the first of `addrs` that may be used, noting in `passed` why
 /// others were not.
-fn first_usable(live: &Live, addrs: &[IpAddr], port: u16, passed: &mut Passed) -> Option<Route> {
+fn first_usable(
+    live: &Live,
+    addrs: &[IpAddr],
+    domain: Domain<'_>,
+    passed: &mut Passed,
+) -> Option<Route> {
     for &ip in addrs {
-        let addr = SocketAddr::new(ip, port);
+        let addr = SocketAddr::new(ip, domain.port);
         if live.config.outbound.block_private && outbound::is_forbidden(ip) {
             passed.forbidden = true;
-        } else if !ssp_net::has_route(addr) {
+        } else if !may_have_route(ssp_net::has_route(addr), addr, domain.lost) {
             passed.unroutable = true;
         } else {
             return Some(Route::new(live, addr));
         }
     }
     None
+}
+
+/// Whether to send to `addr` by what the host says of its route. Where it cannot
+/// tell, only the address that `lost` its own is held to have none.
+fn may_have_route(told: Option<bool>, addr: SocketAddr, lost: Option<SocketAddr>) -> bool {
+    told.unwrap_or(lost != Some(addr))
 }
 
 /// Families to try for a UDP domain destination, in order. A socket that is
@@ -269,9 +288,9 @@ pub(super) struct Memo {
     pub(super) target: Target,
     /// `None`: unreachable; packets are dropped.
     pub(super) route: Option<Route>,
-    /// When to route a domain anew: a failure stops holding then, and an
-    /// address is given up if it still has no route. `None`: not while the
-    /// session remembers it.
+    /// When to route anew: a failure stops holding then, and a domain's address
+    /// is given up if it still has no route. `None`: not while the session
+    /// remembers it.
     until: Option<Instant>,
     /// Why the last lookup found nothing to send to, if it did not; `route` may
     /// still hold the address found before.
@@ -280,13 +299,12 @@ pub(super) struct Memo {
 
 impl Memo {
     pub(super) fn new(target: Target, routed: &Result<Route, Passed>) -> Self {
-        // An address stays what it is; only what a domain has changes.
-        let passes = matches!(target, Target::Domain(..)) && routed.is_err();
+        let failure = routed.as_ref().err().map(Passed::why);
         Self {
             target,
             route: routed.as_ref().ok().copied(),
-            until: passes.then(|| Instant::now() + RETRY_AFTER),
-            failure: routed.as_ref().err().map(Passed::why),
+            until: failure.map(|_| Instant::now() + RETRY_AFTER),
+            failure,
         }
     }
 
@@ -317,7 +335,7 @@ impl Memo {
 fn lost_route(e: &io::Error, addr: SocketAddr) -> bool {
     match Unreached::from(e) {
         Unreached::NoRoute => true,
-        _ => !ssp_net::has_route(addr),
+        _ => ssp_net::has_route(addr) == Some(false),
     }
 }
 
@@ -336,6 +354,13 @@ pub(super) fn recall<'a>(
     memo.first_mut()
 }
 
+/// The address remembered for `host`.
+pub(super) fn address_of(memo: &[Memo], host: &str, port: u16) -> Option<SocketAddr> {
+    let target = Address::Domain(host, port);
+    let known = memo.iter().find(|m| is_for(&m.target, &target))?;
+    known.route.map(|route| route.addr)
+}
+
 /// Whether `host` was looked up before, the last time in vain.
 pub(super) fn has_failed(memo: &[Memo], host: &str, port: u16) -> bool {
     let target = Address::Domain(host, port);
@@ -343,20 +368,18 @@ pub(super) fn has_failed(memo: &[Memo], host: &str, port: u16) -> bool {
         .any(|m| m.failure.is_some() && is_for(&m.target, &target))
 }
 
-/// Whether `routed` is the failure already remembered for `host`, which holds
+/// Whether `routed` is the failure already remembered for `target`, which holds
 /// anew from `now` then.
 pub(super) fn fails_as_before(
     memo: &mut [Memo],
-    host: &str,
-    port: u16,
+    target: &Address<'_>,
     routed: &Result<Route, Passed>,
     now: Instant,
 ) -> bool {
-    let target = Address::Domain(host, port);
     let Err(passed) = routed else {
         return false;
     };
-    let same = |m: &Memo| m.failure == Some(passed.why()) && is_for(&m.target, &target);
+    let same = |m: &Memo| m.failure == Some(passed.why()) && is_for(&m.target, target);
     let Some(at) = memo.iter().position(same) else {
         return false;
     };
@@ -573,14 +596,34 @@ mod tests {
     }
 
     #[test]
+    fn an_address_that_lost_its_route_is_passed_over_unless_it_is_back() {
+        let [addr, other] = ["192.0.2.1:9", "192.0.2.2:9"].map(|a| a.parse().unwrap());
+        for (told, lost, usable) in [
+            (Some(true), Some(addr), true),
+            (Some(false), None, false),
+            (None, None, true),
+            (None, Some(other), true),
+            (None, Some(addr), false),
+        ] {
+            assert_eq!(
+                may_have_route(told, addr, lost),
+                usable,
+                "{told:?} {lost:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_domains_addresses_must_pass_the_guard_and_have_a_route() {
         // Literal addresses as names: they resolve without a server.
         let why = |live: &Live, host: &str| {
+            let (port, lost) = (9, None);
+            let domain = Domain { host, port, lost };
             tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
                 .unwrap()
-                .block_on(route_domain(live, host, 9, true))
+                .block_on(route_domain(live, domain, true))
                 .map(|route| route.addr.to_string())
                 .map_err(|passed| passed.why())
         };
@@ -787,8 +830,10 @@ mod tests {
                 ..Passed::default()
             })
         };
-        let mut again =
-            |port, routed| fails_as_before(&mut memo, "example.com", port, &routed, now);
+        let mut again = |port, routed| {
+            let target = Address::Domain("example.com", port);
+            fails_as_before(&mut memo, &target, &routed, now)
+        };
         assert!(!again(54, Ok(to("192.0.2.1:54"))));
         assert!(!again(54, Err(Passed::default())));
         assert!(!again(55, unroutable()));
@@ -813,7 +858,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn only_a_domain_without_an_address_is_routed_again() {
+    async fn a_failure_is_routed_again() {
         let name = || Target::Domain("example.com".into(), 53);
         let ip = || Target::Ip("10.0.0.1:53".parse().unwrap());
         let route = Route {
@@ -836,7 +881,8 @@ mod tests {
             (name(), Ok(route), None),
             (name(), absent(), Some(now + RETRY_AFTER)),
             (name(), forbidden(), Some(now + RETRY_AFTER)),
-            (ip(), forbidden(), None),
+            (ip(), Ok(route), None),
+            (ip(), forbidden(), Some(now + RETRY_AFTER)),
         ] {
             let memo = Memo::new(target, &routed);
             assert_eq!(memo.until, until, "{}", memo.target);
@@ -907,6 +953,9 @@ mod tests {
             assert!(!memo[0].is_given_up(lost(), now));
             assert!(memo[0].is_given_up(lost(), later));
             assert!(!has_failed(&memo, "example.com", 53));
+            let addr = first.map(|route| route.addr);
+            assert_eq!(address_of(&memo, "example.com", 53), addr);
+            assert_eq!(address_of(&memo, "example.com", 54), None);
             memo
         };
 
