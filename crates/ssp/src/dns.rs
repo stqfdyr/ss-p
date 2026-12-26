@@ -10,7 +10,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     os::fd::AsFd,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
     time::Duration,
 };
@@ -27,7 +27,7 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
-use crate::{config::DnsConfig, proto::CacheState, random};
+use crate::{config::DnsConfig, proto::CacheState, random, tcp};
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 
@@ -175,16 +175,19 @@ pub(crate) struct Resolver {
     cache: RefCell<Cache>,
     failures: RefCell<Failures>,
     inflight: RefCell<HashMap<Key, InFlight>>,
+    /// Has a connection make way where descriptors ran out.
+    tcp: Weak<tcp::Relay>,
 }
 
 impl Resolver {
-    pub(crate) fn new(config: &DnsConfig, servers: Vec<Nameserver>) -> Self {
+    pub(crate) fn new(config: &DnsConfig, servers: Vec<Nameserver>, tcp: Weak<tcp::Relay>) -> Self {
         Self {
             servers: servers.into(),
             timeout: config.timeout.get(),
             cache: RefCell::new(Cache::new(config.cache())),
             failures: RefCell::default(),
             inflight: RefCell::new(HashMap::new()),
+            tcp,
         }
     }
 
@@ -371,7 +374,16 @@ impl Resolver {
                 break;
             }
             let attempt = deadline.min(now + ATTEMPT_TIMEOUT);
-            match timeout_at(attempt, query.ask(server)).await {
+            let mut asked = timeout_at(attempt, query.ask(server)).await;
+            if let Ok(Err(e)) = &asked
+                && ssp_net::out_of_sockets(e)
+                && self.tcp.upgrade().is_some_and(|tcp| tcp.make_room())
+            {
+                // Its descriptor is free once its task has run.
+                tokio::task::yield_now().await;
+                asked = timeout_at(attempt, query.ask(server)).await;
+            }
+            match asked {
                 Ok(Ok(answer)) => return Ok(answer),
                 Ok(Err(e)) => {
                     no_socket = ssp_net::out_of_sockets(&e);
@@ -761,7 +773,7 @@ mod tests {
 
     fn resolver(servers: &[SocketAddr]) -> Rc<Resolver> {
         let servers = servers.iter().map(|&addr| addr.into()).collect();
-        Rc::new(Resolver::new(&DnsConfig::default(), servers))
+        Rc::new(Resolver::new(&DnsConfig::default(), servers, Weak::new()))
     }
 
     #[test]

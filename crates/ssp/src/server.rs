@@ -2,7 +2,14 @@
 //! shutting down.
 
 use std::{
-    future::Future, io, net::SocketAddr, path::PathBuf, pin::pin, rc::Rc, sync::Arc, time::Duration,
+    future::Future,
+    io,
+    net::SocketAddr,
+    path::PathBuf,
+    pin::pin,
+    rc::{Rc, Weak},
+    sync::Arc,
+    time::Duration,
 };
 
 use ssp_dns::Nameserver;
@@ -149,10 +156,10 @@ impl Listeners {
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
         let own_files = own_files();
-        let resolver = Rc::new(Resolver::new(&config.dns, dns::servers(&config.dns)?));
-        let live = Rc::new(Live::new(config, resolver));
-        let state = Rc::new(State::new(Rc::clone(&live)));
-        let tcp = Rc::new(tcp::Relay::new(Rc::clone(&state)));
+        let servers = dns::servers(&config.dns)?;
+        let tcp = relay_for(config, servers);
+        let state = Rc::clone(&tcp.state);
+        let live = state.live();
         let control = Control::new(Rc::clone(&state), Rc::clone(&tcp), reloads.reloader());
         let mut running = Running {
             tcp: Rc::clone(&tcp),
@@ -456,7 +463,8 @@ impl Running {
         let resolver = if old.config.dns == config.dns && *old.resolver.servers() == *servers {
             Rc::clone(&old.resolver)
         } else {
-            Rc::new(Resolver::new(&config.dns, servers))
+            let tcp = Rc::downgrade(&self.tcp);
+            Rc::new(Resolver::new(&config.dns, servers, tcp))
         };
         if old.config.psk.as_bytes() != config.psk.as_bytes() {
             info!("psk changed: clients still on the old key are refused");
@@ -517,6 +525,16 @@ impl Running {
         // What the next `stats` line would have said.
         self.state.stats.log_line();
     }
+}
+
+/// The TCP side of a server that runs `config`, with the state all sides share.
+/// Its resolver, which may need a connection to make way, refers back to it.
+fn relay_for(config: Config, servers: Vec<Nameserver>) -> Rc<tcp::Relay> {
+    Rc::new_cyclic(|relay| {
+        let resolver = Rc::new(Resolver::new(&config.dns, servers, Weak::clone(relay)));
+        let live = Rc::new(Live::new(config, resolver));
+        tcp::Relay::new(Rc::new(State::new(live)))
+    })
 }
 
 /// What a reload needs, gathered before anything changes.
@@ -581,8 +599,8 @@ mod tests {
             let config = Config::load(&file).unwrap();
             let addr = config.listen[0];
             let servers = dns::servers(&config.dns).unwrap();
-            let resolver = Rc::new(Resolver::new(&config.dns, servers));
-            let state = Rc::new(State::new(Rc::new(Live::new(config, resolver))));
+            let tcp = relay_for(config, servers);
+            let state = Rc::clone(&tcp.state);
             let (reloader, _reloads) = reload::reloader();
             let unix = std::os::unix::net::UnixListener::bind(dir.join("listener")).unwrap();
             unix.set_nonblocking(true).unwrap();
@@ -596,7 +614,6 @@ mod tests {
                 slot(bind_tcp("127.0.0.1:0".parse().unwrap(), 16).unwrap()),
                 slot(std::net::TcpListener::from(OwnedFd::from(unix))),
             ];
-            let tcp = Rc::new(tcp::Relay::new(Rc::clone(&state)));
             let control = Control::new(Rc::clone(&state), Rc::clone(&tcp), reloader);
             let mut running = Running {
                 tcp: Rc::clone(&tcp),

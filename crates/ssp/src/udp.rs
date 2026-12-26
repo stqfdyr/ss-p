@@ -822,10 +822,6 @@ async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) 
     let Some(session) = session.upgrade() else {
         return;
     };
-    if routed.as_ref().is_err_and(Passed::lacked_socket) {
-        // For the client's next datagram.
-        relay.tcp.make_room();
-    }
     session
         .pending
         .borrow_mut()

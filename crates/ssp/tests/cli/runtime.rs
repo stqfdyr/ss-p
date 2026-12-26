@@ -533,17 +533,21 @@ impl Peers {
     }
 }
 
-/// A connection through the server at `port` to `target`, both ends of it.
-/// `id` makes its salt.
-fn open_connection(port: u16, id: u8, target: &TcpListener) -> [TcpStream; 2] {
+/// Asks the server at `port` for a connection to `target`. `id` makes its salt.
+fn request_connection(port: u16, id: u8, target: &Address<'_>) -> TcpStream {
     let psk = Psk::from_base64(Method::Aes128Gcm, PSK).unwrap();
-    let addr = Address::Ip(target.local_addr().unwrap());
     let mut request = Vec::new();
     RequestSealer::new(&psk, Salt::new(&[id; 16]))
-        .seal_head(&addr, 0, b"x", now(), &mut request)
+        .seal_head(target, 0, b"x", now(), &mut request)
         .unwrap();
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.write_all(&request).unwrap();
+    stream
+}
+
+/// A connection through the server at `port` to `target`, both ends of it.
+fn open_connection(port: u16, id: u8, target: &TcpListener) -> [TcpStream; 2] {
+    let stream = request_connection(port, id, &Address::Ip(target.local_addr().unwrap()));
     target.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let upstream = loop {
@@ -877,8 +881,8 @@ fn a_flush_has_sessions_look_names_up_again() {
     server.terminate();
 }
 
-/// A name's address is asked for from a socket too, and no connection comes in
-/// that would have made room: the client's first datagram is lost, as above.
+/// A name's address is asked for from a socket too: a connection makes way for
+/// it before the lookup has failed.
 #[test]
 fn unauthenticated_connections_make_way_for_a_lookup() {
     let dir = scratch("open-files-lookup");
@@ -891,23 +895,30 @@ fn unauthenticated_connections_make_way_for_a_lookup() {
         .replace("block_private = false", "block_private = true");
     fs::write(&file, config).unwrap();
     let path = file.to_str().unwrap();
-    let (server, quiet) = crowded(&file, port, 0);
     let target = Address::Domain("a.test", 53);
-    let _lost = open_udp_session_to(&target, port, 1);
-    std::thread::sleep(Duration::from_millis(250));
-    let _found = open_udp_session_to(&target, port, 2);
-    // Asking the server would make room as well, so not before it is done.
-    std::thread::sleep(Duration::from_millis(250));
-    let status = json(&ssp(&["status", "-c", path, "--json"]));
-    let unreached = &status["udp"]["unreached"];
-    assert_eq!(
-        (&unreached["dns"], &unreached["private"]),
-        (&1.into(), &1.into()),
-        "{}",
-        server.read_log()
-    );
-    drop(quiet);
-    server.terminate();
+    // A connection takes the one that is left itself.
+    for (left, protocol) in [(1, "tcp"), (0, "udp")] {
+        let (server, quiet) = crowded(&file, port, left);
+        if protocol == "tcp" {
+            let mut refused = request_connection(port, 1, &target);
+            // Ends however it does once the lookup is over.
+            let _ = refused.read(&mut [0]);
+        } else {
+            open_udp_session_to(&target, port, 1);
+        }
+        // Asking the server would make room as well, so not before it is done.
+        std::thread::sleep(Duration::from_millis(250));
+        let status = json(&ssp(&["status", "-c", path, "--json"]));
+        let unreached = &status[protocol]["unreached"];
+        assert_eq!(
+            (&unreached["dns"], &unreached["private"]),
+            (&0.into(), &1.into()),
+            "{protocol}: {}",
+            server.read_log()
+        );
+        drop(quiet);
+        server.terminate();
+    }
 }
 
 /// Peers without the key that keep quiet leave UDP sessions their descriptors,
