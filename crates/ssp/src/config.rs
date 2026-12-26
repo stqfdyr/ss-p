@@ -294,12 +294,13 @@ pub struct TcpConfig {
     /// How long a failed handshake is kept open, silently draining, before
     /// the RST (SIP022 3.1.4); measured from accept.
     pub reject_hold: Span,
-    /// Each connection attempt; a domain may get several (Happy Eyeballs).
+    /// Each connection attempt; a domain may get several (Happy Eyeballs), but
+    /// a second one to an address is not waited for once the first has failed.
     pub connect_timeout: Span,
     /// Happy Eyeballs: start the next address after this long without an
     /// answer; once each has had one, a second attempt to those still waiting
     /// at the same pace. Domain targets slower than this get a second handshake
-    /// per address; 0 starts all at once and never a second.
+    /// per address. At least 10 ms.
     pub fallback_delay: Span,
     /// 0 disables keepalive.
     pub keepalive: Span,
@@ -338,12 +339,21 @@ impl Default for TcpConfig {
 const KEEPALIVE_SECS: RangeInclusive<u64> = 1..=32_767;
 const KEEPALIVE_RETRIES: RangeInclusive<u32> = 1..=127;
 
+/// Two SYNs of a dial must not leave closer together (RFC 8305 section 5).
+pub(crate) const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
+
 impl TcpConfig {
     fn check(&self) -> Result<(), ConfigError> {
         if self.handshake_timeout.get().is_zero() || self.connect_timeout.get().is_zero() {
             return Err(invalid(
                 "tcp: handshake_timeout and connect_timeout must be positive",
             ));
+        }
+        if self.fallback_delay.get() < MIN_ATTEMPT_DELAY {
+            return Err(invalid(format!(
+                "tcp.fallback_delay must be at least {}ms",
+                MIN_ATTEMPT_DELAY.as_millis()
+            )));
         }
         if self.reject_hold.get() < self.handshake_timeout.get() {
             return Err(invalid(
@@ -1257,6 +1267,7 @@ mod tests {
                 "invalid duration",
             ),
             ("[tcp]\nconnect_timeout = \"0\"\n", "connect_timeout"),
+            ("[tcp]\nfallback_delay = \"9ms\"\n", "at least 10ms"),
             ("[tcp]\nreject_hold = \"9s\"\n", "reject_hold"),
             ("[tcp]\nkeepalive_interval = \"0s\"\n", "keepalive_interval"),
             ("[tcp]\nkeepalive = \"500ms\"\n", "tcp.keepalive must"),
@@ -1301,7 +1312,7 @@ mod tests {
         // The edges of each range are fine; keepalive off ignores the rest.
         for extra in [
             "[tcp]\nreject_hold = \"10s\"\nkeepalive = \"1s\"\nkeepalive_interval = \"32767s\"\nkeepalive_retries = 127\n",
-            "[tcp]\nkeepalive_retries = 1\n",
+            "[tcp]\nkeepalive_retries = 1\nfallback_delay = \"10ms\"\n",
             "[tcp]\nkeepalive = \"0\"\nkeepalive_interval = \"0\"\nkeepalive_retries = 0\n",
             "[dns]\nmin_ttl = \"1m\"\nmax_ttl = \"1m\"\ntimeout = \"20s\"\n",
             "[udp]\nenabled = false\ntimeout = \"0\"\n[limits]\nmax_udp_sessions = 0\n",

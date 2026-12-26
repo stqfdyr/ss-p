@@ -3,10 +3,12 @@
 //! Both families are looked up at once. Connecting starts as soon as the
 //! preferred family answers, or 50 ms after the other one did; if that came
 //! from the cache, 50 ms after the preferred one was asked for. Attempts
-//! alternate families and start every `fallback_delay`, or at once when the
-//! previous attempt failed; the first connection wins and the rest are
-//! dropped. When none is made, the error is that of the last attempt to fail,
-//! or, with no address to attempt, the lookups' more telling one.
+//! alternate families and start every `fallback_delay`, or sooner when one
+//! fails, but at least [`MIN_ATTEMPT_DELAY`] apart; the first connection wins
+//! and the rest are dropped. One that cannot even send a SYN, for want of a
+//! route perhaps, does not count: the next address follows at once. When no
+//! connection is made, the error is that of the last attempt to fail, or, with
+//! no address to attempt, the lookups' more telling one.
 //!
 //! Once every address in hand has had a first attempt, each one still waiting
 //! gets a second, oldest first, each `fallback_delay` after the attempt
@@ -15,20 +17,29 @@
 //! addresses, which a target with one address does not have. Second attempts
 //! keep their own pace: neither do they hold back an address from a late
 //! lookup, nor does a failure, which hurries the next address, hurry them.
-//! IP targets get a single attempt, `connect_one`.
+//! An address has failed once its first attempt has; a second one still open
+//! is not waited for.
+//! IP targets get a single attempt.
 
 use std::{
-    collections::VecDeque, future::Future, io, net::SocketAddr, pin::pin, rc::Rc, time::Duration,
+    collections::VecDeque,
+    future::{Future, poll_fn},
+    io,
+    net::SocketAddr,
+    pin::pin,
+    rc::Rc,
+    task::Poll,
+    time::Duration,
 };
 
 use tokio::{
     net::TcpStream,
-    task::JoinSet,
+    task::{JoinError, JoinSet},
     time::{Instant, sleep_until, timeout},
 };
 
 use crate::{
-    config::Config,
+    config::{Config, MIN_ATTEMPT_DELAY},
     dns::{Addrs, LookupError, Resolver},
     outbound::is_forbidden,
     proto::CacheState,
@@ -38,17 +49,18 @@ use crate::{
 /// the other one has answered.
 const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 
-/// Connects to `name:port`, `connect` making each attempt. Lookups are bounded
+/// Connects to `name:port`, attempts beginning as in [`begin`]. Lookups are bounded
 /// by the resolver's own timeout.
-pub(crate) async fn dial_name<F>(
+pub(crate) async fn dial_name<B, C>(
     resolver: &Rc<Resolver>,
     config: &Config,
     name: &str,
     port: u16,
-    connect: impl Fn(SocketAddr) -> F,
+    begin: impl Fn(SocketAddr) -> B,
 ) -> io::Result<TcpStream>
 where
-    F: Future<Output = io::Result<TcpStream>> + 'static,
+    B: Future<Output = io::Result<C>> + 'static,
+    C: Future<Output = io::Result<TcpStream>> + 'static,
 {
     let (preferred, other) = config.dns.strategy.families();
     let block_private = config.outbound.block_private;
@@ -68,7 +80,7 @@ where
         other.map(lookup),
         port,
         config.tcp.fallback_delay.get(),
-        connect,
+        begin,
     )
     .await
 }
@@ -90,28 +102,47 @@ fn guard(block_private: bool, addrs: Addrs) -> Result<Addrs, LookupError> {
     }
 }
 
-pub(crate) async fn connect_one(addr: SocketAddr, limit: Duration) -> io::Result<TcpStream> {
-    timeout(limit, TcpStream::connect(addr))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect {addr} timed out")))?
+/// Begins an attempt to connect to `addr`, failing if that sends no SYN. What it
+/// returns waits for the answer, until `limit` from now.
+pub(crate) async fn begin(
+    addr: SocketAddr,
+    limit: Duration,
+) -> io::Result<impl Future<Output = io::Result<TcpStream>>> {
+    let mut connecting = Box::pin(async move {
+        timeout(limit, TcpStream::connect(addr))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, format!("connect {addr} timed out"))
+            })?
+    });
+    // The first poll calls connect(2), which does not wait.
+    match poll_fn(|cx| Poll::Ready(connecting.as_mut().poll(cx))).await {
+        Poll::Ready(Err(e)) => Err(e),
+        first => Ok(async move {
+            match first {
+                Poll::Ready(connected) => connected,
+                Poll::Pending => connecting.await,
+            }
+        }),
+    }
 }
 
 /// What a lookup came to, and since when the other may keep it waiting.
 type Found = (Result<Addrs, LookupError>, Instant);
 
 /// Runs the attempts [`Schedule`] calls for, generic over lookups and connects.
-async fn race<L1, L2, C, F, S>(
+async fn race<L1, L2, B, C, S>(
     preferred: L1,
     other: Option<L2>,
     port: u16,
     fallback_delay: Duration,
-    connect: C,
+    begin: impl Fn(SocketAddr) -> B,
 ) -> io::Result<S>
 where
     L1: Future<Output = Found>,
     L2: Future<Output = Found>,
-    C: Fn(SocketAddr) -> F,
-    F: Future<Output = io::Result<S>> + 'static,
+    B: Future<Output = io::Result<C>> + 'static,
+    C: Future<Output = io::Result<S>> + 'static,
     S: 'static,
 {
     let mut schedule = Schedule::new(port, fallback_delay, other.is_some());
@@ -122,13 +153,16 @@ where
             None => std::future::pending().await,
         }
     });
-    let mut attempts = JoinSet::new();
+    let mut beginning = JoinSet::new();
+    let mut open = JoinSet::new();
     let mut connect_error = None;
     loop {
         let until = match schedule.next(Instant::now()) {
             Step::Start(attempt) => {
-                let connecting = connect(attempt.addr);
-                attempts.spawn_local(async move { (attempt, connecting.await) });
+                // In a task of its own: `begin` may have ended others for their
+                // descriptors, which are free once those have run.
+                let connecting = begin(attempt.addr);
+                beginning.spawn_local(async move { (attempt, connecting.await, Instant::now()) });
                 continue;
             }
             Step::Wait(until) => until,
@@ -144,18 +178,32 @@ where
             found = &mut other, if schedule.looking[OTHER] => {
                 schedule.answered(OTHER, found);
             }
-            Some(joined) = attempts.join_next() => {
-                let (attempt, error) = match joined {
-                    Ok((_, Ok(stream))) => return Ok(stream),
-                    Ok((attempt, Err(e))) => (Some(attempt), e),
-                    Err(e) => (None, io::Error::other(e)),
-                };
-                schedule.failed(attempt, Instant::now());
-                connect_error = Some(error);
-            }
+            Some(joined) = beginning.join_next() => match finished(joined) {
+                (attempt, Ok(connecting), at) => {
+                    schedule.sent(attempt, at);
+                    open.spawn_local(async move { (attempt, connecting.await) });
+                }
+                (attempt, Err(e), at) => {
+                    schedule.not_sent(attempt, at);
+                    connect_error = Some(e);
+                }
+            },
+            Some(joined) = open.join_next() => match finished(joined) {
+                (_, Ok(stream)) => return Ok(stream),
+                (attempt, Err(e)) => {
+                    schedule.failed(attempt);
+                    connect_error = Some(e);
+                }
+            },
             () = sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => {}
         }
     }
+}
+
+/// What an attempt's task came to. Nothing cancels one, so without an outcome it
+/// panicked; a release build has aborted by now.
+fn finished<T>(joined: Result<T, JoinError>) -> T {
+    joined.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
 /// Index of a family in [`Schedule`].
@@ -177,18 +225,23 @@ struct Schedule {
     turn: usize,
     /// When attempts may begin; not known before a lookup answers.
     open_at: Option<Instant>,
-    /// When the next first attempt is due while others are open.
+    /// Whether an attempt has started that has yet to send its SYN; no other
+    /// starts meanwhile.
+    beginning: bool,
+    /// When a SYN was last sent.
+    sent_at: Option<Instant>,
+    /// When the next first attempt is due: a fallback delay after the last one;
+    /// `None` when that does not hold it back.
     next_at: Option<Instant>,
     /// Addresses to attempt a second time, oldest first: their first attempt
-    /// is still open. Empty with no fallback delay, when all start at once
-    /// and there is nothing to resend early.
+    /// is still open.
     retries: VecDeque<SocketAddr>,
-    /// When the next second attempt is due: a fallback delay after the last
-    /// attempt of either kind. A failure, which hurries first attempts, does
-    /// not hurry these.
+    /// When the next second attempt is due: a fallback delay after the last SYN
+    /// of either kind, or second attempt that sent none. A failure, which
+    /// hurries first attempts, does not hurry these.
     retry_at: Option<Instant>,
-    /// Attempts open.
-    open: usize,
+    /// Addresses whose first attempt is open. The rest have failed, or had none.
+    open: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Copy)]
@@ -217,10 +270,12 @@ impl Schedule {
             queues: [VecDeque::new(), VecDeque::new()],
             turn: PREFERRED,
             open_at: None,
+            beginning: false,
+            sent_at: None,
             next_at: None,
             retries: VecDeque::new(),
             retry_at: None,
-            open: 0,
+            open: Vec::new(),
         }
     }
 
@@ -242,44 +297,66 @@ impl Schedule {
         }
     }
 
-    /// An attempt failed; `None` when its task ended without saying which.
-    fn failed(&mut self, attempt: Option<Attempt>, now: Instant) {
-        self.open -= 1;
-        // A failure starts the next attempt at once.
-        self.next_at = Some(now);
-        // An address whose first attempt failed is not asked twice.
-        if let Some(Attempt {
-            addr,
-            second: false,
-        }) = attempt
-        {
+    /// The attempt just started, `attempt`, sent its SYN then.
+    fn sent(&mut self, attempt: Attempt, at: Instant) {
+        self.beginning = false;
+        self.sent_at = Some(at);
+        self.retry_at = Some(at + self.fallback_delay);
+        if !attempt.second {
+            self.next_at = self.retry_at;
+            self.open.push(attempt.addr);
+            self.retries.push_back(attempt.addr);
+        }
+    }
+
+    /// The attempt just started, `attempt`, failed then, without sending
+    /// anything.
+    fn not_sent(&mut self, attempt: Attempt, at: Instant) {
+        self.beginning = false;
+        // Whatever is wrong may pass before the next address is up for its own.
+        if attempt.second {
+            self.retry_at = Some(at + self.fallback_delay);
+        }
+    }
+
+    /// An attempt failed after its SYN.
+    fn failed(&mut self, Attempt { addr, second }: Attempt) {
+        // A second attempt to an address that had failed says nothing new.
+        if !self.open.contains(&addr) {
+            return;
+        }
+        // The next first attempt does not wait out the fallback delay.
+        self.next_at = None;
+        if !second {
+            self.open.retain(|&a| a != addr);
             self.retries.retain(|&a| a != addr);
         }
     }
 
     fn next(&mut self, now: Instant) -> Step {
+        if self.beginning {
+            return Step::Wait(None);
+        }
         let due = |at: Option<Instant>| at.is_some_and(|at| now >= at);
         if self.queues.iter().any(|q| !q.is_empty()) {
             if !due(self.open_at) {
                 return Step::Wait(self.open_at);
             }
-            if self.open > 0 && !due(self.next_at) {
-                return Step::Wait(self.next_at);
+            let earliest = self.sent_at.map(|at| at + MIN_ATTEMPT_DELAY);
+            let at = self.next_at.max(earliest);
+            if at.is_some_and(|at| now < at) {
+                return Step::Wait(at);
             }
             if let Some(addr) = self.take_first() {
-                self.next_at = Some(now + self.fallback_delay);
-                if !self.fallback_delay.is_zero() {
-                    self.retries.push_back(addr);
-                }
-                return self.start(addr, false, now);
+                return self.start(addr, false);
             }
         }
         if due(self.retry_at)
             && let Some(addr) = self.retries.pop_front()
         {
-            return self.start(addr, true, now);
+            return self.start(addr, true);
         }
-        if self.open == 0 && self.looking == [false; 2] {
+        if self.open.is_empty() && self.looking == [false; 2] {
             return Step::GiveUp(self.lookup_error());
         }
         Step::Wait(self.retry_at.filter(|_| !self.retries.is_empty()))
@@ -296,9 +373,8 @@ impl Schedule {
         self.queues[family].pop_front()
     }
 
-    fn start(&mut self, addr: SocketAddr, second: bool, now: Instant) -> Step {
-        self.open += 1;
-        self.retry_at = Some(now + self.fallback_delay);
+    fn start(&mut self, addr: SocketAddr, second: bool) -> Step {
+        self.beginning = true;
         Step::Start(Attempt { addr, second })
     }
 
@@ -314,7 +390,7 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
         sync::Arc,
     };
@@ -339,8 +415,8 @@ mod tests {
     type Answer = (u64, Result<Vec<IpAddr>, LookupError>);
 
     /// Runs `race` with a 100 ms fallback delay where connecting to an
-    /// address takes `delay(addr)` ms and succeeds if `ok(addr)`; returns
-    /// the winner and the attempt order.
+    /// address takes `delay(addr)` ms and succeeds if `ok(addr)`, sending no
+    /// SYN if it takes none; returns the winner and the attempt order.
     async fn run(
         preferred: Answer,
         other: Answer,
@@ -370,12 +446,18 @@ mod tests {
                 let before = log.borrow().iter().filter(|&&ip| ip == addr.ip()).count();
                 log.borrow_mut().push(addr.ip());
                 async move {
-                    sleep(Duration::from_millis(delay(addr.ip(), before))).await;
-                    if ok(addr.ip()) {
-                        Ok(addr.ip())
-                    } else {
-                        Err(io::Error::other("refused"))
+                    let ms = delay(addr.ip(), before);
+                    if ms == 0 {
+                        return Err(io::ErrorKind::NetworkUnreachable.into());
                     }
+                    Ok(async move {
+                        sleep(Duration::from_millis(ms)).await;
+                        if ok(addr.ip()) {
+                            Ok(addr.ip())
+                        } else {
+                            Err(io::Error::other("refused"))
+                        }
+                    })
                 }
             },
         )
@@ -623,16 +705,189 @@ mod tests {
     }
 
     #[test]
-    fn no_fallback_delay_means_no_second_attempts() {
-        let (won, order) = local(run_with(
-            0,
-            (0, Ok(vec![v6(1)])),
+    fn attempts_start_ten_ms_apart_unless_nothing_was_sent() {
+        // How long until v4(1) wins, 5 ms after its attempt began, when each
+        // attempt to v6(1) takes `v6_ms` to fail and v4(1) is found at
+        // `found` ms.
+        let took = |v6_ms: fn(usize) -> u64, found| {
+            let (won, _, took) = timed(
+                100,
+                (0, Ok(vec![v6(1)])),
+                (found, Ok(vec![v4(1)])),
+                move |ip, before| if ip == v6(1) { v6_ms(before) } else { 5 },
+                |ip| ip == v4(1),
+            );
+            assert_eq!(won.unwrap(), v4(1));
+            took.as_millis()
+        };
+        // Refused after 1 ms, 9 ms, 10 ms and 30 ms.
+        assert_eq!(took(|_| 1, 0), 15);
+        assert_eq!(took(|_| 9, 0), 15);
+        assert_eq!(took(|_| 10, 0), 15);
+        assert_eq!(took(|_| 30, 0), 35);
+        // No route: connect(2) fails.
+        assert_eq!(took(|_| 0, 0), 5);
+        // Found 1 ms after the second attempt to v6(1), which began at 100 ms
+        // and hangs or, the route gone by then, sends nothing.
+        assert_eq!(took(|_| 1000, 101), 115);
+        assert_eq!(took(|before| if before == 0 { 1000 } else { 0 }, 101), 106);
+    }
+
+    #[test]
+    fn delays_run_from_the_syn_which_may_leave_late() {
+        // How long after the first SYN the second leaves, when an attempt takes
+        // 3 ms to send its own and is refused after `reply_ms` more.
+        let gap = |addrs, fallback_ms, reply_ms| {
+            let sent = Rc::new(RefCell::new(Vec::new()));
+            let begin = |_| {
+                let sent = Rc::clone(&sent);
+                async move {
+                    sleep(Duration::from_millis(3)).await;
+                    sent.borrow_mut().push(Instant::now());
+                    Ok(async move {
+                        sleep(Duration::from_millis(reply_ms)).await;
+                        Err::<(), _>(io::Error::other("refused"))
+                    })
+                }
+            };
+            let refused = local(async {
+                let none = after(0, Err(LookupError::NotFound));
+                let fallback = Duration::from_millis(fallback_ms);
+                race(after(0, Ok(addrs)), Some(none), 1, fallback, begin).await
+            });
+            assert!(refused.is_err());
+            let sent = sent.borrow();
+            (sent[1] - sent[0]).as_millis()
+        };
+        // Each is 3 ms late as well.
+        assert_eq!(gap(vec![v6(1), v6(2)], 100, 1), 13);
+        assert_eq!(gap(vec![v6(1), v6(2)], 10, 20), 13);
+        assert_eq!(gap(vec![v6(1)], 10, 20), 13);
+    }
+
+    #[test]
+    fn an_attempt_waits_for_tasks_already_due() {
+        // As those of connections evicted for its descriptor.
+        let released = Rc::new(Cell::new(false));
+        let begin = |_| {
+            let release = Rc::clone(&released);
+            tokio::task::spawn_local(async move { release.set(true) });
+            let released = Rc::clone(&released);
+            async move {
+                assert!(released.get());
+                Ok(async { Ok(()) })
+            }
+        };
+        let none = Some(after(0, Err(LookupError::NotFound)));
+        let found = after(0, Ok(vec![v6(1)]));
+        local(race(found, none, 1, Duration::from_millis(100), begin)).unwrap();
+    }
+
+    #[test]
+    fn families_take_turns_when_nothing_was_sent() {
+        // No route to v6(1), v6(2) hangs; both lookups have answered.
+        let (won, order, took) = timed(
+            100,
+            (0, Ok(vec![v6(1), v6(2)])),
             (0, Ok(vec![v4(1)])),
-            |ip, _| if ip == v6(1) { 50 } else { 30 },
+            |ip, _| match ip {
+                ip if ip == v6(1) => 0,
+                ip if ip == v6(2) => 1000,
+                _ => 5,
+            },
             |_| true,
-        ));
+        );
         assert_eq!(won.unwrap(), v4(1));
         assert_eq!(order, [v6(1), v4(1)]);
+        assert_eq!(took, Duration::from_millis(5));
+    }
+
+    #[test]
+    fn a_second_attempt_that_sends_nothing_holds_back_the_next() {
+        // Every first SYN is lost, and at 200 ms, when v6(1) is up again, there
+        // is no route for a moment.
+        let (won, order, took) = timed(
+            100,
+            (0, Ok(vec![v6(1)])),
+            (0, Ok(vec![v4(1)])),
+            |ip, before| match before {
+                0 => 1000,
+                _ if ip == v6(1) => 0,
+                _ => 5,
+            },
+            |_| true,
+        );
+        assert_eq!(won.unwrap(), v4(1));
+        assert_eq!(order, [v6(1), v4(1), v6(1), v4(1)]);
+        assert_eq!(took, Duration::from_millis(305));
+    }
+
+    #[test]
+    fn an_address_that_has_failed_hurries_no_other() {
+        // v6(1) is refused after 150 ms, twice: at 150 ms and, its second
+        // attempt, at 250 ms. v4(1), found at 240 ms, hangs.
+        let (won, order, took) = timed(
+            100,
+            (0, Ok(vec![v6(1)])),
+            (240, Ok(vec![v4(1), v4(2)])),
+            |ip, _| match ip {
+                ip if ip == v6(1) => 150,
+                ip if ip == v4(1) => 1000,
+                _ => 5,
+            },
+            |ip| ip == v4(2),
+        );
+        assert_eq!(won.unwrap(), v4(2));
+        assert_eq!(order, [v6(1), v6(1), v4(1), v4(2)]);
+        assert_eq!(took, Duration::from_millis(345));
+    }
+
+    #[test]
+    fn an_address_has_failed_once_its_first_attempt_has() {
+        // How long until the error when first attempts fail after `first` ms
+        // and second ones hang, by the addresses.
+        let took = |first: u64, addrs: Vec<IpAddr>| {
+            let (won, order, took) = timed(
+                100,
+                (0, Ok(addrs)),
+                (0, Err(LookupError::NotFound)),
+                move |_, before| if before == 0 { first } else { 5000 },
+                |_| false,
+            );
+            assert_eq!(won.unwrap_err().to_string(), "refused");
+            (order.len(), took.as_millis())
+        };
+        // Refused after its second attempt began, and just as it was due.
+        assert_eq!(took(150, vec![v6(1)]), (2, 150));
+        assert_eq!(took(100, vec![v6(1)]).1, 100);
+        // Black holes: over when the last first attempt is.
+        assert_eq!(took(1000, vec![v6(1), v6(2), v6(3)]), (6, 1200));
+    }
+
+    #[test]
+    fn a_failed_second_attempt_leaves_the_first_one_open() {
+        let now = Instant::now();
+        let mut schedule = Schedule::new(1, Duration::from_millis(100), false);
+        schedule.answered(PREFERRED, (Ok([v6(1)].into()), now));
+        let mut start = |at| match schedule.next(at) {
+            Step::Start(attempt) => {
+                schedule.sent(attempt, at);
+                attempt
+            }
+            Step::Wait(_) | Step::GiveUp(_) => panic!("no attempt"),
+        };
+        let first = start(now);
+        let second = start(now + Duration::from_millis(100));
+        assert!(!first.second && second.second);
+        let mut fail = |attempt| {
+            schedule.failed(attempt);
+            matches!(
+                schedule.next(now + Duration::from_millis(200)),
+                Step::GiveUp(_)
+            )
+        };
+        assert!(!fail(second));
+        assert!(fail(first));
     }
 
     #[test]

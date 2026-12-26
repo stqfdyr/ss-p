@@ -68,24 +68,17 @@ fn forbidden_v6(s: [u16; 8]) -> bool {
         | [0x2001, 3, ..]
         | [0x2001, 4, 0x112, ..]
         | [0x2001, 0x20..=0x3f, ..] => false,
-        // Unspecified, loopback, the deprecated IPv4-compatible form.
-        [0, 0, 0, 0, 0, 0, ..]
-        // Local-use NAT64 (RFC 8215), whose layout varies by site so the
-        // embedded address is unknown; discard-only and dummy prefixes.
-        | [0x64, 0xff9b, 1, ..]
-        | [0x100, 0, 0, 0 | 1, ..]
         // IETF protocol assignments, benchmarking 2001:2::/48 among them.
-        | [0x2001, 0..=0x1ff, ..]
-        // Documentation, twice; SRv6 segment identifiers.
+        [0x2001, 0..=0x1ff, ..]
+        // Documentation, twice.
         | [0x2001, 0xdb8, ..]
-        | [0x3fff, 0..=0xfff, ..]
-        | [0x5f00, ..]
-        // Unique local, link local, site local, multicast.
-        | [0xfc00..=0xfdff, ..]
-        | [0xfe80..=0xffff, ..]
-        // Outside global unicast (RFC 4291): unallocated or reserved.
-        | [0..=0x1fff | 0x4000..=0xffff, ..] => true,
-        _ => false,
+        | [0x3fff, 0..=0xfff, ..] => true,
+        // All that is not global unicast, 2000::/3 (RFC 4291): unspecified,
+        // loopback, IPv4-compatible, local-use NAT64 64:ff9b:1::/48 (RFC 8215;
+        // where it embeds the IPv4 address varies by site), discard-only
+        // 100::/64, SRv6 5f00::/16, unique, link and site local, multicast,
+        // and what is unallocated.
+        [first, ..] => !(0x2000..=0x3fff).contains(&first),
     }
 }
 

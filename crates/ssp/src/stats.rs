@@ -574,7 +574,7 @@ mod tests {
             (io::ErrorKind::ConnectionReset, Unreached::Other),
         ];
         for (kind, reason) in connects {
-            // With a message inside, as `connect_one` makes its timeout.
+            // With a message inside, as `dial::begin` makes its timeout.
             assert_eq!(Unreached::from(&io::Error::new(kind, "x")), reason);
             assert_eq!(Unreached::from(&io::Error::from(kind)), reason);
         }

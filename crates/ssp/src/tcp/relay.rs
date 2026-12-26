@@ -443,39 +443,42 @@ async fn connect(shared: &Rc<Relay>, live: &Live, target: &Target) -> io::Result
             if live.config.outbound.block_private && outbound::is_forbidden(addr.ip()) {
                 return Err(LookupError::Forbidden.into());
             }
-            attempt(Rc::clone(shared), *addr, limit).await
+            attempt(Rc::clone(shared), *addr, limit).await?.await
         }
         Target::Domain(host, port) => {
             let open = Rc::default();
-            let connect = |addr| {
+            let begin = |addr| {
                 let counted = Attempt::new(&open, &shared.state.stats.tcp_more_attempts);
                 shared.spare_files(0);
                 let attempt = attempt(Rc::clone(shared), addr, limit);
                 async move {
-                    let connected = attempt.await;
-                    drop(counted);
-                    connected
+                    let connecting = attempt.await?;
+                    Ok(async move {
+                        let connected = connecting.await;
+                        drop(counted);
+                        connected
+                    })
                 }
             };
-            dial::dial_name(&live.resolver, &live.config, host, *port, connect).await
+            dial::dial_name(&live.resolver, &live.config, host, *port, begin).await
         }
     }
 }
 
-/// Connects to `addr`, a second time where descriptors ran out and a connection
-/// that has not authenticated makes way.
+/// Begins to connect to `addr` ([`dial::begin`]), a second time where descriptors
+/// ran out and a connection that has not authenticated makes way.
 pub(super) async fn attempt(
     shared: Rc<Relay>,
     addr: SocketAddr,
     limit: Duration,
-) -> io::Result<TcpStream> {
-    match dial::connect_one(addr, limit).await {
+) -> io::Result<impl Future<Output = io::Result<TcpStream>>> {
+    match dial::begin(addr, limit).await {
         Err(e) if ssp_net::out_of_sockets(&e) && shared.make_room() => {
             // Its descriptor is free once its task has run.
             tokio::task::yield_now().await;
-            dial::connect_one(addr, limit).await
+            dial::begin(addr, limit).await
         }
-        connected => connected,
+        begun => begun,
     }
 }
 
