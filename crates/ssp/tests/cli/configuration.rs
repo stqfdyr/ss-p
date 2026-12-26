@@ -147,6 +147,8 @@ fn a_psk_in_the_wrong_place_is_not_repeated() {
 
         fs::write(&file, valid.replace("control.sock", key)).unwrap();
         let why = "control.socket takes a path, and this may be a PSK";
+        // Before the one that would go on running.
+        refused(&["check", "-c", cfg], why);
         refused(&["run", "-c", cfg], why);
         refused(&["status", "-c", cfg], why);
         refused(&["reload", "-c", cfg, "--json"], why);
@@ -155,13 +157,16 @@ fn a_psk_in_the_wrong_place_is_not_repeated() {
 
         let psk_file = format!("psk_file = \"{key}\"");
         fs::write(&file, valid.replace(&format!("psk = \"{PSK}\""), &psk_file)).unwrap();
-        let why = "psk_file takes a path, and this may be a PSK";
+        let why = "psk_file: no such file; not repeated here, as it may be a PSK";
         refused(&["check", "-c", cfg], why);
         refused(&["doctor", "--no-probe", "-c", cfg], why);
         hidden(&["config", "get", "psk_file", "-c", cfg]);
 
+        fs::write(&file, valid.replace(AES_128, key)).unwrap();
+        refused(&["check", "-c", cfg], "method: use 2022-");
+        hidden(&["config", "show", "-c", cfg]);
+
         for (from, to) in [
-            (AES_128, key.to_owned()),
             ("\"info\"", format!("\"{key}\"")),
             ("[\"127.0.0.1:9\"]", format!("\"{key}\"")),
             ("block_private", format!("\"{key}\"")),
@@ -186,7 +191,51 @@ fn a_psk_in_the_wrong_place_is_not_repeated() {
         hidden(&["check", key]);
         hidden(&["log", "level", key]);
         hidden(&["check", "--json", key]);
+        // In place of a path or a host.
+        for args in [
+            &["check", "-c", key][..],
+            &["check", &format!("--config={key}")],
+            &["check", &format!("-c{key}")],
+            &["status", "--socket", key],
+            &["doctor", "--no-probe", "-c", key],
+            &["log", "errors", "--file", key],
+        ] {
+            hidden(args);
+        }
+        // Without a scheme or padding it would do as the host of the link.
+        if key.contains([':', '=']) {
+            hidden(&["share", "-c", cfg, "--host", key]);
+        }
     }
+    let name = ["probe", "-c", cfg, "--name", bare];
+    assert!(!stdout(&ssp(&name)).contains(bare));
+}
+
+/// What may be a PSK by its looks is a path where there is such a file.
+#[test]
+fn a_file_there_is_may_have_any_name() {
+    let dir = scratch("mixed-case");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let name = "keys/ServerKeyOne.txt";
+    let psk_file = format!("psk_file = \"{name}\"");
+    let text = config(free_port(), "info", "").replace(&format!("psk = \"{PSK}\""), &psk_file);
+    fs::write(&file, text).unwrap();
+    fails(&["check", "-c", cfg], "psk_file: no such file");
+    fs::create_dir(dir.join("keys")).unwrap();
+    fs::write(dir.join(name), PSK).unwrap();
+    assert_eq!(stdout(&ssp(&["check", "-c", cfg])), "ok\n");
+    // Nor is it hidden from a message.
+    let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(["check", "-c", name])
+        .current_dir(&*dir)
+        .output()
+        .unwrap();
+    assert!(stderr(&out).contains("parse: "), "{}", stderr(&out));
+    fails(
+        &["config", "set", "tcp.keepaliveInterval", "10s", "-c", cfg],
+        "unknown field `keepaliveInterval`, expected one of ",
+    );
 }
 
 #[test]

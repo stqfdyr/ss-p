@@ -13,12 +13,11 @@ use ssp::{
     client,
     config::{self, Checked, Config},
     keys::{self, Effective},
-    mask,
     proto::{DnsAnswer, LogLevels, Request, Status as ServerStatus},
 };
 
 use crate::{
-    out::{Failure, Out},
+    out::{self, Failure, Out},
     probe,
 };
 
@@ -59,8 +58,7 @@ impl Report {
         self.checks.push(Check {
             name: name.into(),
             status,
-            // The path given may be a PSK, put there by mistake.
-            detail: mask::within(&detail.into()),
+            detail: out::without_key(&detail.into()),
         });
     }
 }
@@ -347,8 +345,11 @@ fn server(report: &mut Report, socket: &Path, path: &Path, text: &str, file_psk:
         );
     }
     let same_file = status.config.as_ref().is_none_or(|running| {
-        std::fs::canonicalize(path)
-            .is_ok_and(|path| std::fs::canonicalize(running).is_ok_and(|running| running == path))
+        // Relative when the server's directory is gone, and its file with it.
+        Path::new(running).is_absolute()
+            && std::fs::canonicalize(path).is_ok_and(|path| {
+                std::fs::canonicalize(running).is_ok_and(|running| running == path)
+            })
     });
     let configured = log_level(report, socket);
     if same_file {
@@ -465,11 +466,7 @@ fn config_in_force(
         report.add(
             "config in force",
             Status::Pass,
-            if running.file_psk.is_some() && file.file_psk.is_none() {
-                "the server runs this file as it is, unless psk_file holds another key now"
-            } else {
-                "the server runs this file as it is"
-            },
+            format!("the server runs this file as it is{}", key_caveat(&file)),
         );
     } else {
         let keys: Vec<&str> = changes.iter().map(|c| c.key.as_str()).collect();
@@ -483,6 +480,22 @@ fn config_in_force(
                 keys.join(", ")
             ),
         );
+    }
+}
+
+/// What the values of `file`, the same as those in force, leave open about the
+/// key.
+fn key_caveat(file: &Effective) -> &'static str {
+    let Some(psk_file) = file.config.get("psk_file").and_then(toml::Value::as_str) else {
+        return "";
+    };
+    if is_credential(Path::new(psk_file)) {
+        // A copy: what it was made from may have changed since.
+        ", with the key systemd read when it started the service"
+    } else if file.file_psk.is_none() {
+        ", unless psk_file holds another key now"
+    } else {
+        ""
     }
 }
 
@@ -517,6 +530,24 @@ mod tests {
             let mut report = Report::default();
             unread_psk(&mut report, Path::new("/etc/ssp/psk"), Err(kind.into()));
             assert_eq!(report.checks[0].status, status, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_may_have_changed_is_said_to() {
+        let caveat = |text: &str, file_psk: Option<&str>| {
+            let values = keys::effective(text, false).unwrap();
+            key_caveat(&Effective {
+                file_psk: file_psk.map(str::to_owned),
+                ..values
+            })
+        };
+        assert_eq!(caveat("psk = \"x\"\n", None), "");
+        assert_eq!(caveat("psk_file = \"psk\"\n", Some("x")), "");
+        assert!(caveat("psk_file = \"psk\"\n", None).contains("unless"));
+        let credential = "psk_file = \"/run/credentials/ssp.service/psk\"\n";
+        for file_psk in [None, Some("x")] {
+            assert!(caveat(credential, file_psk).contains("systemd"));
         }
     }
 

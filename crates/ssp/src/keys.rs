@@ -88,7 +88,7 @@ impl FromStr for KeyPath {
         if s.split('.').all(bare) {
             Ok(Self(s.to_owned()))
         } else {
-            Err(Error::Path(mask::value(s)))
+            Err(Error::Path(s.to_owned()))
         }
     }
 }
@@ -163,17 +163,21 @@ fn masked(table: toml::Table, defaults: Option<&toml::Table>, prefix: &str) -> t
     let entry = |(key, value): (String, toml::Value)| {
         let path = under(prefix, &key);
         let default = defaults.and_then(|table| table.get(&key));
-        let value = match value {
-            toml::Value::Table(inner) => {
-                masked(inner, default.and_then(toml::Value::as_table), &path).into()
-            }
-            value if path != "psk" && fits(&value, default, &path) => masked_within(value),
-            toml::Value::String(text) => mask::psk(&text).into(),
-            other => mask::psk(&other.to_string()).into(),
-        };
-        (mask::value(&key), value)
+        (mask::value(&key), masked_value(value, default, &path))
     };
     table.into_iter().map(entry).collect()
+}
+
+/// `value`, at `path`, with its PSK masked.
+fn masked_value(value: toml::Value, default: Option<&toml::Value>, path: &str) -> toml::Value {
+    match value {
+        toml::Value::Table(inner) => {
+            masked(inner, default.and_then(toml::Value::as_table), path).into()
+        }
+        value if path != "psk" && fits(&value, default, path) => masked_within(value),
+        toml::Value::String(text) => mask::psk(&text).into(),
+        other => mask::psk(&other.to_string()).into(),
+    }
 }
 
 fn masked_within(value: toml::Value) -> toml::Value {
@@ -277,7 +281,7 @@ fn unknown(table: Option<&toml::Table>, prefix: &str, name: &str) -> Error {
         } else {
             prefix.to_owned()
         },
-        name: mask::value(name),
+        name: name.to_owned(),
         keys: if keys.is_empty() {
             "none".to_owned()
         } else {

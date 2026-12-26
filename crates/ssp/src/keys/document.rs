@@ -2,7 +2,7 @@
 
 use toml_edit::{Decor, DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value};
 
-use super::{Effective, Error, KeyPath, get, masked};
+use super::{Effective, Error, KeyPath, get, masked_value};
 use crate::config::{self, TomlError, from_toml};
 
 /// Configuration text: the values, defaults marked `# default`.
@@ -340,11 +340,12 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
     }
     let text = written(doc.to_string(), text);
     // The edit must read back where it was meant to land.
-    let table = masked(from_toml(&text)?, Some(&config::defaults()?), "");
-    let landed = get(&table, key)
-        .map_err(|e| Error::NotLanded(Box::new(e)))?
-        .clone();
-    Ok((text, landed))
+    let table = from_toml(&text)?;
+    let landed = get(&table, key).map_err(|e| Error::NotLanded(Box::new(e)))?;
+    let defaults = config::defaults()?;
+    let default = get(&defaults, key).ok();
+    let shown = masked_value(landed.clone(), default, key.as_str());
+    Ok((text, shown))
 }
 
 /// `value` in place of `old`, in `old`'s form: sections stay sections.
@@ -438,10 +439,13 @@ fn mark_set_apart(table: &mut Table, name: &str) -> Option<String> {
 }
 
 /// `new` with the byte order mark and the line ends of `text`, which the
-/// parser drops: CR LF where every line of it ends so.
+/// parser drops: CR LF where most lines of it end so. Without an edit, `text`.
 fn written(mut new: String, text: &str) -> String {
+    if new == text.trim_start_matches(BOM).replace("\r\n", "\n") {
+        return text.to_owned();
+    }
     let crlf = text.matches("\r\n").count();
-    if crlf > 0 && crlf == text.matches('\n').count() {
+    if crlf * 2 > text.matches('\n').count() {
         new = new.replace("\r\n", "\n").replace('\n', "\r\n");
     }
     if text.starts_with(BOM) && !new.starts_with(BOM) {
@@ -501,9 +505,16 @@ mod tests {
         assert!(plain.starts_with(BOM), "{plain:?}");
         assert!(plain.contains("keepalive = 7 # s\n"), "{plain:?}");
         assert_eq!(edited(&crlf), plain.replace('\n', "\r\n"));
+        // Most lines end so: the rest do then too.
+        let more = "connect_timeout = \"5s\"\n";
+        let mixed = format!("{crlf}{more}");
+        let most = edited(&format!("{text}{more}")).replace('\n', "\r\n");
+        assert_eq!(edited(&mixed), most);
         // Nothing to change: the text as it was.
-        let (same, _) = set(&crlf, &key("tcp.keepalive"), parse_value("5").unwrap()).unwrap();
-        assert_eq!(same, crlf);
+        for text in [&crlf, &mixed] {
+            let (same, _) = set(text, &key("tcp.keepalive"), parse_value("5").unwrap()).unwrap();
+            assert_eq!(same, *text);
+        }
     }
 
     #[test]

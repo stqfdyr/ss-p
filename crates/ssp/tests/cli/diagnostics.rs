@@ -3,13 +3,13 @@
 use std::{
     fs,
     path::Path,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
 use crate::{
-    PSK, Server, common::free_port, config, dns_responder, json, log_file, read, scratch, ssp,
-    stderr, stdout,
+    PSK, Server, common::free_port, config, dns_responder, dns_responder_after, json, log_file,
+    read, scratch, ssp, stderr, stdout,
 };
 
 /// The status of doctor's check `name`, if it ran.
@@ -307,8 +307,29 @@ fn doctor_checks_who_can_open_the_psk() {
     assert_eq!(check_status(&report, "psk").as_deref(), Some("skip"));
 }
 
-/// Stopped and continued, as by Ctrl-Z and `fg`, a probe waits on: the kernel
-/// interrupts a read that has a timeout.
+/// `ssp` with `args`, stopped and continued as by Ctrl-Z and `fg` at these
+/// milliseconds since its start.
+fn stopped(args: &[&str], at: &[(u64, u64)]) -> Output {
+    let started = Instant::now();
+    let child = Command::new(env!("CARGO_BIN_EXE_ssp"))
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    for &(stop, resume) in at {
+        for (signal, at) in [("-STOP", stop), ("-CONT", resume)] {
+            std::thread::sleep(Duration::from_millis(at).saturating_sub(started.elapsed()));
+            let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+            assert!(sent.success());
+        }
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// A probe that was stopped waits on: the kernel interrupts a read that has a
+/// timeout.
 #[test]
 fn a_probe_that_was_stopped_waits_on() {
     let dir = scratch("probe-stopped");
@@ -318,29 +339,70 @@ fn a_probe_that_was_stopped_waits_on() {
     let addr = tcp.local_addr().unwrap();
     let _udp = std::net::UdpSocket::bind(addr).unwrap();
     fs::write(&file, config(addr.port(), "info", "")).unwrap();
-    let started = Instant::now();
-    let probe = Command::new(env!("CARGO_BIN_EXE_ssp"))
-        .args(["probe", "--timeout", "2", "-c", file.to_str().unwrap()])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
     // TCP is probed first, then UDP.
-    for (signal, at) in [
-        ("-STOP", 500),
-        ("-CONT", 700),
-        ("-STOP", 2500),
-        ("-CONT", 2700),
-    ] {
-        std::thread::sleep(Duration::from_millis(at).saturating_sub(started.elapsed()));
-        let pid = probe.id().to_string();
-        let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
-        assert!(sent.success());
-    }
-    let out = probe.wait_with_output().unwrap();
+    let out = stopped(
+        &["probe", "--timeout", "2", "-c", file.to_str().unwrap()],
+        &[(500, 700), (2500, 2700)],
+    );
     let text = format!("{}{}", stdout(&out), stderr(&out));
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert_eq!(text.matches("no reply within 2s").count(), 2, "{text}");
+}
+
+/// The time may be up by then.
+#[test]
+fn a_probe_reads_the_reply_that_came_while_it_was_stopped() {
+    let dir = scratch("probe-late");
+    let file = dir.join("config.toml");
+    let cfg = file.to_str().unwrap();
+    let dns = dns_responder_after(Duration::from_millis(600)).to_string();
+    let text = config(free_port(), "info", "").replace("127.0.0.1:9", &dns);
+    fs::write(&file, text).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start(&file, &log, None);
+    server.wait_until("the control socket", || dir.join("control.sock").exists());
+    let out = stopped(
+        &[
+            "probe",
+            "--udp",
+            "--timeout",
+            "1",
+            "--target",
+            &dns,
+            "-c",
+            cfg,
+        ],
+        &[(300, 1500)],
+    );
+    assert!(stdout(&out).contains("udp ok"), "{}", stdout(&out));
+}
+
+/// Its directory gone, the server cannot read its file again, whatever is now
+/// in the place of both.
+#[test]
+fn doctor_tells_a_file_put_in_the_place_of_the_servers() {
+    let dir = scratch("doctor-replaced");
+    let (home, socket) = (dir.join("home"), dir.join("control.sock"));
+    fs::create_dir(&home).unwrap();
+    let file = home.join("config.toml");
+    let text = config(free_port(), "info", "").replace("control.sock", socket.to_str().unwrap());
+    fs::write(&file, &text).unwrap();
+    let (log, _) = log_file(&dir);
+    let mut server = Server::start_in(&home, &log);
+    server.wait_until("the control socket", || socket.exists());
+    let doctor = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_ssp"))
+            .args(["doctor", "-c", "config.toml", "--no-probe", "--json"])
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        check_status(&json(&out), "config in force")
+    };
+    assert_eq!(doctor().as_deref(), Some("pass"));
+    fs::remove_dir_all(&home).unwrap();
+    fs::create_dir(&home).unwrap();
+    fs::write(&file, &text).unwrap();
+    assert_eq!(doctor().as_deref(), Some("warn"));
 }
 
 #[test]

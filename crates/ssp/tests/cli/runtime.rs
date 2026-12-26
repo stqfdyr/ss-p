@@ -265,8 +265,6 @@ fn open_udp_session_to(target: &Address<'_>, port: u16, session: u64) -> UdpSock
     client
 }
 
-// One server walked through every runtime command: starting one per
-// command would cost more than the length.
 /// It reads the file again by the path it was given: its directory may have
 /// moved since, or have a parent closed to it.
 #[test]
@@ -276,15 +274,7 @@ fn a_server_given_a_relative_path_reloads_by_it() {
     fs::create_dir(&before).unwrap();
     fs::write(before.join("config.toml"), config(free_port(), "info", "")).unwrap();
     let (log, _) = log_file(&dir);
-    let child = Command::new(env!("CARGO_BIN_EXE_ssp"))
-        .args(["run", "-c", "config.toml"])
-        .current_dir(&before)
-        .env_remove("JOURNAL_STREAM")
-        .env_remove("NOTIFY_SOCKET")
-        .stderr(fs::File::options().append(true).open(&log).unwrap())
-        .spawn()
-        .unwrap();
-    let mut server = Server { child, log };
+    let mut server = Server::start_in(&before, &log);
     server.wait_until("the control socket", || {
         before.join("control.sock").exists()
     });
@@ -297,6 +287,8 @@ fn a_server_given_a_relative_path_reloads_by_it() {
     assert_eq!(status["config"], cfg);
 }
 
+// One server walked through every runtime command: starting one per
+// command would cost more than the length.
 #[test]
 fn runtime_commands_ask_the_running_server() {
     let dir = scratch("runtime");

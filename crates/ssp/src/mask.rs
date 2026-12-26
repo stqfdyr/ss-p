@@ -29,8 +29,9 @@ pub fn key(key: &Psk) -> String {
 }
 
 /// The least characters of a key worth hiding; the shortest key has 22 before
-/// its padding.
-const SHORTEST: usize = 16;
+/// its padding. No name in the configuration is as long in the wrong case
+/// (`keepaliveInterval`), so a misspelled one is shown.
+const SHORTEST: usize = 18;
 
 /// `text`, the whole of a value, a name or an argument, shown as by [`psk`]
 /// if it [may hold one](may_hold_key).
@@ -188,6 +189,7 @@ mod tests {
             "2022-blake3-chacha20-poly1305",
             "2022-BLAKE3-AES-128-GCM",
             "keepalive_interval",
+            "keepaliveInterval",
             "ServerKey.txt",
             "keys/server-one.key",
             "/home/User/ServerKey.txt",
@@ -202,6 +204,7 @@ mod tests {
             assert_eq!(value(plain), plain);
         }
         assert_eq!(value("keys/ServerKey.txt"), psk("keys/ServerKey.txt"));
+        assert_eq!(value(&PSK32[..18]), psk(&PSK32[..18]));
         assert!(may_hold_key(&format!("/etc/ssp/{PSK16}")));
     }
 }

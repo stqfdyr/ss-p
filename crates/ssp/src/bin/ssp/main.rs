@@ -18,13 +18,10 @@ mod share;
 use std::{fmt::Write as _, path::Path, process::ExitCode};
 
 use base64::Engine as _;
-use clap::{
-    FromArgMatches as _,
-    error::{ContextKind, ContextValue, ErrorKind},
-};
+use clap::{FromArgMatches as _, error::ErrorKind};
 use serde::Serialize;
 use ss2022::Method;
-use ssp::{Listeners, Reloader, logging, mask, proto::IpFamily, random};
+use ssp::{Listeners, Reloader, logging, proto::IpFamily, random};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::info;
 
@@ -53,24 +50,9 @@ fn main() -> ExitCode {
             out::print(&e.to_string());
             return ExitCode::SUCCESS;
         }
-        Err(e) => Failure::usage(without_key(e).render().to_string()),
+        Err(e) => Failure::usage(e.render().to_string()),
     };
     out.fail(failure)
-}
-
-/// `error` with the argument it repeats masked where it may hold a PSK.
-fn without_key(mut error: clap::Error) -> clap::Error {
-    let given = match error.kind() {
-        // Of the others' this names an argument there is.
-        ErrorKind::UnknownArgument => ContextKind::InvalidArg,
-        ErrorKind::InvalidSubcommand => ContextKind::InvalidSubcommand,
-        _ => ContextKind::InvalidValue,
-    };
-    if let Some(ContextValue::String(text)) = error.get(given) {
-        let shown = mask::value(text);
-        error.insert(given, ContextValue::String(shown));
-    }
-    error
 }
 
 fn dispatch(out: Out, command: Command) -> Result<(), Failure> {

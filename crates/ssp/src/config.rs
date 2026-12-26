@@ -568,7 +568,7 @@ impl RawControl {
                 "control.socket is empty; leave it out to have no control socket",
             ));
         }
-        check_path("control.socket", socket)?;
+        self.not_a_key()?;
         if socket.len() > MAX_SOCKET_PATH {
             return Err(invalid(format!(
                 "control.socket must be at most {MAX_SOCKET_PATH} bytes long"
@@ -582,17 +582,18 @@ impl RawControl {
         }
         Ok(())
     }
-}
 
-/// Refuses a PSK given as the path at `key`, which messages would repeat, any
-/// text that may hold one included: `./` tells a relative path from those.
-fn check_path(key: &str, path: &str) -> Result<(), ConfigError> {
-    if mask::may_hold_key(path) {
-        return Err(invalid(format!(
-            "{key} takes a path, and this may be a PSK; write a relative path with ./ in front"
-        )));
+    /// Refuses what may hold a PSK, put here by mistake: a socket would be made
+    /// by that name, and messages would repeat it. `./` tells a relative path
+    /// from those.
+    fn not_a_key(&self) -> Result<(), ConfigError> {
+        if self.socket.as_deref().is_some_and(mask::may_hold_key) {
+            return Err(invalid(
+                "control.socket takes a path, and this may be a PSK; write a relative path with ./ in front",
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Only the control section, for clients: they need not read the PSK.
@@ -665,12 +666,11 @@ impl Config {
     /// The file cannot be read or parsed, or names no control socket.
     pub fn control_socket(path: &Path) -> Result<PathBuf, ConfigError> {
         let raw: ControlOnly = from_toml(&read(path)?)?;
-        let socket = raw
-            .control
+        raw.control.not_a_key()?;
+        raw.control
             .socket
-            .ok_or_else(|| invalid("control.socket is not set"))?;
-        check_path("control.socket", &socket)?;
-        Ok(base_of(path).join(socket))
+            .map(|s| base_of(path).join(s))
+            .ok_or_else(|| invalid("control.socket is not set"))
     }
 
     /// Parses configuration text; a relative `psk_file` is resolved against `base`.
@@ -732,8 +732,7 @@ impl RawConfig {
     fn method(&self) -> Result<Method, ConfigError> {
         Method::from_name(&self.method).ok_or_else(|| {
             invalid(format!(
-                "method {:?}: use {}",
-                mask::value(&self.method),
+                "method: use {}",
                 Method::ALL.map(Method::name).join(" or ")
             ))
         })
@@ -745,11 +744,20 @@ impl RawConfig {
         let encoded = match (&self.psk, &self.psk_file) {
             (Some(psk), None) => Cow::from(psk),
             (None, Some(file)) => {
-                check_path("psk_file", file)?;
                 let path = base.join(file);
-                let read = read_psk_file(&path).map_err(|source| ConfigError::Read {
-                    path: path.display().to_string(),
-                    source,
+                let read = read_psk_file(&path).map_err(|source| match source.kind() {
+                    // A PSK is no file's name.
+                    io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::InvalidFilename
+                        if mask::may_hold_key(file) =>
+                    {
+                        invalid("psk_file: no such file; not repeated here, as it may be a PSK")
+                    }
+                    _ => ConfigError::Read {
+                        path: path.display().to_string(),
+                        source,
+                    },
                 })?;
                 Cow::from(read)
             }
@@ -983,10 +991,13 @@ mod tests {
                 format!("[tcp]\nidle_timeout = \"{PSK16}\"\n"),
                 "invalid duration",
             ),
-            (format!("{START}method = \"{PSK16}\"\n"), "method \"<hidden"),
+            (
+                format!("{START}method = \"{PSK16}\"\n"),
+                "method: use 2022-",
+            ),
             (
                 format!("{START}method = \"2022-blake3-aes-128-gcm\"\npsk_file = \"{PSK16}\"\n"),
-                "psk_file takes a path",
+                "psk_file: no such file",
             ),
         ] {
             let e = parse(&text).unwrap_err();
@@ -1083,9 +1094,8 @@ mod tests {
         ))
         .unwrap_err();
         assert!(
-            err.to_string().contains(
-                "method \"2022-blake3-chacha20-poly1305\": use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm"
-            ),
+            err.to_string()
+                .contains("method: use 2022-blake3-aes-128-gcm or 2022-blake3-aes-256-gcm"),
             "{err}"
         );
     }

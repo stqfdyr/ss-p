@@ -1,6 +1,6 @@
 //! Results on stdout, errors on stderr, exit codes; JSON with `--json`.
 
-use std::{fmt, io::Write as _, process::ExitCode};
+use std::{fmt, io::Write as _, path::Path, process::ExitCode};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -175,6 +175,34 @@ pub(crate) fn print(text: &str) {
     }
 }
 
+/// `message` without the PSK. One given by mistake for something else on the
+/// command line, which `message` may repeat, is known in more forms than one
+/// in other text; the path of a file there is may stay.
+pub(crate) fn without_key(message: &str) -> String {
+    let arguments = std::env::args_os().skip(1);
+    let arguments = arguments.filter_map(|argument| argument.into_string().ok());
+    let mut shown = message.to_owned();
+    for argument in arguments {
+        let given = given_in(&argument);
+        if mask::may_hold_key(given) && !Path::new(given).exists() {
+            shown = shown.replace(given, &mask::psk(given));
+        }
+    }
+    mask::within(&shown)
+}
+
+/// The value in `--name=value` or `-nvalue`, or the whole of another argument.
+fn given_in(argument: &str) -> &str {
+    match argument.strip_prefix("--") {
+        Some(option) => option.split_once('=').map_or(argument, |(_, value)| value),
+        None if argument.starts_with('-') => argument
+            .get(2..)
+            .unwrap_or_default()
+            .trim_start_matches('='),
+        None => argument,
+    }
+}
+
 /// How results are printed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Out {
@@ -213,9 +241,7 @@ impl Out {
         let Some(message) = message else {
             return status;
         };
-        // What it repeats of the command line or a file may hold a PSK, put
-        // where something else belongs.
-        let message = mask::within(&message);
+        let message = without_key(&message);
         if self.json {
             error.insert("kind".to_owned(), kind.name().into());
             error.insert("message".to_owned(), message.trim_end().into());
@@ -239,6 +265,22 @@ impl Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_argument_is_told_from_its_option() {
+        for (argument, given) in [
+            ("a=b", "a=b"),
+            ("--config=a=b", "a=b"),
+            ("--config", "--config"),
+            ("-ca=b", "a=b"),
+            ("-c=a=b", "a=b"),
+            ("-c", ""),
+            ("-", ""),
+            ("-é", ""),
+        ] {
+            assert_eq!(given_in(argument), given, "{argument}");
+        }
+    }
 
     #[test]
     fn sizes_keep_a_whole_part() {
