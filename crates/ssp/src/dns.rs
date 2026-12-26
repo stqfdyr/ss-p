@@ -284,14 +284,9 @@ pub(crate) fn servers(config: &DnsConfig) -> io::Result<Vec<SocketAddr>> {
     }
     let text = std::fs::read_to_string(RESOLV_CONF)
         .map_err(|e| io::Error::new(e.kind(), format!("{RESOLV_CONF}: {e}; set dns.servers")))?;
-    let found = ssp_dns::nameservers(&text, |interface| {
-        ssp_net::interface_index(interface).or_else(|| interface.parse().ok())
-    });
-    for value in found.skipped {
-        warn!(
-            nameserver = value,
-            "{RESOLV_CONF}: skipped: a link-local server needs the interface it is on, as in fe80::1%eth0"
-        );
+    let found = ssp_dns::nameservers(&text, ssp_net::interface_index);
+    for (server, why) in found.skipped {
+        warn!(nameserver = server, "{RESOLV_CONF}: skipped: {why}");
     }
     if found.servers.is_empty() {
         return Err(io::Error::new(

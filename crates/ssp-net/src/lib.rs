@@ -367,14 +367,22 @@ pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
     usize::try_from(queued).map_err(io::Error::other)
 }
 
-/// The index of the interface called `name`, if there is one.
+/// The index of an interface that is there, given by its name or its index.
 #[must_use]
 pub fn interface_index(name: &str) -> Option<u32> {
-    let name = CString::new(name).ok()?;
-    // SAFETY: `name` is NUL-terminated and outlives the call, which only
+    let c_name = CString::new(name).ok()?;
+    // SAFETY: `c_name` is NUL-terminated and outlives the call, which only
     // reads it.
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    (index != 0).then_some(index)
+    let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    if index != 0 {
+        return Some(index);
+    }
+    let index = name.parse().ok()?;
+    let mut found = [0; libc::IF_NAMESIZE];
+    // SAFETY: the call writes at most IF_NAMESIZE bytes to `found`, which
+    // holds that many and outlives it.
+    let there = unsafe { !libc::if_indextoname(index, found.as_mut_ptr()).is_null() };
+    there.then_some(index)
 }
 
 /// Makes the next close send RST instead of FIN, whatever is left unread
@@ -455,9 +463,10 @@ mod tests {
     }
 
     #[test]
-    fn interfaces_are_found_by_name() {
+    fn interfaces_are_found_by_name_or_index() {
         assert_eq!(interface_index("lo"), Some(1));
-        for name in ["", "no-such-interface", "lo\0"] {
+        assert_eq!(interface_index("1"), Some(1));
+        for name in ["", "no-such-interface", "lo\0", "0", "4294967295", "-1"] {
             assert_eq!(interface_index(name), None, "{name:?}");
         }
     }

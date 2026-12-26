@@ -436,10 +436,11 @@ impl<'a> Reader<'a> {
 
     /// Reads a possibly compressed name into `out` for comparison. Every
     /// pointer must point before the one that led to it (RFC 1035 4.1.4
-    /// allows only prior names), and only [`MAX_POINTERS`] are followed, and
-    /// [`MAX_NAME_STEPS`] taken in all, so that no message is slow to read. A name over 255 bytes in wire
-    /// form is rejected (RFC 1035 3.1), and so is a label containing a dot:
-    /// in dotted form it would alias another name.
+    /// allows only prior names). At most [`MAX_POINTERS`] are followed in one
+    /// name and [`MAX_NAME_STEPS`] taken in the whole message, so that none
+    /// is slow to read. A name over 255 bytes in wire form is rejected (RFC
+    /// 1035 3.1), and so is a label containing a dot: in dotted form it would
+    /// alias another name.
     fn name(&mut self, out: &mut NameBuf) -> Result<(), ResponseError> {
         out.len = 0;
         let mut pos = self.at;

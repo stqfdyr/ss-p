@@ -1,6 +1,6 @@
 //! The `nameserver` lines of resolv.conf(5).
 
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 /// The C library uses the first three name servers listed (resolv.conf(5)).
 const MAXNS: usize = 3;
@@ -9,8 +9,8 @@ const PORT: u16 = 53;
 /// Name servers listed in resolv.conf text, in order, without duplicates
 /// (an IPv4-mapped address counts as its IPv4 address): those of the first
 /// [`MAXNS`] usable `nameserver` lines, duplicates counting, as in the C
-/// library. The keyword must start its line. `interface` finds the
-/// index of the interface a link-local server is on, by its name or number.
+/// library. The keyword must start its line. `interface` finds the index of
+/// the interface a link-local server is on, by its name or number.
 #[must_use]
 pub fn nameservers(text: &str, interface: impl Fn(&str) -> Option<u32>) -> Nameservers<'_> {
     let mut out = Nameservers::default();
@@ -27,53 +27,58 @@ pub fn nameservers(text: &str, interface: impl Fn(&str) -> Option<u32>) -> Names
             continue;
         };
         match parse(value, &interface) {
-            Parsed::Server(server) => {
+            Some(Ok(server)) => {
                 slots += 1;
                 if !out.servers.contains(&server) {
                     out.servers.push(server);
                 }
             }
-            Parsed::NoInterface => out.skipped.push(value),
-            Parsed::NotAnAddress => {}
+            Some(Err(why)) => out.skipped.push((value, why)),
+            None => {}
         }
     }
     out
 }
 
-enum Parsed {
-    Server(SocketAddr),
-    /// Link-local, on an interface not named or not there.
-    NoInterface,
-    NotAnAddress,
-}
-
-/// Reads an address, an IPv6 one with or without a scope.
-fn parse(value: &str, interface: impl Fn(&str) -> Option<u32>) -> Parsed {
+/// Reads an address, an IPv6 one with or without a scope; `None` if it is
+/// not one.
+fn parse(
+    value: &str,
+    interface: impl Fn(&str) -> Option<u32>,
+) -> Option<Result<SocketAddr, Unusable>> {
     let (ip, scope) = match value.split_once('%') {
         Some((ip, scope)) => (ip.parse::<Ipv6Addr>().map(IpAddr::V6), Some(scope)),
         None => (value.parse(), None),
     };
-    match ip.map(|ip| ip.to_canonical()) {
-        Ok(IpAddr::V6(ip)) if ip.is_unicast_link_local() => scope
+    Some(match ip.ok()?.to_canonical() {
+        ip if ip.is_multicast() || ip == Ipv4Addr::BROADCAST => Err(Unusable::NotOneHost),
+        IpAddr::V6(ip) if ip.is_unicast_link_local() => scope
             .and_then(interface)
-            .map_or(Parsed::NoInterface, |index| {
-                Parsed::Server(SocketAddrV6::new(ip, PORT, 0, index).into())
-            }),
+            .map(|index| SocketAddrV6::new(ip, PORT, 0, index).into())
+            .ok_or(Unusable::NoInterface),
         // Elsewhere a scope says nothing.
-        Ok(ip) => Parsed::Server(SocketAddr::new(ip, PORT)),
-        Err(_) => Parsed::NotAnAddress,
-    }
+        ip => Ok(SocketAddr::new(ip, PORT)),
+    })
 }
 
 /// What [`nameservers`] found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Nameservers<'a> {
     pub servers: Vec<SocketAddr>,
-    /// Link-local servers that cannot be reached: their interface is not
-    /// named (`fe80::1`), or there is none of that name. Each line is skipped
-    /// and takes no slot: the C library would spend a slot on it, and the next
-    /// line stands in.
-    pub skipped: Vec<&'a str>,
+    /// Servers that can never answer. Each line is skipped and takes no slot:
+    /// the C library would spend a slot on it, and the next line stands in.
+    pub skipped: Vec<(&'a str, Unusable)>,
+}
+
+/// Why a listed server can never answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Unusable {
+    /// Its interface is not named, or not there.
+    #[error("a link-local server needs the interface it is on, as in fe80::1%eth0")]
+    NoInterface,
+    /// Multicast or broadcast: an answer would come from another address.
+    #[error("not one host's address")]
+    NotOneHost,
 }
 
 #[cfg(test)]
@@ -113,11 +118,18 @@ mod tests {
 
     #[test]
     fn servers_out_of_reach_leave_room_for_usable_ones_and_are_named() {
-        let text = "nameserver fe80::1\nnameserver fe80::2%gone0\nnameserver fe80::3%\nnameserver 192.0.2.9%eth0\nnameserver 169.254.0.1\n";
+        let text = "nameserver fe80::1\nnameserver fe80::2%gone0\nnameserver fe80::3%\nnameserver 192.0.2.9%eth0\nnameserver 224.0.0.251\nnameserver ff02::fb%eth0\nnameserver ::ffff:255.255.255.255\nnameserver 169.254.0.1\n";
         assert_eq!(servers(text), ["169.254.0.1:53"]);
         assert_eq!(
             found(text).skipped,
-            ["fe80::1", "fe80::2%gone0", "fe80::3%"]
+            [
+                ("fe80::1", Unusable::NoInterface),
+                ("fe80::2%gone0", Unusable::NoInterface),
+                ("fe80::3%", Unusable::NoInterface),
+                ("224.0.0.251", Unusable::NotOneHost),
+                ("ff02::fb%eth0", Unusable::NotOneHost),
+                ("::ffff:255.255.255.255", Unusable::NotOneHost),
+            ]
         );
     }
 
@@ -125,7 +137,7 @@ mod tests {
     fn skipped_lines_past_the_last_slot_are_not_named() {
         let text = "nameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver 192.0.2.3\nnameserver fe80::1\n";
         assert_eq!(servers(text).len(), 3);
-        assert_eq!(found(text).skipped, [] as [&str; 0]);
+        assert_eq!(found(text).skipped, []);
     }
 
     #[test]
