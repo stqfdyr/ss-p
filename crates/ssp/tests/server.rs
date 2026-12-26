@@ -31,7 +31,7 @@ use ssp::{
     proto::{Closed, Conns, Request, Status, Transport},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::oneshot,
     task::LocalSet,
@@ -178,20 +178,22 @@ async fn tcp_sink() -> SocketAddr {
     addr
 }
 
-/// Asserts the server ends `stream` no sooner than `min` and no later than `max`.
-async fn ends_between(stream: &mut TcpStream, min: Duration, max: Duration) {
+/// Asserts the server ends `stream` no sooner than `min` and no later than
+/// `max`; returns how.
+async fn ends_between(stream: &mut TcpStream, min: Duration, max: Duration) -> std::io::Result<()> {
     let mut buf = [0u8; 4096];
     let started = tokio::time::Instant::now();
     let deadline = started + max;
-    loop {
+    let end = loop {
         match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
             Ok(Ok(n)) if n > 0 => {}
-            Ok(_) => break,
+            Ok(end) => break end,
             Err(elapsed) => panic!("still open: {elapsed} ({max:?})"),
         }
-    }
+    };
     let took = started.elapsed();
     assert!(took >= min, "ended after {took:?}, before {min:?}");
+    end.map(drop)
 }
 
 async fn udp_echo() -> SocketAddr {
@@ -229,7 +231,11 @@ fn request_to(target: &Address<'_>, salt_fill: u8, payload: &[u8], extra: &[&[u8
     wire
 }
 
-async fn read_response(stream: &mut TcpStream, salt_fill: u8, want: usize) -> Vec<u8> {
+async fn read_response(
+    stream: &mut (impl AsyncRead + Unpin),
+    salt_fill: u8,
+    want: usize,
+) -> Vec<u8> {
     let mut head = vec![0u8; response_fixed_len(METHOD)];
     stream.read_exact(&mut head).await.unwrap();
     let mut reader: ChunkReader =
@@ -244,6 +250,26 @@ async fn read_response(stream: &mut TcpStream, salt_fill: u8, want: usize) -> Ve
         }
     }
     received
+}
+
+/// Reads until the connection ends, for `pause` between reads; all that came,
+/// and how it ended.
+async fn read_slowly(
+    stream: &mut (impl AsyncRead + Unpin),
+    pause: Duration,
+) -> (Vec<u8>, Result<(), std::io::ErrorKind>) {
+    let mut received = Vec::new();
+    let mut buf = vec![0u8; 8 * 1024];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) => return (received, Ok(())),
+            Ok(n) => received.extend_from_slice(&buf[..n]),
+            Err(e) => return (received, Err(e.kind())),
+        }
+        if !pause.is_zero() {
+            tokio::time::sleep(pause).await;
+        }
+    }
 }
 
 fn run(test: impl AsyncFnOnce()) {
@@ -575,12 +601,13 @@ fn idle_and_half_closed_connections_time_out() {
             .write_all(&request(sink, 34, b"x", &[]))
             .await
             .unwrap();
-        ends_between(
+        let end = ends_between(
             &mut stream,
             Duration::from_millis(700),
             Duration::from_secs(3),
         )
         .await;
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 
         // Idle limits off; once one side has finished, the other gets 1 s.
         let server = start_tcp("half_close_timeout = \"1s\"\n");
@@ -591,12 +618,13 @@ fn idle_and_half_closed_connections_time_out() {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(1200)).await;
         stream.shutdown().await.unwrap();
-        ends_between(
+        let end = ends_between(
             &mut stream,
             Duration::from_millis(700),
             Duration::from_secs(3),
         )
         .await;
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 
         // No half-close limit: the idle limit still ends a half-closed connection.
         let server = start_tcp("idle_timeout = \"1s\"\nhalf_close_timeout = \"0s\"\n");
@@ -606,12 +634,13 @@ fn idle_and_half_closed_connections_time_out() {
             .await
             .unwrap();
         stream.shutdown().await.unwrap();
-        ends_between(
+        let end = ends_between(
             &mut stream,
             Duration::from_millis(700),
             Duration::from_secs(3),
         )
         .await;
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
     });
 }
 
@@ -662,17 +691,250 @@ fn a_target_can_tell_a_cut_upload_from_a_finished_one() {
     });
 }
 
+/// A target that reads slowly gets all that came before the cut.
+#[test]
+fn a_cut_upload_arrives_before_the_reset() {
+    run(async || {
+        let server = start();
+        let (listener, target) = slow_listener();
+        let upload = vec![7u8; 60_000];
+        let chunks = [&upload[..]; 9];
+        let mut wire = request(target, 46, b"x", &chunks);
+        // The last chunk is cut after its length.
+        wire.truncate(wire.len() - upload.len() - TAG_LEN);
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        stream.write_all(&wire).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut received = Vec::new();
+        let end = accepted.read_to_end(&mut received).await;
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(received.len(), 1 + 8 * upload.len());
+    });
+}
+
+/// A client that reads slowly gets all that the target sent, then sees
+/// whether that was the whole.
+#[test]
+fn a_client_can_tell_a_cut_download_from_a_finished_one() {
+    run(async || {
+        let server = start();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        for (salt, cut) in [(47, false), (48, true)] {
+            let mut stream = slow_socket().connect(server.tcp).await.unwrap();
+            stream
+                .write_all(&request(target, salt, b"x", &[]))
+                .await
+                .unwrap();
+            // The relay ends with the download, most of it yet to be read.
+            stream.shutdown().await.unwrap();
+            let (mut accepted, _) = listener.accept().await.unwrap();
+            accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+            accepted.write_all(&vec![7u8; 400_000]).await.unwrap();
+            // The server has read it all: a reset would drop what it has not.
+            while ssp_net::unacknowledged(&accepted).unwrap() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if cut {
+                ssp_net::set_linger_zero(&accepted).unwrap();
+            }
+            drop(accepted);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                read_response(&mut stream, salt, 400_000).await.len(),
+                400_000
+            );
+            let end = stream.read_to_end(&mut Vec::new()).await;
+            let end = end.map_err(|e| e.kind());
+            let expected = if cut {
+                Err(std::io::ErrorKind::ConnectionReset)
+            } else {
+                Ok(0)
+            };
+            assert_eq!(end, expected);
+        }
+    });
+}
+
+/// The client may stop reading for longer than the limit, and all but the end
+/// of the relay is in the kernel by then.
+#[test]
+fn a_client_gets_all_of_a_download_that_went_idle() {
+    run(async || {
+        let server = start_tcp("idle_timeout = \"1s\"\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let mut stream = slow_socket().connect(server.tcp).await.unwrap();
+        stream
+            .write_all(&request(target, 49, b"x", &[]))
+            .await
+            .unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+        accepted.write_all(&vec![7u8; 400_000]).await.unwrap();
+        // The target keeps the connection open.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (received, end) = read_slowly(&mut stream, Duration::from_millis(60)).await;
+        read_response(&mut &received[..], 49, 400_000).await;
+        assert_eq!(end, Err(std::io::ErrorKind::ConnectionReset));
+    });
+}
+
+/// The target answers and closes before it has taken the whole upload, which
+/// leaves some unread by the server too.
+#[test]
+fn a_client_still_sending_gets_all_of_an_early_response() {
+    run(async || {
+        let server = start();
+        let (listener, target) = slow_listener();
+        let stream = slow_socket().connect(server.tcp).await.unwrap();
+        let (mut read, mut write) = stream.into_split();
+        let upload = vec![7u8; 60_000];
+        // More than fits in the socket buffers on the way.
+        let wire = request(target, 51, b"x", &[&upload[..]; 200]);
+        let sending = tokio::task::spawn_local(async move {
+            let _ = write.write_all(&wire).await;
+            write
+        });
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+        accepted.write_all(&vec![7u8; 200_000]).await.unwrap();
+        // The download has finished when the upload fails.
+        accepted.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(accepted);
+        let (received, _) = read_slowly(&mut read, Duration::from_millis(20)).await;
+        read_response(&mut &received[..], 51, 200_000).await;
+        drop(sending.await);
+    });
+}
+
+/// So does one that reads nothing before it has sent all, however much the
+/// target left.
+#[test]
+fn a_client_that_sends_all_before_it_reads_gets_an_early_response() {
+    run(async || {
+        let server = start();
+        let (listener, target) = slow_listener();
+        let mut stream = slow_socket().connect(server.tcp).await.unwrap();
+        let upload = vec![7u8; 60_000];
+        let wire = request(target, 53, b"x", &[&upload[..]; 200]);
+        let answering = tokio::task::spawn_local(async move {
+            let (mut accepted, _) = listener.accept().await.unwrap();
+            accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+            accepted.write_all(&vec![7u8; 200_000]).await.unwrap();
+            accepted.shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        timeout(Duration::from_secs(10), stream.write_all(&wire))
+            .await
+            .expect("the upload is stuck")
+            .unwrap();
+        answering.await.unwrap();
+        let (received, _) = read_slowly(&mut stream, Duration::ZERO).await;
+        read_response(&mut &received[..], 53, 200_000).await;
+    });
+}
+
+/// Each side learns of a failure as soon as it has what was sent to it, however
+/// long the other takes.
+#[test]
+fn a_client_whose_target_reads_nothing_sees_a_cut_at_once() {
+    run(async || {
+        let server = start();
+        let (_listener, target) = slow_listener();
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        let upload = vec![7u8; 60_000];
+        let mut wire = request(target, 58, b"x", &[&upload[..]; 9]);
+        wire.truncate(wire.len() - 1);
+        stream.write_all(&wire).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let end = timeout(Duration::from_secs(5), stream.read(&mut [0u8; 1]))
+            .await
+            .expect("still open");
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    });
+}
+
+/// A relay that failed says so in its record, even if it is closed before its
+/// client has taken what is left.
+#[test]
+fn a_relay_closed_while_it_delivers_is_recorded_with_what_had_failed() {
+    let (written, _default) = Captured::start(Level::DEBUG);
+    run(async || {
+        let server = start_with(NO_DNS.parse().unwrap(), &format!("{CONTROL}{OPEN}"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let mut stream = slow_socket().connect(server.tcp).await.unwrap();
+        let wire = request(target, 59, b"x", &[]);
+        stream.write_all(&wire).await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+        accepted.write_all(&vec![7u8; 400_000]).await.unwrap();
+        while ssp_net::unacknowledged(&accepted).unwrap() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ssp_net::set_linger_zero(&accepted).unwrap();
+        drop(accepted);
+        while written.lines("tcp cut short").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(written.lines("tcp closed").len(), 0);
+        let socket = server.dir.join("control.sock");
+        let list = control::<Conns>(&socket, Request::Conns).await.unwrap();
+        let ids = vec![list.conns[0].id];
+        control::<Closed>(&socket, Request::Close { ids })
+            .await
+            .unwrap();
+        let (_, end) = read_slowly(&mut stream, Duration::ZERO).await;
+        assert_eq!(end, Err(std::io::ErrorKind::ConnectionReset));
+        let closed = written.lines("tcp closed");
+        assert!(closed[0].contains("end=\"error\""), "{closed:?}");
+    });
+}
+
+fn slow_listener() -> (TcpListener, SocketAddr) {
+    let socket = slow_socket();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    (listener, addr)
+}
+
+/// All of a finished download must arrive too: closing its socket meanwhile
+/// would answer what the client sends next with a reset, which drops the rest.
+#[test]
+fn a_client_that_sends_again_gets_all_of_a_finished_download() {
+    run(async || {
+        let server = start_tcp("half_close_timeout = \"1s\"\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let mut stream = slow_socket().connect(server.tcp).await.unwrap();
+        let wire = request(target, 52, b"x", &[&[7u8; 100]]);
+        let (first, later) = wire.split_at(wire.len() - 100);
+        stream.write_all(first).await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+        accepted.write_all(&vec![7u8; 200_000]).await.unwrap();
+        accepted.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        stream.write_all(later).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (received, _) = read_slowly(&mut stream, Duration::ZERO).await;
+        read_response(&mut &received[..], 52, 200_000).await;
+    });
+}
+
 /// The relay ends while the target still has most of a finished upload to
 /// read: it must get all of it.
 #[test]
 fn a_finished_upload_outlives_the_relay() {
     run(async || {
-        let server = start_tcp("half_close_timeout = \"1s\"\n");
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.set_recv_buffer_size(16 * 1024).unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let listener = socket.listen(1).unwrap();
-        let target = listener.local_addr().unwrap();
+        let server = start_tcp("half_close_timeout = \"200ms\"\n");
+        let (listener, target) = slow_listener();
         let upload = vec![7u8; 60_000];
         let chunks = [&upload[..]; 8];
 
@@ -683,12 +945,13 @@ fn a_finished_upload_outlives_the_relay() {
             .unwrap();
         stream.shutdown().await.unwrap();
         let (mut accepted, _) = listener.accept().await.unwrap();
-        ends_between(
+        let end = ends_between(
             &mut stream,
-            Duration::from_millis(700),
-            Duration::from_secs(3),
+            Duration::from_millis(1500),
+            Duration::from_secs(5),
         )
         .await;
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
         let mut received = Vec::new();
         accepted.read_to_end(&mut received).await.unwrap();
         assert_eq!(received.len(), 1 + chunks.len() * upload.len());
@@ -1910,7 +2173,7 @@ fn private_destinations_are_blocked_by_default() {
         let server = start_with("127.0.0.1:9".parse().unwrap(), "");
         let echo = tcp_echo().await;
         let outcome = tcp_outcome(server.tcp, &Address::Ip(echo), 21, b"hi").await;
-        assert_eq!(outcome, Err(std::io::ErrorKind::UnexpectedEof));
+        assert_eq!(outcome, Err(std::io::ErrorKind::ConnectionReset));
     });
 }
 
@@ -1930,7 +2193,7 @@ fn unreached_destinations_are_counted_by_reason() {
         let unresolved = Address::Domain("a.test", 1);
         for (salt, target) in [(91, &private), (92, &unresolved), (93, &private)] {
             let outcome = tcp_outcome(server.tcp, target, salt, b"x").await;
-            assert_eq!(outcome, Err(std::io::ErrorKind::UnexpectedEof));
+            assert_eq!(outcome, Err(std::io::ErrorKind::ConnectionReset));
         }
         // The kernel refuses to send to port 0: nothing leaves the host.
         let unsendable = Address::Ip("1.1.1.1:0".parse().unwrap());
@@ -2030,7 +2293,7 @@ fn stats_lines_tell_which_destinations_were_reached() {
         // Link-local without its interface: an invalid argument to connect(2).
         let nowhere = Address::Ip("[fe80::1]:9".parse().unwrap());
         let outcome = tcp_outcome(server.tcp, &nowhere, 98, b"hi").await;
-        assert_eq!(outcome, Err(std::io::ErrorKind::UnexpectedEof));
+        assert_eq!(outcome, Err(std::io::ErrorKind::ConnectionReset));
         // A broadcast address: permission denied to sendto(2).
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let nowhere = "255.255.255.255:9".parse().unwrap();
@@ -2061,7 +2324,7 @@ fn stats_lines_report_failures_and_skip_quiet_intervals() {
         let interval = Duration::from_secs(600);
         let private = Address::Ip("127.0.0.1:1".parse().unwrap());
         let outcome = tcp_outcome(server.tcp, &private, 95, b"x").await;
-        assert_eq!(outcome, Err(std::io::ErrorKind::UnexpectedEof));
+        assert_eq!(outcome, Err(std::io::ErrorKind::ConnectionReset));
         tokio::time::sleep(first).await;
         let lines = stats_lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -2288,7 +2551,7 @@ fn reload_swaps_settings_and_listeners_without_dropping_connections() {
         for (listener, salt) in [(server.tcp, 42), (second, 43)] {
             assert_eq!(
                 tcp_outcome(listener, &Address::Ip(echo), salt, b"x").await,
-                Err(std::io::ErrorKind::UnexpectedEof)
+                Err(std::io::ErrorKind::ConnectionReset)
             );
         }
         // The old connection keeps relaying under the settings it started with.
@@ -2488,7 +2751,7 @@ fn control_socket_reports_status_and_reloads_from_disk() {
         ask(Request::Reload).await.unwrap();
         assert_eq!(
             tcp_outcome(tcp, &Address::Ip(echo), 72, b"y").await,
-            Err(std::io::ErrorKind::UnexpectedEof)
+            Err(std::io::ErrorKind::ConnectionReset)
         );
         std::fs::write(&file, "listen = [").unwrap();
         let err = ask(Request::Reload).await.unwrap_err();
@@ -2616,10 +2879,10 @@ fn conns_lists_and_closes_connections_and_sessions() {
         let closed = close(tcp_conn.id).await;
         assert_eq!((closed.closed, closed.unknown), (vec![tcp_conn.id], vec![]));
         let mut rest = Vec::new();
-        timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
+        let end = timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
             .await
-            .expect("closed connection still open")
-            .unwrap();
+            .expect("closed connection still open");
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
         close(udp_conn.id).await;
         let list = conns().await;
         assert!(list.is_empty(), "{list:?}");

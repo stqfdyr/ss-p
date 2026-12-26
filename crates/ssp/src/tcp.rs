@@ -1,6 +1,7 @@
 //! TCP: accepting connections, the handshake, and what a failed one meets.
 
 mod conn;
+mod deliver;
 mod relay;
 
 use std::{
@@ -25,7 +26,8 @@ use tracing::{debug, warn};
 
 use self::{
     conn::{End, Record, TcpConn},
-    relay::{Accepted, ReadAhead, Upload, relay},
+    deliver::{deliver, delivery_limit},
+    relay::{Accepted, Cut, ReadAhead, Upload, relay},
 };
 use crate::{
     dns,
@@ -167,8 +169,10 @@ pub(crate) async fn accept_loop(relay: Rc<Relay>, listener: Rc<TcpListener>) {
             }
         };
         add(&relay.state.stats.tcp_accepted, 1);
-        // Until it authenticates, however the connection ends it ends with RST
-        // (SIP022 3.1.4, strategy 1); `serve` clears this after the handshake.
+        // Until the relay has sent a whole response, however the connection
+        // ends it ends with RST: a failed handshake looks the same whatever
+        // was read (SIP022 3.1.4, strategy 1), and a download that was cut
+        // does not pass for a finished one.
         let _ = ssp_net::set_linger_zero(&stream);
         let live = relay.state.live();
         let evicted = relay.spare_files(1);
@@ -301,9 +305,6 @@ async fn serve(
             drop(pending);
             let _relayed = Counted::new(&state.stats.tcp_relayed);
             let target = conn.set_target(target);
-            if let Err(e) = ssp_net::clear_linger(&stream) {
-                debug!(id, error = %e, "tcp linger");
-            }
             debug!(id, peer = %unmap(conn.peer), target = %target, "tcp open");
             // Only for listed connections: probes never authenticate.
             match ssp_net::tcp_congestion(&stream) {
@@ -313,9 +314,18 @@ async fn serve(
             let weak: Weak<TcpConn> = Rc::downgrade(conn);
             let _listed = state.conns.add(id, weak);
             let mut record = Record::new(conn);
-            record.end = relay(shared, live, stream, target, accepted, &mut record)
-                .await
-                .unwrap_or_else(End::Error);
+            let limit = delivery_limit(&live.config.tcp);
+            let relaying = relay(shared, live, stream, target, accepted, &mut record);
+            match relaying.await {
+                Ok(end) => record.end = end,
+                Err(Cut { error, sockets }) => {
+                    debug!(id, error = %error, "tcp cut short");
+                    record.end = End::Error(error);
+                    if let Some(sockets) = sockets {
+                        deliver(sockets, limit).await;
+                    }
+                }
+            }
         }
         Err(Failure::Closed) => {}
         Err(Failure::Reject(rejection)) => {

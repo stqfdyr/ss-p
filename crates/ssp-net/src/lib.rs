@@ -488,11 +488,23 @@ pub fn unix_served(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// How many bytes written to a TCP socket its peer has yet to acknowledge.
+/// States of a TCP socket as `TCP_INFO` gives them, which libc lacks
+/// (`include/net/tcp_states.h`).
+const TCP_SYN_RECV: u8 = 3;
+const TCP_CLOSE: u8 = 7;
+
+/// How many bytes written to a TCP socket its peer has yet to acknowledge. The
+/// kernel tells no count until a handshake that carried data (TCP Fast Open) is
+/// over: one until then, written or not.
 ///
 /// # Errors
-/// The ioctl failed.
+/// The connection is gone: the kernel would go on giving the last count.
 pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
+    match tcp_state(stream)? {
+        TCP_SYN_RECV => return Ok(1),
+        TCP_CLOSE => return Err(io::ErrorKind::NotConnected.into()),
+        _ => {}
+    }
     let mut queued: libc::c_int = 0;
     // SAFETY: the fd is open for the borrow, and TIOCOUTQ writes one c_int
     // through the pointer, which outlives the call.
@@ -501,6 +513,27 @@ pub fn unacknowledged(stream: &impl AsFd) -> io::Result<usize> {
         return Err(io::Error::last_os_error());
     }
     usize::try_from(queued).map_err(io::Error::other)
+}
+
+fn tcp_state(stream: &impl AsFd) -> io::Result<u8> {
+    // The first field of `tcp_info`; the kernel gives as much as is asked for.
+    let mut state = 0u8;
+    let mut len: libc::socklen_t = 1;
+    // SAFETY: the fd is open for the borrow, and TCP_INFO writes at most `len`
+    // bytes, one, through the pointer; both outlive the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_fd().as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut state).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(state)
 }
 
 /// Ties `socket` to the interface called `name`, so that it can reach a
@@ -584,14 +617,29 @@ mod tests {
         stream.set_nonblocking(true).unwrap();
         let mut block = vec![0; 65_536];
         while stream.write(&block).is_ok() {}
-        let full = unacknowledged(&stream).unwrap();
-        assert!(full > 0);
+        assert!(unacknowledged(&stream).unwrap() > 0);
         peer.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while unacknowledged(&stream).unwrap() > 0 && Instant::now() < deadline {
+        assert!(eventually(|| {
             let _ = peer.read(&mut block);
+            unacknowledged(&stream).unwrap() == 0
+        }));
+        // With some left when the connection goes.
+        while stream.write(&block).is_ok() {}
+        set_linger_zero(&peer).unwrap();
+        drop(peer);
+        assert!(eventually(|| unacknowledged(&stream).is_err()));
+    }
+
+    /// Whether `done` holds within some seconds.
+    fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(unacknowledged(&stream).unwrap(), 0);
+        true
     }
 
     #[test]
@@ -646,6 +694,58 @@ mod tests {
         names.sort();
         assert_eq!(names, [c"user.a".to_owned(), c"user.b".to_owned()]);
         assert!(set_attribute(&file, c"nowhere.a", b"").is_err());
+    }
+
+    /// Has a socket drop packets with fewer than `hops` left (RFC 5082): with 255,
+    /// all of a peer that sends them with the usual 64.
+    fn set_least_hops(socket: &impl AsFd, hops: libc::c_int) {
+        // SAFETY: the fd is borrowed open for the call; the value points to a
+        // c_int on the stack, of the size given, which the kernel only reads.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_fd().as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MINTTL,
+                (&raw const hops).cast(),
+                C_INT_LEN,
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    }
+
+    /// Where the system allows Fast Open on both ends, as CI does.
+    #[test]
+    fn data_sent_before_the_handshake_is_over_counts_as_unacknowledged() {
+        let allowed = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_fastopen").unwrap();
+        if allowed.trim().parse::<u32>().unwrap() & 3 != 3 {
+            assert!(std::env::var_os("CI").is_none(), "net.ipv4.tcp_fastopen");
+            eprintln!("skipped: net.ipv4.tcp_fastopen lacks 3");
+            return;
+        }
+        let listener = tcp_listener("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let addr = listener.local_addr().unwrap().into();
+        let connect = |deaf: bool| {
+            let client = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            if deaf {
+                set_least_hops(&client, 255);
+                // Else it would wait for the end of the handshake.
+                client.set_nonblocking(true).unwrap();
+            }
+            client
+                .send_to_with_flags(b"x", &addr, libc::MSG_FASTOPEN)
+                .unwrap();
+            (client, listener.accept().unwrap().0)
+        };
+        // The first brings the cookie with which the next carries data at once.
+        // Deaf to the answer, that one does not finish its handshake.
+        drop(connect(false));
+        let (client, stream) = connect(true);
+        assert_eq!(tcp_state(&stream).unwrap(), TCP_SYN_RECV);
+        assert_eq!(unacknowledged(&stream).unwrap(), 1);
+        set_least_hops(&client, 0);
+        assert!(eventually(|| unacknowledged(&stream).unwrap() == 0));
+        assert_ne!(tcp_state(&stream).unwrap(), TCP_SYN_RECV);
     }
 
     #[test]

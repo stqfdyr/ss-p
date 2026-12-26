@@ -28,6 +28,7 @@ use tokio::{
 use super::{
     Relay,
     conn::{End, Record, TcpConn},
+    deliver::{PATIENCE, PROGRESS_CHECK, half_closed_limit},
 };
 use crate::{
     config::TcpConfig,
@@ -56,13 +57,6 @@ const _: () = assert!(
 /// each write, so a direction moves under two slices between yields.
 const RELAY_SLICE: usize = MAX_CHUNK_PAYLOAD;
 
-/// How often the idle clock asks what the peers have acknowledged. The send
-/// buffer grows to megabytes, and the kernel reports room only once a third of
-/// it is free: a slow reader takes minutes over that, or over what is left once
-/// all is written, and must not pass for an idle one. One so slow that its own
-/// kernel announces no room for as long as the limit still does.
-const PROGRESS_CHECK: Duration = Duration::from_secs(1);
-
 /// An authenticated request, besides its target.
 pub(super) struct Accepted {
     pub(super) upload: Upload,
@@ -77,6 +71,22 @@ pub(super) struct Upload {
     pub(super) reader: ChunkReader,
 }
 
+/// A relay that failed. Where it had both its sockets, their peers have yet to
+/// take what was written to them.
+pub(super) struct Cut {
+    pub(super) error: io::Error,
+    pub(super) sockets: Option<[TcpStream; 2]>,
+}
+
+impl From<io::Error> for Cut {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            sockets: None,
+        }
+    }
+}
+
 /// Holds the configuration generation only until the relay starts, so a
 /// long connection does not keep a replaced one alive.
 pub(super) async fn relay(
@@ -86,7 +96,7 @@ pub(super) async fn relay(
     target: &Target,
     accepted: Accepted,
     record: &mut Record<'_>,
-) -> io::Result<End> {
+) -> Result<End, Cut> {
     let Accepted {
         upload,
         request_salt,
@@ -109,8 +119,8 @@ pub(super) async fn relay(
     record.remote = remote.peer_addr().ok().map(unmap);
     ssp_net::configure_tcp(&remote, &live.tcp_options)?;
     // Until the upload finishes, however the relay ends the destination sees
-    // RST: a FIN would pass off what it got as the whole. The cost is what
-    // the kernel has yet to send it.
+    // RST: a FIN would pass off what it got as the whole. The client's socket
+    // has been set so since it was accepted, for the download.
     let _ = ssp_net::set_linger_zero(&remote);
     let flow = Flow::new(&state.stats, record.conn);
     let psk = &live.config.psk;
@@ -122,22 +132,31 @@ pub(super) async fn relay(
     let (mut client_read, client_write) = client.split();
     let (mut remote_read, remote_write) = remote.split();
     let [to_client, to_remote] = [client_write, remote_write].map(Outlet::new);
-    let queued = || [&to_client, &to_remote].map(Outlet::queued);
+    let held = || [&to_client, &to_remote].map(Outlet::held);
     let up = async {
         pump_up(&flow, upload, &mut client_read, &to_remote).await?;
-        ssp_net::clear_linger(to_remote.0.borrow().as_ref())
+        to_remote.finish()
     };
-    let down = pump_down(
-        &flow,
-        &mut sealer,
-        &mut down_buf,
-        &mut remote_read,
-        &to_client,
-    );
-    tokio::select! {
+    let down = async {
+        pump_down(
+            &flow,
+            &mut sealer,
+            &mut down_buf,
+            &mut remote_read,
+            &to_client,
+        )
+        .await?;
+        to_client.finish()
+    };
+    let ended = tokio::select! {
         result = async { tokio::try_join!(up, down) } => result.map(|_| End::Eof),
-        () = flow.idle(&tcp, queued) => Ok(End::Idle),
-    }
+        // Nothing on its way still moves.
+        () = flow.idle(&tcp, held) => Ok(End::Idle),
+    };
+    ended.map_err(|error| Cut {
+        error,
+        sockets: Some([client, remote]),
+    })
 }
 
 /// What the two directions of a relay share: the counters, and the clock
@@ -195,49 +214,44 @@ impl<'a> Flow<'a> {
     }
 
     /// Resolves when the connection has been idle too long: `idle_timeout`
-    /// while both directions are open; from the moment one ends, the shorter
-    /// of `half_close_timeout` and `idle_timeout`. `queued` tells what the
-    /// kernel holds for each peer.
-    async fn idle(&self, tcp: &TcpConfig, queued: impl Fn() -> [usize; 2]) {
+    /// while both directions are open; [`half_closed_limit`] from the moment
+    /// one ends.
+    async fn idle(&self, tcp: &TcpConfig, held: impl Fn() -> [usize; 2]) {
         tokio::select! {
-            () = self.expiry(tcp.idle_timeout.nonzero(), &queued) => return,
+            () = self.expiry(tcp.idle_timeout.nonzero(), &held) => return,
             () = self.half_closed.notified() => {}
         }
-        // The idle limit still applies after a half-close, whichever is shorter.
-        let limit = [tcp.half_close_timeout.nonzero(), tcp.idle_timeout.nonzero()]
-            .into_iter()
-            .flatten()
-            .min();
-        self.expiry(limit, &queued).await;
+        self.expiry(half_closed_limit(tcp), &held).await;
     }
 
-    /// Resolves once `limit` has passed without activity, any change in what
-    /// is `queued` included; never without a limit. A write that never ends, with
-    /// nothing queued before it, gets at most twice as long.
-    async fn expiry(&self, limit: Option<Duration>, queued: &impl Fn() -> [usize; 2]) {
+    /// Resolves once `limit` has passed without activity, or [`PATIENCE`]
+    /// times that with data on its way; never without a limit. Any change in
+    /// what the kernel holds for the peers is activity. A write that never ends,
+    /// with nothing on its way before it, gets one `limit` more.
+    async fn expiry(&self, limit: Option<Duration>, held: &impl Fn() -> [usize; 2]) {
         let Some(limit) = limit else {
             return std::future::pending().await;
         };
-        let mut before = queued();
+        let mut before = held();
         loop {
             let now = Instant::now();
-            let expires = self.activity.get() + limit;
+            // With nothing on its way there is nothing to look at until a write,
+            // so a quiet connection costs nothing.
+            let quiet = before == [0; 2];
+            let (patience, next) = if quiet {
+                (1, limit)
+            } else {
+                (PATIENCE, PROGRESS_CHECK.min(limit / 2))
+            };
+            let expires = self.activity.get() + limit * patience;
             if now >= expires {
                 return;
             }
-            // With nothing queued there is nothing to look at until a write, so
-            // a quiet connection costs nothing.
-            let quiet = before == [0; 2];
-            let next = if quiet {
-                limit
-            } else {
-                PROGRESS_CHECK.min(limit / 2)
-            };
             tokio::select! {
                 () = sleep_until(expires.min(now + next)) => {}
                 () = self.wrote.notified(), if quiet => {}
             }
-            let after = queued();
+            let after = held();
             if after != before {
                 self.activity.set(Instant::now());
             }
@@ -255,9 +269,14 @@ impl<'a> Outlet<'a> {
         Self(RefCell::new(half))
     }
 
-    /// Bytes written that the peer has yet to acknowledge; none to a peer that
-    /// is gone.
-    fn queued(&self) -> usize {
+    /// All has been written: closing the socket lets the kernel deliver it.
+    fn finish(&self) -> io::Result<()> {
+        ssp_net::clear_linger(self.0.borrow().as_ref())
+    }
+
+    /// Bytes written that the peer has yet to acknowledge; none for one that is
+    /// gone.
+    fn held(&self) -> usize {
         ssp_net::unacknowledged(self.0.borrow().as_ref()).unwrap_or(0)
     }
 }
@@ -701,12 +720,15 @@ mod tests {
             let started = Instant::now();
             let flow = Flow::new(&stats, &conn);
             // Written after 10 s, taken steadily until 58 s.
-            let queued = || match started.elapsed().as_secs() {
-                0..10 => [0; 2],
-                after => [58_usize.saturating_sub(usize::try_from(after).unwrap()), 0],
+            let held = || {
+                let left = match started.elapsed().as_secs() {
+                    0..10 => 0,
+                    after => 58_usize.saturating_sub(usize::try_from(after).unwrap()),
+                };
+                [left, 0]
             };
             tokio::select! {
-                () = flow.idle(&tcp, queued) => {}
+                () = flow.idle(&tcp, held) => {}
                 () = async {
                     sleep_until(started + Duration::from_secs(10)).await;
                     flow.down(48);
@@ -734,8 +756,8 @@ mod tests {
         runtime.block_on(async {
             let started = Instant::now();
             let taken = Duration::from_millis(100);
-            let queued = || [usize::from(started.elapsed() < taken), 0];
-            Flow::new(&stats, &conn).idle(&tcp, queued).await;
+            let held = || [usize::from(started.elapsed() < taken), 0];
+            Flow::new(&stats, &conn).idle(&tcp, held).await;
             assert_eq!(started.elapsed().as_millis(), 1500);
         });
     }
@@ -747,9 +769,9 @@ mod tests {
             .start_paused(true)
             .build()
             .unwrap();
-        // When a connection counts as idle whose peer takes the 20 kB that are
-        // queued for it at `rate` bytes a second.
-        let idle_after = |limit: &str, rate: usize| {
+        // When a connection counts as idle whose peer takes the `bytes` that
+        // are held for it at `rate` a second.
+        let idle_after = |limit: &str, bytes: usize, rate: usize| {
             let tcp = TcpConfig {
                 idle_timeout: limit.parse().unwrap(),
                 ..TcpConfig::default()
@@ -757,19 +779,21 @@ mod tests {
             runtime.block_on(async {
                 let (conn, stats) = (test_conn(), Stats::default());
                 let since = Instant::now();
-                let queued = || {
+                let held = || {
                     let taken = rate * usize::try_from(since.elapsed().as_millis()).unwrap() / 1000;
-                    [0, 20_000_usize.saturating_sub(taken)]
+                    [0, bytes.saturating_sub(taken)]
                 };
-                Flow::new(&stats, &conn).idle(&tcp, queued).await;
+                Flow::new(&stats, &conn).idle(&tcp, held).await;
                 since.elapsed().as_secs()
             })
         };
-        assert_eq!(idle_after("3s", 1_000), 23);
-        assert_eq!(idle_after("3s", 0), 3);
+        assert_eq!(idle_after("3s", 20_000, 1_000), 23);
+        // Longer where the end could drop what is held.
+        assert_eq!(idle_after("3s", 20_000, 0), 30);
+        assert_eq!(idle_after("3s", 0, 0), 3);
         // Shorter than the checks are apart.
-        assert_eq!(idle_after("1s", 1_000), 21);
-        assert_eq!(idle_after("1s", 0), 1);
+        assert_eq!(idle_after("1s", 20_000, 1_000), 21);
+        assert_eq!(idle_after("1s", 0, 0), 1);
     }
 
     /// Always has room, and unlike tokio's own never makes a writer yield.
