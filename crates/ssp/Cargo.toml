@@ -47,6 +47,8 @@ thiserror = "2"
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]
+# A session's subkey, to look for in the server's memory.
+blake3 = { version = "1", default-features = false, features = ["std"] }
 # test-util: tests that span the 61 s session keep run on a paused clock.
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "macros", "sync", "test-util"] }
 

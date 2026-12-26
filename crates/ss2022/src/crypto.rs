@@ -31,8 +31,10 @@ fn leaving_no_copies<T>(f: impl FnOnce() -> T) -> T {
         f()
     }
     #[inline(never)]
+    #[expect(clippy::large_stack_arrays, reason = "the stack is what it is for")]
     fn overwrite() {
-        std::hint::black_box(&mut [0u8; 8 * 1024]);
+        // `f` takes up to 7 KiB of it, and over 16 where it is not optimized.
+        std::hint::black_box(&mut [0u8; 32 * 1024]);
     }
     let result = apart(f);
     overwrite();

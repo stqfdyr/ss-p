@@ -509,6 +509,7 @@ name = "ssp"
 version = "0.7.0"
 dependencies = [
  "base64",
+ "blake3",
  "clap",
  "ring",
  "serde",
