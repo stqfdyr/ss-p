@@ -6,7 +6,8 @@ use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _},
     net::TcpStream,
-    time::{Instant, sleep},
+    sync::Notify,
+    time::{Instant, sleep, timeout},
 };
 
 use crate::config::TcpConfig;
@@ -30,6 +31,12 @@ pub(super) const PATIENCE: u32 = 10;
 /// less while nothing changes.
 const DELIVERY_CHECK: Duration = Duration::from_millis(50);
 
+/// How long a client may go on sending after it was sent the whole response, while
+/// it may have yet to read it: on a reset, which answers all that comes after the
+/// close, a system may drop what it acknowledged and the application has yet to
+/// read (RFC 9293 3.10.7.4).
+const LINGER: Duration = Duration::from_secs(2);
+
 /// How long a connection of which one direction has ended may be idle: the
 /// general limit still applies, whichever is shorter.
 pub(super) fn half_closed_limit(tcp: &TcpConfig) -> Option<Duration> {
@@ -46,22 +53,35 @@ pub(super) fn delivery_limit(tcp: &TcpConfig) -> Duration {
 }
 
 /// Closes each of the `sockets` of a relay that was cut short once its peer has
-/// acknowledged all that was written to it, or no longer keeps at it. A system
-/// may still drop on a reset what it acknowledged and the application has yet to
-/// read (RFC 9293 3.10.7.4); nothing tells.
-pub(super) async fn deliver(sockets: [TcpStream; 2], limit: Duration) {
-    let [client, remote] = sockets.map(|socket| deliver_to(socket, limit));
-    tokio::join!(client, remote);
+/// acknowledged all that was written to it, or no longer keeps at it. Nothing
+/// tells what the application has read; a client that was `answered` gets time for
+/// it.
+pub(super) async fn deliver([client, remote]: [TcpStream; 2], answered: bool, limit: Duration) {
+    let linger = if answered { LINGER } else { Duration::ZERO };
+    tokio::join!(
+        deliver_to(client, limit, linger),
+        deliver_to(remote, limit, Duration::ZERO)
+    );
 }
 
 /// What the peer sends meanwhile is dropped: it may not read before it has sent
-/// all it has.
-async fn deliver_to(mut socket: TcpStream, limit: Duration) {
+/// all it has. It may go on for `linger` after it has taken all.
+async fn deliver_to(mut socket: TcpStream, limit: Duration, linger: Duration) {
     let (read, write) = socket.split();
     let held = || ssp_net::unacknowledged(write.as_ref()).unwrap_or(0);
+    let ended = Notify::new();
+    let drained = async {
+        discard(read).await;
+        ended.notify_one();
+        std::future::pending::<()>().await;
+    };
+    let delivered = async {
+        taken(limit, held).await;
+        let _ = timeout(linger, ended.notified()).await;
+    };
     tokio::select! {
-        () = taken(limit, held) => {}
-        () = async { discard(read).await; std::future::pending().await } => {}
+        () = delivered => {}
+        () = drained => {}
     }
 }
 
@@ -85,7 +105,7 @@ async fn taken(limit: Duration, held: impl Fn() -> usize) {
 }
 
 /// Reads all there is and drops it, no more in a row than a relay moves.
-async fn discard(mut from: impl AsyncRead + Unpin) {
+pub(super) async fn discard(mut from: impl AsyncRead + Unpin) {
     let mut buf = vec![0u8; 16 * 1024];
     while let Ok(1..) = from.read(&mut buf).await {
         tokio::task::yield_now().await;

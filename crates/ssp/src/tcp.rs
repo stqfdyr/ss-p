@@ -318,11 +318,15 @@ async fn serve(
             let relaying = relay(shared, live, stream, target, accepted, &mut record);
             match relaying.await {
                 Ok(end) => record.end = end,
-                Err(Cut { error, sockets }) => {
+                Err(Cut {
+                    error,
+                    sockets,
+                    answered,
+                }) => {
                     debug!(id, error = %error, "tcp cut short");
                     record.end = End::Error(error);
                     if let Some(sockets) = sockets {
-                        deliver(sockets, limit).await;
+                        deliver(sockets, answered, limit).await;
                     }
                 }
             }

@@ -896,6 +896,175 @@ fn a_relay_closed_while_it_delivers_is_recorded_with_what_had_failed() {
     });
 }
 
+/// Writes to `stream` until the kernels on the way are full; how much that was.
+async fn fill(stream: &mut TcpStream) -> usize {
+    let piece = vec![7u8; 60_000];
+    let mut written = 0;
+    while let Ok(n) = timeout(Duration::from_millis(500), stream.write(&piece)).await {
+        written += n.unwrap();
+    }
+    written
+}
+
+/// Reads from `stream` until `done`; what that was.
+async fn read_until(stream: &mut (impl AsyncRead + Unpin), done: impl Fn() -> bool) -> Vec<u8> {
+    let mut received = Vec::new();
+    let mut buf = vec![0u8; 8 * 1024];
+    while !done() {
+        let some = timeout(Duration::from_millis(10), stream.read(&mut buf)).await;
+        received.extend_from_slice(&buf[..some.map_or(0, Result::unwrap)]);
+    }
+    received
+}
+
+/// Whether all written to `stream` has reached the server.
+fn has_arrived(stream: &TcpStream) -> bool {
+    ssp_net::unacknowledged(stream).unwrap() == 0
+}
+
+/// The target breaks off the upload while much of its response has yet to pass
+/// the server, all of it or not.
+#[test]
+fn a_client_gets_what_the_target_sent_before_it_broke_off() {
+    run(async || {
+        let server = start();
+        let (listener, target) = slow_listener();
+        for (salt, whole) in [(54, false), (55, true)] {
+            let stream = slow_socket().connect(server.tcp).await.unwrap();
+            let (mut read, mut write) = stream.into_split();
+            let wire = request(target, salt, b"x", &[&vec![7u8; 60_000][..]; 200]);
+            let sending = tokio::task::spawn_local(async move {
+                let _ = write.write_all(&wire).await;
+                write
+            });
+            let (mut accepted, _) = listener.accept().await.unwrap();
+            accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+            let sent = fill(&mut accepted).await;
+            let mut received = read_until(&mut read, || has_arrived(&accepted)).await;
+            if whole {
+                accepted.shutdown().await.unwrap();
+                received.extend(read_until(&mut read, || has_arrived(&accepted)).await);
+            }
+            // With an upload yet to be read, this resets the connection.
+            drop(accepted);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (rest, end) = read_slowly(&mut read, Duration::ZERO).await;
+            received.extend(rest);
+            read_response(&mut &received[..], salt, sent).await;
+            let expected = if whole {
+                Ok(())
+            } else {
+                Err(std::io::ErrorKind::ConnectionReset)
+            };
+            assert_eq!(end, expected);
+            drop(sending.await);
+        }
+    });
+}
+
+/// The client goes away, its response unread, while much of its upload has yet
+/// to pass the server, all of it or not.
+#[test]
+fn a_target_gets_what_the_client_sent_before_it_went() {
+    run(async || {
+        let server = start();
+        let (listener, target) = slow_listener();
+        for (salt, whole) in [(56, false), (57, true)] {
+            let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+            let upload = vec![7u8; 60_000];
+            let wire = request(target, salt, b"x", &[&upload[..]; 200]);
+            let sending = tokio::task::spawn_local(async move {
+                stream.write_all(&wire).await.unwrap();
+                if whole {
+                    stream.shutdown().await.unwrap();
+                }
+                stream
+            });
+            let (mut accepted, _) = listener.accept().await.unwrap();
+            let mut received = read_until(&mut accepted, || sending.is_finished()).await;
+            let stream = sending.await.unwrap();
+            received.extend(read_until(&mut accepted, || has_arrived(&stream)).await);
+            ssp_net::set_linger_zero(&stream).unwrap();
+            drop(stream);
+            // Two: the first is what the relay finds out by.
+            for _ in 0..2 {
+                accepted.write_all(b"x").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let (rest, end) = read_slowly(&mut accepted, Duration::ZERO).await;
+            assert_eq!(received.len() + rest.len(), 1 + 200 * upload.len());
+            let expected = if whole {
+                Ok(())
+            } else {
+                Err(std::io::ErrorKind::ConnectionReset)
+            };
+            assert_eq!(end, expected);
+        }
+    });
+}
+
+/// A client that was sent the whole response has a moment to read it before
+/// what it still sends is answered with a reset.
+#[test]
+fn a_client_is_not_reset_right_after_an_early_response() {
+    run(async || {
+        let server = start();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        let wire = request(target, 62, b"x", &[&[7u8; 1000][..]; 40]);
+        let mut pieces = wire.chunks(wire.len() / 40);
+        stream.write_all(pieces.next().unwrap()).await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        accepted.read_exact(&mut [0u8; 1]).await.unwrap();
+        accepted.write_all(b"no").await.unwrap();
+        drop(accepted);
+        let started = tokio::time::Instant::now();
+        let mut refused = None;
+        for piece in pieces {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if stream.write_all(piece).await.is_err() {
+                refused = Some(started.elapsed());
+                break;
+            }
+        }
+        let refused = refused.expect("never reset");
+        assert!(refused > Duration::from_secs(1), "{refused:?}");
+        assert_eq!(read_response(&mut stream, 62, 2).await, b"no");
+    });
+}
+
+/// While the upload waits for a target that reads nothing, nobody reads from
+/// the client to see that it is gone.
+#[test]
+fn a_relay_whose_client_is_gone_ends_though_its_target_reads_nothing() {
+    run(async || {
+        let server = start_tcp("half_close_timeout = \"100ms\"\n");
+        let (listener, target) = slow_listener();
+        let mut stream = TcpStream::connect(server.tcp).await.unwrap();
+        let wire = request(target, 63, b"x", &[&vec![7u8; 60_000][..]; 200]);
+        let (mut accepted, _) = {
+            let sending = timeout(Duration::from_secs(1), stream.write_all(&wire));
+            let (sent, accepted) = tokio::join!(sending, listener.accept());
+            assert!(sent.is_err(), "the target's buffers took all");
+            accepted.unwrap()
+        };
+        ssp_net::set_linger_zero(&stream).unwrap();
+        drop(stream);
+        // The first look comes right away or 10 s after the last.
+        let gone = async {
+            while ssp_net::unacknowledged(&accepted).is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(Duration::from_secs(20), gone)
+            .await
+            .expect("still there");
+        let (_, end) = read_slowly(&mut accepted, Duration::ZERO).await;
+        assert_eq!(end, Err(std::io::ErrorKind::ConnectionReset));
+    });
+}
+
 fn slow_listener() -> (TcpListener, SocketAddr) {
     let socket = slow_socket();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();

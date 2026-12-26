@@ -22,13 +22,13 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, tcp::WriteHalf},
     sync::Notify,
-    time::{Instant, sleep_until},
+    time::{Instant, sleep, sleep_until},
 };
 
 use super::{
     Relay,
     conn::{End, Record, TcpConn},
-    deliver::{PATIENCE, PROGRESS_CHECK, half_closed_limit},
+    deliver::{PATIENCE, PROGRESS_CHECK, discard, half_closed_limit},
 };
 use crate::{
     config::TcpConfig,
@@ -71,11 +71,17 @@ pub(super) struct Upload {
     pub(super) reader: ChunkReader,
 }
 
+/// How often to look whether the client is still there while the upload waits for
+/// the destination to take it: nothing reads from the client then.
+const CLIENT_CHECK: Duration = Duration::from_secs(10);
+
 /// A relay that failed. Where it had both its sockets, their peers have yet to
 /// take what was written to them.
 pub(super) struct Cut {
     pub(super) error: io::Error,
     pub(super) sockets: Option<[TcpStream; 2]>,
+    /// Whether the client was sent the whole response.
+    pub(super) answered: bool,
 }
 
 impl From<io::Error> for Cut {
@@ -83,6 +89,7 @@ impl From<io::Error> for Cut {
         Self {
             error,
             sockets: None,
+            answered: false,
         }
     }
 }
@@ -97,10 +104,6 @@ pub(super) async fn relay(
     accepted: Accepted,
     record: &mut Record<'_>,
 ) -> Result<End, Cut> {
-    let Accepted {
-        upload,
-        request_salt,
-    } = accepted;
     let state = &shared.state;
     let dialing = Instant::now();
     let connected = connect(shared, &live, target).await;
@@ -124,7 +127,7 @@ pub(super) async fn relay(
     let _ = ssp_net::set_linger_zero(&remote);
     let flow = Flow::new(&state.stats, record.conn);
     let psk = &live.config.psk;
-    let mut sealer = ResponseSealer::new(psk, random::salt(psk.method())?, request_salt);
+    let mut sealer = ResponseSealer::new(psk, random::salt(psk.method())?, accepted.request_salt);
     let mut down_buf = vec![0u8; response_fixed_len(psk.method()) + MAX_CHUNK_PAYLOAD + TAG_LEN];
     let tcp = live.config.tcp.clone();
     drop(live);
@@ -134,28 +137,32 @@ pub(super) async fn relay(
     let [to_client, to_remote] = [client_write, remote_write].map(Outlet::new);
     let held = || [&to_client, &to_remote].map(Outlet::held);
     let up = async {
-        pump_up(&flow, upload, &mut client_read, &to_remote).await?;
-        to_remote.finish()
+        let pumped = pump_up(&flow, accepted.upload, &mut client_read, &to_remote).await;
+        flow.end(pumped, &mut client_read, &to_remote, &to_client)
+            .await
     };
     let down = async {
-        pump_down(
+        let pumped = pump_down(
             &flow,
             &mut sealer,
             &mut down_buf,
             &mut remote_read,
             &to_client,
         )
-        .await?;
-        to_client.finish()
+        .await;
+        flow.end(pumped, &mut remote_read, &to_client, &to_remote)
+            .await
     };
     let ended = tokio::select! {
         result = async { tokio::try_join!(up, down) } => result.map(|_| End::Eof),
         // Nothing on its way still moves.
-        () = flow.idle(&tcp, held) => Ok(End::Idle),
+        () = flow.idle(&tcp, held, to_remote.waits_without(&to_client)) => Ok(End::Idle),
     };
+    let answered = to_client.finished.get();
     ended.map_err(|error| Cut {
         error,
         sockets: Some([client, remote]),
+        answered,
     })
 }
 
@@ -213,13 +220,59 @@ impl<'a> Flow<'a> {
         self.half_closed.notify_one();
     }
 
+    /// Ends the direction that `pumped` what came `from` one peer `to` the other;
+    /// `back` is the outlet to the first.
+    ///
+    /// Where the peer it wrote to is gone, what that one sent before is still
+    /// there to be read: this waits for the other direction, which gets through
+    /// it and then fails for both.
+    async fn end(
+        &self,
+        pumped: io::Result<()>,
+        from: impl AsyncRead + Unpin,
+        to: &Outlet<'_>,
+        back: &Outlet<'_>,
+    ) -> io::Result<()> {
+        let error = match (pumped, back.lost.take()) {
+            (Ok(()), None) => {
+                to.finish().await?;
+                self.finished();
+                return Ok(());
+            }
+            // The write that failed took the socket's error, and without it a
+            // reset reads like an end. The kernel calls it a broken pipe where
+            // the end had come before.
+            (Ok(()), Some(e)) => {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    to.finish().await?;
+                }
+                return Err(e);
+            }
+            (Err(_), Some(e)) => return Err(e),
+            (Err(e), None) => e,
+        };
+        if !to.is_gone() || back.finished.get() {
+            return Err(error);
+        }
+        to.lost.replace(Some(error));
+        self.finished();
+        discard(from).await;
+        std::future::pending().await
+    }
+
     /// Resolves when the connection has been idle too long: `idle_timeout`
     /// while both directions are open; [`half_closed_limit`] from the moment
-    /// one ends.
-    async fn idle(&self, tcp: &TcpConfig, held: impl Fn() -> [usize; 2]) {
+    /// one ends, or the connection is `abandoned`.
+    async fn idle(
+        &self,
+        tcp: &TcpConfig,
+        held: impl Fn() -> [usize; 2],
+        abandoned: impl Future<Output = ()>,
+    ) {
         tokio::select! {
             () = self.expiry(tcp.idle_timeout.nonzero(), &held) => return,
             () = self.half_closed.notified() => {}
+            () = abandoned => self.activity.set(Instant::now()),
         }
         self.expiry(half_closed_limit(tcp), &held).await;
     }
@@ -262,22 +315,59 @@ impl<'a> Flow<'a> {
 
 /// The writing half of a socket, shared by the relay direction that writes to
 /// it and the idle clock.
-struct Outlet<'a>(RefCell<WriteHalf<'a>>);
+struct Outlet<'a> {
+    half: RefCell<WriteHalf<'a>>,
+    finished: Cell<bool>,
+    /// What a write failed with, the peer being gone, while the other direction
+    /// goes on.
+    lost: RefCell<Option<io::Error>>,
+    /// Whether a write waits for room, and told when one begins to.
+    waiting: Cell<bool>,
+    waits: Notify,
+}
 
 impl<'a> Outlet<'a> {
     fn new(half: WriteHalf<'a>) -> Self {
-        Self(RefCell::new(half))
+        Self {
+            half: RefCell::new(half),
+            finished: Cell::new(false),
+            lost: RefCell::new(None),
+            waiting: Cell::new(false),
+            waits: Notify::new(),
+        }
     }
 
     /// All has been written: closing the socket lets the kernel deliver it.
-    fn finish(&self) -> io::Result<()> {
-        ssp_net::clear_linger(self.0.borrow().as_ref())
+    async fn finish(&self) -> io::Result<()> {
+        let mut to = self;
+        to.shutdown().await?;
+        ssp_net::clear_linger(self.half.borrow().as_ref())?;
+        self.finished.set(true);
+        Ok(())
+    }
+
+    fn is_gone(&self) -> bool {
+        ssp_net::unacknowledged(self.half.borrow().as_ref()).is_err()
     }
 
     /// Bytes written that the peer has yet to acknowledge; none for one that is
     /// gone.
     fn held(&self) -> usize {
-        ssp_net::unacknowledged(self.0.borrow().as_ref()).unwrap_or(0)
+        ssp_net::unacknowledged(self.half.borrow().as_ref()).unwrap_or(0)
+    }
+
+    /// Resolves some time after the peer of `source` is gone while a write of what
+    /// it sent waits here.
+    async fn waits_without(&self, source: &Self) {
+        loop {
+            self.waits.notified().await;
+            while self.waiting.get() {
+                if source.is_gone() {
+                    return;
+                }
+                sleep(CLIENT_CHECK).await;
+            }
+        }
     }
 }
 
@@ -287,15 +377,20 @@ impl AsyncWrite for &Outlet<'_> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.0.borrow_mut()).poll_write(cx, buf)
+        let written = Pin::new(&mut *self.half.borrow_mut()).poll_write(cx, buf);
+        let waited = self.waiting.replace(written.is_pending());
+        if written.is_pending() && !waited {
+            self.waits.notify_one();
+        }
+        written
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0.borrow_mut()).poll_flush(cx)
+        Pin::new(&mut *self.half.borrow_mut()).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0.borrow_mut()).poll_shutdown(cx)
+        Pin::new(&mut *self.half.borrow_mut()).poll_shutdown(cx)
     }
 }
 
@@ -323,8 +418,6 @@ async fn pump_up(
             if !reader.at_boundary() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            to.shutdown().await?;
-            flow.finished();
             return Ok(());
         }
         let chunk = ahead.take(need);
@@ -355,8 +448,6 @@ async fn pump_down(
             .read(&mut buf[prefix..prefix + MAX_CHUNK_PAYLOAD])
             .await?;
         if n == 0 {
-            to.shutdown().await?;
-            flow.finished();
             return Ok(());
         }
         let frame = &mut buf[..prefix + n + TAG_LEN];
@@ -546,6 +637,8 @@ mod tests {
     };
     use tokio::io::ReadBuf;
 
+    use std::future::pending;
+
     use super::*;
 
     /// Hands out at most `step` bytes per read.
@@ -693,10 +786,14 @@ mod tests {
         runtime.block_on(async {
             let started = Instant::now();
             let flow = Flow::new(&stats, &conn);
-            flow.idle(&tcp, || {
-                looks.set(looks.get() + 1);
-                [0; 2]
-            })
+            flow.idle(
+                &tcp,
+                || {
+                    looks.set(looks.get() + 1);
+                    [0; 2]
+                },
+                pending(),
+            )
             .await;
             assert_eq!(started.elapsed(), Duration::from_secs(300));
         });
@@ -728,7 +825,7 @@ mod tests {
                 [left, 0]
             };
             tokio::select! {
-                () = flow.idle(&tcp, held) => {}
+                () = flow.idle(&tcp, held, pending()) => {}
                 () = async {
                     sleep_until(started + Duration::from_secs(10)).await;
                     flow.down(48);
@@ -757,7 +854,7 @@ mod tests {
             let started = Instant::now();
             let taken = Duration::from_millis(100);
             let held = || [usize::from(started.elapsed() < taken), 0];
-            Flow::new(&stats, &conn).idle(&tcp, held).await;
+            Flow::new(&stats, &conn).idle(&tcp, held, pending()).await;
             assert_eq!(started.elapsed().as_millis(), 1500);
         });
     }
@@ -783,7 +880,7 @@ mod tests {
                     let taken = rate * usize::try_from(since.elapsed().as_millis()).unwrap() / 1000;
                     [0, bytes.saturating_sub(taken)]
                 };
-                Flow::new(&stats, &conn).idle(&tcp, held).await;
+                Flow::new(&stats, &conn).idle(&tcp, held, pending()).await;
                 since.elapsed().as_secs()
             })
         };
