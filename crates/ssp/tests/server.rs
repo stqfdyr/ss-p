@@ -45,6 +45,7 @@ use crate::{
 };
 
 const PSK: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+const OTHER_PSK: &str = "ZmVkY2JhOTg3NjU0MzIxMA==";
 const METHOD: Method = Method::Aes128Gcm;
 
 fn psk() -> Psk {
@@ -2610,9 +2611,19 @@ fn udp_records_say_why_a_session_ended() {
         let only_a = config_with(&[&a.to_string()], NO_DNS.parse().unwrap(), OPEN);
         server.reload(&only_a).await.unwrap();
         tokio::task::yield_now().await;
+        opens(a, 95).await;
+        // Kept by a reload that leaves the PSK alone, and by one that is refused.
+        server.reload(&only_a).await.unwrap();
+        let other = only_a.replace(PSK, OTHER_PSK);
+        let refused = server.reload(&format!("{other}[none]\n")).await;
+        refused.unwrap_err();
+        tokio::task::yield_now().await;
+        assert_eq!(written.lines("udp closed").len(), 3);
+        server.reload(&other).await.unwrap();
+        tokio::task::yield_now().await;
         let closed = written.lines("udp closed");
-        assert_eq!(closed.len(), 3, "{closed:?}");
-        for (line, end) in closed.iter().zip(["evicted", "idle", "listener"]) {
+        assert_eq!(closed.len(), 4, "{closed:?}");
+        for (line, end) in closed.iter().zip(["evicted", "idle", "listener", "psk"]) {
             assert!(line.contains(&format!("end=\"{end}\"")), "{line}");
         }
     });
@@ -2785,7 +2796,7 @@ fn reload_says_when_the_psk_changes() {
         let config = config_with(&["127.0.0.1:0"], dns, OPEN);
         server.reload(&config).await.unwrap();
         assert_eq!(written.lines("psk changed"), Vec::<String>::new());
-        let other = config.replace(PSK, "ZmVkY2JhOTg3NjU0MzIxMA==");
+        let other = config.replace(PSK, OTHER_PSK);
         server.reload(&other).await.unwrap();
         assert_eq!(written.lines("psk changed").len(), 1);
     });
