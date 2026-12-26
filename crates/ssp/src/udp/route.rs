@@ -110,8 +110,9 @@ pub(super) async fn route_domain(
 
 /// The same for a domain with an address in hand, waiting only a moment for a
 /// newer one or for a family preferred to its own: a server that is down would
-/// hold up a name without IPv6 for as long as a lookup may take. An error if
-/// that address is the name's no more.
+/// hold up a name without IPv6 for as long as a lookup may take. If that
+/// address is the name's no more, an unanswered family counts as failed for
+/// now: waiting on would take one of the `MAX_PENDING_ROUTES`.
 pub(super) async fn route_soon(
     live: &Live,
     host: &str,
@@ -142,31 +143,34 @@ async fn route_by(
     Err(passed)
 }
 
-/// A route from what the cache holds.
+/// What the cache holds for a domain.
 pub(super) enum Cached {
-    /// The one `route_domain` would find.
-    Current(Route),
-    /// To an address in hand: it has expired, or a family preferred to its own
-    /// is not known to have none.
+    /// What `route_domain` would come to.
+    Known(Result<Route, Passed>),
+    /// An address in hand: it has expired, or a family preferred to its own is
+    /// not known to have none.
     InHand(Route),
 }
 
-/// The route from the cache alone, without waiting. What has expired is asked
-/// for again.
+/// The route from the cache alone, without waiting; `None` if that takes a
+/// lookup. What has expired is asked for again.
 pub(super) fn route_cached(live: &Live, host: &str, port: u16, dual_stack: bool) -> Option<Cached> {
-    let mut cached: fn(Route) -> Cached = Cached::Current;
+    let mut passed = Passed::default();
+    let mut known = true;
     for family in udp_families(live.config.dns.strategy, dual_stack) {
         let held = live.resolver.lookup_now(host, family);
-        if !matches!(held, Lookup::Fresh(_)) {
-            cached = Cached::InHand;
-        }
+        known &= matches!(held, Lookup::Fresh(_));
         if let Lookup::Fresh(addrs) | Lookup::Stale(addrs) = held
-            && let Some(route) = first_usable(live, &addrs, port, &mut Passed::default())
+            && let Some(route) = first_usable(live, &addrs, port, &mut passed)
         {
-            return Some(cached(route));
+            return Some(if known {
+                Cached::Known(Ok(route))
+            } else {
+                Cached::InHand(route)
+            });
         }
     }
-    None
+    known.then_some(Cached::Known(Err(passed)))
 }
 
 /// The route to the first of `addrs` that may be used, noting in `passed` why
@@ -295,9 +299,11 @@ impl Memo {
         }
     }
 
-    /// Whether this is a failure that looking up again may end.
-    pub(super) fn may_pass(&self) -> bool {
-        self.route.is_none() && self.until.is_some()
+    /// Lets a failed lookup hold no longer than `now`.
+    pub(super) fn expire(&mut self, now: Instant) {
+        if self.failed {
+            self.until = self.until.map(|until| until.min(now));
+        }
     }
 
     /// Whether to look a domain up again after sending to its address came to
@@ -400,7 +406,7 @@ pub(super) struct Pending {
     /// Whether `budget` counts this queue: not until the route has to wait.
     held: Cell<bool>,
     /// Whether an address is in hand, so that it waits but a moment.
-    pub(super) in_hand: Cell<bool>,
+    pub(super) in_hand: bool,
 }
 
 pub(super) struct Queue {
@@ -427,7 +433,7 @@ impl Pending {
             }),
             budget,
             held: Cell::new(false),
-            in_hand: Cell::new(in_hand),
+            in_hand,
         }
     }
 
@@ -758,6 +764,37 @@ mod tests {
         // It is still known to have failed.
         assert!(has_failed(&memo, "example.com", 53));
         assert!(!has_failed(&memo, "example.com", 54));
+    }
+
+    #[test]
+    fn a_failure_can_be_made_to_end_early() {
+        let now = Instant::now();
+        let later = now + ABSENT_FOR;
+        let outcome = |target, route, until| Memo {
+            target,
+            route,
+            until,
+            failed: true,
+        };
+        let name = || Target::Domain("example.com".into(), 53);
+        let mut memo = [outcome(name(), None, Some(later))];
+        memo[0].expire(now);
+        assert!(recall(&mut memo, &Address::Domain("example.com", 53), now).is_none());
+        assert!(has_failed(&memo, "example.com", 53));
+        // The address it kept is up for another lookup.
+        let mut kept = outcome(name(), Some(to("192.0.2.1:53")), Some(later));
+        assert!(!kept.is_given_up(lost(), now));
+        kept.expire(now);
+        assert!(kept.is_given_up(lost(), now));
+        // A refused address stays refused.
+        let mut ip = outcome(Target::Ip("10.0.0.1:53".parse().unwrap()), None, None);
+        ip.expire(now);
+        assert_eq!(ip.until, None);
+        // An address without a route for less than `RETRY_AFTER` has not failed.
+        let mut losing = outcome(name(), Some(to("192.0.2.1:53")), Some(later));
+        losing.failed = false;
+        losing.expire(now);
+        assert_eq!(losing.until, Some(later));
     }
 
     fn lost() -> io::Result<()> {

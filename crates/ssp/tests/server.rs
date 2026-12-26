@@ -975,7 +975,8 @@ fn udp_drops_oversized_replies_whole() {
 /// A DNS server answering every A query with 127.0.0.1, and anything else
 /// with NODATA, after `delay`, but nothing for names that start with "dead",
 /// nor a second time for one that starts with "once". One that starts with
-/// "moved" has 127.0.0.2 at first, and no second answer to anything but A.
+/// "moved" has 127.0.0.2 at first, one with "gone" an address only then, and
+/// neither a second answer to anything but A; one with "none" has no address.
 /// Keeps the questions it gets.
 async fn slow_dns(delay: Duration) -> (SocketAddr, Rc<RefCell<Vec<Vec<u8>>>>) {
     let socket = Rc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -989,16 +990,18 @@ async fn slow_dns(delay: Duration) -> (SocketAddr, Rc<RefCell<Vec<Vec<u8>>>>) {
             let question = buf[12..n - 11].to_vec();
             let qtype =
                 u16::from_be_bytes([question[question.len() - 4], question[question.len() - 3]]);
-            let hit = qtype == 1;
             let again = questions.borrow().contains(&question);
             questions.borrow_mut().push(question.clone());
             let name = &question[1..];
+            let gone = name.starts_with(b"gone");
             let moved = name.starts_with(b"moved");
+            let v4 = qtype == 1;
             if name.starts_with(b"dead")
-                || (again && (name.starts_with(b"once") || (moved && !hit)))
+                || (again && (name.starts_with(b"once") || ((moved || gone) && !v4)))
             {
                 continue;
             }
+            let hit = v4 && !name.starts_with(b"none") && !(gone && again);
             let mut reply = buf[..2].to_vec();
             reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(hit), 0, 0, 0, 0]);
             reply.extend_from_slice(&question);
@@ -1201,6 +1204,58 @@ fn udp_names_being_refreshed_leave_room_for_a_new_one() {
         for _ in 0..=known.len() {
             receive(&socket).await;
         }
+    });
+}
+
+/// Nor do they take one once it turns out that the address is gone.
+#[test]
+fn udp_names_whose_address_is_gone_leave_room_for_a_new_one() {
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::ZERO).await;
+        let server = start_with(dns, OPEN);
+        let echo = udp_echo().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let known = ["gone1.test", "gone2.test", "gone3.test", "gone4.test"]
+            .map(|name| Address::Domain(name, echo.port()));
+        for (id, target) in (0..).zip(&known) {
+            let packet = client_packet_to(79, id, target, b"x");
+            assert!(answered(&socket, server.udp, &packet).await);
+        }
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        for (id, target) in (0..).zip(&known) {
+            let packet = client_packet_to(80, id, target, b"x");
+            socket.send_to(&packet, server.udp).await.unwrap();
+        }
+        stays_silent(&socket).await;
+        let new = client_packet_to(80, 4, &Address::Domain("new.test", echo.port()), b"x");
+        assert!(answered(&socket, server.udp, &new).await);
+    });
+}
+
+/// That a name has no address is known without waiting for a place.
+#[test]
+fn udp_names_known_to_have_no_address_are_settled_with_every_place_taken() {
+    let (written, _default) = Captured::start(Level::DEBUG);
+    run_paused(async || {
+        let (dns, _) = slow_dns(Duration::from_millis(800)).await;
+        let server = start_with(dns, OPEN);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let send_to = async |session, id, name| {
+            let packet = client_packet_to(session, id, &Address::Domain(name, 9), b"x");
+            socket.send_to(&packet, server.udp).await.unwrap();
+        };
+        send_to(81, 0, "none.test").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for (id, name) in (0..).zip(["a.test", "b.test", "c.test", "d.test", "none.test"]) {
+            send_to(82, id, name).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let routed = written.lines("udp routed");
+        assert_eq!(routed.len(), 2, "{routed:?}");
+        assert!(
+            routed.iter().all(|line| line.contains("none.test")),
+            "{routed:?}"
+        );
     });
 }
 

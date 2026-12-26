@@ -464,6 +464,7 @@ impl Running {
         drop(old);
         let live = Rc::new(Live::new(config, resolver));
         self.state.replace(Rc::clone(&live));
+        self.state.conns.forget_failures();
 
         let listen = &live.config.listen;
         self.slots.retain(|s| listen.contains(&s.addr));

@@ -560,7 +560,10 @@ impl Conn for Session {
     }
 
     fn forget_failures(&self) {
-        self.memo.borrow_mut().retain(|m| !m.may_pass());
+        let now = Instant::now();
+        for memo in self.memo.borrow_mut().iter_mut() {
+            memo.expire(now);
+        }
     }
 
     fn close(&self) {
@@ -734,12 +737,12 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
         pending.enqueue(payload);
         return;
     }
-    let settled = |route| {
+    let settled = |routed: &Result<Route, Passed>| {
         let target = Target::Domain(host.into(), port);
-        session.settled(relay, target, &Ok(route), [payload]);
+        session.settled(relay, target, routed, [payload]);
     };
     let in_hand = match route_cached(&relay.state.live(), host, port, relay.dual_stack) {
-        Some(Cached::Current(route)) => return settled(route),
+        Some(Cached::Known(routed)) => return settled(&routed),
         Some(Cached::InHand(route)) => Some(route),
         None => None,
     };
@@ -749,7 +752,7 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
     let again = has_failed(&session.memo.borrow(), host, port);
     if let Some(reason) = no_room(session, queued, payload.len(), again, in_hand.is_some()) {
         if let Some(route) = in_hand {
-            return settled(route);
+            return settled(&Ok(route));
         }
         debug!(
             id = session.id,
@@ -766,8 +769,8 @@ fn look_up(relay: &Rc<Relay>, session: &Rc<Session>, host: &str, port: u16, payl
         Rc::downgrade(session),
         Rc::clone(&pending),
     ));
-    // Polled once in place: a name cached as absent is settled now and needs no
-    // room.
+    // Polled once in place: one whose query failed or went unanswered a moment
+    // ago is settled now and needs no room.
     if settle
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
@@ -795,7 +798,7 @@ fn no_room(
         MAX_PENDING_ROUTES
     };
     let pending = session.pending.borrow();
-    let taken = pending.iter().filter(|p| p.in_hand.get() == in_hand);
+    let taken = pending.iter().filter(|p| p.in_hand == in_hand);
     if taken.count() >= places - usize::from(again) {
         Some("too many routes waiting")
     } else if !fits(queued, first) {
@@ -810,14 +813,11 @@ fn no_room(
 async fn settle(relay: Rc<Relay>, session: Weak<Session>, pending: Rc<Pending>) {
     let (host, port) = (&pending.host, pending.port);
     let (live, dual_stack) = (relay.state.live(), relay.dual_stack);
-    let mut routed = Err(Passed::default());
-    if pending.in_hand.get() {
-        routed = route_soon(&live, host, port, dual_stack).await;
-    }
-    if routed.is_err() {
-        pending.in_hand.set(false);
-        routed = route_domain(&live, host, port, dual_stack).await;
-    }
+    let routed = if pending.in_hand {
+        route_soon(&live, host, port, dual_stack).await
+    } else {
+        route_domain(&live, host, port, dual_stack).await
+    };
     drop(live);
     let Some(session) = session.upgrade() else {
         return;
