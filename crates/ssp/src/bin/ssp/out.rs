@@ -181,15 +181,15 @@ pub(crate) fn print(text: &str) {
 }
 
 /// `message` without the PSK. One given by mistake for something else on the
-/// command line, which `message` may repeat, is known in more forms than one
-/// in other text; the path of a file there is may stay.
+/// command line or in `SSP_CONFIG`, which `message` may repeat, is known in
+/// more forms than one in other text; the path of a file there is may stay.
 pub(crate) fn without_key(message: &str) -> String {
-    let arguments = std::env::args_os().skip(1);
-    let arguments = arguments.filter_map(|argument| argument.into_string().ok());
+    let path = std::env::var_os("SSP_CONFIG");
+    let given = std::env::args_os().skip(1).chain(path);
     let mut shown = message.to_owned();
-    for argument in arguments {
+    for argument in given.filter_map(|given| given.into_string().ok()) {
         let given = given_in(&argument);
-        if mask::may_hold_key(given) && !Path::new(given).exists() {
+        if mask::may_hold_key(given) && !mask::is_file(given, Path::new("")) {
             shown = shown.replace(given, &mask::psk(given));
         }
     }

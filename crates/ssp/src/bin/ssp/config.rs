@@ -10,7 +10,7 @@ use std::{
 use serde::Serialize;
 use ssp::{
     client,
-    config::{self, Config, ConfigError, MAX_SOCKET_PATH},
+    config::{self, Config, ConfigError, MAX_SOCKET_PATH, base_of},
     keys::{self, Change, Effective, KeyPath},
     mask,
     proto::Request,
@@ -131,7 +131,7 @@ fn values(control: &ControlArgs, live: bool, reveal: bool) -> Result<Effective, 
         ));
     }
     let path = &control.config;
-    keys::effective(&read(path)?, reveal).map_err(|e| at(path, e))
+    keys::effective(&read(path)?, base_of(path), reveal).map_err(|e| at(path, e))
 }
 
 /// `ssp config set` and `unset`, done.
@@ -211,7 +211,8 @@ fn rewrite(path: &Path, key: &KeyPath, value: Option<&str>) -> Result<Edit, Fail
     let old = read(path)?;
     let (new, value) = match value {
         Some(value) => {
-            let (new, landed) = keys::set(&old, key, given(value)?).map_err(|e| at(path, e))?;
+            let (new, landed) =
+                keys::set(&old, base_of(path), key, given(value)?).map_err(|e| at(path, e))?;
             (Some(new), Some(landed))
         }
         None => (keys::unset(&old, key).map_err(|e| at(path, e))?, None),
@@ -361,7 +362,7 @@ fn diff(out: Out, control: &ControlArgs) -> Result<(), Failure> {
     let running: Effective = live::ask(control, &Request::Config)?;
     let path = &control.config;
     let text = read(path)?;
-    let mut file = keys::effective(&text, false).map_err(|e| at(path, e))?;
+    let mut file = keys::effective(&text, base_of(path), false).map_err(|e| at(path, e))?;
     let check = match Config::check(&text, path) {
         Ok(checked) => {
             file.file_psk = checked.file_psk();

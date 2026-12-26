@@ -353,7 +353,7 @@ fn server(report: &mut Report, socket: &Path, path: &Path, text: &str, file_psk:
     });
     let configured = log_level(report, socket);
     if same_file {
-        config_in_force(report, socket, text, file_psk, configured);
+        config_in_force(report, socket, path, text, file_psk, configured);
     } else {
         report.add(
             "config in force",
@@ -432,6 +432,7 @@ fn log_level(report: &mut Report, socket: &Path) -> Option<LogLevels> {
 fn config_in_force(
     report: &mut Report,
     socket: &Path,
+    path: &Path,
     text: &str,
     file_psk: Option<String>,
     levels: Option<LogLevels>,
@@ -443,7 +444,7 @@ fn config_in_force(
             return;
         }
     };
-    let file = match keys::effective(text, false) {
+    let file = match keys::effective(text, config::base_of(path), false) {
         Ok(file) => Effective { file_psk, ..file },
         Err(e) => {
             report.add("config in force", Status::Fail, e.to_string());
@@ -536,7 +537,7 @@ mod tests {
     #[test]
     fn a_key_that_may_have_changed_is_said_to() {
         let caveat = |text: &str, file_psk: Option<&str>| {
-            let values = keys::effective(text, false).unwrap();
+            let values = keys::effective(text, Path::new("."), false).unwrap();
             key_caveat(&Effective {
                 file_psk: file_psk.map(str::to_owned),
                 ..values

@@ -1,5 +1,7 @@
 //! Configuration text edited in place: comments and layout stay.
 
+use std::path::Path;
+
 use toml_edit::{Decor, DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value};
 
 use super::{Effective, Error, KeyPath, get, masked_value};
@@ -329,7 +331,12 @@ fn document(text: &str) -> Result<DocumentMut, Error> {
 ///
 /// # Errors
 /// The text is not TOML, or the path runs through a value.
-pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Value), Error> {
+pub fn set(
+    text: &str,
+    base: &Path,
+    key: &KeyPath,
+    value: Value,
+) -> Result<(String, toml::Value), Error> {
     let mut doc = document(text)?;
     if let Some(holder) = find(doc.as_table_mut(), key)?
         && let Some(old) = holder.into_table().get_mut(key.name())
@@ -344,7 +351,7 @@ pub fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Val
     let landed = get(&table, key).map_err(|e| Error::NotLanded(Box::new(e)))?;
     let defaults = config::defaults()?;
     let default = get(&defaults, key).ok();
-    let shown = masked_value(landed.clone(), default, key.as_str());
+    let shown = masked_value(landed.clone(), default, key.as_str(), base);
     Ok((text, shown))
 }
 
@@ -461,6 +468,10 @@ mod tests {
 
     fn key(text: &str) -> KeyPath {
         text.parse().unwrap()
+    }
+
+    fn set(text: &str, key: &KeyPath, value: Value) -> Result<(String, toml::Value), Error> {
+        super::set(text, Path::new("."), key, value)
     }
 
     #[test]
@@ -847,7 +858,7 @@ mod tests {
 
     #[test]
     fn render_marks_defaults() {
-        let values = effective("[tcp]\nidle_timeout = \"5m\"\n", false).unwrap();
+        let values = effective("[tcp]\nidle_timeout = \"5m\"\n", Path::new("."), false).unwrap();
         let text = render(&values).unwrap();
         assert!(
             text.contains("\n[tcp]\nconnect_timeout = \"5s\" # default\n"),

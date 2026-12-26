@@ -23,7 +23,7 @@ use tokio::{
 use tracing::warn;
 
 use crate::{
-    config::LogLevel,
+    config::{self, LogLevel},
     keys::{self, Effective},
     logging,
     proto::{
@@ -302,7 +302,9 @@ impl Control {
     /// `ssp log level` set in place of the file's until the next reload.
     fn config_in_force(&self) -> Result<Effective, keys::Error> {
         let live = self.state.live();
-        let mut effective = keys::effective(live.config.text.as_str(), false)?;
+        let base = live.config.source.as_deref().map(config::base_of);
+        let base = base.unwrap_or(Path::new("."));
+        let mut effective = keys::effective(live.config.text.as_str(), base, false)?;
         effective.file_psk = live.config.file_psk();
         let level = self.log_level.get();
         if level != live.config.log.level {
