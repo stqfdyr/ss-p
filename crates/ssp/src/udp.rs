@@ -169,6 +169,12 @@ impl Relay {
         self.retire(SessionEnd::Stopped, |_| true);
     }
 
+    /// Ends every session, a reload having changed the PSK: with the new header
+    /// key, no packet passes either way.
+    pub(crate) fn change_key(&self) {
+        self.retire(SessionEnd::Psk, |_| true);
+    }
+
     /// Opens a session for its first packet, which has validated under `key`.
     fn admit(
         self: &Rc<Self>,
@@ -315,6 +321,8 @@ enum SessionEnd {
     Closed,
     /// A reload closed its listener.
     Listener,
+    /// A reload changed the PSK.
+    Psk,
 }
 
 impl SessionEnd {
@@ -325,6 +333,7 @@ impl SessionEnd {
             Self::Evicted => "evicted",
             Self::Closed => "closed",
             Self::Listener => "listener",
+            Self::Psk => "psk",
         }
     }
 }

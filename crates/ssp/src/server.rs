@@ -460,6 +460,7 @@ impl Running {
         };
         if old.config.psk.as_bytes() != config.psk.as_bytes() {
             info!("psk changed: clients still on the old key are refused");
+            self.udp.change_key();
         }
         drop(old);
         let live = Rc::new(Live::new(config, resolver));
