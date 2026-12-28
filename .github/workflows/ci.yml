@@ -66,7 +66,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
           tool: cargo-nextest@0.9.154
       # Fast Open on for every listener: a test checks that 0 turns it off.
@@ -83,7 +83,7 @@ jobs:
           persist-credentials: false
       - name: Install the toolchain
         run: rustup toolchain install
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
           tool: cargo-deny@0.22.3
       - run: cargo xtask ci deny
@@ -192,7 +192,7 @@ jobs:
             . -> target
             fuzz -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
           tool: cargo-fuzz@0.13.2
       # The corpus carries over between runs, so each one starts where the
